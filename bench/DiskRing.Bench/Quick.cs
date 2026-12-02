@@ -33,8 +33,29 @@ internal static class Quick
     private static long s_deadline;
     private static bool Expired => Stopwatch.GetTimestamp() > s_deadline;
 
-    public static void Run(string dir, int reps, double seconds, string? filter, string? output)
+    /// <summary>Prints every case id and name (tools/trace.ps1 checks its case against this list).</summary>
+    public static void ListCases()
     {
+        foreach (QuickCase c in Cases())
+            Console.WriteLine($"{c.Id,-24} {c.Name}");
+    }
+
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t."];
+
+    private static QuickCase[] Select(string? filter) => Cases().Where(c => filter is null
+        ? !s_optIn.Any(p => c.Id.StartsWith(p))
+        : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    /// <returns>Process exit code: 2 when no case matches the filter.</returns>
+    public static int Run(string dir, int reps, double seconds, string? filter, string? output)
+    {
+        QuickCase[] cases = Select(filter);
+        if (cases.Length == 0)
+        {
+            Console.Error.WriteLine($"no quick case id starts with '{filter}' (list them with: DiskRing.Bench cases)");
+            return 2;
+        }
+
         s_seconds = seconds;
         s_data = Path.Combine(dir, "data-uncached.bin");
         Log("checking the data files and generating random offsets (no disk activity yet)");
@@ -65,10 +86,6 @@ internal static class Quick
         string noise = string.Join(", ", busy.Select(b => $"{b.Name} {b.Cores:F1}"));
         Console.WriteLine($"noise gate: idle machine load {idle:F2} cores{(idle > 0.5 ? "  ** NOISY: results less reliable **" : "")}{(busy.Count > 0 ? $" ({noise})" : "")}\n");
 
-        string[] optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t."];
-        QuickCase[] cases = Cases().Where(c => filter is null
-            ? !optIn.Any(p => c.Id.StartsWith(p))
-            : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
         var samples = cases.ToDictionary(c => c.Id, _ => new List<Sample>());
         var latencies = cases.ToDictionary(c => c.Id, _ => new Histogram());
 
@@ -146,6 +163,7 @@ internal static class Quick
         string file = output ?? Path.Combine(ResultsDir(), $"quick-{DateTime.Now:yyyyMMdd-HHmmss}.json");
         File.WriteAllText(file, json);
         Console.WriteLine($"\nsaved {file}");
+        return 0;
     }
 
     // =============================================================================================
