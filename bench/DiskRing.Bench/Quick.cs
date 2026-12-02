@@ -256,6 +256,11 @@ internal static class Quick
         yield return new("r.write.ring.1x128", "R-2 write · 1 ring x QD128", () => AsyncMultiRingWrite(1, 128));
         yield return new("r.write.iocp.1x128", "R-2 write · 1 thread x QD128, WriteFile + IOCP", () => Iocp(write: true, 1, 128));
 
+        // ---- A-2: 16 contiguous pages into 16 separate page buffers (a database buffer pool's read)
+        yield return new("g.pages.x16", "A-2 · 16 contiguous pages as 16 reads of 4K", () => PageReads(PageMode.Separate));
+        yield return new("g.pages.scatter", "A-2 · 16 contiguous pages as 1 scatter read", () => PageReads(PageMode.Scatter));
+        yield return new("g.pages.copy", "A-2 · 16 contiguous pages as 1 read of 64K + 16 copies", () => PageReads(PageMode.Copy));
+
         // ---- C-3: is the multi-ring contention per file?
         yield return new("c3.same.8x32", "C-3 · 8 rings x QD32 on one file", () => AsyncMultiRing(8, 32, pin: false));
         yield return new("c3.files.8x32", "C-3 · 8 rings x QD32, one file per ring", () => AsyncMultiRing(8, 32, pin: false, filePerRing: true));
@@ -515,6 +520,78 @@ internal static class Quick
     }
 
     private static string C3File(int i) => Path.Combine(Path.GetDirectoryName(s_data)!, $"c3-{i}.bin");
+
+    private enum PageMode { Separate, Scatter, Copy }
+
+    // 8 workers on one ring, each reading random 64K regions as 16 pages: 128 pages in flight. Ops = pages.
+    private static Setup PageReads(PageMode mode)
+    {
+        const int Workers = 8, Pages = 16;
+        RingPool pool = NewPool(new RingPoolOptions { Rings = 1, Depth = 128, Buffers = 0, BufferSize = Small });
+        RingFile file = RingFile.Open(s_data, pool: pool);
+        long regions = new FileInfo(s_data).Length / (Pages * Small);
+        return new Setup(() =>
+        {
+            long n = pool.Run(async () =>
+            {
+                var tasks = new Task<long>[Workers];
+                for (int w = 0; w < Workers; w++)
+                    tasks[w] = Worker(w);
+                long total = 0;
+                foreach (Task<long> t in tasks)
+                    total += await t;
+                return total;
+            }).GetAwaiter().GetResult();
+            return (n, n * Small);
+
+            async Task<long> Worker(int w)
+            {
+                using RingMemory pageMemory = RingMemory.Allocate(Pages * Small);   // 16 "buffer pool frames"
+                using RingMemory contiguous = RingMemory.Allocate(Pages * Small);
+                var frames = new Memory<byte>[Pages];
+                for (int p = 0; p < Pages; p++)
+                    frames[p] = pageMemory.Memory.Slice(p * Small, Small);
+                var reads = new ValueTask<int>[Pages];
+                var rng = new Random(w);
+                long count = 0;
+                while (!Expired)
+                {
+                    long offset = rng.NextInt64(regions) * Pages * Small;
+                    switch (mode)
+                    {
+                        case PageMode.Separate:
+                            for (int p = 0; p < Pages; p++)
+                                reads[p] = file.ReadAsync(offset + p * Small, frames[p]);
+                            for (int p = 0; p < Pages; p++)
+                                await reads[p];
+                            break;
+                        case PageMode.Scatter:
+                            await file.ReadScatterAsync(offset, frames);
+                            break;
+                        case PageMode.Copy:
+                            await file.ReadAsync(offset, contiguous.Memory);
+                            contiguous.GetSpan().CopyTo(pageMemory.GetSpan()); // 16 page copies, one call
+                            break;
+                    }
+
+                    VerifyPages(pageMemory, offset, Pages);
+                    count += Pages;
+                }
+
+                return count;
+            }
+        }, async () =>
+        {
+            file.Dispose();
+            await pool.DisposeAsync();
+        });
+    }
+
+    private static void VerifyPages(RingMemory pages, long offset, int count)
+    {
+        for (int i = 0; i < count; i++)
+            Verify(pages.GetSpan().Slice(i * Small, Small), offset + i * Small);
+    }
 
     private static Setup AsyncMultiRingWrite(int rings, int depth, bool handlePerRing = false)
     {

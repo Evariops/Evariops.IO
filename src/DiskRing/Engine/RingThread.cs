@@ -439,6 +439,7 @@ internal sealed unsafe class RingThread
         {
             OpKind.Read => _engine.TryBuildRead(handle, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
             OpKind.Write => _engine.TryBuildWrite(handle, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
+            OpKind.ReadScatter or OpKind.WriteGather => _engine.TryBuildScatterGather(handle, op.Offset, (ulong*)op.Address, op.Length / 4096, op.Kind == OpKind.WriteGather, op.WriteThrough, (nuint)id),
             _ => _engine.TryBuildFlush(handle, op.FlushMode, op.AfterPreceding, (nuint)id),
         };
 

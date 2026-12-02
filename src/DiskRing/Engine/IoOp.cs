@@ -1,4 +1,6 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using static DiskRing.Interop.Native;
 
@@ -9,6 +11,8 @@ internal enum OpKind : byte
     Read,
     Write,
     Flush,
+    ReadScatter,
+    WriteGather,
 }
 
 /// <summary>
@@ -40,9 +44,51 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public CancellationToken CancellationToken;
     public CancellationTokenRegistration Registration;
 
+    // scatter/gather: page addresses (pinned array, reused) and the pins that keep the pages in place
+    private ulong[]? _segments;
+    private MemoryHandle[]? _pagePins;
+    private int _pinned;
+
     public IoOp(RingThread ring) => Ring = ring;
 
     public bool Succeeded => Result >= 0;
+
+    /// <summary>Pins each 4 KiB page and points <see cref="Address"/> at their address array (FILE_SEGMENT_ELEMENT[]).</summary>
+    public void SetPages(ReadOnlySpan<Memory<byte>> pages)
+    {
+        if (_segments is null || _segments.Length < pages.Length)
+        {
+            _segments = GC.AllocateUninitializedArray<ulong>(Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)pages.Length)), pinned: true);
+            _pagePins = new MemoryHandle[_segments.Length];
+        }
+
+        for (int i = 0; i < pages.Length; i++)
+        {
+            if (pages[i].Length != 4096)
+                ThrowBadPage(i);
+            MemoryHandle pin = pages[i].Pin();
+            _pagePins![_pinned++] = pin;
+            if (((nint)pin.Pointer & 4095) != 0)
+                ThrowBadPage(i);
+            _segments[i] = (ulong)pin.Pointer;
+        }
+
+        Address = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segments));
+    }
+
+    private static void ThrowBadPage(int index) =>
+        throw new ArgumentException($"Page {index} must be exactly 4096 bytes and 4 KiB-aligned (use RingMemory).");
+
+    public void UnpinPages()
+    {
+        for (int i = 0; i < _pinned; i++)
+        {
+            _pagePins![i].Dispose();
+            _pagePins[i] = default;
+        }
+
+        _pinned = 0;
+    }
 
     /// <summary>An operation requested from outside the ring arrives here, on the ring thread.</summary>
     public override void Execute()
@@ -100,6 +146,8 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Done = true;
         Pin.Dispose();
         Pin = default;
+        if (_pinned != 0)
+            UnpinPages();
         if (CancellationToken.CanBeCanceled)
             Registration.Unregister();
 

@@ -132,6 +132,48 @@ public sealed class RingFileTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await file.ReadAsync(0, 4096, cts.Token));
     }
 
+    // ---- scatter / gather ----------------------------------------------------------------------
+
+    [Fact]
+    public async Task Scatter_reads_contiguous_pages_into_separate_buffers()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        using RingMemory memory = RingMemory.Allocate(8 * 4096);
+        var pages = Enumerable.Range(0, 8).Select(i => memory.Memory.Slice((7 - i) * 4096, 4096)).ToArray(); // reversed order
+
+        Assert.Equal(8 * 4096, await file.ReadScatterAsync(65536, pages));
+        for (int i = 0; i < 8; i++)
+        {
+            Assert.Equal(Expected(65536 + i * 4096), pages[i].Span[0]);
+            Assert.Equal(Expected(65536 + i * 4096 + 4095), pages[i].Span[4095]);
+        }
+    }
+
+    [Fact]
+    public async Task Gather_writes_separate_buffers_to_contiguous_pages()
+    {
+        string path = NewPath();
+        File.WriteAllBytes(path, new byte[1 << 20]);
+        using RingFile file = Open(path, FileAccess.ReadWrite);
+        using RingMemory memory = RingMemory.Allocate(4 * 4096);
+        var pages = Enumerable.Range(0, 4).Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray();
+        for (int i = 0; i < 4; i++)
+            pages[i].Span.Fill((byte)(0x10 + i));
+
+        Assert.Equal(4 * 4096, await file.WriteGatherAsync(8192, pages, writeThrough: true));
+        using IoLease check = await file.ReadAsync(8192 + 3 * 4096, 4096);
+        Assert.True(check.Span.IndexOfAnyExcept((byte)0x13) < 0);
+    }
+
+    [Fact]
+    public async Task Scatter_rejects_pages_that_are_not_4K_aligned()
+    {
+        using RingFile file = Open(NewContentFile(64 * 1024));
+        using RingMemory memory = RingMemory.Allocate(3 * 4096);
+        Assert.Throws<ArgumentException>(() => file.ReadScatterAsync(0, new[] { memory.Memory.Slice(512, 4096) }));
+        Assert.Equal(4096, await file.ReadScatterAsync(0, new[] { memory.Memory.Slice(4096, 4096) })); // still usable
+    }
+
     // ---- threads and continuations -------------------------------------------------------------
 
     [Fact]
@@ -409,7 +451,7 @@ public sealed class RingFileTests : IAsyncLifetime
     }
 
     [Fact]
-    public void GetSpan_without_flush_throws_when_every_buffer_is_in_flight()
+    public async Task GetSpan_without_flush_throws_when_every_buffer_is_in_flight()
     {
         string path = NewPath();
         using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool);
@@ -429,6 +471,6 @@ public sealed class RingFileTests : IAsyncLifetime
         }
 
         Assert.True(threw);
-        writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        await writer.DisposeAsync();
     }
 }

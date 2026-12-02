@@ -115,6 +115,18 @@ internal sealed unsafe class RingEngine : IDisposable
         return hr;
     }
 
+    /// <summary>One operation for <paramref name="count"/> page buffers; <paramref name="gather"/> = write.</summary>
+    public int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, bool gather, bool writeThrough, nuint userData)
+    {
+        uint bytes = (uint)count * 4096;
+        int hr = gather
+            ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
+            : BuildIoRingReadFileScatter(_handle, file, (uint)count, pages, bytes, (ulong)offset, userData, 0);
+        if (hr >= 0)
+            Built();
+        return hr;
+    }
+
     public int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData)
     {
         int hr = BuildIoRingFlushFile(_handle, file, mode, userData, afterPreceding ? IOSQE_FLAGS_DRAIN_PRECEDING_OPS : 0);

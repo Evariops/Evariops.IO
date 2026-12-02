@@ -18,6 +18,8 @@ await foreach (IoBlock chunk in file.ScanAsync())                 // sequential 
 
 await file.WriteAsync(offset, record, writeThrough: true);        // durable 4 KiB commit, ~41 µs at p50
 
+await file.ReadScatterAsync(offset, pageFrames);                  // 16 contiguous pages into 16 page buffers, 1 request
+
 await using RingWriter writer = file.CreateWriter();             // PipeWriter-shaped sequential writer
 ```
 
@@ -111,7 +113,7 @@ bench/results/20261202-0301.md; lab notebook:
 |---|---|
 | `RingPool` | The executor: `Shared`, `Run`, `ForEachRing`, `DisposeAsync`. |
 | `RingPoolOptions` | `Rings` (default: one per physical core, up to 16), `Depth` (operations in flight per ring), `Buffers` x `BufferSize` (ring-owned memory), `SpinBeforeSleep` (latency vs CPU), `ResumeCallersOnRing`. |
-| `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
+| `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `ReadScatterAsync` / `WriteGatherAsync` (a contiguous range to or from separate 4 KiB pages in one request), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
 | `IoLease` / `IoBlock` | A read result in a ring buffer: owned (dispose it) / borrowed from an enumeration. |
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
 | `RingMemory` | 4 KiB-aligned native memory, already pinned. |
@@ -138,6 +140,6 @@ questions in the lab notebook.
 
 ## Status
 
-Experimental (0.2.0-preview). Not done yet: scatter/gather (IoRing v4), a fallback backend for Windows 10 and
+Experimental (0.2.0-preview). Not done yet: a fallback backend for Windows 10 and
 Windows Server, a `Stream` adapter, unencrypted-volume measurements (BypassIO is blocked by BitLocker on the
 test machine). License: MIT.

@@ -159,6 +159,15 @@ internal static unsafe class Native
     [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
     public static extern int BuildIoRingFlushFile(nint ioRing, IORING_HANDLE_REF fileRef, int flushMode, nuint userData, int sqeFlags);
 
+    /// <summary>Reads contiguous file bytes into page-sized buffers (one FILE_SEGMENT_ELEMENT = one 4 KiB page). IoRing v4.</summary>
+    [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
+    public static extern int BuildIoRingReadFileScatter(nint ioRing, IORING_HANDLE_REF fileRef, uint segmentCount, ulong* segments,
+        uint numberOfBytesToRead, ulong fileOffset, nuint userData, int sqeFlags);
+
+    [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
+    public static extern int BuildIoRingWriteFileGather(nint ioRing, IORING_HANDLE_REF fileRef, uint segmentCount, ulong* segments,
+        uint numberOfBytesToWrite, ulong fileOffset, int writeFlags, nuint userData, int sqeFlags);
+
     [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
     public static extern int BuildIoRingCancelRequest(nint ioRing, IORING_HANDLE_REF file, nuint opToCancel, nuint userData);
 

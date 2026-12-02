@@ -55,12 +55,14 @@ DiskRing.RingFile.Preallocate(long bytes) -> void
 DiskRing.RingFile.ReadAsync(long offset, int length, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<DiskRing.IoLease>
 DiskRing.RingFile.ReadAsync(long offset, System.Memory<byte> destination, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 DiskRing.RingFile.ReadManyAsync(System.ReadOnlyMemory<long> offsets, int length = 0) -> DiskRing.BlockSequence
+DiskRing.RingFile.ReadScatterAsync(long offset, System.ReadOnlyMemory<System.Memory<byte>> pages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 DiskRing.RingFile.ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) -> DiskRing.BlockSequence
 DiskRing.RingFile.SetLength(long length) -> void
 DiskRing.RingFile.TryEnableBypassIo(out string? blockedBy) -> bool
 DiskRing.RingFile.TrySetValidLength(long length) -> bool
 DiskRing.RingFile.Unbuffered.get -> bool
 DiskRing.RingFile.WriteAsync(long offset, System.ReadOnlyMemory<byte> source, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+DiskRing.RingFile.WriteGatherAsync(long offset, System.ReadOnlyMemory<System.Memory<byte>> pages, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 DiskRing.RingFileOptions
 DiskRing.RingFileOptions.None = 0 -> DiskRing.RingFileOptions
 DiskRing.RingFileOptions.RandomAccess = 8 -> DiskRing.RingFileOptions
@@ -84,6 +86,8 @@ DiskRing.RingPoolOptions.BufferSize.get -> int
 DiskRing.RingPoolOptions.BufferSize.init -> void
 DiskRing.RingPoolOptions.Depth.get -> int
 DiskRing.RingPoolOptions.Depth.init -> void
+DiskRing.RingPoolOptions.ResumeCallersOnRing.get -> bool
+DiskRing.RingPoolOptions.ResumeCallersOnRing.init -> void
 DiskRing.RingPoolOptions.Rings.get -> int
 DiskRing.RingPoolOptions.Rings.init -> void
 DiskRing.RingPoolOptions.SpinBeforeSleep.get -> System.TimeSpan
@@ -106,5 +110,3 @@ static DiskRing.RingPool.Capabilities.get -> DiskRing.IoRingCapabilities
 static DiskRing.RingPool.IsOnRingThread.get -> bool
 static DiskRing.RingPool.IsSupported.get -> bool
 static DiskRing.RingPool.Shared.get -> DiskRing.RingPool!
-DiskRing.RingPoolOptions.ResumeCallersOnRing.get -> bool
-DiskRing.RingPoolOptions.ResumeCallersOnRing.init -> void
