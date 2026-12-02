@@ -76,20 +76,21 @@ bench/results/20261202-0949.md (sequential rewrite:
 | Sequential read 1 MiB | **14.68 GB/s** (1 ring) | 11.71 GB/s (`ReadAsync`, NoBuffering, QD8) | **1.25x** | 42 vs 104 µs |
 | Random write 4 KiB | **467,664 IOPS** (32 rings) | 372,813 (32 synchronous threads, NoBuffering) | **1.25x** | 41 vs 55 µs |
 | WAL: 4 KiB commits, each durable, 1 writer | **20,623/s**, p50/p99 44/90 µs | 15,058/s, 63/114 µs (write-through handle) | **1.37x** | 28 vs 54 µs |
-| WAL, 16 writers | 199,039/s (16 rings) | 229,010/s (16 synchronous threads) | 0.87x | 42 vs 44 µs |
+| WAL, 16 writers² | 205,760/s (8 rings) | 227,979/s (16 synchronous threads) | 0.90x | 35 vs 47 µs |
 | Sequential rewrite 1 MiB | 11.05 GB/s (4 rings) | 11.50 GB/s (`WriteAsync`, NoBuffering, QD8) | 0.96x | 250 vs 506 µs |
 | New file, 1 MiB writes | 5.21 GB/s (8 rings) | 5.39 GB/s (`WriteAsync`, NoBuffering, QD8) | 0.97x | 262 vs 277 µs |
 | `Stream.CopyToAsync` of a whole file¹ | **14.10 GB/s** (`RingStream`) | 3.34 GB/s (`FileStream`, 1 MiB copy buffer) | **4.2x** | 98 vs 134 µs/MiB |
 
 ¹ `quick --filter t.`, mean of 3, into `Stream.Null`. With its defaults (80 KiB copy buffer), `FileStream` reads
 1.45 GB/s at 577 µs/MiB: 9.7x slower.
+² Rerun of the WAL group with more shapes: 20261202-0954.md.
 
 - **Reads: DiskRing wins everywhere**, with 2.5x less CPU on scans. Against what most code uses (`FileStream`,
   buffered `RandomAccess`, memory-mapped files), the gap is 5.8x on random reads (vs 187K IOPS) and 2.7x on
   scans (vs 5.42 GB/s).
 - **Writes: DiskRing wins random writes and single-writer commits**, now that each ring writes through its own
   file object (K-14). Sequential writes run at the device ceiling, like the best .NET code, with half the CPU.
-  Many concurrent durable commits still trail synchronous threads (0.87x).
+  Many concurrent durable commits still trail synchronous threads (0.90x), for 25 % less CPU per commit.
 - "Best .NET" needs the undocumented `(FileOptions)0x20000000` (NoBuffering); `MemoryMappedFile` reaches
   131K IOPS and 1.94 GB/s cold.
 

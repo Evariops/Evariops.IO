@@ -149,6 +149,9 @@ internal sealed class Suite
         yield return new(Wal, "DiskRing", "WriteAsync + FlushAsync · 1 writer", true, () => WalRing(1, 1, flush: true));
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 1 ring", true, () => WalRing(16, 1, flush: false));
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 16 rings", true, () => WalRing(16, 16, flush: false));
+        yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 8 rings", true, () => WalRing(16, 8, flush: false));
+        yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 16 rings, spin 100 µs", true, () => WalRing(16, 16, flush: false, spinMicroseconds: 100));
+        yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 1 writer, spin 100 µs", true, () => WalRing(1, 1, flush: false, spinMicroseconds: 100));
     }
 
     // =============================================================================================
@@ -957,10 +960,10 @@ internal sealed class Suite
         }
     }
 
-    private Counters WalRing(int writers, int rings, bool flush)
+    private Counters WalRing(int writers, int rings, bool flush, double spinMicroseconds = 0)
     {
         int perRing = writers / rings;
-        RingPool pool = new(new RingPoolOptions { Rings = rings, Depth = Math.Max(4, perRing * 2), Buffers = 0, BufferSize = Small });
+        RingPool pool = new(new RingPoolOptions { Rings = rings, Depth = Math.Max(4, perRing * 2), Buffers = 0, BufferSize = Small, SpinBeforeSleep = TimeSpan.FromMicroseconds(spinMicroseconds) });
         RingFile file = RingFile.Open(_walUncached, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, pool: pool);
         Histogram[] histograms = Enumerable.Range(0, rings).Select(_ => new Histogram()).ToArray(); // one per ring thread
         try
