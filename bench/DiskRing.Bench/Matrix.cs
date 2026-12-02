@@ -167,16 +167,16 @@ internal static class Matrix
                 sb.AppendLine($"### {runtime}");
                 foreach ((string title, string[] families) in s_tables)
                 {
-                    var rows = mine.Where(s => families.Contains(s.Id.Split('.')[1])).ToList();
-                    if (rows.Count == 0)
+                    var tableRows = mine.Where(s => families.Contains(s.Id.Split('.')[1])).ToList();
+                    if (tableRows.Count == 0)
                         continue;
-                    var modes = s_modes.Select(m => m.Suffix).Where(m => rows.Any(s => s.Mode == m)).OrderBy(m => Array.FindIndex(s_modeOrder, o => o == m)).ToList();
+                    var modes = s_modes.Select(m => m.Suffix).Where(m => tableRows.Any(s => s.Mode == m)).OrderBy(m => Array.FindIndex(s_modeOrder, o => o == m)).ToList();
                     sb.AppendLine();
                     sb.AppendLine($"{title}:");
                     sb.AppendLine();
                     sb.AppendLine($"| Scenario | {string.Join(" | ", modes.Select(m => s_modes.First(x => x.Suffix == m).Title))} |");
                     sb.AppendLine($"|---|{string.Concat(modes.Select(_ => "---:|"))}");
-                    foreach (var scenario in rows.GroupBy(s => s.Id))
+                    foreach (var scenario in tableRows.GroupBy(s => s.Id))
                     {
                         double top = scenario.Max(s => s.Id.StartsWith("i.scan") ? s.GBps : s.Iops);
                         sb.AppendLine($"| {scenario.First().Label} | {string.Join(" | ", modes.Select(m => ScenarioCell(scenario.FirstOrDefault(s => s.Mode == m), top)))} |");
