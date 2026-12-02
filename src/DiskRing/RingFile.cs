@@ -425,6 +425,20 @@ public sealed unsafe class RingFile : IDisposable
     public RingWriter CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
         new(this, offset, parallelism, bufferCount, bufferSize);
 
+    /// <summary>A seekable read <see cref="Stream"/> with read-ahead, starting at <paramref name="offset"/> (any offset). The stream does not own the file.</summary>
+    /// <param name="offset">Initial position.</param>
+    /// <param name="chunkSize">Size of each read (default: the pool buffer size; sector multiple, at most the pool buffer size).</param>
+    public RingStream CreateReadStream(long offset = 0, int chunkSize = 0) =>
+        RingStream.ForReading(this, offset, chunkSize, ownsFile: false);
+
+    /// <summary>A forward-only write <see cref="Stream"/> (write-behind, see <see cref="CreateWriter"/>). The stream does not own the file.</summary>
+    /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
+    /// <param name="parallelism">Rings that share the writes.</param>
+    /// <param name="bufferCount">Buffers owned by the stream: how many can be in flight at once.</param>
+    /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
+    public RingStream CreateWriteStream(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
+        RingStream.ForWriting(this, offset, parallelism, bufferCount, bufferSize, ownsFile: false);
+
     // =============================================================================================
     // Plumbing
     // =============================================================================================

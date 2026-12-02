@@ -78,6 +78,10 @@ bench/results/20261202-0301.md; lab notebook:
 | New file, 1 MiB writes | 5.28 GB/s (8 rings) | 5.34 GB/s (`WriteAsync`, QD8) | 0.99x | 245 vs 293 µs |
 | Sequential rewrite 1 MiB | 10.48 GB/s (2 rings) | 12.40 GB/s (`WriteAsync`, QD8) | 0.85x | 215 vs 444 µs |
 | Random write 4 KiB | 246,418 IOPS (8 rings) | 380,710 (32 synchronous threads) | 0.65x | 42 vs 55 µs |
+| `Stream.CopyToAsync` of a whole file¹ | **14.10 GB/s** (`RingStream`) | 3.34 GB/s (`FileStream`, 1 MiB copy buffer) | **4.2x** | 98 vs 134 µs/MiB |
+
+¹ `quick --filter t.`, mean of 3, into `Stream.Null`. With its defaults (80 KiB copy buffer), `FileStream` reads
+1.45 GB/s at 577 µs/MiB: 9.7x slower.
 
 - **Reads: DiskRing wins everywhere**, and uses 2.5x less CPU on scans. Against what most code uses (`FileStream`,
   buffered `RandomAccess`, memory-mapped files), the gap is 5x on random reads and 2.6x on scans.
@@ -116,6 +120,7 @@ bench/results/20261202-0301.md; lab notebook:
 | `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `ReadScatterAsync` / `WriteGatherAsync` (a contiguous range to or from separate 4 KiB pages in one request), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
 | `IoLease` / `IoBlock` | A read result in a ring buffer: owned (dispose it) / borrowed from an enumeration. |
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
+| `RingStream` | A `Stream` for code that takes one (`CopyToAsync`, hashing, serializers, HTTP responses): `RingStream.OpenRead`/`OpenWrite`, or `RingFile.CreateReadStream` (seekable, read-ahead) / `CreateWriteStream` (write-behind). Async only; `CopyToAsync` hands ring buffers to the destination without a copy. |
 | `RingMemory` | 4 KiB-aligned native memory, already pinned. |
 
 The public surface is tracked in [src/DiskRing/PublicAPI.Unshipped.txt](src/DiskRing/PublicAPI.Unshipped.txt).
@@ -124,7 +129,7 @@ Targets `net8.0` and `net10.0`; requires 64-bit Windows 11 (22H2 or later for wr
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                # 28 tests, net8.0 and net10.0
+dotnet test tests/DiskRing.Tests -c Release                                # 43 tests, net8.0 and net10.0
 dotnet run -c Release --project bench/DiskRing.Bench -- quick             # inner loop: CPU per op, 5 reps (~3 min)
 dotnet run -c Release --project bench/DiskRing.Bench -- quick --filter m  # multi-ring scaling
 dotnet run -c Release --project bench/DiskRing.Bench -- compare a.json b.json
@@ -141,5 +146,5 @@ questions in the lab notebook.
 ## Status
 
 Experimental (0.2.0-preview). Not done yet: a fallback backend for Windows 10 and
-Windows Server, a `Stream` adapter, unencrypted-volume measurements (BypassIO is blocked by BitLocker on the
-test machine). License: MIT.
+Windows Server, unencrypted-volume measurements (BypassIO is blocked by BitLocker on the test machine).
+License: MIT.

@@ -1,0 +1,340 @@
+namespace DiskRing;
+
+/// <summary>
+/// A <see cref="Stream"/> over a <see cref="RingFile"/>, for code that consumes streams: <c>CopyToAsync</c>,
+/// hashing, serializers, compression, HTTP responses. A read stream keeps a window of sequential reads in
+/// flight (like <see cref="RingFile.ScanAsync"/>) and can seek; a write stream writes behind (like
+/// <see cref="RingWriter"/>) and is forward-only.
+/// </summary>
+/// <remarks>
+/// <para>Async only: <c>Read</c>, <c>Write</c> and <c>CopyTo</c> throw <see cref="NotSupportedException"/>.
+/// <see cref="CopyToAsync(Stream, int, CancellationToken)"/> hands the ring buffers to the destination
+/// without an intermediate copy.</para>
+/// <para>A write stream writes each buffer once it is full and the last, partial one when it is disposed:
+/// <see cref="FlushAsync(CancellationToken)"/> only waits for buffer space (back-pressure). Dispose it with
+/// <c>await using</c>; a synchronous <c>Dispose</c> blocks the calling thread and is refused on a ring thread.</para>
+/// </remarks>
+#pragma warning disable RS0027 // overloads are dictated by Stream
+public sealed class RingStream : Stream
+{
+    private readonly RingFile _file;
+    private readonly bool _ownsFile;
+    private readonly int _chunkSize;
+    private readonly RingWriter? _writer;
+    private bool _disposed;
+
+    // read side: _blocks yields blocks from the current position; _stale is a window abandoned by a seek
+    private long _position;
+    private BlockEnumerator? _blocks;
+    private BlockEnumerator? _stale;
+    private ReadOnlyMemory<byte> _block;   // current block (borrowed from the ring until the next block)
+    private long _blockOffset;
+    private ReadOnlyMemory<byte> _rest;    // unread part of _block
+
+    private RingStream(RingFile file, bool ownsFile, long offset, int chunkSize, RingWriter? writer)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        _file = file;
+        _ownsFile = ownsFile;
+        _position = offset;
+        _chunkSize = chunkSize;
+        _writer = writer;
+    }
+
+    internal static RingStream ForReading(RingFile file, long offset, int chunkSize, bool ownsFile)
+    {
+        if (chunkSize < 0 || (chunkSize & file.AlignmentMask) != 0 || chunkSize > file.Pool.Options.BufferSize)
+            throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, $"chunkSize must be a multiple of {file.Alignment} up to the pool buffer size ({file.Pool.Options.BufferSize}).");
+        return new RingStream(file, ownsFile, offset, chunkSize, writer: null);
+    }
+
+    internal static RingStream ForWriting(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize, bool ownsFile) =>
+        new(file, ownsFile, offset, 0, file.CreateWriter(offset, parallelism, bufferCount, bufferSize));
+
+    /// <summary>Opens a file for sequential reading; the stream owns the file.</summary>
+    /// <param name="path">File to read.</param>
+    /// <param name="options">How the file is opened (default: unbuffered).</param>
+    /// <param name="pool">Rings that run the reads (default: <see cref="RingPool.Shared"/>).</param>
+    public static RingStream OpenRead(string path, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null) =>
+        ForReading(RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read, options, pool), 0, 0, ownsFile: true);
+
+    /// <summary>Creates (or overwrites) a file for sequential writing; the stream owns the file.</summary>
+    /// <param name="path">File to write.</param>
+    /// <param name="mode">How to open it: <see cref="FileMode.Create"/> replaces an existing file.</param>
+    /// <param name="options">How the file is opened (default: unbuffered).</param>
+    /// <param name="pool">Rings that run the writes (default: <see cref="RingPool.Shared"/>).</param>
+    public static RingStream OpenWrite(string path, FileMode mode = FileMode.Create, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
+    {
+        RingFile file = RingFile.Open(path, mode, FileAccess.ReadWrite, FileShare.Read, options, pool);
+        try
+        {
+            return ForWriting(file, 0, 1, 8, 0, ownsFile: true);
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The file read or written.</summary>
+    public RingFile File => _file;
+
+    public override bool CanRead => _writer is null && !_disposed;
+
+    public override bool CanSeek => _writer is null && !_disposed;
+
+    public override bool CanWrite => _writer is not null && !_disposed;
+
+    public override long Length
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _writer is null ? _file.Length : Math.Max(_file.Length, _writer.Position);
+        }
+    }
+
+    public override long Position
+    {
+        get => _writer?.Position ?? _position;
+        set
+        {
+            ThrowIfNotSeekable();
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (!_block.IsEmpty && value >= _blockOffset && value <= _blockOffset + _block.Length)
+                _rest = _block[(int)(value - _blockOffset)..]; // inside the current block: no I/O
+            else
+                Retire();
+            _position = value;
+        }
+    }
+
+    public override long Seek(long offset, SeekOrigin origin)
+    {
+        ThrowIfNotSeekable();
+        long target = origin switch
+        {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => _position + offset,
+            SeekOrigin.End => _file.Length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin)),
+        };
+        Position = target;
+        return target;
+    }
+
+    // =============================================================================================
+    // Reading
+    // =============================================================================================
+
+    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNotReadable();
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        if (!_rest.IsEmpty || buffer.IsEmpty)
+            return new ValueTask<int>(CopyOut(buffer.Span));
+        return ReadBlockAsync(buffer, cancellationToken);
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    private async ValueTask<int> ReadBlockAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        if (!await NextBlockAsync(cancellationToken).ConfigureAwait(false))
+            return 0;
+        return CopyOut(buffer.Span);
+    }
+
+    /// <summary>Copies the rest of the stream to <paramref name="destination"/>, straight from the ring buffers.</summary>
+    public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        ThrowIfNotReadable();
+        while (!_rest.IsEmpty || await NextBlockAsync(cancellationToken).ConfigureAwait(false))
+        {
+            ReadOnlyMemory<byte> chunk = _rest;
+            _rest = default;
+            _position += chunk.Length;
+            await destination.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private int CopyOut(Span<byte> destination)
+    {
+        int n = Math.Min(_rest.Length, destination.Length);
+        _rest.Span[..n].CopyTo(destination);
+        _rest = _rest[n..];
+        _position += n;
+        return n;
+    }
+
+    /// <summary>Moves to the block that holds <see cref="_position"/>; false at the end of the file.</summary>
+    private async ValueTask<bool> NextBlockAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        while (true)
+        {
+            if (_blocks is null)
+            {
+                if (_stale is { } stale)
+                {
+                    _stale = null;
+                    await stale.DisposeAsync().ConfigureAwait(false);
+                }
+
+                if (_position >= _file.Length)
+                    return false;
+                long start = _position & ~_file.AlignmentMask;
+                _blocks = _file.ScanAsync(start, -1, _chunkSize).GetAsyncEnumerator();
+            }
+
+            _block = default;
+            if (!await _blocks.MoveNextAsync().ConfigureAwait(false))
+            {
+                Retire(); // the file may grow: the next read looks at its length again
+                return false;
+            }
+
+            IoBlock block = _blocks.Current;
+            long skip = _position - block.Offset; // > 0 only for the first block after a seek
+            if (skip >= block.Length)
+                continue;
+            _block = block.Memory;
+            _blockOffset = block.Offset;
+            _rest = _block[(int)skip..];
+            return true;
+        }
+    }
+
+    /// <summary>Abandons the read-ahead window; it is disposed at the next read (or with the stream).</summary>
+    private void Retire()
+    {
+        if (_blocks is not null)
+        {
+            _stale = _blocks; // at most one: a new window is only opened after the stale one is disposed
+            _blocks = null;
+        }
+
+        _block = default;
+        _rest = default;
+    }
+
+    // =============================================================================================
+    // Writing
+    // =============================================================================================
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        ThrowIfNotWritable();
+        return _writer!.WriteAsync(buffer, cancellationToken);
+    }
+
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <summary>Waits until the next write can be buffered. Data reaches the file buffer by buffer, the rest at dispose.</summary>
+    public override Task FlushAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return _writer is null ? Task.CompletedTask : _writer.FlushAsync(cancellationToken).AsTask();
+    }
+
+    // =============================================================================================
+    // Synchronous members: not supported (async only)
+    // =============================================================================================
+
+    public override int Read(byte[] buffer, int offset, int count) => throw AsyncOnly();
+
+    public override int Read(Span<byte> buffer) => throw AsyncOnly();
+
+    public override int ReadByte() => throw AsyncOnly();
+
+    public override void Write(byte[] buffer, int offset, int count) => throw AsyncOnly();
+
+    public override void Write(ReadOnlySpan<byte> buffer) => throw AsyncOnly();
+
+    public override void WriteByte(byte value) => throw AsyncOnly();
+
+    public override void CopyTo(Stream destination, int bufferSize) => throw AsyncOnly();
+
+    public override void Flush()
+    {
+        // nothing to do synchronously: buffers are written as they fill (see FlushAsync)
+    }
+
+    public override void SetLength(long value) => throw new NotSupportedException("Use RingFile.SetLength.");
+
+    private static NotSupportedException AsyncOnly() =>
+        new("RingStream is asynchronous only: use ReadAsync, WriteAsync or CopyToAsync.");
+
+    // =============================================================================================
+    // Lifetime
+    // =============================================================================================
+
+    public override async ValueTask DisposeAsync()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        try
+        {
+            if (_writer is not null)
+                await _writer.DisposeAsync().ConfigureAwait(false);
+            Retire();
+            if (_stale is { } stale)
+            {
+                _stale = null;
+                await stale.DisposeAsync().ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (_ownsFile)
+                _file.Dispose();
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !_disposed)
+        {
+            if (RingThread.Current is not null)
+                throw new InvalidOperationException("A ring thread cannot block: dispose a RingStream with DisposeAsync there.");
+            DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
+
+    private void ThrowIfNotReadable()
+    {
+        ThrowIfDisposed();
+        if (_writer is not null)
+            throw new NotSupportedException("This RingStream was created for writing.");
+    }
+
+    private void ThrowIfNotWritable()
+    {
+        ThrowIfDisposed();
+        if (_writer is null)
+            throw new NotSupportedException("This RingStream was created for reading.");
+    }
+
+    private void ThrowIfNotSeekable()
+    {
+        ThrowIfDisposed();
+        if (_writer is not null)
+            throw new NotSupportedException("A write RingStream is forward-only.");
+    }
+}

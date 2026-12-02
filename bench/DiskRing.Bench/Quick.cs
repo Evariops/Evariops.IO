@@ -25,6 +25,7 @@ internal static class Quick
 
     private static string s_data = "";
     private static string s_write = "";
+    private static string s_stream = "";
     private static long[] s_offsets = [];
     private static long[] s_writeOffsets = [];
     private static long[] s_c3Offsets = [];
@@ -46,6 +47,10 @@ internal static class Quick
             s_writeOffsets = TestData.RandomBlockOffsets(16L << 30, 2 << 20, seed: 12);
         }
 
+        s_stream = Path.Combine(dir, "stream.bin");
+        if (filter is not null && filter.StartsWith('t'))
+            TestData.Ensure(s_stream, StreamBytes);
+
         if (filter is not null && filter.StartsWith("c3"))
         {
             for (int i = 0; i < 8; i++)
@@ -60,7 +65,7 @@ internal static class Quick
         string noise = string.Join(", ", busy.Select(b => $"{b.Name} {b.Cores:F1}"));
         Console.WriteLine($"noise gate: idle machine load {idle:F2} cores{(idle > 0.5 ? "  ** NOISY: results less reliable **" : "")}{(busy.Count > 0 ? $" ({noise})" : "")}\n");
 
-        string[] optIn = ["x.", "m.", "r.", "c3.", "e."];
+        string[] optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t."];
         QuickCase[] cases = Cases().Where(c => filter is null
             ? !optIn.Any(p => c.Id.StartsWith(p))
             : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -91,7 +96,7 @@ internal static class Quick
                 samples[c.Id].Add(sample);
                 if (setup.Latency is { } h)
                     latencies[c.Id].Merge(h);
-                string throughput = c.Id.StartsWith("s2") ? $"{sample.GBps:F2} GB/s" : $"{sample.Iops:N0} IOPS";
+                string throughput = IsBandwidth(c.Id) ? $"{sample.GBps:F2} GB/s" : $"{sample.Iops:N0} IOPS";
                 Log($"{s_currentCase,-30} {throughput,14}  {sample.TotalUsPerOp,7:F2} µs/op  ({sample.Seconds:F1} s)");
             }
         }
@@ -108,7 +113,7 @@ internal static class Quick
             (double iops, _) = MeanSd(s.Select(x => x.Iops));
             (double gbps, _) = MeanSd(s.Select(x => x.GBps));
             Histogram h = latencies[c.Id];
-            string throughput = c.Id.StartsWith("s2") ? $"{gbps:F2} GB/s" : $"{iops,10:N0}";
+            string throughput = IsBandwidth(c.Id) ? $"{gbps:F2} GB/s" : $"{iops,10:N0}";
             string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}" : "";
             Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,14}");
             report.Add(new
@@ -260,6 +265,14 @@ internal static class Quick
         yield return new("g.pages.x16", "A-2 · 16 contiguous pages as 16 reads of 4K", () => PageReads(PageMode.Separate));
         yield return new("g.pages.scatter", "A-2 · 16 contiguous pages as 1 scatter read", () => PageReads(PageMode.Scatter));
         yield return new("g.pages.copy", "A-2 · 16 contiguous pages as 1 read of 64K + 16 copies", () => PageReads(PageMode.Copy));
+
+        // ---- T: Stream adapters, whole 8 GiB file read sequentially into Stream.Null (cold cache)
+        yield return new("t.ring.copy", "T stream · RingStream.CopyToAsync, thread pool", () => StreamRead(StreamMode.RingCopy));
+        yield return new("t.ring.copy.onring", "T stream · RingStream.CopyToAsync on the ring", () => StreamRead(StreamMode.RingCopyOnRing));
+        yield return new("t.ring.read", "T stream · RingStream.ReadAsync 80 KiB, thread pool", () => StreamRead(StreamMode.RingRead));
+        yield return new("t.fs.copy", "T stream · FileStream.CopyToAsync (async, seq. scan)", () => StreamRead(StreamMode.FileCopy));
+        yield return new("t.fs.copy1m", "T stream · FileStream.CopyToAsync 1 MiB buffer", () => StreamRead(StreamMode.FileCopy1M));
+        yield return new("t.fs.read", "T stream · FileStream.ReadAsync 80 KiB (async, seq. scan)", () => StreamRead(StreamMode.FileRead));
 
         // ---- C-3: is the multi-ring contention per file?
         yield return new("c3.same.8x32", "C-3 · 8 rings x QD32 on one file", () => AsyncMultiRing(8, 32, pin: false));
@@ -520,6 +533,58 @@ internal static class Quick
     }
 
     private static string C3File(int i) => Path.Combine(Path.GetDirectoryName(s_data)!, $"c3-{i}.bin");
+
+    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("t.");
+
+    // ---- T: Stream adapters ---------------------------------------------------------------------
+
+    private const long StreamBytes = 8L << 30;
+
+    private enum StreamMode { RingCopy, RingCopyOnRing, RingRead, FileCopy, FileCopy1M, FileRead }
+
+    private static Setup StreamRead(StreamMode mode)
+    {
+        TestData.PurgeCache(s_stream);
+        bool ring = mode is StreamMode.RingCopy or StreamMode.RingCopyOnRing or StreamMode.RingRead;
+        RingPool? pool = ring ? NewPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = Large }) : null;
+        Stream stream = ring
+            ? RingStream.OpenRead(s_stream, pool: pool)
+            : new FileStream(s_stream, new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.Read, BufferSize = 0, Options = FileOptions.Asynchronous | FileOptions.SequentialScan });
+        return new Setup(() =>
+        {
+            long bytes = mode == StreamMode.RingCopyOnRing
+                ? pool!.Run(Consume).GetAwaiter().GetResult()
+                : Consume().AsTask().GetAwaiter().GetResult();
+            if (bytes != StreamBytes)
+                throw new InvalidDataException($"read {bytes} bytes, expected {StreamBytes}");
+            return (bytes / Large, bytes);
+
+            async ValueTask<long> Consume()
+            {
+                switch (mode)
+                {
+                    case StreamMode.RingCopy or StreamMode.RingCopyOnRing or StreamMode.FileCopy:
+                        await stream.CopyToAsync(Stream.Null);
+                        return stream.Position;
+                    case StreamMode.FileCopy1M:
+                        await stream.CopyToAsync(Stream.Null, Large);
+                        return stream.Position;
+                    default:
+                        byte[] buffer = new byte[81920];
+                        long total = 0;
+                        int n;
+                        while ((n = await stream.ReadAsync(buffer)) > 0)
+                            total += n;
+                        return total;
+                }
+            }
+        }, async () =>
+        {
+            await stream.DisposeAsync();
+            if (pool is not null)
+                await pool.DisposeAsync();
+        });
+    }
 
     private enum PageMode { Separate, Scatter, Copy }
 
