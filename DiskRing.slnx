@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DiskRing/DiskRing.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DiskRing.Tests/DiskRing.Tests.csproj" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/DiskRing.Bench/DiskRing.Bench.csproj" />
+  </Folder>
+</Solution>
