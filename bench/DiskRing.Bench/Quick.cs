@@ -62,14 +62,14 @@ internal static partial class Quick
         TestData.Ensure(s_data, 32L << 30);
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
         s_write = Path.Combine(dir, "write-uncached.bin");
-        if (filter is not null && (filter.StartsWith('r') || filter.StartsWith("x.k15")))
+        if (filter is null || filter.StartsWith('r') || filter.StartsWith("x.k15") || filter.StartsWith("x.def") || filter.StartsWith("i."))
         {
             TestData.Ensure(s_write, 16L << 30);
             s_writeOffsets = TestData.RandomBlockOffsets(16L << 30, 2 << 20, seed: 12);
         }
 
         s_stream = Path.Combine(dir, "stream.bin");
-        if (filter is not null && (filter.StartsWith('t') || filter.StartsWith("i.scan")))
+        if (filter is not null && (filter.StartsWith('t') || filter.StartsWith("i.") || filter.StartsWith("x.def")))
             TestData.Ensure(s_stream, StreamBytes);
 
         if (filter is not null && filter.StartsWith("c3"))
@@ -326,6 +326,8 @@ internal static partial class Quick
 
         foreach (QuickCase c in IntegrationCases())
             yield return c;
+        foreach (QuickCase c in DefaultsCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
@@ -572,7 +574,7 @@ internal static partial class Quick
 
     private static string C3File(int i) => Path.Combine(Path.GetDirectoryName(s_data)!, $"c3-{i}.bin");
 
-    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("t.") || id.StartsWith("i.scan");
+    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("t.") || id.StartsWith("i.scan") || id.StartsWith("x.def.scan") || id.StartsWith("x.def.writer") || id.StartsWith("x.def.create");
 
     // ---- T: Stream adapters ---------------------------------------------------------------------
 

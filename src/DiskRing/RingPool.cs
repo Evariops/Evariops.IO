@@ -62,13 +62,22 @@ public sealed record RingPoolOptions
     /// </summary>
     public int Rings { get; init; }
 
-    /// <summary>Maximum operations in flight per ring. Default 128.</summary>
-    public int Depth { get; init; } = 128;
+    /// <summary>
+    /// Maximum operations a ring keeps in the kernel; the rest wait their turn in the ring, first in first out.
+    /// Default 64. Deeper queues did not add throughput on a fast NVMe (a ring is bound by its thread: 142K
+    /// reads/s from depth 32 to 128) and made overload worse (4096 callers: p99 of 29 ms at 32, 48 ms at 128,
+    /// 123 ms at 256). Raise it for devices with a latency of a millisecond or more.
+    /// </summary>
+    public int Depth { get; init; } = 64;
 
     /// <summary>Size of each ring-owned buffer, the unit of <see cref="RingFile.ReadAsync(long, int, CancellationToken)"/> and scans. Default 64 KiB.</summary>
     public int BufferSize { get; init; } = 64 * 1024;
 
-    /// <summary>Ring-owned buffers per ring, the memory behind leases. Default 32. Their pages are only committed when first used.</summary>
+    /// <summary>
+    /// Ring-owned buffers per ring, the memory behind leases: how many leases a ring can have out at once.
+    /// Default 32 (16 to 128 measured the same; with 8, callers wait for buffers). Their pages are only
+    /// committed when first used.
+    /// </summary>
     public int Buffers { get; init; } = 32;
 
     /// <summary>
@@ -92,7 +101,12 @@ public sealed record RingPoolOptions
     /// <summary>Pin each ring thread to its own physical core (C-1: -4.5 % on 16 rings).</summary>
     internal bool PinThreads { get; init; }
 
-    internal ThreadPriority Priority { get; init; } = ThreadPriority.Normal;
+    /// <summary>
+    /// Ring threads run above normal priority: they sleep most of the time and must run promptly when an
+    /// application saturates the processors (64 callers next to a busy thread pool: 716K vs 601K reads/s;
+    /// 50 µs of CPU per block: p99 of 3.3 vs 8.5 ms; no difference on an idle machine).
+    /// </summary>
+    internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
     private readonly ExternalContinuations _externalContinuations = ExternalContinuations.Adaptive;
 
@@ -114,6 +128,9 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool DirectIo { get; init; } = true;
 
+    /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
+    internal int ScanReadAhead { get; init; } = 8 << 20;
+
     /// <summary>Time a ring spends per turn in inline continuations of callers that are not bound to it (Adaptive).</summary>
     internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(100);
 
@@ -126,7 +143,7 @@ public sealed record RingPoolOptions
     /// <summary>X-4: batched waits made no measurable difference.</summary>
     internal RingWaitMode WaitMode { get; init; } = RingWaitMode.Events;
 
-    /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 4.</summary>
+    /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 
     /// <summary>
@@ -352,7 +369,7 @@ public sealed class RingPool : IAsyncDisposable
             return cached;
         }
 
-        return new ScanWindow(chunkSize, ScanWindow.CountFor(chunkSize));
+        return new ScanWindow(chunkSize, ScanWindow.DepthFor(chunkSize, Options.ScanReadAhead) + 1); // + the chunk the consumer is looking at
     }
 
     internal void ReturnScanWindow(ScanWindow window)

@@ -111,7 +111,7 @@ internal sealed unsafe class RingThread
         Pool = pool;
         Index = index;
         _depth = options.Depth;
-        _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 4);
+        _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
         _spinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _batchedWaits = options.WaitMode == RingWaitMode.Batched;
         _manualResetCompletion = options.ManualResetCompletionEvent;

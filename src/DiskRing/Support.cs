@@ -35,7 +35,6 @@ internal sealed unsafe class ScanWindow
 {
     public const int DefaultChunk = 1 << 20;
     public const int MaxChunk = 8 << 20;
-    private const int TargetBytes = 8 << 20;
 
     private byte* _memory;
     private readonly NativeMemoryManager?[] _managers;
@@ -59,11 +58,8 @@ internal sealed unsafe class ScanWindow
 
     public int Count { get; }
 
-    /// <summary>Requests in flight for a chunk size: about 8 MiB of read-ahead, between 4 and 32 requests.</summary>
-    public static int DepthFor(int chunkSize) => Math.Clamp(TargetBytes / chunkSize, 4, 32);
-
-    /// <summary>Chunks of a window: its depth, plus the chunk the consumer is looking at.</summary>
-    public static int CountFor(int chunkSize) => DepthFor(chunkSize) + 1;
+    /// <summary>Requests in flight for a chunk size and a read-ahead in bytes: between 4 and 32 requests.</summary>
+    public static int DepthFor(int chunkSize, int readAhead) => Math.Clamp(readAhead / chunkSize, 4, 32);
 
     public byte* Pointer(int slot) => _memory + (nint)slot * ChunkSize;
 

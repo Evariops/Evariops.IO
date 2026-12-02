@@ -65,10 +65,10 @@ public sealed class RingStream : Stream
     /// <param name="pool">Rings that run the writes (default: <see cref="RingPool.Shared"/>).</param>
     public static RingStream OpenWrite(string path, FileMode mode = FileMode.Create, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
     {
-        RingFile file = RingFile.Open(path, mode, FileAccess.ReadWrite, FileShare.Read, options, pool);
+        RingFile file = RingFile.Open(path, mode, FileAccess.ReadWrite, share: null, options, pool);
         try
         {
-            return ForWriting(file, 0, 1, 8, 0, ownsFile: true);
+            return ForWriting(file, 0, 2, 8, 0, ownsFile: true);
         }
         catch
         {

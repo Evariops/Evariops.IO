@@ -173,12 +173,18 @@ public sealed unsafe class RingFile : IDisposable
     /// <param name="path">File path.</param>
     /// <param name="mode">How to open or create it (Append is not supported: ring I/O is positional).</param>
     /// <param name="access">Read, write or both.</param>
-    /// <param name="share">What other handles may do. Allow your own access (e.g. ReadWrite for a writable file) so each ring gets its own file object, which keeps concurrent writes fast.</param>
+    /// <param name="share">
+    /// What other handles may do. Default: <see cref="FileShare.Read"/> for a file opened for reading,
+    /// <see cref="FileShare.ReadWrite"/> for a file opened for writing. A ring can only have its own file
+    /// object when the share mode allows the file's own access, and writes through one file object serialize
+    /// in the kernel (measured with 256 writers: 484K writes/s with ReadWrite, 237K with Read).
+    /// </param>
     /// <param name="options">Unbuffered (default), write-through and cache hints.</param>
     /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
-        FileShare share = FileShare.Read, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
+        FileShare? share = null, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
     {
+        FileShare sharing = share ?? (access.HasFlag(FileAccess.Write) ? FileShare.ReadWrite : FileShare.Read);
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (mode is < FileMode.CreateNew or > FileMode.Truncate)
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Append is not supported: ring I/O is positional.");
@@ -192,7 +198,7 @@ public sealed unsafe class RingFile : IDisposable
         if (options.HasFlag(RingFileOptions.RandomAccess)) flags |= FILE_FLAG_RANDOM_ACCESS;
 
         // FileMode values 1..5 are exactly the Win32 creation dispositions.
-        SafeFileHandle handle = CreateFileW(fullPath, desired, (uint)share, 0, (uint)mode, flags, 0);
+        SafeFileHandle handle = CreateFileW(fullPath, desired, (uint)sharing, 0, (uint)mode, flags, 0);
         if (handle.IsInvalid)
         {
             int error = Marshal.GetLastPInvokeError();
@@ -200,7 +206,7 @@ public sealed unsafe class RingFile : IDisposable
             throw new IOException($"Cannot open '{fullPath}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
         }
 
-        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool, desired, (uint)share, flags);
+        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool, desired, (uint)sharing, flags);
     }
 
     /// <summary>
@@ -464,11 +470,15 @@ public sealed unsafe class RingFile : IDisposable
         new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
 
     /// <summary>Sequential write-behind stream starting at <paramref name="offset"/>.</summary>
-    /// <param name="parallelism">Rings that share the writes: more than one spreads the kernel submission cost over several cores.</param>
+    /// <param name="parallelism">
+    /// Rings that share the writes (default 2): BitLocker encrypts on the submitting thread, so one ring is the
+    /// bottleneck of a fast device (rewrite from thread-pool code: 11.6 GB/s with 1 ring, 12.2 with 2 or 4;
+    /// from code running on a ring: 9.6, 11.0 and 11.7). No gain when the file grows as it is written.
+    /// </param>
     /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
     /// <param name="bufferCount">Buffers owned by the writer: how many can be in flight at once.</param>
     /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
-    public RingWriter CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
+    public RingWriter CreateWriter(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) =>
         new(this, offset, parallelism, bufferCount, bufferSize);
 
     /// <summary>A seekable read <see cref="Stream"/> with read-ahead, starting at <paramref name="offset"/> (any offset). The stream does not own the file.</summary>
@@ -482,7 +492,7 @@ public sealed unsafe class RingFile : IDisposable
     /// <param name="parallelism">Rings that share the writes.</param>
     /// <param name="bufferCount">Buffers owned by the stream: how many can be in flight at once.</param>
     /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
-    public RingStream CreateWriteStream(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
+    public RingStream CreateWriteStream(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) =>
         RingStream.ForWriting(this, offset, parallelism, bufferCount, bufferSize, ownsFile: false);
 
     // =============================================================================================

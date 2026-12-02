@@ -45,8 +45,8 @@ DiskRing.IoRingException.Offset.get -> long
 DiskRing.RingFile
 DiskRing.RingFile.Alignment.get -> int
 DiskRing.RingFile.CreateReadStream(long offset = 0, int chunkSize = 0) -> DiskRing.RingStream!
-DiskRing.RingFile.CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) -> DiskRing.RingWriter!
-DiskRing.RingFile.CreateWriteStream(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) -> DiskRing.RingStream!
+DiskRing.RingFile.CreateWriter(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) -> DiskRing.RingWriter!
+DiskRing.RingFile.CreateWriteStream(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) -> DiskRing.RingStream!
 DiskRing.RingFile.Dispose() -> void
 DiskRing.RingFile.FlushAsync(DiskRing.FlushMode mode = DiskRing.FlushMode.Full, bool afterPrecedingOperations = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 DiskRing.RingFile.Handle.get -> Microsoft.Win32.SafeHandles.SafeFileHandle!
@@ -142,7 +142,7 @@ override DiskRing.RingStream.Write(System.ReadOnlySpan<byte> buffer) -> void
 override DiskRing.RingStream.WriteAsync(byte[]! buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
 override DiskRing.RingStream.WriteAsync(System.ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 override DiskRing.RingStream.WriteByte(byte value) -> void
-static DiskRing.RingFile.Open(string! path, System.IO.FileMode mode = System.IO.FileMode.Open, System.IO.FileAccess access = System.IO.FileAccess.Read, System.IO.FileShare share = System.IO.FileShare.Read, DiskRing.RingFileOptions options = DiskRing.RingFileOptions.Unbuffered, DiskRing.RingPool? pool = null) -> DiskRing.RingFile!
+static DiskRing.RingFile.Open(string! path, System.IO.FileMode mode = System.IO.FileMode.Open, System.IO.FileAccess access = System.IO.FileAccess.Read, System.IO.FileShare? share = null, DiskRing.RingFileOptions options = DiskRing.RingFileOptions.Unbuffered, DiskRing.RingPool? pool = null) -> DiskRing.RingFile!
 static DiskRing.RingMemory.Allocate(int length) -> DiskRing.RingMemory!
 static DiskRing.RingPool.Capabilities.get -> DiskRing.IoRingCapabilities
 static DiskRing.RingPool.IsOnRingThread.get -> bool

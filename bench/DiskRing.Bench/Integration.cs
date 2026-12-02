@@ -93,6 +93,11 @@ internal static partial class Quick
             foreach (Api api in new[] { Api.Net, Api.Ring, Api.RingResume })
                 yield return new($"i.over.c{callers / 1000}k.{Id(api)}", $"I-6 {callers:N0} callers · {Name(api)}", () => Callers(api, callers));
 
+        // I-9: callers that write one 4 KiB block at a time (no flush: the steady state of a write-heavy application)
+        foreach (int callers in new[] { 1, 16, 256 })
+            foreach (Api api in new[] { Api.Net, Api.RingMem, Api.RingOnRing })
+                yield return new($"i.write.c{callers}.{Id(api)}", $"I-9 {callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync NoBuffering" : Name(api))}", () => Callers(api, callers, write: true));
+
         // I-8: one sequential reader of a whole file (1 MiB reads), alone and next to a busy thread pool
         foreach (Pressure pressure in new[] { Pressure.None, Pressure.Busy })
         {
@@ -201,12 +206,14 @@ internal static partial class Quick
 
         public SafeFileHandle? Handle => handle;
 
-        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
+        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null, bool write = false, FileShare share = FileShare.ReadWrite)
         {
+            string path = write ? s_write : s_data;
+            FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
             if (api == Api.Net)
             {
                 FileOptions fileOptions = (syncHandle ? FileOptions.None : FileOptions.Asynchronous) | NoBuffering;
-                return new Client(null, null, System.IO.File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, fileOptions));
+                return new Client(null, null, System.IO.File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
             }
 
             // What an application gets without tuning anything: the options of RingPool.Shared.
@@ -214,7 +221,7 @@ internal static partial class Quick
             if (api == Api.RingTp)
                 options = options with { ExternalContinuations = ExternalContinuations.ThreadPool };
             RingPool pool = NewPool(tweak is null ? options : tweak(options));
-            return new Client(pool, RingFile.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool), null);
+            return new Client(pool, RingFile.Open(path, FileMode.Open, access, share, pool: pool), null);
         }
 
         public async ValueTask DisposeAsync()
@@ -289,9 +296,10 @@ internal static partial class Quick
     // Asynchronous callers
     // =============================================================================================
 
-    private static Setup Callers(Api api, int callers, int workMicroseconds = 0, Pressure pressure = Pressure.None, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
+    private static Setup Callers(Api api, int callers, int workMicroseconds = 0, Pressure pressure = Pressure.None, Func<RingPoolOptions, RingPoolOptions>? tweak = null,
+        bool write = false, FileShare share = FileShare.ReadWrite)
     {
-        Client client = Client.Open(api, tweak: tweak);
+        Client client = Client.Open(api, tweak: tweak, write: write, share: share);
         var load = new Workload(callers);
         int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
 
@@ -303,13 +311,13 @@ internal static partial class Quick
             {
                 var mine = new List<Task>();
                 for (int w = ring; w < callers; w += rings)
-                    mine.Add(Caller(load, api, client, w, callers, passes));
+                    mine.Add(Caller(load, api, client, w, callers, passes, write));
                 await Task.WhenAll(mine);
             });
         }
         else
         {
-            all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(load, api, client, w, callers, passes))));
+            all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(load, api, client, w, callers, passes, write))));
         }
 
         // Steady state: every caller has completed its first read (bounded wait: a starved pool may never get there).
@@ -353,15 +361,15 @@ internal static partial class Quick
         });
     }
 
-    private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes)
+    private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes, bool write = false)
     {
         Histogram? latency = load.LatencyFor(w);
         RingFile? file = client.File;
-        bool lease = api is Api.Ring or Api.RingTp or Api.RingResume or Api.RingOnRing;
+        bool lease = !write && api is Api.Ring or Api.RingTp or Api.RingResume or Api.RingOnRing;
         using RingMemory? memory = lease ? null : RingMemory.Allocate(Small);
         Memory<byte> block = memory?.Memory ?? default;
 
-        long[] offsets = s_offsets;
+        long[] offsets = write ? s_writeOffsets : s_offsets;
         int stride = Math.Max(1, offsets.Length / callers);
         int start = Math.Min((int)((long)w * stride % offsets.Length), offsets.Length - stride), i = 0;
         long[] counts = load.Counts;
@@ -372,7 +380,15 @@ internal static partial class Quick
             long offset = offsets[start + i];
             i = i + 1 == stride ? 0 : i + 1;
             long t0 = latency is null ? 0 : Stopwatch.GetTimestamp();
-            if (lease)
+            if (write)
+            {
+                TestData.Stamp(block.Span, offset);
+                if (file is null)
+                    await RandomAccess.WriteAsync(client.Handle!, block, offset);
+                else
+                    await file.WriteAsync(offset, block);
+            }
+            else if (lease)
             {
                 using IoLease page = await file!.ReadAsync(offset, Small);
                 Verify(page.Span, offset);
@@ -404,12 +420,12 @@ internal static partial class Quick
 
     private enum ScanApi { FileStream, RingStream, RingScan }
 
-    private static Setup Scans(ScanApi api, Pressure pressure, bool bigBuffers = false)
+    private static Setup Scans(ScanApi api, Pressure pressure, bool bigBuffers = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int chunkSize = 0)
     {
         TestData.PurgeCache(s_stream);
         var load = new Workload(1);
-        RingPool? pool = api == ScanApi.FileStream ? null
-            : NewPool(bigBuffers ? new RingPoolOptions { BufferSize = Large, Buffers = 16, Depth = 16 } : new RingPoolOptions());
+        RingPoolOptions options = bigBuffers ? new RingPoolOptions { BufferSize = Large, Buffers = 16, Depth = 16 } : new RingPoolOptions();
+        RingPool? pool = api == ScanApi.FileStream ? null : NewPool(tweak is null ? options : tweak(options));
         RingFile? file = pool is null ? null : RingFile.Open(s_stream, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool);
         Task reader = Task.Run(() => api switch
         {
@@ -418,8 +434,8 @@ internal static partial class Quick
                 Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.ReadWrite, BufferSize = 0,
                 Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
             })),
-            ScanApi.RingStream => ReadStream(load, file!.CreateReadStream()),
-            _ => ReadScan(load, file!),
+            ScanApi.RingStream => ReadStream(load, file!.CreateReadStream(chunkSize: chunkSize)),
+            _ => ReadScan(load, file!, chunkSize),
         });
 
         var background = new List<Task>();
@@ -466,12 +482,12 @@ internal static partial class Quick
         }
     }
 
-    private static async Task ReadScan(Workload load, RingFile file)
+    private static async Task ReadScan(Workload load, RingFile file, int chunkSize = 0)
     {
         long[] counts = load.Counts;
         while (!load.Stop)
         {
-            await foreach (IoBlock block in file.ScanAsync())
+            await foreach (IoBlock block in file.ScanAsync(chunkSize: chunkSize))
             {
                 counts[0] += block.Length;
                 if (load.Stop)
