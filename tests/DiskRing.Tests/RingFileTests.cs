@@ -1,0 +1,370 @@
+using System.Runtime.InteropServices;
+
+namespace DiskRing.Tests;
+
+public sealed class RingFileTests : IAsyncLifetime
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "diskring-tests-" + Guid.NewGuid().ToString("N"));
+    private RingPool _pool = null!;
+
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_dir);
+        _pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 64 * 1024 });
+        return Task.CompletedTask;
+    }
+
+    public async Task DisposeAsync()
+    {
+        await _pool.DisposeAsync();
+        Directory.Delete(_dir, recursive: true);
+    }
+
+    private string NewPath() => Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".bin");
+
+    private static byte Expected(long position) => (byte)(position * 31 + (position >> 9));
+
+    private string NewContentFile(int length)
+    {
+        string path = NewPath();
+        File.WriteAllBytes(path, Enumerable.Range(0, length).Select(i => Expected(i)).ToArray());
+        return path;
+    }
+
+    private RingFile Open(string path, FileAccess access = FileAccess.Read, RingFileOptions options = RingFileOptions.Unbuffered) =>
+        RingFile.Open(path, FileMode.Open, access, FileShare.ReadWrite, options, _pool);
+
+    // ---- single operations ---------------------------------------------------------------------
+
+    [Fact]
+    public async Task Leased_read_from_any_thread_returns_the_file_bytes()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        using IoLease lease = await file.ReadAsync(8192, 4096);
+        Assert.Equal(8192, lease.Offset);
+        Assert.Equal(4096, lease.Length);
+        for (int i = 0; i < lease.Length; i++)
+            Assert.Equal(Expected(8192 + i), lease.Span[i]);
+    }
+
+    [Fact]
+    public async Task Read_into_caller_memory_works_on_and_off_ring()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        using RingMemory memory = RingMemory.Allocate(4096);
+
+        int bytes = await file.ReadAsync(4096, memory.Memory);
+        Assert.Equal(4096, bytes);
+        Assert.Equal(Expected(4096), memory.GetSpan()[0]);
+
+        int onRing = await _pool.Run(async () => await file.ReadAsync(12288, memory.Memory));
+        Assert.Equal(4096, onRing);
+        Assert.Equal(Expected(12288 + 4095), memory.GetSpan()[4095]);
+    }
+
+    [Fact]
+    public async Task Write_then_flush_then_read_back()
+    {
+        string path = NewPath();
+        File.WriteAllBytes(path, new byte[64 * 1024]);
+        using RingFile file = Open(path, FileAccess.ReadWrite);
+        using RingMemory data = RingMemory.Allocate(4096);
+        data.GetSpan().Fill(0xAB);
+
+        Assert.Equal(4096, await file.WriteAsync(16384, data.Memory));
+        await file.FlushAsync();
+
+        using IoLease lease = await file.ReadAsync(16384, 4096);
+        Assert.True(lease.Span.IndexOfAnyExcept((byte)0xAB) < 0);
+    }
+
+    [Fact]
+    public async Task Lease_memory_can_be_written_back_without_copy()
+    {
+        string path = NewContentFile(64 * 1024);
+        using RingFile file = Open(path, FileAccess.ReadWrite);
+        using (IoLease page = await file.ReadAsync(4096, 4096))
+        {
+            page.Span[0] = 0x5A;
+            await file.WriteAsync(4096, page.Memory);
+        }
+
+        using IoLease check = await file.ReadAsync(4096, 4096);
+        Assert.Equal(0x5A, check.Span[0]);
+        Assert.Equal(Expected(4097), check.Span[1]);
+    }
+
+    [Fact]
+    public async Task Misaligned_requests_on_unbuffered_files_throw_before_any_io()
+    {
+        using RingFile file = Open(NewContentFile(64 * 1024));
+        Assert.Throws<ArgumentException>(() => file.ReadAsync(100, 4096));
+        using RingMemory memory = RingMemory.Allocate(8192);
+        Assert.Throws<ArgumentException>(() => file.ReadAsync(0, memory.Memory[1..4097]));
+        using IoLease lease = await file.ReadAsync(0, 4096); // still usable
+        Assert.Equal(4096, lease.Length);
+    }
+
+    [Fact]
+    public async Task Buffered_files_accept_any_offset_and_length()
+    {
+        using RingFile file = Open(NewContentFile(10_000), options: RingFileOptions.None);
+        using IoLease lease = await file.ReadAsync(123, 777);
+        Assert.Equal(777, lease.Length);
+        Assert.Equal(Expected(123), lease.Span[0]);
+        Assert.Equal(Expected(123 + 776), lease.Span[776]);
+    }
+
+    [Fact]
+    public async Task Read_past_end_of_file_surfaces_as_IoRingException()
+    {
+        using RingFile file = Open(NewContentFile(4096));
+        var error = await Assert.ThrowsAsync<IoRingException>(async () => await file.ReadAsync(1L << 30, 4096));
+        Assert.Equal(1L << 30, error.Offset);
+    }
+
+    [Fact]
+    public async Task A_cancelled_token_cancels_the_operation()
+    {
+        using RingFile file = Open(NewContentFile(64 * 1024));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await file.ReadAsync(0, 4096, cts.Token));
+    }
+
+    // ---- threads and continuations -------------------------------------------------------------
+
+    [Fact]
+    public async Task On_ring_awaits_resume_inline_on_the_same_ring_thread()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        bool sameThread = await _pool.Run(async () =>
+        {
+            int before = Environment.CurrentManagedThreadId;
+            for (int i = 0; i < 20; i++)
+            {
+                using IoLease lease = await file.ReadAsync(i * 4096L, 4096);
+                if (Environment.CurrentManagedThreadId != before || !RingPool.IsOnRingThread)
+                    return false;
+            }
+
+            return true;
+        });
+        Assert.True(sameThread);
+    }
+
+    [Fact]
+    public async Task Off_ring_awaits_resume_off_ring_by_default()
+    {
+        using RingFile file = Open(NewContentFile(64 * 1024));
+        using IoLease lease = await file.ReadAsync(0, 4096);
+        Assert.False(RingPool.IsOnRingThread);
+    }
+
+    [Fact]
+    public async Task Inline_external_continuations_move_the_flow_onto_the_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Inline });
+        using RingFile file = RingFile.Open(NewContentFile(64 * 1024), pool: pool);
+        bool onRing = await Task.Run(async () =>
+        {
+            using IoLease lease = await file.ReadAsync(0, 4096);
+            return RingPool.IsOnRingThread;
+        });
+        Assert.True(onRing);
+    }
+
+    [Fact]
+    public async Task Many_concurrent_external_readers()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        await Parallel.ForAsync(0, 2000, new ParallelOptions { MaxDegreeOfParallelism = 16 }, async (i, _) =>
+        {
+            long offset = (i % 256) * 4096L;
+            using IoLease lease = await file.ReadAsync(offset, 4096);
+            Assert.Equal(Expected(offset), lease.Span[0]);
+        });
+    }
+
+    [Fact]
+    public async Task Steady_state_on_ring_reads_allocate_nothing()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        long allocated = await _pool.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++) // warm-up: pools, tiering
+            {
+                using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
+            }
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 2000; i++)
+            {
+                using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
+            }
+
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        });
+        Assert.Equal(0, allocated);
+    }
+
+    [Fact]
+    public async Task Disposing_a_lease_twice_is_detected()
+    {
+        using RingFile file = Open(NewContentFile(64 * 1024));
+        await _pool.Run(async () =>
+        {
+            IoLease lease = await file.ReadAsync(0, 4096);
+            lease.Dispose();
+            Assert.Throws<InvalidOperationException>(() => lease.Dispose());
+            return true;
+        });
+    }
+
+    // ---- streams -------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task ReadMany_returns_every_block_once_with_its_index()
+    {
+        const int blocks = 512;
+        using RingFile file = Open(NewContentFile(blocks * 4096));
+        long[] offsets = Enumerable.Range(0, blocks).Select(i => i * 4096L).ToArray();
+        new Random(1).Shuffle(offsets);
+
+        async ValueTask<bool[]> Run()
+        {
+            var seen = new bool[blocks];
+            await foreach (IoBlock block in file.ReadManyAsync(offsets, 4096))
+            {
+                Assert.Equal(offsets[block.Index], block.Offset);
+                Assert.Equal(Expected(block.Offset), block.Span[0]);
+                Assert.False(seen[block.Index]);
+                seen[block.Index] = true;
+            }
+
+            return seen;
+        }
+
+        Assert.All(await Run(), Assert.True);                 // consumed off ring
+        Assert.All(await _pool.Run(Run), Assert.True);        // consumed on ring
+    }
+
+    [Fact]
+    public async Task Scan_delivers_a_sub_range_in_order_and_clamps_the_last_chunk()
+    {
+        byte[] content = Enumerable.Range(0, 1 << 20).Select(i => Expected(i)).ToArray();
+        string path = NewPath();
+        File.WriteAllBytes(path, content);
+        using RingFile file = Open(path);
+
+        async ValueTask<long> Run()
+        {
+            long expectedOffset = 4096, total = 0;
+            await foreach (IoBlock chunk in file.ScanAsync(4096, 200_000))
+            {
+                Assert.Equal(expectedOffset, chunk.Offset);
+                Assert.True(chunk.Span.SequenceEqual(content.AsSpan((int)chunk.Offset, chunk.Length)));
+                expectedOffset += chunk.Length;
+                total += chunk.Length;
+            }
+
+            return total;
+        }
+
+        Assert.Equal(200_000, await Run());
+        Assert.Equal(200_000, await _pool.Run(Run));
+    }
+
+    [Fact]
+    public async Task Breaking_out_of_a_scan_returns_every_buffer()
+    {
+        using RingFile file = Open(NewContentFile(4 << 20));
+        for (int round = 0; round < 10; round++) // 16 buffers per ring: a leak would starve quickly
+        {
+            int n = 0;
+            await foreach (IoBlock _ in file.ScanAsync())
+            {
+                if (++n == 3)
+                    break;
+            }
+        }
+
+        using IoLease lease = await file.ReadAsync(0, 4096);
+        Assert.Equal(4096, lease.Length);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Writer_with_odd_sizes_round_trips_and_trims_padding(int parallelism)
+    {
+        string path = NewPath();
+        long total = (3 << 20) + 12_345;
+        var rng = new Random(parallelism);
+        using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool))
+        {
+            await using RingWriter writer = file.CreateWriter(parallelism: parallelism, bufferCount: 4, bufferSize: 64 * 1024);
+            long position = 0;
+            while (position < total)
+            {
+                await writer.FlushAsync();
+                int want = (int)Math.Min(rng.Next(1, 20_000), total - position);
+                Span<byte> span = writer.GetSpan(want);
+                for (int i = 0; i < want; i++)
+                    span[i] = Expected(position + i);
+                writer.Advance(want);
+                position += want;
+            }
+
+            await writer.CompleteAsync(flushToDisk: true);
+            Assert.Equal(total, file.Length);
+        }
+
+        byte[] written = File.ReadAllBytes(path);
+        Assert.Equal(total, written.Length);
+        for (int i = 0; i < written.Length; i++)
+        {
+            if (written[i] != Expected(i))
+                Assert.Fail($"byte {i}: {written[i]} != {Expected(i)}");
+        }
+    }
+
+    [Fact]
+    public async Task Writer_WriteAsync_handles_back_pressure()
+    {
+        string path = NewPath();
+        byte[] data = Enumerable.Range(0, 1 << 20).Select(i => Expected(i)).ToArray();
+        using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool))
+        {
+            await using RingWriter writer = file.CreateWriter(bufferCount: 2, bufferSize: 64 * 1024);
+            for (int i = 0; i < 8; i++)
+                await writer.WriteAsync(data);
+        }
+
+        Assert.Equal(8L << 20, new FileInfo(path).Length);
+    }
+
+    [Fact]
+    public void GetSpan_without_flush_throws_when_every_buffer_is_in_flight()
+    {
+        string path = NewPath();
+        using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool);
+        RingWriter writer = file.CreateWriter(bufferCount: 2, bufferSize: 4096);
+        bool threw = false;
+        try
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                writer.GetSpan(4096);
+                writer.Advance(4096);
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            threw = true;
+        }
+
+        Assert.True(threw);
+        writer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    }
+}

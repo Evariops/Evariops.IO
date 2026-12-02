@@ -4,7 +4,7 @@ using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
-public sealed unsafe partial class IoRing
+internal sealed unsafe partial class PullRing
 {
     /// <summary>
     /// Returns a free slot buffer to fill in place (zero copy), blocking only when every slot is in flight.
@@ -52,10 +52,10 @@ public sealed unsafe partial class IoRing
     }
 
     /// <summary>Sequential write-behind stream starting at <paramref name="offset"/> (an <see cref="System.Buffers.IBufferWriter{T}"/>).</summary>
-    public RingWriter CreateWriter(RingFile file, long offset = 0)
+    public PullWriter CreateWriter(RingFile file, long offset = 0)
     {
         ArgumentNullException.ThrowIfNull(file);
         ThrowIfDisposed();
-        return new RingWriter(this, file, offset);
+        return new PullWriter(this, file, offset);
     }
 }

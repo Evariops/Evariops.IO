@@ -1,8 +1,12 @@
 using System.Globalization;
 using DiskRing.Bench;
 
-// dotnet run -c Release --project bench/DiskRing.Bench -- [bench|probe] [--dir <bench dir>] [--reps 3]
-//   [--seconds 3] [--write-seconds 2] [--data-gib 32] [--seq-gib 16] [--seq-write-gib 8] [--filter text]
+// dotnet run -c Release --project bench/DiskRing.Bench -- <command> [options]
+//   quick    [--reps 5] [--seconds 2] [--filter id-prefix] [--out file.json]   inner loop: cost per operation
+//   compare  a.json b.json                                                      significant differences only
+//   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
+//   probe | diag                                                                platform assumptions, NTFS trap
+// common: --dir <bench dir>
 
 string command = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : "bench";
 string dir = Arg("--dir") ?? @"<bench dir>";
@@ -14,6 +18,12 @@ switch (command)
         break;
     case "diag":
         Diag.Run(dir);
+        break;
+    case "quick":
+        Quick.Run(dir, (int)Num("--reps", 5), Num("--seconds", 2), Arg("--filter"), Arg("--out"));
+        break;
+    case "compare":
+        Quick.Compare(args[1], args[2]);
         break;
     case "bench":
         new Suite(
@@ -27,7 +37,7 @@ switch (command)
             seqWriteGiB: (int)Num("--seq-write-gib", 8)).Run();
         break;
     default:
-        Console.Error.WriteLine($"unknown command '{command}' (bench | probe)");
+        Console.Error.WriteLine($"unknown command '{command}' (quick | compare | bench | probe | diag)");
         return 1;
 }
 

@@ -1,14 +1,14 @@
 namespace DiskRing;
 
-public sealed unsafe partial class IoRing
+internal sealed unsafe partial class PullRing
 {
     /// <summary>
     /// Reads one block at each offset, keeping up to <see cref="Depth"/> reads in flight. Blocks are
-    /// yielded in completion order; <see cref="Block.Index"/> tells which offset each one answers.
+    /// yielded in completion order; <see cref="PullBlock.Index"/> tells which offset each one answers.
     /// </summary>
     /// <param name="length">Bytes per block (default: <see cref="BufferSize"/>).</param>
     /// <remarks>A block's data is valid until the next iteration. Nothing is allocated.</remarks>
-    public BlockReader Read(RingFile file, ReadOnlySpan<long> offsets, int length = 0)
+    public PullBlockReader Read(RingFile file, ReadOnlySpan<long> offsets, int length = 0)
     {
         ArgumentNullException.ThrowIfNull(file);
         ThrowIfDisposed();
@@ -16,40 +16,40 @@ public sealed unsafe partial class IoRing
             length = _bufferSize;
         if ((uint)length > (uint)_bufferSize)
             throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the ring buffer size ({_bufferSize}).");
-        return new BlockReader(this, file, offsets, length);
+        return new PullBlockReader(this, file, offsets, length);
     }
 
     /// <summary>
     /// Reads <paramref name="length"/> bytes from <paramref name="offset"/> (to end of file when -1) in
     /// <see cref="BufferSize"/> chunks, with up to <see cref="Depth"/> chunks in flight, yielded in file order.
     /// </summary>
-    public ScanReader Scan(RingFile file, long offset = 0, long length = -1)
+    public PullScanReader Scan(RingFile file, long offset = 0, long length = -1)
     {
         ArgumentNullException.ThrowIfNull(file);
         ThrowIfDisposed();
         long end = length < 0 ? file.Length : offset + length;
-        return new ScanReader(this, file, offset, end);
+        return new PullScanReader(this, file, offset, end);
     }
 
-    internal Block GetBlock(int slot, long limit = long.MaxValue)
+    internal PullBlock GetBlock(int slot, long limit = long.MaxValue)
     {
         ref Slot s = ref SlotRef(slot);
         int bytes = (int)Math.Min(s.Bytes, limit);
-        return new Block(s.Tag, s.Offset, new ReadOnlySpan<byte>(SlotPointer(slot), bytes));
+        return new PullBlock(s.Tag, s.Offset, new ReadOnlySpan<byte>(SlotPointer(slot), bytes));
     }
 }
 
 /// <summary>One completed read. Valid until the enumeration moves on.</summary>
-public readonly ref struct Block
+internal readonly ref struct PullBlock
 {
-    internal Block(int index, long offset, ReadOnlySpan<byte> data)
+    internal PullBlock(int index, long offset, ReadOnlySpan<byte> data)
     {
         Index = index;
         Offset = offset;
         Data = data;
     }
 
-    /// <summary>Index of the request (offset index for <see cref="IoRing.Read"/>, chunk number for <see cref="IoRing.Scan"/>).</summary>
+    /// <summary>Index of the request (offset index for <see cref="PullRing.Read"/>, chunk number for <see cref="PullRing.Scan"/>).</summary>
     public int Index { get; }
 
     public long Offset { get; }
@@ -57,10 +57,10 @@ public readonly ref struct Block
     public ReadOnlySpan<byte> Data { get; }
 }
 
-/// <summary>Random reads, sliding window of <see cref="IoRing.Depth"/>, completion order.</summary>
-public ref struct BlockReader
+/// <summary>Random reads, sliding window of <see cref="PullRing.Depth"/>, completion order.</summary>
+internal ref struct PullBlockReader
 {
-    private readonly IoRing _ring;
+    private readonly PullRing _ring;
     private readonly RingFile _file;
     private readonly ReadOnlySpan<long> _offsets;
     private readonly int _length;
@@ -69,7 +69,7 @@ public ref struct BlockReader
     private int _current;
     private bool _started;
 
-    internal BlockReader(IoRing ring, RingFile file, ReadOnlySpan<long> offsets, int length)
+    internal PullBlockReader(PullRing ring, RingFile file, ReadOnlySpan<long> offsets, int length)
     {
         _ring = ring;
         _file = file;
@@ -78,16 +78,16 @@ public ref struct BlockReader
         _current = -1;
     }
 
-    public readonly BlockReader GetEnumerator() => this;
+    public readonly PullBlockReader GetEnumerator() => this;
 
-    public readonly Block Current => _ring.GetBlock(_current);
+    public readonly PullBlock Current => _ring.GetBlock(_current);
 
     public bool MoveNext()
     {
-        IoRing ring = _ring;
+        PullRing ring = _ring;
         if (!_started)
         {
-            ring.BeginReader(IoRing.ReaderMode.Unordered);
+            ring.BeginReader(PullRing.ReaderMode.Unordered);
             _started = true;
         }
 
@@ -120,7 +120,7 @@ public ref struct BlockReader
         if (!_started)
             return;
 
-        IoRing ring = _ring;
+        PullRing ring = _ring;
         if (_current >= 0)
         {
             ring.Release(_current);
@@ -138,10 +138,10 @@ public ref struct BlockReader
     }
 }
 
-/// <summary>Sequential read-ahead of <see cref="IoRing.Depth"/> chunks, file order.</summary>
-public ref struct ScanReader
+/// <summary>Sequential read-ahead of <see cref="PullRing.Depth"/> chunks, file order.</summary>
+internal ref struct PullScanReader
 {
-    private readonly IoRing _ring;
+    private readonly PullRing _ring;
     private readonly RingFile _file;
     private readonly long _end;
     private readonly int _chunk;
@@ -152,7 +152,7 @@ public ref struct ScanReader
     private int _current;
     private bool _started;
 
-    internal ScanReader(IoRing ring, RingFile file, long offset, long end)
+    internal PullScanReader(PullRing ring, RingFile file, long offset, long end)
     {
         _ring = ring;
         _file = file;
@@ -162,23 +162,23 @@ public ref struct ScanReader
         _current = -1;
     }
 
-    public readonly ScanReader GetEnumerator() => this;
+    public readonly PullScanReader GetEnumerator() => this;
 
-    public readonly Block Current
+    public readonly PullBlock Current
     {
         get
         {
-            ref IoRing.Slot s = ref _ring.SlotRef(_current);
+            ref PullRing.Slot s = ref _ring.SlotRef(_current);
             return _ring.GetBlock(_current, _end - s.Offset);
         }
     }
 
     public bool MoveNext()
     {
-        IoRing ring = _ring;
+        PullRing ring = _ring;
         if (!_started)
         {
-            ring.BeginReader(IoRing.ReaderMode.Ordered);
+            ring.BeginReader(PullRing.ReaderMode.Ordered);
             _started = true;
         }
 
@@ -220,7 +220,7 @@ public ref struct ScanReader
         if (!_started)
             return;
 
-        IoRing ring = _ring;
+        PullRing ring = _ring;
         if (_current >= 0)
         {
             ring.Release(_current);

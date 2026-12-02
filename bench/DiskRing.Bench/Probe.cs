@@ -9,7 +9,7 @@ internal static class Probe
 {
     public static void Run(string dir)
     {
-        Console.WriteLine($"IoRing supported: {IoRing.IsSupported}  {IoRing.Capabilities}");
+        Console.WriteLine($"IoRing supported: {RingPool.IsSupported}  {RingPool.Capabilities}");
         Directory.CreateDirectory(dir);
         string path = Path.Combine(dir, "probe.bin");
         long size = 4L << 30;
@@ -41,11 +41,11 @@ internal static class Probe
     private static void ScanCheck(string path)
     {
         using var file = RingFile.Open(path);
-        using var ring = new IoRing(8, 1 << 20);
+        using var ring = new PullRing(8, 1 << 20);
         TestData.PurgeCache(path);
         var sw = Stopwatch.StartNew();
         long bytes = 0;
-        foreach (Block chunk in ring.Scan(file))
+        foreach (PullBlock chunk in ring.Scan(file))
         {
             for (int b = 0; b < chunk.Data.Length; b += TestData.Block)
             {
@@ -64,13 +64,13 @@ internal static class Probe
     {
         uint flags = Native.FILE_FLAG_NO_BUFFERING | (overlapped ? Native.FILE_FLAG_OVERLAPPED : 0);
         var handle = Native.CreateFileW(path, Native.GENERIC_READ, 1, 0, 3, flags, 0);
-        using var file = new RingFile(handle, path, unbuffered: true);
-        using var ring = new IoRing(depth, 4096, registered) { WaitDivisor = waitDivisor, SpinPolls = spinPolls };
+        using var file = new RingFile(handle, path, unbuffered: true, pool: null);
+        using var ring = new PullRing(depth, 4096, registered) { WaitDivisor = waitDivisor, SpinPolls = spinPolls };
         TimeSpan cpu0 = Process.GetCurrentProcess().TotalProcessorTime;
         long start = Stopwatch.GetTimestamp();
         long deadline = start + Stopwatch.Frequency * 2;
         long ops = 0;
-        foreach (Block block in ring.Read(file, offsets))
+        foreach (PullBlock block in ring.Read(file, offsets))
         {
             if (!TestData.Check(block.Data, block.Offset))
                 throw new InvalidDataException($"bad data at {block.Offset}");
@@ -90,10 +90,10 @@ internal static class Probe
     private static void SpinVisibility(string path, long[] offsets)
     {
         using var file = RingFile.Open(path);
-        using var ring = new IoRing(1, 4096);
+        using var ring = new PullRing(1, 4096);
         const int n = 2000;
 
-        ring.BeginReader(IoRing.ReaderMode.Ordered);
+        ring.BeginReader(PullRing.ReaderMode.Ordered);
         long spinTicks = 0, spinCount = 0, visible = 0;
         for (int i = 0; i < n; i++)
         {
@@ -102,13 +102,13 @@ internal static class Probe
             long t0 = Stopwatch.GetTimestamp();
             ring.Submit();
             long limit = t0 + Stopwatch.Frequency / 10;
-            while (ring.SlotRef(slot).State != IoRing.SlotState.ReadDone && Stopwatch.GetTimestamp() < limit)
+            while (ring.SlotRef(slot).State != PullRing.SlotState.ReadDone && Stopwatch.GetTimestamp() < limit)
             {
                 ring.Reap();
                 spinCount++;
             }
 
-            if (ring.SlotRef(slot).State == IoRing.SlotState.ReadDone)
+            if (ring.SlotRef(slot).State == PullRing.SlotState.ReadDone)
             {
                 visible++;
                 spinTicks += Stopwatch.GetTimestamp() - t0;

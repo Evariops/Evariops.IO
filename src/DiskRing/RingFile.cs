@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DiskRing.Interop;
 using Microsoft.Win32.SafeHandles;
@@ -11,10 +13,10 @@ public enum RingFileOptions
 {
     None = 0,
 
-    /// <summary>Bypass the OS file cache (FILE_FLAG_NO_BUFFERING). Offsets and lengths must be sector-aligned.</summary>
+    /// <summary>Bypass the OS file cache (FILE_FLAG_NO_BUFFERING). Offsets, lengths and caller memory must be sector-aligned.</summary>
     Unbuffered = 1,
 
-    /// <summary>Writes go through the device cache (FILE_FLAG_WRITE_THROUGH / FUA).</summary>
+    /// <summary>Every write goes through the device cache (FILE_FLAG_WRITE_THROUGH / FUA).</summary>
     WriteThrough = 2,
 
     /// <summary>Cache-manager hint for buffered sequential access.</summary>
@@ -24,16 +26,36 @@ public enum RingFileOptions
     RandomAccess = 8,
 }
 
+/// <summary>What <see cref="RingFile.FlushAsync"/> persists.</summary>
+public enum FlushMode
+{
+    /// <summary>Data and metadata, like FlushFileBuffers.</summary>
+    Full = 0,
+
+    /// <summary>Data only.</summary>
+    Data = 1,
+
+    /// <summary>Data and the minimal metadata needed to read it back.</summary>
+    MinimalMetadata = 2,
+
+    /// <summary>Writes the file system's dirty data without waiting for the device cache.</summary>
+    NoSync = 3,
+}
+
 /// <summary>
-/// A file opened for I/O ring access: always overlapped, unbuffered by default, never bound to the
-/// thread pool's completion port (completions only ever land in the ring).
+/// A file driven by a <see cref="RingPool"/>. Every data operation is asynchronous and allocation-free in
+/// steady state. Called from a ring thread (see <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>), an
+/// operation is built directly into that ring and its awaiter resumes inline on completion; called from
+/// any other thread, it is handed to a ring and resumes on the thread pool.
 /// </summary>
-public sealed class RingFile : IDisposable
+/// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
+public sealed unsafe class RingFile : IDisposable
 {
     internal readonly IORING_HANDLE_REF Ref;
     internal readonly long AlignmentMask;
+    private readonly RingPool? _pool;
 
-    internal RingFile(SafeFileHandle handle, string path, bool unbuffered)
+    internal RingFile(SafeFileHandle handle, string path, bool unbuffered, RingPool? pool)
     {
         Handle = handle;
         Path = path;
@@ -41,6 +63,7 @@ public sealed class RingFile : IDisposable
         Alignment = unbuffered ? QuerySectorSize(handle) : 1;
         AlignmentMask = Alignment - 1;
         Ref = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = handle.DangerousGetHandle() };
+        _pool = pool;
     }
 
     public SafeFileHandle Handle { get; }
@@ -49,17 +72,18 @@ public sealed class RingFile : IDisposable
 
     public bool Unbuffered { get; }
 
-    /// <summary>Required alignment, in bytes, of offsets and lengths (1 when the file is buffered).</summary>
+    /// <summary>Required alignment, in bytes, of offsets, lengths and caller memory (1 when the file is buffered).</summary>
     public int Alignment { get; }
 
-    public long Length
-    {
-        get => RandomAccess.GetLength(Handle);
-        set => RandomAccess.SetLength(Handle, value);
-    }
+    public RingPool Pool => _pool ?? RingPool.Shared;
 
+    public long Length => RandomAccess.GetLength(Handle);
+
+    public void SetLength(long length) => RandomAccess.SetLength(Handle, length);
+
+    /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
-        FileShare share = FileShare.Read, RingFileOptions options = RingFileOptions.Unbuffered)
+        FileShare share = FileShare.Read, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (mode is < FileMode.CreateNew or > FileMode.Truncate)
@@ -67,7 +91,7 @@ public sealed class RingFile : IDisposable
 
         string fullPath = System.IO.Path.GetFullPath(path);
         uint desired = (access.HasFlag(FileAccess.Read) ? GENERIC_READ : 0) | (access.HasFlag(FileAccess.Write) ? GENERIC_WRITE : 0);
-        uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+        uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED; // a synchronous handle serializes the ring
         if (options.HasFlag(RingFileOptions.Unbuffered)) flags |= FILE_FLAG_NO_BUFFERING;
         if (options.HasFlag(RingFileOptions.WriteThrough)) flags |= FILE_FLAG_WRITE_THROUGH;
         if (options.HasFlag(RingFileOptions.SequentialScan)) flags |= FILE_FLAG_SEQUENTIAL_SCAN;
@@ -82,12 +106,244 @@ public sealed class RingFile : IDisposable
             throw new IOException($"Cannot open '{fullPath}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
         }
 
-        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered));
+        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool);
     }
 
+    /// <summary>Closes the handle. Every operation on the file must have completed.</summary>
     public void Dispose() => Handle.Dispose();
 
-    private static unsafe int QuerySectorSize(SafeFileHandle handle)
+    // =============================================================================================
+    // Metadata (synchronous kernel calls)
+    // =============================================================================================
+
+    /// <summary>
+    /// Reserves disk space for <paramref name="bytes"/> without moving the end of file, so the file system can
+    /// allocate few, large extents up front.
+    /// </summary>
+    public void Preallocate(long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        long allocation = bytes;
+        if (SetFileInformationByHandle(Handle, FileAllocationInfo, &allocation, sizeof(long)) == 0)
+            ThrowLastError("Preallocate");
+    }
+
+    /// <summary>
+    /// Extends the file to <paramref name="length"/> and marks that range as valid data, so writing it is no
+    /// longer serialized as a file extension (no zero-fill). Needs SeManageVolumePrivilege (an elevated
+    /// administrator); returns false when it is not available.
+    /// </summary>
+    /// <remarks>Security: until it is overwritten, the range exposes whatever the disk held before.</remarks>
+    public bool TrySetValidLength(long length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (!TryEnablePrivilege("SeManageVolumePrivilege"))
+            return false;
+        if (Length < length)
+            SetLength(length);
+        return SetFileValidData(Handle, length) != 0;
+    }
+
+    /// <summary>
+    /// Asks the file system for BypassIO on this file: reads then skip the file-system and filter stack
+    /// (Windows 11). Returns false with the name of the driver that refuses it (BitLocker, a filter...).
+    /// </summary>
+    public bool TryEnableBypassIo(out string? blockedBy)
+    {
+        byte* input = stackalloc byte[24];
+        new Span<byte>(input, 24).Clear();
+        *(int*)input = 1; // FS_BPIO_OP_ENABLE
+        byte* output = stackalloc byte[352];
+        new Span<byte>(output, 352).Clear();
+        uint returned;
+        if (DeviceIoControl(Handle, FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
+        {
+            blockedBy = Marshal.GetPInvokeErrorMessage(Marshal.GetLastPInvokeError());
+            return false;
+        }
+
+        if (*(int*)(output + 24) == 0)
+        {
+            blockedBy = null;
+            return true;
+        }
+
+        string driver = new((char*)(output + 30), 0, Math.Min(*(ushort*)(output + 28) / 2, 32));
+        string reason = new((char*)(output + 96), 0, Math.Min(*(ushort*)(output + 94) / 2, 128));
+        blockedBy = $"{driver}: {reason}";
+        return false;
+    }
+
+    private static bool TryEnablePrivilege(string name)
+    {
+        nint token;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token) == 0)
+            return false;
+        try
+        {
+            TOKEN_PRIVILEGES privileges = new() { PrivilegeCount = 1, Attributes = SE_PRIVILEGE_ENABLED };
+            if (LookupPrivilegeValueW(null, name, &privileges.Luid) == 0)
+                return false;
+            return AdjustTokenPrivileges(token, 0, &privileges, 0, 0, 0) != 0
+                && Marshal.GetLastPInvokeError() != ERROR_NOT_ALL_ASSIGNED;
+        }
+        finally
+        {
+            CloseHandle(token);
+        }
+    }
+
+    private void ThrowLastError(string operation)
+    {
+        int error = Marshal.GetLastPInvokeError();
+        throw new IOException($"{operation} failed for '{Path}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
+    }
+
+    // =============================================================================================
+    // Single operations
+    // =============================================================================================
+
+    // The two ReadAsync overloads differ by the type of their second parameter (int vs Memory<byte>):
+    // optional cancellation tokens on both cannot make a call ambiguous.
+#pragma warning disable RS0026
+
+    /// <summary>
+    /// Reads into a ring-owned buffer (zero copy). Dispose the lease to give the buffer back.
+    /// <paramref name="length"/> cannot exceed <see cref="RingPoolOptions.BufferSize"/>.
+    /// </summary>
+    public ValueTask<IoLease> ReadAsync(long offset, int length, CancellationToken cancellationToken = default)
+    {
+        RingThread ring = Pool.RingForCaller();
+        if ((uint)length > (uint)ring.BufferSize)
+            throw new ArgumentOutOfRangeException(nameof(length), length, $"A leased read cannot exceed the pool buffer size ({ring.BufferSize}); read into your own memory instead.");
+        CheckAligned(offset, length);
+
+        IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
+        op.WantsBuffer = true;
+        return new ValueTask<IoLease>(op, Start(ring, op, onRing));
+    }
+
+    /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read (short at end of file).</summary>
+    public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+    {
+        RingThread ring = Pool.RingForCaller();
+        MemoryHandle pin = destination.Pin();
+        if (!IsAligned(offset, destination.Length, pin.Pointer))
+        {
+            pin.Dispose();
+            ThrowMisaligned(offset, destination.Length);
+        }
+
+        IoOp op = Prepare(ring, OpKind.Read, offset, destination.Length, cancellationToken, out bool onRing);
+        op.Pin = pin;
+        op.Address = (byte*)pin.Pointer;
+        return new ValueTask<int>(op, Start(ring, op, onRing));
+    }
+#pragma warning restore RS0026
+
+    /// <summary>Writes caller memory (zero copy). Returns the number of bytes written.</summary>
+    /// <param name="writeThrough">Force this write through the device cache (FUA), whatever the file options.</param>
+    public ValueTask<int> WriteAsync(long offset, ReadOnlyMemory<byte> source, bool writeThrough = false, CancellationToken cancellationToken = default)
+    {
+        RingThread ring = Pool.RingForCaller();
+        MemoryHandle pin = source.Pin();
+        if (!IsAligned(offset, source.Length, pin.Pointer))
+        {
+            pin.Dispose();
+            ThrowMisaligned(offset, source.Length);
+        }
+
+        IoOp op = Prepare(ring, OpKind.Write, offset, source.Length, cancellationToken, out bool onRing);
+        op.Pin = pin;
+        op.Address = (byte*)pin.Pointer;
+        op.WriteThrough = writeThrough;
+        return new ValueTask<int>(op, Start(ring, op, onRing));
+    }
+
+    /// <summary>Persists completed writes (FlushFileBuffers through the ring).</summary>
+    /// <param name="afterPrecedingOperations">Start only once every operation issued before it on the same ring has completed.</param>
+    public ValueTask FlushAsync(FlushMode mode = FlushMode.Full, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
+    {
+        RingThread ring = Pool.RingForCaller();
+        IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
+        op.FlushMode = (int)mode;
+        op.AfterPreceding = afterPrecedingOperations;
+        return new ValueTask(op, Start(ring, op, onRing));
+    }
+
+    // =============================================================================================
+    // Streams of operations
+    // =============================================================================================
+
+    /// <summary>
+    /// Reads one block at each offset, keeping the ring busy; blocks arrive in completion order
+    /// (<see cref="IoBlock.Index"/> says which offset). Each block is valid until the next iteration.
+    /// </summary>
+    /// <param name="length">Bytes per block (default: the pool buffer size).</param>
+    public BlockSequence ReadManyAsync(ReadOnlyMemory<long> offsets, int length = 0) =>
+        new(this, offsets, length, 0, 0, scan: false);
+
+    /// <summary>
+    /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until
+    /// the next iteration. Chunk size = <paramref name="chunkSize"/> (default: the pool buffer size).
+    /// </summary>
+    public BlockSequence ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) =>
+        new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
+
+    /// <summary>Sequential write-behind stream starting at <paramref name="offset"/>.</summary>
+    /// <param name="parallelism">Rings that share the writes: more than one spreads the kernel submission cost over several cores.</param>
+    public RingWriter CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
+        new(this, offset, parallelism, bufferCount, bufferSize);
+
+    // =============================================================================================
+    // Plumbing
+    // =============================================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private IoOp Prepare(RingThread ring, OpKind kind, long offset, int length, CancellationToken cancellationToken, out bool onRing)
+    {
+        onRing = ring.IsCurrent;
+        IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
+        op.Kind = kind;
+        op.File = this;
+        op.Offset = offset;
+        op.Length = length;
+        op.CancellationToken = cancellationToken;
+        op.Core.RunAsynchronously = !onRing && Pool.Options.ExternalContinuations == ExternalContinuations.ThreadPool;
+        return op;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static short Start(RingThread ring, IoOp op, bool onRing)
+    {
+        short version = op.Core.Version;
+        if (onRing)
+            ring.Issue(op);
+        else
+            ring.Post(op);
+        return version;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsAligned(long offset, int length, void* address) =>
+        offset >= 0 && ((offset | (long)length | (long)address) & AlignmentMask) == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool IsAligned(long offset, int length) =>
+        offset >= 0 && ((offset | (long)length) & AlignmentMask) == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void CheckAligned(long offset, int length)
+    {
+        if (offset < 0 || ((offset | (long)length) & AlignmentMask) != 0)
+            ThrowMisaligned(offset, length);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal void ThrowMisaligned(long offset, int length) =>
+        throw new ArgumentException($"Offset {offset}, length {length} and memory address must be non-negative multiples of {Alignment} for unbuffered file '{Path}'. Use RingMemory for aligned buffers.");
+
+    private static int QuerySectorSize(SafeFileHandle handle)
     {
         FILE_STORAGE_INFO info;
         if (GetFileInformationByHandleEx(handle, FileStorageInfo, &info, (uint)sizeof(FILE_STORAGE_INFO)) != 0

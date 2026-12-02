@@ -1,11 +1,39 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
+    <!-- The library only uses P/Invoke, no Windows-specific BCL API: plain TFMs, Windows declared below. -->
+    <TargetFramework />
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
     <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+
+    <PackageId>DiskRing</PackageId>
+    <Version>0.2.0-preview</Version>
+    <Authors>Raphaël Ducom</Authors>
+    <Description>Async-only disk I/O for .NET on the Windows 11 I/O ring (IoRing): continuations resume on the ring thread, no thread hop and no allocation per operation.</Description>
+    <PackageTags>ioring;io_uring;windows;nvme;async;file;io;performance</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
   <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>windows10.0.22000</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="3.3.4" PrivateAssets="all" />
+    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="DiskRing.Bench" />
+    <InternalsVisibleTo Include="DiskRing.Tests" />
+    <InternalsVisibleTo Include="DiskRing.Micro" />
   </ItemGroup>
 
 </Project>

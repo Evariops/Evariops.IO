@@ -6,28 +6,18 @@ using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
-public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features)
-{
-    public bool IsEmulated => (Features & IORING_FEATURE_UM_EMULATION) != 0;
-}
-
 /// <summary>
-/// A Windows I/O ring that owns its memory: <see cref="Depth"/> slots, each one an aligned, pinned,
-/// kernel-registered buffer of <see cref="BufferSize"/> bytes carrying at most one operation in flight.
+/// The synchronous pull-model ring of the proof of concept (commit 36a54ae). No longer public: it is kept
+/// as the parity reference that the async executor must match (decision A-0 in docs/experiments.md).
 /// </summary>
 /// <remarks>
-/// <para>Single owner by design: the thread that submits is the thread that reaps. Completions are
-/// pulled by the caller (<c>foreach</c>), never pushed through callbacks or continuations, so there is
-/// no completion thread and no thread hop. Parallelism lives in the device queue, not in threads;
-/// scale out with one ring per thread.</para>
-/// <para>Because a ring never has more than <see cref="Depth"/> operations in flight and its completion
-/// queue is twice that size, the submission queue can never be full and the completion queue can never
-/// overflow.</para>
+/// Single owner: the thread that submits is the thread that reaps, completions are pulled by a
+/// <c>foreach</c>. At most <see cref="Depth"/> operations in flight with a completion queue twice that
+/// size, so the submission queue never fills and the completion queue never overflows.
 /// </remarks>
-public sealed unsafe partial class IoRing : IDisposable
+internal sealed unsafe partial class PullRing : IDisposable
 {
     private const nuint ControlUserData = 0xFFFF_FFFF;   // slots are < 2^31, so this never collides
-    private static IoRingCapabilities? s_capabilities;
 
     private nint _handle;
     private byte* _memory;
@@ -54,11 +44,11 @@ public sealed unsafe partial class IoRing : IDisposable
     private int _pendingWriteSlot = -1;
     private NativeMemoryManager?[]? _memoryManagers;
 
-    public IoRing(int depth = 64, int bufferSize = 64 * 1024) : this(depth, bufferSize, registerBuffers: true)
+    public PullRing(int depth = 64, int bufferSize = 64 * 1024) : this(depth, bufferSize, registerBuffers: true)
     {
     }
 
-    internal IoRing(int depth, int bufferSize, bool registerBuffers)
+    internal PullRing(int depth, int bufferSize, bool registerBuffers)
     {
         if (!Environment.Is64BitProcess || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
             throw new PlatformNotSupportedException("DiskRing requires a 64-bit process on Windows 11 or later.");
@@ -96,7 +86,7 @@ public sealed unsafe partial class IoRing : IDisposable
         }
     }
 
-    ~IoRing() => Dispose(disposing: false);
+    ~PullRing() => Dispose(disposing: false);
 
     /// <summary>Number of slots: maximum number of operations in flight.</summary>
     public int Depth => _depth;
@@ -117,23 +107,7 @@ public sealed unsafe partial class IoRing : IDisposable
         set => _submitBatch = Math.Clamp(value, 1, _depth);
     }
 
-    public static bool IsSupported
-    {
-        get
-        {
-            try { return Environment.Is64BitProcess && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && Capabilities.MaxVersion > 0; }
-            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or IOException) { return false; }
-        }
-    }
-
-    public static IoRingCapabilities Capabilities => s_capabilities ??= QueryCapabilities();
-
-    private static IoRingCapabilities QueryCapabilities()
-    {
-        IORING_CAPABILITIES caps;
-        ThrowIfFailed(QueryIoRingCapabilities(&caps));
-        return new IoRingCapabilities(caps.MaxVersion, caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize, caps.FeatureFlags);
-    }
+    private static IoRingCapabilities Capabilities => IoRingPlatform.Capabilities;
 
     /// <summary>Hands every queued operation to the kernel (one syscall) without waiting.</summary>
     public void Submit()

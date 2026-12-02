@@ -1,0 +1,551 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using DiskRing.Interop;
+using static DiskRing.Interop.Native;
+
+namespace DiskRing;
+
+/// <summary>
+/// One executor: a dedicated thread that owns one I/O ring. Code running on it (continuations of its
+/// own operations, bodies passed to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>) issues operations
+/// directly into the ring; any other thread goes through the inbox.
+/// </summary>
+/// <remarks>
+/// One turn of the loop: drain the inbox, reap completions (which resumes awaiters inline, and they
+/// issue new operations), submit everything built during the turn in one syscall, then sleep on
+/// "completion OR inbox" when there is nothing left to do.
+/// </remarks>
+internal sealed unsafe class RingThread
+{
+    private const nuint CancelUserData = 0xFFFF_FFFE; // above any in-flight id
+    private const int CancelReserve = 8;
+
+    [ThreadStatic]
+    private static RingThread? t_current;
+
+    private readonly RingEngine _engine;
+    private readonly RingSynchronizationContext _context;
+    private readonly Thread _thread;
+    private readonly int _depth;
+    private readonly int _submitBatch;
+    private readonly long _spinTicks;
+    private readonly bool _batchedWaits;
+    private readonly nint _pinMask;
+
+    // in-flight table: userData = id
+    private readonly IoOp?[] _inflight;
+    private readonly int[] _freeIds;
+    private int _freeIdCount;
+    private int _cancelsInFlight;
+
+    // slab buffers
+    private readonly int[] _freeBuffers;
+    private int _freeBufferCount;
+    private readonly byte[] _bufferLent;
+    private NativeMemoryManager?[]? _bufferMemory;
+
+    // operations waiting for an in-flight slot or a buffer (FIFO)
+    private IoOp[] _pending = new IoOp[64];
+    private int _pendingHead;
+    private int _pendingCount;
+
+    // pools
+    private readonly Stack<IoOp> _ops = new();
+    private readonly Stack<IoOp> _sharedOps = new(); // guarded by itself (rented and returned off-ring)
+
+    // cross-thread
+    private readonly ConcurrentQueue<RingWorkItem> _inbox = new();
+    private readonly ConcurrentQueue<int> _returnedBuffers = new();
+    private readonly nint _wakeEvent;
+    private readonly nint _completionEvent;
+    private int _sleeping;
+    private volatile bool _stopping;
+    private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // counters (single writer: the ring thread)
+    internal long Turns;
+    internal long Sleeps;
+    internal long Submits;
+    internal long PartialSubmits;
+    internal long Completions;
+
+    /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
+    internal string DebugState =>
+        $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
+        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, inbox {_inbox.Count}, " +
+        $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
+        $"sleeping {Volatile.Read(ref _sleeping)}, stopping {_stopping}";
+
+    public RingThread(RingPool pool, int index, RingPoolOptions options, nint pinMask)
+    {
+        Pool = pool;
+        Index = index;
+        _depth = options.Depth;
+        _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 4);
+        _spinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
+        _batchedWaits = options.WaitMode == RingWaitMode.Batched;
+        _pinMask = pinMask;
+
+        _engine = new RingEngine(_depth + CancelReserve, options.Buffers, options.BufferSize, options.RegisterBuffers, options.SkipBuilderChecks);
+        _inflight = new IoOp?[_depth];
+        _freeIds = new int[_depth];
+        for (int i = _depth - 1; i >= 0; i--)
+            _freeIds[_freeIdCount++] = i;
+        _freeBuffers = new int[options.Buffers];
+        _bufferLent = new byte[options.Buffers];
+        for (int i = options.Buffers - 1; i >= 0; i--)
+            _freeBuffers[_freeBufferCount++] = i;
+
+        _wakeEvent = CreateEventW(0, 0, 0, 0);
+        _completionEvent = CreateEventW(0, 0, 0, 0);
+        if (!_batchedWaits)
+            _engine.SetCompletionEvent(_completionEvent);
+
+        _context = new RingSynchronizationContext(this);
+        _thread = new Thread(Loop, maxStackSize: 1 << 20)
+        {
+            IsBackground = true,
+            Name = $"DiskRing ring {index}",
+            Priority = options.Priority,
+        };
+    }
+
+    public RingPool Pool { get; }
+
+    public int Index { get; }
+
+    public static RingThread? Current => t_current;
+
+    public bool IsCurrent => t_current == this;
+
+    public int BufferSize => _engine.BufferSize;
+
+    public int BufferCount => _engine.BufferCount;
+
+    public int Depth => _depth;
+
+    public Task Exited => _exited.Task;
+
+    /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included).</summary>
+    public ulong CycleTime
+    {
+        get
+        {
+            ulong cycles = 0;
+            if (_threadHandle != 0)
+                QueryThreadCycleTime(_threadHandle, &cycles);
+            return cycles;
+        }
+    }
+
+    private nint _threadHandle;
+
+    public void Start() => _thread.Start();
+
+    // =============================================================================================
+    // Loop
+    // =============================================================================================
+
+    private void Loop()
+    {
+        t_current = this;
+        SynchronizationContext.SetSynchronizationContext(_context);
+        if (_pinMask != 0)
+            SetThreadAffinityMask(GetCurrentThread(), (nuint)_pinMask);
+        _threadHandle = OpenOwnThreadHandle();
+
+        try
+        {
+            while (true)
+            {
+                Turns++;
+                bool progress = DrainInbox();
+                progress |= DrainReturnedBuffers();
+                if (_pendingCount > 0)
+                    IssuePending();
+
+                if (Reap() > 0 || progress)
+                {
+                    if (_pendingCount > 0)
+                        IssuePending();
+                    if (_engine.Unsubmitted >= _submitBatch)
+                        Submit();
+                    continue;
+                }
+
+                if (_engine.Unsubmitted > 0)
+                {
+                    Submit();
+                    if (_engine.Unsubmitted > 0)
+                    {
+                        // The kernel took only part of the queue: never sleep on operations it has not seen.
+                        PartialSubmits++;
+                        continue;
+                    }
+                }
+
+                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _inbox.IsEmpty)
+                    break;
+
+                Sleep();
+            }
+        }
+        finally
+        {
+            _engine.Dispose();
+            CloseHandle(_wakeEvent);
+            CloseHandle(_completionEvent);
+            if (_threadHandle != 0)
+                CloseHandle(_threadHandle);
+            _threadHandle = 0;
+            t_current = null;
+            _exited.TrySetResult();
+        }
+    }
+
+    private static nint OpenOwnThreadHandle()
+    {
+        // GetCurrentThread returns a pseudo-handle valid only on this thread; duplicate a real one.
+        nint process = GetCurrentProcess();
+        nint real;
+        return DuplicateHandle(process, GetCurrentThread(), process, &real, 0x0400 /* THREAD_QUERY_INFORMATION */, 0, 0) != 0 ? real : 0;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern int DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, nint* target, uint access, int inherit, uint options);
+
+    private void Submit()
+    {
+        Submits++;
+        _engine.Submit();
+    }
+
+    private bool DrainInbox()
+    {
+        int budget = 1024;
+        bool any = false;
+        while (budget-- > 0 && _inbox.TryDequeue(out RingWorkItem? item))
+        {
+            any = true;
+            item.Execute();
+        }
+
+        return any;
+    }
+
+    private bool DrainReturnedBuffers()
+    {
+        bool any = false;
+        while (_returnedBuffers.TryDequeue(out int buffer))
+        {
+            any = true;
+            FreeBuffer(buffer);
+        }
+
+        return any;
+    }
+
+    private int Reap()
+    {
+        int reaped = 0;
+        IoOp?[] inflight = _inflight;
+        while (_engine.TryPop(out IORING_CQE cqe))
+        {
+            reaped++;
+            nuint userData = cqe.UserData;
+            if (userData >= (nuint)inflight.Length)
+            {
+                if (userData == CancelUserData)
+                    _cancelsInFlight--;
+                continue;
+            }
+
+            int id = (int)userData;
+            IoOp op = inflight[id]!;
+            inflight[id] = null;
+            _freeIds[_freeIdCount++] = id;
+            op.InflightId = -1;
+            op.Complete(cqe.ResultCode, (int)cqe.Information); // may resume an awaiter inline
+        }
+
+        Completions += reaped;
+        return reaped;
+    }
+
+    private void Sleep()
+    {
+        if (_spinTicks > 0 && _engine.InFlight > 0)
+        {
+            // Completions are visible in user mode: polling the queue for a while saves the wake-up latency.
+            long until = Stopwatch.GetTimestamp() + _spinTicks;
+            do
+            {
+                if (!_inbox.IsEmpty || Reap() > 0)
+                    return;
+                Thread.SpinWait(1);
+            }
+            while (Stopwatch.GetTimestamp() < until);
+        }
+
+        Sleeps++;
+        if (_batchedWaits && _engine.InFlight > 0)
+        {
+            // One syscall that wakes once a batch is ready; the inbox waits at most 1 ms.
+            _engine.SubmitAndWait(Math.Max(1, _engine.InFlight / 4), 1);
+            return;
+        }
+
+        Volatile.Write(ref _sleeping, 1);
+        Interlocked.MemoryBarrier();
+        if (!_inbox.IsEmpty || !_returnedBuffers.IsEmpty)
+        {
+            Volatile.Write(ref _sleeping, 0);
+            return;
+        }
+
+        if (_engine.InFlight > 0)
+        {
+            nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
+            WaitForMultipleObjects(2, handles, 0, INFINITE);
+        }
+        else
+        {
+            WaitForSingleObject(_wakeEvent, INFINITE);
+        }
+
+        Volatile.Write(ref _sleeping, 0);
+    }
+
+    // =============================================================================================
+    // Cross-thread entry points
+    // =============================================================================================
+
+    public void Post(RingWorkItem item)
+    {
+        _inbox.Enqueue(item);
+        Wake();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Wake()
+    {
+        if (Volatile.Read(ref _sleeping) == 1 && Interlocked.Exchange(ref _sleeping, 0) == 1)
+            SetEvent(_wakeEvent);
+    }
+
+    public void Stop()
+    {
+        _stopping = true;
+        Post(new NoOp());
+    }
+
+    private sealed class NoOp : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
+
+    // =============================================================================================
+    // Operations
+    // =============================================================================================
+
+    /// <summary>Rents an operation for the ring thread (no lock).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public IoOp RentOp()
+    {
+        Debug.Assert(IsCurrent);
+        if (_ops.TryPop(out IoOp? op))
+            return op;
+        return RentOpSlow();
+    }
+
+    private IoOp RentOpSlow()
+    {
+        lock (_sharedOps)
+        {
+            if (_sharedOps.TryPop(out IoOp? op))
+                return op;
+        }
+
+        return new IoOp(this);
+    }
+
+    /// <summary>Rents an operation from any thread.</summary>
+    public IoOp RentSharedOp()
+    {
+        lock (_sharedOps)
+        {
+            if (_sharedOps.TryPop(out IoOp? op))
+                return op;
+        }
+
+        return new IoOp(this);
+    }
+
+    /// <summary>Returns an operation to a pool, from any thread.</summary>
+    public void Recycle(IoOp op)
+    {
+        op.Reset();
+        if (IsCurrent)
+        {
+            _ops.Push(op);
+        }
+        else
+        {
+            lock (_sharedOps)
+                _sharedOps.Push(op);
+        }
+    }
+
+    /// <summary>Ring thread: starts the operation, or queues it until a slot or a buffer frees up.</summary>
+    public void Issue(IoOp op)
+    {
+        Debug.Assert(IsCurrent);
+        if (_pendingCount == 0 && TryStart(op))
+            return;
+        EnqueuePending(op);
+    }
+
+    private bool TryStart(IoOp op)
+    {
+        if (op.CancellationToken.IsCancellationRequested)
+        {
+            op.Complete(HRESULT_OPERATION_ABORTED, 0);
+            return true;
+        }
+
+        if (_freeIdCount == 0)
+            return false;
+        if (op.WantsBuffer && op.Buffer < 0)
+        {
+            if (_freeBufferCount == 0)
+                return false;
+            op.Buffer = TakeBuffer();
+        }
+
+        int id = _freeIds[--_freeIdCount];
+        RingFile file = op.File!;
+        int hr = op.Kind switch
+        {
+            OpKind.Read => _engine.TryBuildRead(file.Ref, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
+            OpKind.Write => _engine.TryBuildWrite(file.Ref, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
+            _ => _engine.TryBuildFlush(file.Ref, op.FlushMode, op.AfterPreceding, (nuint)id),
+        };
+
+        if (hr < 0)
+        {
+            _freeIds[_freeIdCount++] = id;
+            op.Complete(hr, 0);
+            return true;
+        }
+
+        _inflight[id] = op;
+        op.InflightId = id;
+        if (op.CancellationToken.CanBeCanceled)
+            op.Registration = op.CancellationToken.UnsafeRegister(static s => ((IoOp)s!).RequestCancel(), op);
+        return true;
+    }
+
+    private void EnqueuePending(IoOp op)
+    {
+        if (_pendingCount == _pending.Length)
+        {
+            var bigger = new IoOp[_pending.Length * 2];
+            for (int i = 0; i < _pendingCount; i++)
+                bigger[i] = _pending[(_pendingHead + i) % _pending.Length];
+            _pending = bigger;
+            _pendingHead = 0;
+        }
+
+        _pending[(_pendingHead + _pendingCount) % _pending.Length] = op;
+        _pendingCount++;
+    }
+
+    private void IssuePending()
+    {
+        while (_pendingCount > 0)
+        {
+            IoOp op = _pending[_pendingHead];
+            if (!TryStart(op))
+                break;
+            _pending[_pendingHead] = null!;
+            _pendingHead = (_pendingHead + 1) % _pending.Length;
+            _pendingCount--;
+        }
+    }
+
+    /// <summary>Ring thread: asks the kernel to cancel an operation still in flight.</summary>
+    public void Cancel(IoOp op, short version)
+    {
+        if (op.Core.Version != version || op.Done)
+            return;
+
+        if (op.InflightId < 0)
+            return; // still pending: TryStart will see the token
+
+        if (_cancelsInFlight >= CancelReserve)
+        {
+            Post(new RetryCancel(op, version)); // try again next turn
+            return;
+        }
+
+        if (_engine.TryBuildCancel(op.File!.Ref, (nuint)op.InflightId, CancelUserData) >= 0)
+            _cancelsInFlight++;
+    }
+
+    private sealed class RetryCancel(IoOp op, short version) : RingWorkItem
+    {
+        public override void Execute() => op.Ring.Cancel(op, version);
+    }
+
+    // =============================================================================================
+    // Buffers
+    // =============================================================================================
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int TakeBuffer()
+    {
+        int buffer = _freeBuffers[--_freeBufferCount];
+        _bufferLent[buffer] = 1;
+        return buffer;
+    }
+
+    private void FreeBuffer(int buffer)
+    {
+        if (_bufferLent[buffer] == 0)
+            throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
+        _bufferLent[buffer] = 0;
+        _freeBuffers[_freeBufferCount++] = buffer;
+    }
+
+    /// <summary>Gives a slab buffer back, from any thread.</summary>
+    public void ReleaseBuffer(int buffer)
+    {
+        if (IsCurrent)
+        {
+            FreeBuffer(buffer);
+        }
+        else
+        {
+            _returnedBuffers.Enqueue(buffer);
+            Wake();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public byte* BufferPointer(int buffer) => _engine.Buffer(buffer);
+
+    public Memory<byte> BufferMemory(int buffer)
+    {
+        NativeMemoryManager?[] managers = Volatile.Read(ref _bufferMemory) ?? InitBufferMemory();
+        return (managers[buffer] ??= new NativeMemoryManager(_engine.Buffer(buffer), _engine.BufferSize)).Memory;
+    }
+
+    private NativeMemoryManager?[] InitBufferMemory()
+    {
+        Interlocked.CompareExchange(ref _bufferMemory, new NativeMemoryManager?[_engine.BufferCount], null);
+        return _bufferMemory!;
+    }
+}

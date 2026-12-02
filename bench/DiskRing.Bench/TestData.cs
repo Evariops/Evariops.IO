@@ -34,8 +34,8 @@ internal static class TestData
         var sw = Stopwatch.StartNew();
         const int chunk = 1 << 20;
         using (var file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
-        using (var ring = new IoRing(16, chunk))
-        using (RingWriter writer = ring.CreateWriter(file))
+        using (var ring = new PullRing(16, chunk))
+        using (PullWriter writer = ring.CreateWriter(file))
         {
             for (long offset = 0; offset < size; offset += chunk)
             {

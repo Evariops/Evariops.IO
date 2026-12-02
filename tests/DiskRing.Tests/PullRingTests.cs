@@ -2,11 +2,11 @@ using System.Runtime.InteropServices;
 
 namespace DiskRing.Tests;
 
-public sealed class IoRingTests : IDisposable
+public sealed class PullRingTests : IDisposable
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "diskring-tests-" + Guid.NewGuid().ToString("N"));
 
-    public IoRingTests() => Directory.CreateDirectory(_dir);
+    public PullRingTests() => Directory.CreateDirectory(_dir);
 
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
@@ -22,9 +22,9 @@ public sealed class IoRingTests : IDisposable
         var rng = new Random(1);
 
         using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite))
-        using (var ring = new IoRing(depth: 4, bufferSize: 64 * 1024))
+        using (var ring = new PullRing(depth: 4, bufferSize: 64 * 1024))
         {
-            RingWriter writer = ring.CreateWriter(file);
+            PullWriter writer = ring.CreateWriter(file);
             long position = 0;
             while (position < total)
             {
@@ -40,7 +40,7 @@ public sealed class IoRingTests : IDisposable
             Assert.Equal(total, file.Length);
 
             long seen = 0;
-            foreach (Block chunk in ring.Scan(file))
+            foreach (PullBlock chunk in ring.Scan(file))
             {
                 Assert.Equal(seen, chunk.Offset);
                 for (int i = 0; i < chunk.Data.Length; i++)
@@ -60,12 +60,12 @@ public sealed class IoRingTests : IDisposable
         string path = NewPath();
         const int blocks = 2048;
         using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite);
-        file.Length = blocks * 4096L;
+        file.SetLength(blocks * 4096L);
 
         long[] offsets = Enumerable.Range(0, blocks).Select(i => i * 4096L).ToArray();
         new Random(2).Shuffle(offsets);
 
-        using var ring = new IoRing(depth: 32, bufferSize: 4096);
+        using var ring = new PullRing(depth: 32, bufferSize: 4096);
         foreach (long offset in offsets)
         {
             Span<byte> buffer = ring.BeginWrite();
@@ -78,7 +78,7 @@ public sealed class IoRingTests : IDisposable
         Assert.Equal(0, ring.InFlight);
 
         var seen = new bool[blocks];
-        foreach (Block block in ring.Read(file, offsets))
+        foreach (PullBlock block in ring.Read(file, offsets))
         {
             Assert.Equal(offsets[block.Index], block.Offset);
             Assert.Equal(4096, block.Data.Length);
@@ -97,11 +97,11 @@ public sealed class IoRingTests : IDisposable
         string path = NewPath();
         File.WriteAllBytes(path, new byte[1 << 20]);
         using RingFile file = RingFile.Open(path);
-        using var ring = new IoRing(depth: 16, bufferSize: 4096);
+        using var ring = new PullRing(depth: 16, bufferSize: 4096);
         long[] offsets = Enumerable.Range(0, 256).Select(i => i * 4096L).ToArray();
 
         int n = 0;
-        foreach (Block _ in ring.Read(file, offsets))
+        foreach (PullBlock _ in ring.Read(file, offsets))
         {
             if (++n == 3)
                 break;
@@ -110,10 +110,10 @@ public sealed class IoRingTests : IDisposable
         Assert.Equal(0, ring.InFlight);
         Assert.Equal(256, CountBlocks(ring, file, offsets));
 
-        static int CountBlocks(IoRing ring, RingFile file, long[] offsets)
+        static int CountBlocks(PullRing ring, RingFile file, long[] offsets)
         {
             int count = 0;
-            foreach (Block _ in ring.Read(file, offsets))
+            foreach (PullBlock _ in ring.Read(file, offsets))
                 count++;
             return count;
         }
@@ -126,10 +126,10 @@ public sealed class IoRingTests : IDisposable
         byte[] content = Enumerable.Range(0, 1 << 20).Select(i => Expected(i)).ToArray();
         File.WriteAllBytes(path, content);
         using RingFile file = RingFile.Open(path);
-        using var ring = new IoRing(depth: 4, bufferSize: 64 * 1024);
+        using var ring = new PullRing(depth: 4, bufferSize: 64 * 1024);
 
         long total = 0;
-        foreach (Block chunk in ring.Scan(file, offset: 4096, length: 200_000))
+        foreach (PullBlock chunk in ring.Scan(file, offset: 4096, length: 200_000))
         {
             Assert.True(chunk.Data.SequenceEqual(content.AsSpan((int)chunk.Offset, chunk.Data.Length)));
             total += chunk.Data.Length;
@@ -144,16 +144,16 @@ public sealed class IoRingTests : IDisposable
         string path = NewPath();
         File.WriteAllBytes(path, new byte[64 * 1024]);
         using RingFile file = RingFile.Open(path);
-        using var ring = new IoRing(depth: 2, bufferSize: 4096);
+        using var ring = new PullRing(depth: 2, bufferSize: 4096);
 
         Assert.Throws<ArgumentException>(() => Drain(ring, file, [100]));
         Assert.Equal(0, ring.InFlight);
         Assert.Equal(1, Drain(ring, file, [0])); // ring still fully usable
 
-        static int Drain(IoRing ring, RingFile file, long[] offsets)
+        static int Drain(PullRing ring, RingFile file, long[] offsets)
         {
             int count = 0;
-            foreach (Block _ in ring.Read(file, offsets))
+            foreach (PullBlock _ in ring.Read(file, offsets))
                 count++;
             return count;
         }
@@ -166,9 +166,9 @@ public sealed class IoRingTests : IDisposable
         byte[] content = Enumerable.Range(0, 10_000).Select(i => Expected(i)).ToArray();
         File.WriteAllBytes(path, content);
         using RingFile file = RingFile.Open(path, options: RingFileOptions.None);
-        using var ring = new IoRing(depth: 2, bufferSize: 4096);
+        using var ring = new PullRing(depth: 2, bufferSize: 4096);
 
-        foreach (Block block in ring.Read(file, [123L], length: 777))
+        foreach (PullBlock block in ring.Read(file, [123L], length: 777))
             Assert.True(block.Data.SequenceEqual(content.AsSpan(123, 777)));
     }
 
@@ -178,11 +178,11 @@ public sealed class IoRingTests : IDisposable
         string path = NewPath();
         File.WriteAllBytes(path, new byte[4096]);
         using RingFile file = RingFile.Open(path);
-        using var ring = new IoRing(depth: 2, bufferSize: 4096);
+        using var ring = new PullRing(depth: 2, bufferSize: 4096);
 
         var error = Assert.Throws<IoRingException>(() =>
         {
-            foreach (Block _ in ring.Read(file, [1L << 30])) // far past end of file
+            foreach (PullBlock _ in ring.Read(file, [1L << 30])) // far past end of file
             {
             }
         });

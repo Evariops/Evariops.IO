@@ -1,0 +1,508 @@
+using System.Collections.Concurrent;
+using System.Threading.Tasks.Sources;
+
+namespace DiskRing;
+
+/// <summary>An asynchronous stream of blocks read through a ring: <c>await foreach (IoBlock block in ...)</c>.</summary>
+public readonly struct BlockSequence : IAsyncEnumerable<IoBlock>
+{
+    private readonly RingFile _file;
+    private readonly ReadOnlyMemory<long> _offsets;
+    private readonly int _length;
+    private readonly long _start;
+    private readonly long _end;
+    private readonly bool _scan;
+
+    internal BlockSequence(RingFile file, ReadOnlyMemory<long> offsets, int length, long start, long end, bool scan)
+    {
+        _file = file;
+        _offsets = offsets;
+        _length = length;
+        _start = start;
+        _end = end;
+        _scan = scan;
+    }
+
+    public BlockEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
+        new(_file, _offsets, _length, _start, _end, _scan, cancellationToken);
+
+    IAsyncEnumerator<IoBlock> IAsyncEnumerable<IoBlock>.GetAsyncEnumerator(CancellationToken cancellationToken) =>
+        GetAsyncEnumerator(cancellationToken);
+}
+
+/// <summary>
+/// Keeps a window of reads in flight on one ring. The block returned by <see cref="Current"/> is borrowed:
+/// it goes back to the ring at the next <see cref="MoveNextAsync"/>.
+/// </summary>
+/// <remarks>
+/// Two modes, chosen at the first <see cref="MoveNextAsync"/>:
+/// <list type="bullet">
+/// <item><b>direct</b> (consumer on the ring thread): no lock, no queue; a ready block is returned
+/// synchronously, otherwise the consumer resumes inline when it completes;</item>
+/// <item><b>pump</b> (consumer on any other thread): the ring keeps the window full by itself, the consumer
+/// takes ready blocks under a lock and hands buffers back through a concurrent queue. It only waits (and pays
+/// a thread hop) when no block is ready.</item>
+/// </list>
+/// </remarks>
+public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSource<bool>, IValueTaskSource, IOpTarget
+{
+    private enum Mode : byte { Unset, Direct, Pump }
+
+    private enum Waiting : byte { None, MoveNext, Dispose }
+
+    private readonly RingThread _ring;
+    private readonly RingFile _file;
+    private readonly bool _scan;
+    private readonly int _blockLength;
+    private readonly ReadOnlyMemory<long> _offsets;
+    private readonly long _end;
+    private readonly int _window;
+    private readonly CancellationToken _cancellationToken;
+
+    private Mode _mode;
+    private int _nextIndex;
+    private long _nextOffset;
+    private int _issued;
+    private int _outstanding;          // issued and not yet taken by the consumer
+    private readonly IoOp[] _queue;    // scan: issue order; read-many: completion order
+    private int _head;
+    private int _count;
+    private IoOp? _current;
+    private RingCompletionCore _core;
+    private bool _result;
+    private Waiting _waiting;
+    private bool _disposed;
+
+    // pump mode
+    private readonly object _gate = new();
+    private readonly ConcurrentQueue<IoOp> _released = new();
+    private readonly PumpItem _pump;
+    private readonly DisposeItem _disposeItem;
+    private bool _consumerWaiting;
+    private bool _consumerDisposing;
+    private Exception? _pumpError;
+
+    internal BlockEnumerator(RingFile file, ReadOnlyMemory<long> offsets, int length, long start, long end, bool scan, CancellationToken cancellationToken)
+    {
+        _file = file;
+        _ring = file.Pool.RingForCaller();
+        _scan = scan;
+        _offsets = offsets;
+        _nextOffset = start;
+        _end = end;
+        _blockLength = length == 0 ? _ring.BufferSize : length;
+        if ((uint)_blockLength > (uint)_ring.BufferSize)
+            throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the pool buffer size ({_ring.BufferSize}).");
+        if (scan)
+            file.CheckAligned(start, _blockLength);
+
+        _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount));
+        _queue = new IoOp[_window];
+        _cancellationToken = cancellationToken;
+        _pump = new PumpItem(this);
+        _disposeItem = new DisposeItem(this);
+    }
+
+    public IoBlock Current
+    {
+        get
+        {
+            IoOp? op = _current;
+            if (op is null)
+                return default;
+            int length = _scan ? (int)Math.Min(op.Bytes, _end - op.Offset) : op.Bytes;
+            return new IoBlock(_ring, op.Buffer, op.Tag, op.Offset, length);
+        }
+    }
+
+    public ValueTask<bool> MoveNextAsync()
+    {
+        if (_mode == Mode.Unset)
+            _mode = _ring.IsCurrent ? Mode.Direct : Mode.Pump;
+        return _mode == Mode.Direct ? DirectMoveNext() : PumpMoveNext();
+    }
+
+    public ValueTask DisposeAsync() => _mode == Mode.Pump ? PumpDispose() : DirectDispose();
+
+    // =============================================================================================
+    // Direct mode: everything on the ring thread
+    // =============================================================================================
+
+    private ValueTask<bool> DirectMoveNext()
+    {
+        if (!_ring.IsCurrent)
+            return new ValueTask<bool>(this, HopVersion(new HopItem(this))); // the flow left the ring: hop back
+
+        if (TryAdvance(out bool hasBlock))
+            return new ValueTask<bool>(hasBlock);
+        _core.Reset();
+        _waiting = Waiting.MoveNext;
+        return new ValueTask<bool>(this, _core.Version);
+    }
+
+    private ValueTask DirectDispose()
+    {
+        if (!_ring.IsCurrent)
+            return new ValueTask(this, HopVersion(_disposeItem));
+        if (TryDispose())
+            return default;
+        _core.Reset();
+        _waiting = Waiting.Dispose;
+        return new ValueTask(this, _core.Version);
+    }
+
+    private short HopVersion(RingWorkItem item)
+    {
+        _core.Reset();
+        _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations == ExternalContinuations.ThreadPool;
+        short version = _core.Version;
+        _ring.Post(item);
+        return version;
+    }
+
+    private sealed class HopItem(BlockEnumerator owner) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            try
+            {
+                if (owner.TryAdvance(out bool hasBlock))
+                {
+                    owner._result = hasBlock;
+                    owner._core.SetResult();
+                }
+                else
+                {
+                    owner._waiting = Waiting.MoveNext;
+                }
+            }
+            catch (Exception e)
+            {
+                owner._core.SetException(e);
+            }
+        }
+    }
+
+    private bool TryAdvance(out bool hasBlock)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_current is { } op)
+        {
+            _current = null;
+            Retire(op);
+        }
+
+        _cancellationToken.ThrowIfCancellationRequested();
+        Refill();
+        return TryTake(out hasBlock);
+    }
+
+    // =============================================================================================
+    // Pump mode: the ring refills on its own, the consumer takes ready blocks under _gate
+    // =============================================================================================
+
+    private ValueTask<bool> PumpMoveNext()
+    {
+        ObjectDisposedException.ThrowIf(_consumerDisposing, this);
+        if (_current is { } op)
+        {
+            _current = null;
+            _released.Enqueue(op);
+            _ring.Post(_pump); // recycle it and refill the window, without waiting for that
+        }
+        else if (_issued == 0)
+        {
+            _ring.Post(_pump); // first call: start the window
+        }
+
+        _cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_pumpError is { } error)
+            {
+                _pumpError = null;
+                throw error;
+            }
+
+            if (TryTake(out bool hasBlock))
+                return new ValueTask<bool>(hasBlock);
+
+            _core.Reset();
+            _core.RunAsynchronously = true; // never resume the consumer inside the ring's lock
+            _consumerWaiting = true;
+            return new ValueTask<bool>(this, _core.Version);
+        }
+    }
+
+    private sealed class PumpItem(BlockEnumerator owner) : RingWorkItem
+    {
+        public override void Execute() => owner.PumpOnRing();
+    }
+
+    private void PumpOnRing()
+    {
+        while (_released.TryDequeue(out IoOp? op))
+            Retire(op);
+        if (_disposed)
+            return;
+
+        try
+        {
+            lock (_gate)
+                Refill();
+        }
+        catch (Exception e)
+        {
+            SignalPump(error: e);
+        }
+    }
+
+    // Ring thread, under _gate or not: wakes the consumer if a block (or the end) is now available.
+    private void SignalPump(Exception? error = null)
+    {
+        bool signal = false;
+        Exception? failure = error;
+        lock (_gate)
+        {
+            if (!_consumerWaiting)
+            {
+                if (error is not null)
+                    _pumpError = error;
+                return;
+            }
+
+            if (failure is null)
+            {
+                try
+                {
+                    signal = TryTake(out _result);
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+            }
+
+            if (signal || failure is not null)
+                _consumerWaiting = false;
+        }
+
+        if (failure is not null)
+            _core.SetException(failure);
+        else if (signal)
+            _core.SetResult();
+    }
+
+    private ValueTask PumpDispose()
+    {
+        _consumerDisposing = true;
+        if (_current is { } op)
+        {
+            _current = null;
+            _released.Enqueue(op);
+        }
+
+        _core.Reset();
+        _core.RunAsynchronously = true;
+        short version = _core.Version;
+        _ring.Post(_disposeItem);
+        return new ValueTask(this, version);
+    }
+
+    private sealed class DisposeItem(BlockEnumerator owner) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            while (owner._released.TryDequeue(out IoOp? op))
+                owner.Retire(op);
+            bool done;
+            lock (owner._gate)
+                done = owner.TryDispose();
+            if (done)
+                owner._core.SetResult();
+            else
+                owner._waiting = Waiting.Dispose;
+        }
+    }
+
+    // =============================================================================================
+    // Window (ring thread; under _gate in pump mode)
+    // =============================================================================================
+
+    private void Retire(IoOp op)
+    {
+        if (op.Buffer >= 0)
+            _ring.ReleaseBuffer(op.Buffer);
+        op.Buffer = -1;
+        _ring.Recycle(op);
+    }
+
+    private bool HasMoreRequests => _scan ? _nextOffset < _end : _nextIndex < _offsets.Length;
+
+    private void Refill()
+    {
+        while (_outstanding < _window && HasMoreRequests)
+        {
+            IoOp op = _ring.RentOp();
+            op.Kind = OpKind.Read;
+            op.WantsBuffer = true;
+            op.File = _file;
+            op.Target = this;
+            op.Tag = _issued++;
+            if (_scan)
+            {
+                long remaining = _end - _nextOffset;
+                op.Offset = _nextOffset;
+                op.Length = remaining >= _blockLength ? _blockLength : (int)((remaining + _file.Alignment - 1) & -(long)_file.Alignment);
+                _nextOffset += op.Length;
+                Push(op); // issue order
+            }
+            else
+            {
+                long offset = _offsets.Span[_nextIndex++];
+                if (!_file.IsAligned(offset, _blockLength))
+                {
+                    _ring.Recycle(op);
+                    _file.ThrowMisaligned(offset, _blockLength);
+                }
+
+                op.Offset = offset;
+                op.Length = _blockLength;
+            }
+
+            _outstanding++;
+            _ring.Issue(op); // may complete synchronously (cancelled, failed to start)
+        }
+    }
+
+    private bool TryTake(out bool hasBlock)
+    {
+        hasBlock = false;
+        if (_count == 0)
+            return _outstanding == 0 && !HasMoreRequests; // end of the sequence, or wait for completions
+        IoOp op = _queue[_head];
+        if (!op.Done)
+            return false; // scan: the next chunk in file order is still in flight
+        _queue[_head] = null!;
+        _head = (_head + 1) % _queue.Length;
+        _count--;
+        _outstanding--;
+        if (!op.Succeeded)
+        {
+            Exception error = op.ToException();
+            Retire(op);
+            throw error;
+        }
+
+        _current = op;
+        hasBlock = true;
+        return true;
+    }
+
+    private void Push(IoOp op)
+    {
+        _queue[(_head + _count) % _queue.Length] = op;
+        _count++;
+    }
+
+    void IOpTarget.OnOpCompleted(IoOp op)
+    {
+        if (_disposed)
+        {
+            Retire(op);
+            _outstanding--;
+            if (_outstanding == 0 && _waiting == Waiting.Dispose)
+            {
+                _waiting = Waiting.None;
+                _core.SetResult();
+            }
+
+            return;
+        }
+
+        if (_mode == Mode.Pump)
+        {
+            if (!_scan)
+            {
+                lock (_gate)
+                    Push(op); // completion order
+            }
+
+            SignalPump();
+            return;
+        }
+
+        if (!_scan)
+            Push(op);
+        if (_waiting != Waiting.MoveNext)
+            return;
+        try
+        {
+            if (TryTake(out bool hasBlock))
+            {
+                _waiting = Waiting.None;
+                _result = hasBlock;
+                _core.SetResult();
+            }
+        }
+        catch (Exception e)
+        {
+            _waiting = Waiting.None;
+            _core.SetException(e);
+        }
+    }
+
+    private bool TryDispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            if (_current is { } current)
+            {
+                _current = null;
+                Retire(current);
+            }
+
+            for (; _count > 0; _count--)
+            {
+                IoOp op = _queue[_head];
+                _queue[_head] = null!;
+                _head = (_head + 1) % _queue.Length;
+                if (op.Done)
+                {
+                    Retire(op);
+                    _outstanding--;
+                }
+            }
+        }
+
+        return _outstanding == 0;
+    }
+
+    // =============================================================================================
+    // IValueTaskSource
+    // =============================================================================================
+
+    ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _core.GetStatus(token);
+
+    ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
+
+    void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(_ring, continuation, state, token, flags);
+
+    void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(_ring, continuation, state, token, flags);
+
+    bool IValueTaskSource<bool>.GetResult(short token)
+    {
+        _core.Validate(token);
+        _core.ThrowIfFailed();
+        return _result;
+    }
+
+    void IValueTaskSource.GetResult(short token)
+    {
+        _core.Validate(token);
+        _core.ThrowIfFailed();
+    }
+}

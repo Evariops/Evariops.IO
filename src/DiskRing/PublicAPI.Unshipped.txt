@@ -1,0 +1,108 @@
+#nullable enable
+DiskRing.BlockEnumerator
+DiskRing.BlockEnumerator.Current.get -> DiskRing.IoBlock
+DiskRing.BlockEnumerator.DisposeAsync() -> System.Threading.Tasks.ValueTask
+DiskRing.BlockEnumerator.MoveNextAsync() -> System.Threading.Tasks.ValueTask<bool>
+DiskRing.BlockSequence
+DiskRing.BlockSequence.BlockSequence() -> void
+DiskRing.BlockSequence.GetAsyncEnumerator(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> DiskRing.BlockEnumerator!
+DiskRing.FlushMode
+DiskRing.FlushMode.Data = 1 -> DiskRing.FlushMode
+DiskRing.FlushMode.Full = 0 -> DiskRing.FlushMode
+DiskRing.FlushMode.MinimalMetadata = 2 -> DiskRing.FlushMode
+DiskRing.FlushMode.NoSync = 3 -> DiskRing.FlushMode
+DiskRing.IoBlock
+DiskRing.IoBlock.Index.get -> int
+DiskRing.IoBlock.IoBlock() -> void
+DiskRing.IoBlock.Length.get -> int
+DiskRing.IoBlock.Memory.get -> System.ReadOnlyMemory<byte>
+DiskRing.IoBlock.Offset.get -> long
+DiskRing.IoBlock.Span.get -> System.ReadOnlySpan<byte>
+DiskRing.IoLease
+DiskRing.IoLease.Dispose() -> void
+DiskRing.IoLease.IoLease() -> void
+DiskRing.IoLease.Length.get -> int
+DiskRing.IoLease.Memory.get -> System.Memory<byte>
+DiskRing.IoLease.Offset.get -> long
+DiskRing.IoLease.Span.get -> System.Span<byte>
+DiskRing.IoRingCapabilities
+DiskRing.IoRingCapabilities.Features.get -> int
+DiskRing.IoRingCapabilities.Features.init -> void
+DiskRing.IoRingCapabilities.IoRingCapabilities() -> void
+DiskRing.IoRingCapabilities.IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features) -> void
+DiskRing.IoRingCapabilities.IsEmulated.get -> bool
+DiskRing.IoRingCapabilities.MaxCompletionQueueSize.get -> uint
+DiskRing.IoRingCapabilities.MaxCompletionQueueSize.init -> void
+DiskRing.IoRingCapabilities.MaxSubmissionQueueSize.get -> uint
+DiskRing.IoRingCapabilities.MaxSubmissionQueueSize.init -> void
+DiskRing.IoRingCapabilities.MaxVersion.get -> int
+DiskRing.IoRingCapabilities.MaxVersion.init -> void
+DiskRing.IoRingCapabilities.SupportsScatterGather.get -> bool
+DiskRing.IoRingCapabilities.SupportsWrites.get -> bool
+DiskRing.IoRingException
+DiskRing.IoRingException.IoRingException(int hresult, long offset) -> void
+DiskRing.IoRingException.Offset.get -> long
+DiskRing.RingFile
+DiskRing.RingFile.Alignment.get -> int
+DiskRing.RingFile.CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) -> DiskRing.RingWriter!
+DiskRing.RingFile.Dispose() -> void
+DiskRing.RingFile.FlushAsync(DiskRing.FlushMode mode = DiskRing.FlushMode.Full, bool afterPrecedingOperations = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+DiskRing.RingFile.Handle.get -> Microsoft.Win32.SafeHandles.SafeFileHandle!
+DiskRing.RingFile.Length.get -> long
+DiskRing.RingFile.Path.get -> string!
+DiskRing.RingFile.Pool.get -> DiskRing.RingPool!
+DiskRing.RingFile.Preallocate(long bytes) -> void
+DiskRing.RingFile.ReadAsync(long offset, int length, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<DiskRing.IoLease>
+DiskRing.RingFile.ReadAsync(long offset, System.Memory<byte> destination, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+DiskRing.RingFile.ReadManyAsync(System.ReadOnlyMemory<long> offsets, int length = 0) -> DiskRing.BlockSequence
+DiskRing.RingFile.ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) -> DiskRing.BlockSequence
+DiskRing.RingFile.SetLength(long length) -> void
+DiskRing.RingFile.TryEnableBypassIo(out string? blockedBy) -> bool
+DiskRing.RingFile.TrySetValidLength(long length) -> bool
+DiskRing.RingFile.Unbuffered.get -> bool
+DiskRing.RingFile.WriteAsync(long offset, System.ReadOnlyMemory<byte> source, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+DiskRing.RingFileOptions
+DiskRing.RingFileOptions.None = 0 -> DiskRing.RingFileOptions
+DiskRing.RingFileOptions.RandomAccess = 8 -> DiskRing.RingFileOptions
+DiskRing.RingFileOptions.SequentialScan = 4 -> DiskRing.RingFileOptions
+DiskRing.RingFileOptions.Unbuffered = 1 -> DiskRing.RingFileOptions
+DiskRing.RingFileOptions.WriteThrough = 2 -> DiskRing.RingFileOptions
+DiskRing.RingMemory
+DiskRing.RingPool
+DiskRing.RingPool.DisposeAsync() -> System.Threading.Tasks.ValueTask
+DiskRing.RingPool.ForEachRing(System.Func<int, System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
+DiskRing.RingPool.Options.get -> DiskRing.RingPoolOptions!
+DiskRing.RingPool.RingCount.get -> int
+DiskRing.RingPool.RingCycles.get -> ulong
+DiskRing.RingPool.RingPool(DiskRing.RingPoolOptions? options = null) -> void
+DiskRing.RingPool.Run(System.Func<System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
+DiskRing.RingPool.Run<T>(System.Func<System.Threading.Tasks.ValueTask<T>>! body) -> System.Threading.Tasks.Task<T>!
+DiskRing.RingPoolOptions
+DiskRing.RingPoolOptions.Buffers.get -> int
+DiskRing.RingPoolOptions.Buffers.init -> void
+DiskRing.RingPoolOptions.BufferSize.get -> int
+DiskRing.RingPoolOptions.BufferSize.init -> void
+DiskRing.RingPoolOptions.Depth.get -> int
+DiskRing.RingPoolOptions.Depth.init -> void
+DiskRing.RingPoolOptions.Rings.get -> int
+DiskRing.RingPoolOptions.Rings.init -> void
+DiskRing.RingPoolOptions.SpinBeforeSleep.get -> System.TimeSpan
+DiskRing.RingPoolOptions.SpinBeforeSleep.init -> void
+DiskRing.RingWriter
+DiskRing.RingWriter.Advance(int count) -> void
+DiskRing.RingWriter.CompleteAsync(bool flushToDisk = false) -> System.Threading.Tasks.ValueTask
+DiskRing.RingWriter.DisposeAsync() -> System.Threading.Tasks.ValueTask
+DiskRing.RingWriter.FlushAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+DiskRing.RingWriter.GetMemory(int sizeHint = 0) -> System.Memory<byte>
+DiskRing.RingWriter.GetSpan(int sizeHint = 0) -> System.Span<byte>
+DiskRing.RingWriter.Position.get -> long
+DiskRing.RingWriter.WriteAsync(System.ReadOnlyMemory<byte> data, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+override DiskRing.RingMemory.GetSpan() -> System.Span<byte>
+override DiskRing.RingMemory.Pin(int elementIndex = 0) -> System.Buffers.MemoryHandle
+override DiskRing.RingMemory.Unpin() -> void
+static DiskRing.RingFile.Open(string! path, System.IO.FileMode mode = System.IO.FileMode.Open, System.IO.FileAccess access = System.IO.FileAccess.Read, System.IO.FileShare share = System.IO.FileShare.Read, DiskRing.RingFileOptions options = DiskRing.RingFileOptions.Unbuffered, DiskRing.RingPool? pool = null) -> DiskRing.RingFile!
+static DiskRing.RingMemory.Allocate(int length) -> DiskRing.RingMemory!
+static DiskRing.RingPool.Capabilities.get -> DiskRing.IoRingCapabilities
+static DiskRing.RingPool.IsOnRingThread.get -> bool
+static DiskRing.RingPool.IsSupported.get -> bool
+static DiskRing.RingPool.Shared.get -> DiskRing.RingPool!
