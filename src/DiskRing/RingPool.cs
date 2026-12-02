@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace DiskRing;
 
 /// <summary>How a ring thread waits when it has nothing to do.</summary>
@@ -11,6 +13,16 @@ internal enum RingWaitMode
     /// but work posted from other threads can wait up to 1 ms. For pools only used from their own rings.
     /// </summary>
     Batched,
+}
+
+/// <summary>What drives the rings on Linux.</summary>
+internal enum LinuxBackend
+{
+    /// <summary>io_uring, or worker threads when this process cannot use it (default).</summary>
+    IoUring,
+
+    /// <summary>Blocking system calls on worker threads, whatever the kernel offers (tests, comparisons).</summary>
+    Threads,
 }
 
 /// <summary>Which ring serves an operation started outside the pool.</summary>
@@ -91,9 +103,10 @@ public sealed record RingPoolOptions
     public int QueueLimit { get; init; }
 
     /// <summary>
-    /// How long an idle ring keeps polling its completion queue before sleeping (default: never).
-    /// Trades CPU for latency: measured on one NVMe, 2 ms of spin took QD1 reads from p50/p99 63/97 µs to
-    /// 54/73 µs, at three times the CPU per read.
+    /// How long an idle ring keeps polling its completion queue before sleeping, whatever it has in flight
+    /// (default: zero, the ring decides by itself). Trades CPU for latency: measured on one NVMe, 2 ms of spin took
+    /// QD1 reads from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read. A ring asked to spin no longer
+    /// runs solo operations as blocking calls (that would block it where it is meant to poll).
     /// </summary>
     public TimeSpan SpinBeforeSleep { get; init; }
 
@@ -177,8 +190,62 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool ManualResetCompletionEvent { get; init; } = true;
 
-    /// <summary>Linux: how io_uring delivers completions (DEFER_TASKRUN by default, with fallbacks for older kernels).</summary>
+    /// <summary>Linux: how io_uring delivers completions (DEFER_TASKRUN; the other setups are for experiments).</summary>
     internal UringSetup LinuxSetup { get; init; } = UringSetup.Deferred;
+
+    /// <summary>Linux: io_uring (default, worker threads when unavailable), or worker threads whatever the kernel offers.</summary>
+    internal LinuxBackend LinuxBackend { get; init; }
+
+    /// <summary>
+    /// P1: external callers are routed to as many rings as the load needs, not to all of them, so that each active
+    /// ring has several operations to batch instead of one ring per caller sleeping after each operation. Measured
+    /// on Linux: 16 callers on 2 rings, same throughput as on 16 at a fifth of the CPU per operation.
+    /// </summary>
+    internal bool AdaptiveRings { get; init; } = OperatingSystem.IsLinux();
+
+    /// <summary>P1: operations in flight or waiting per active ring (measured: 8 per ring kept the throughput of 16 rings at a half to a fifth of the CPU).</summary>
+    internal int RingFlows { get; init; } = 8;
+
+    /// <summary>P1: active rings busier than this on average (working, not waiting): twice as many.</summary>
+    internal double RingGrowBusy { get; init; } = 0.75;
+
+    /// <summary>
+    /// P2: a ring with several operations in flight polls for about as long as its next event usually takes, when
+    /// that is at most this long (a fast device); a slower one sleeps. Only while the pool keeps rings in reserve
+    /// (<see cref="AdaptiveRings"/>): under full load the processors are better spent on continuations. Zero: never.
+    /// </summary>
+    internal TimeSpan AdaptiveSpinLimit { get; init; } = OperatingSystem.IsLinux() ? TimeSpan.FromMicroseconds(200) : TimeSpan.Zero;
+
+    /// <summary>
+    /// P9 (Linux 6.12+): under load, with nothing posted, a ring asks the kernel to wake it once a quarter of what is
+    /// in flight has completed, or after this long with whatever has. Zero: wake on the first completion.
+    /// </summary>
+    internal TimeSpan MinWait { get; init; }
+
+    /// <summary>
+    /// B4: each ring opens its own descriptor of a file (no reference count shared between rings). Off: measured on
+    /// Linux, one descriptor shared by every ring did as well (256 readers 991K vs 862K reads/s, 256 writers 933K vs
+    /// 908K) without an open per ring and file.
+    /// </summary>
+    internal bool LinuxDescriptorPerRing { get; init; }
+
+    /// <summary>P10: io-wq workers a ring may have for requests the kernel cannot issue without blocking (fsync...). 0: kernel default.</summary>
+    internal int IoWorkersPerRing { get; init; } = 16;
+
+    /// <summary>P4 (Linux): writers extend the file ahead of their writes (see <see cref="RingWriter"/>).</summary>
+    internal bool WriterExtendAhead { get; init; } = true;
+
+    /// <summary>P5 (Linux): a ring submits in the same system call as it sleeps, instead of submitting first.</summary>
+    internal bool LinuxSleepSubmits { get; init; } = true;
+
+    /// <summary>P10 (Linux): a ring's wait ends after a second at most (a lost wake-up cannot hang it).</summary>
+    internal bool LinuxWaitTimeout { get; init; } = true;
+
+    /// <summary>P6 (Linux): other threads wake a ring through a multishot poll on its eventfd (otherwise a read re-armed after each wake-up).</summary>
+    internal bool LinuxMultishotWake { get; init; } = true;
+
+    /// <summary>P7 (Linux): the ring's descriptor is registered with its thread (IORING_ENTER_REGISTERED_RING).</summary>
+    internal bool LinuxRegisterRing { get; init; } = true;
 
     internal RingPoolOptions Validated()
     {
@@ -192,6 +259,10 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(SpinBeforeSleep));
         if (QueueLimit < 0)
             throw new ArgumentOutOfRangeException(nameof(QueueLimit));
+        if (AdaptiveSpinLimit < TimeSpan.Zero || MinWait < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(AdaptiveSpinLimit));
+        if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
+            throw new ArgumentOutOfRangeException(nameof(RingFlows));
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
         return this with { Rings = rings };
     }
@@ -201,8 +272,12 @@ public sealed record RingPoolOptions
 public readonly struct RingPoolStatistics
 {
     internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps,
-        long byCallers, long refused, int inFlight, int waiting)
+        long byCallers, long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings)
     {
+        KernelCalls = kernelCalls;
+        Wakeups = wakeups;
+        WaitTimeouts = waitTimeouts;
+        ActiveRings = activeRings;
         CallerSubmissions = byCallers;
         RefusedOperations = refused;
         InFlight = inFlight;
@@ -252,6 +327,21 @@ public readonly struct RingPoolStatistics
 
     /// <summary>Operations waiting for a ring right now: the load beyond what the rings keep in the kernel (a gauge).</summary>
     public int Waiting { get; }
+
+    /// <summary>System calls the rings made to submit operations or wait for them (fewer per operation: more batching).</summary>
+    public long KernelCalls { get; }
+
+    /// <summary>Wake-ups sent to sleeping rings by other threads (one system call each).</summary>
+    public long Wakeups { get; }
+
+    /// <summary>
+    /// Waits with operations in flight that ended on their one-second safety timeout: should stay at zero. A count
+    /// here means an operation slower than a second, or a lost wake-up (Linux 7.2 and 7.3 before their fixes).
+    /// </summary>
+    public long WaitTimeouts { get; }
+
+    /// <summary>Rings that callers outside the pool are routed to right now: fewer than the pool's rings under light load (a gauge).</summary>
+    public int ActiveRings { get; }
 }
 
 /// <summary>
@@ -264,8 +354,26 @@ public sealed class RingPool : IAsyncDisposable
     private static RingPool? s_shared;
 
     private readonly RingThread[] _rings;
-    private int _nextRing = -1;
     private int _disposed;
+
+    // P1: callers outside the pool are routed to the first _active rings; the rings themselves adjust it every 20 ms,
+    // from the operations in flight and waiting (RingFlows per ring), and from whether the active rings are saturated
+    // or hand their callers' continuations over to the thread pool.
+    private int _active;
+    private readonly bool _adaptiveRings;
+    private readonly long _regulationPeriod;
+    private long _nextRegulation;
+    private long _lastRegulation;
+    private readonly long[] _lastIdle;
+    private readonly long[] _lastShed;
+    private readonly long[] _lastCompletions;
+    private readonly long[] _lastPreemptions;
+    private long _contendedUntil;
+    private int _contended;
+    private double _preemptionRate;
+    private double _load;
+    private int _regulating;
+    internal long ActiveRingChanges;
 
     [ThreadStatic]
     private static RingPool? t_lastPool;
@@ -273,11 +381,22 @@ public sealed class RingPool : IAsyncDisposable
     [ThreadStatic]
     private static RingThread? t_lastRing;
 
+    private int _nextRing = -1;
+
     public RingPool(RingPoolOptions? options = null)
     {
         IoRingPlatform.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
         _rings = new RingThread[Options.Rings];
+        _active = _rings.Length;
+        _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
+        _lastIdle = new long[_rings.Length];
+        _lastShed = new long[_rings.Length];
+        _lastCompletions = new long[_rings.Length];
+        _lastPreemptions = new long[_rings.Length];
+        _regulationPeriod = Stopwatch.Frequency / 50;
+        _lastRegulation = Stopwatch.GetTimestamp();
+        _nextRegulation = _lastRegulation + _regulationPeriod;
         try
         {
             for (int i = 0; i < _rings.Length; i++)
@@ -296,6 +415,12 @@ public sealed class RingPool : IAsyncDisposable
         foreach (RingThread ring in _rings)
             ring.Start();
     }
+
+    /// <summary>
+    /// What drives the rings: <c>IoRing</c> on Windows; on Linux <c>io_uring (...)</c> with its setup, or
+    /// <c>threads (io_uring unavailable: why)</c> when this process cannot use io_uring (see <see cref="IoRingCapabilities.IsEmulated"/>).
+    /// </summary>
+    public string Backend => string.Join("; ", _rings.GroupBy(r => r.Backend).Select(g => g.Count() == _rings.Length ? g.Key : $"{g.Count()} rings: {g.Key}"));
 
     /// <summary>A process-wide pool with default options, created on first use.</summary>
     public static RingPool Shared
@@ -372,26 +497,127 @@ public sealed class RingPool : IAsyncDisposable
         return Task.WhenAll(tasks);
     }
 
-    /// <summary>The ring an operation goes to: the current ring when called from one, otherwise a ring bound to the calling thread.</summary>
+    /// <summary>
+    /// The ring an operation goes to: the current ring when called from one, otherwise one of the active rings.
+    /// A flow that resumed inline on a ring the pool no longer routes to (no ring context: an external flow, not
+    /// code that lives on that ring) moves to an active ring with its next operation.
+    /// </summary>
     internal RingThread RingForCaller()
     {
         RingThread? current = RingThread.Current;
-        if (current is not null && current.Pool == this)
+        if (current is not null && current.Pool == this
+            && (current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
             return current;
         switch (Options.ExternalRouting)
         {
             case ExternalRouting.Processor:
-                return _rings[(uint)Thread.GetCurrentProcessorId() % (uint)_rings.Length];
+                return _rings[(uint)Thread.GetCurrentProcessorId() % (uint)Volatile.Read(ref _active)];
             case ExternalRouting.RoundRobin:
                 return NextRing();
         }
 
-        if (t_lastPool == this)
+        if (t_lastPool == this && t_lastRing!.Index < Volatile.Read(ref _active))
             return t_lastRing!;
         RingThread ring = NextRing();
         t_lastPool = this;
         t_lastRing = ring;
         return ring;
+    }
+
+    /// <summary>
+    /// Whether callers are routed to fewer rings than the pool has and the ring threads are not preempted: the load
+    /// leaves processors to spare, a ring may spin (P2).
+    /// </summary>
+    internal bool HasSpareRings => Volatile.Read(ref _active) < _rings.Length && Volatile.Read(ref _contended) == 0;
+
+    /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
+    internal bool Contended => Volatile.Read(ref _contended) != 0;
+
+    /// <summary>Ring thread, often: adjusts the number of active rings once per period (P1).</summary>
+    internal void MaybeRegulate(long now)
+    {
+        if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation) || Interlocked.Exchange(ref _regulating, 1) != 0)
+            return;
+        try
+        {
+            if (now >= _nextRegulation)
+                Regulate(now);
+        }
+        finally
+        {
+            Volatile.Write(ref _regulating, 0);
+        }
+    }
+
+    /// <summary>
+    /// The active rings follow the load: one per <see cref="RingPoolOptions.RingFlows"/> operations in flight or
+    /// waiting (a moving average), so that a ring batches several of them instead of sleeping after each one.
+    /// Twice as many when the active rings are saturated (they work more than <see cref="RingPoolOptions.RingGrowBusy"/>
+    /// of the time: waiting for the device, sleeping and spinning are not work) or hand more than an eighth of
+    /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
+    /// more than one ring fewer per period.
+    /// </summary>
+    private void Regulate(long now)
+    {
+        long window = now - _lastRegulation;
+        if (window <= 0)
+            return;
+        int active = _active;
+        double busy = 0;
+        long load = 0, shed = 0, completions = 0, preempted = 0;
+        for (int i = 0; i < _rings.Length; i++)
+        {
+            RingThread ring = _rings[i];
+            long idle = ring.IdleTicksAt(now);
+            long preemptions = ring.Preemptions;
+            if (i < active)
+            {
+                busy += Math.Clamp(1 - (double)(idle - _lastIdle[i]) / window, 0, 1);
+                preempted += preemptions - _lastPreemptions[i];
+            }
+
+            _lastIdle[i] = idle;
+            _lastPreemptions[i] = preemptions;
+            load += ring.InFlight + ring.Waiting;
+            long s = Volatile.Read(ref ring.Shed), c = Volatile.Read(ref ring.Completions);
+            shed += s - _lastShed[i];
+            completions += c - _lastCompletions[i];
+            _lastShed[i] = s;
+            _lastCompletions[i] = c;
+        }
+
+        busy /= active;
+        _load = (_load * 3 + load) / 4;
+        int next = Math.Clamp((int)Math.Ceiling(_load / Options.RingFlows), 1, _rings.Length);
+        if (busy > Options.RingGrowBusy || (completions >= 64 && shed * 8 > completions))
+            next = Math.Max(next, Math.Min(_rings.Length, active * 2));
+
+        // The active ring threads are preempted (a busy application, threads blocked on each read): the processors
+        // are contended, each ring thread is a share of them. Every ring, and no spin, for at least a second.
+        // Measured per ring and 20 ms: 4.6 next to a busy thread pool, 31 with 64 blocking threads; 0.4 to 1.1 with
+        // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
+        // workers (write completions) on a few rings is not contention.
+        _preemptionRate = (_preemptionRate * 3 + (double)preempted / active) / 4;
+        if (_preemptionRate >= 2)
+            _contendedUntil = now + Stopwatch.Frequency;
+        bool contended = now < _contendedUntil;
+        Volatile.Write(ref _contended, contended ? 1 : 0);
+        if (contended)
+            next = _rings.Length;
+        if (next < active)
+        {
+            // One ring fewer, and only if the others would stay well below saturation: under CPU contention
+            // (a busy application) each ring thread is a share of the processors, and taking one away costs throughput.
+            next = busy * active / (active - 1) < Options.RingGrowBusy * 0.8 ? active - 1 : active;
+        }
+
+        _lastRegulation = now;
+        Volatile.Write(ref _nextRegulation, now + _regulationPeriod);
+        if (next != active)
+        {
+            Volatile.Write(ref _active, next);
+            ActiveRingChanges++;
+        }
     }
 
     // Windows of the default shape are kept for the next scan: their pages are already faulted in.
@@ -429,7 +655,12 @@ public sealed class RingPool : IAsyncDisposable
         window.Free();
     }
 
-    internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)_rings.Length)];
+    /// <summary>
+    /// The next active ring, round robin over every caller. A cursor per calling thread (P6, no shared counter) was
+    /// measured and dropped: each thread spreads its own operations evenly, but flows started by a few threads land
+    /// unevenly on the rings, and the busiest ring sets the pace.
+    /// </summary>
+    internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)Volatile.Read(ref _active))];
 
     /// <summary>
     /// Operations waiting for a ring right now, beyond what the rings keep in the kernel: 0 when the pool keeps
@@ -455,6 +686,7 @@ public sealed class RingPool : IAsyncDisposable
     public RingPoolStatistics GetStatistics()
     {
         long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, byCallers = 0, refused = 0;
+        long kernelCalls = 0, wakeups = 0, timeouts = 0;
         int inFlight = 0, waiting = 0;
         foreach (RingThread ring in _rings)
         {
@@ -467,12 +699,16 @@ public sealed class RingPool : IAsyncDisposable
             submissions += Volatile.Read(ref ring.Submits);
             sleeps += Volatile.Read(ref ring.Sleeps);
             byCallers += Volatile.Read(ref ring.CallerSubmits);
-            refused += Volatile.Read(ref ring.Refused);
+            refused += ring.Refused;
+            kernelCalls += ring.KernelCalls;
+            wakeups += ring.WakesSent;
+            timeouts += ring.WaitTimeouts;
             inFlight += ring.InFlight;
             waiting += ring.Waiting;
         }
 
-        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, byCallers, refused, inFlight, waiting);
+        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, byCallers, refused, inFlight, waiting,
+            kernelCalls, wakeups, timeouts, Volatile.Read(ref _active));
     }
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included). Linux: nanoseconds of CPU time.</summary>

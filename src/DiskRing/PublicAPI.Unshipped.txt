@@ -158,3 +158,8 @@ static DiskRing.RingPool.IsSupported.get -> bool
 static DiskRing.RingPool.Shared.get -> DiskRing.RingPool!
 static DiskRing.RingStream.OpenRead(string! path, DiskRing.RingFileOptions options = DiskRing.RingFileOptions.Unbuffered, DiskRing.RingPool? pool = null) -> DiskRing.RingStream!
 static DiskRing.RingStream.OpenWrite(string! path, System.IO.FileMode mode = System.IO.FileMode.Create, DiskRing.RingFileOptions options = DiskRing.RingFileOptions.Unbuffered, DiskRing.RingPool? pool = null) -> DiskRing.RingStream!
+DiskRing.RingPool.Backend.get -> string!
+DiskRing.RingPoolStatistics.ActiveRings.get -> int
+DiskRing.RingPoolStatistics.KernelCalls.get -> long
+DiskRing.RingPoolStatistics.WaitTimeouts.get -> long
+DiskRing.RingPoolStatistics.Wakeups.get -> long

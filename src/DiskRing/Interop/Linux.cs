@@ -74,6 +74,22 @@ internal unsafe struct IoVec
     public nuint iov_len;
 }
 
+/// <summary>struct io_uring_rsrc_update (IORING_REGISTER_RING_FDS).</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_rsrc_update
+{
+    public uint offset;
+    public uint resv;
+    public ulong data;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct RLimit
+{
+    public ulong rlim_cur;
+    public ulong rlim_max;
+}
+
 internal static unsafe class Linux
 {
     private const string Libc = "libc";
@@ -92,28 +108,36 @@ internal static unsafe class Linux
     public const uint IORING_SETUP_TASKRUN_FLAG = 1u << 9;
     public const uint IORING_SETUP_SINGLE_ISSUER = 1u << 12;
     public const uint IORING_SETUP_DEFER_TASKRUN = 1u << 13;
+    public const uint IORING_SETUP_NO_SQARRAY = 1u << 16;
 
     public const uint IORING_FEAT_SINGLE_MMAP = 1u << 0;
+    public const uint IORING_FEAT_EXT_ARG = 1u << 8;
+    public const uint IORING_FEAT_MIN_TIMEOUT = 1u << 15;
 
     public const long IORING_OFF_SQ_RING = 0;
     public const long IORING_OFF_SQES = 0x10000000;
 
     public const uint IORING_ENTER_GETEVENTS = 1u << 0;
     public const uint IORING_ENTER_EXT_ARG = 1u << 3;
+    public const uint IORING_ENTER_REGISTERED_RING = 1u << 4;
 
     public const uint IORING_SQ_TASKRUN = 1u << 2;
+
+    public const uint IORING_CQE_F_MORE = 1u << 1;
 
     public const byte IORING_OP_READV = 1;
     public const byte IORING_OP_WRITEV = 2;
     public const byte IORING_OP_FSYNC = 3;
     public const byte IORING_OP_READ_FIXED = 4;
     public const byte IORING_OP_WRITE_FIXED = 5;
+    public const byte IORING_OP_POLL_ADD = 6;
     public const byte IORING_OP_SYNC_FILE_RANGE = 8;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_READ = 22;
     public const byte IORING_OP_WRITE = 23;
 
-    public const byte IOSQE_IO_DRAIN = 1 << 1;
+    public const uint IORING_POLL_ADD_MULTI = 1;
+    public const uint POLLIN = 1;
 
     public const uint IORING_FSYNC_DATASYNC = 1;
     public const uint SYNC_FILE_RANGE_WRITE = 2;
@@ -121,6 +145,9 @@ internal static unsafe class Linux
 
     public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
+    public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
+    public const uint IORING_REGISTER_RING_FDS = 20;
+    public const uint IORING_UNREGISTER_RING_FDS = 21;
 
     public static int io_uring_setup(uint entries, io_uring_params* p) => (int)syscall(SYS_io_uring_setup, entries, (long)p, 0, 0, 0, 0);
 
@@ -139,13 +166,18 @@ internal static unsafe class Linux
     public const int EPERM = 1;
     public const int ENOENT = 2;
     public const int EINTR = 4;
-    public const int EACCES = 13;
     public const int EAGAIN = 11;
+    public const int ENOMEM = 12;
+    public const int EACCES = 13;
     public const int EBUSY = 16;
     public const int EEXIST = 17;
     public const int EINVAL = 22;
+    public const int EMFILE = 24;
     public const int ENOSYS = 38;
     public const int ETIME = 62;
+    public const int EOPNOTSUPP = 95;
+    public const int ETIMEDOUT = 110;
+    public const int EALREADY = 114;
     public const int ECANCELED = 125;
 
     /// <summary>
@@ -177,6 +209,7 @@ internal static unsafe class Linux
     public const int POSIX_FADV_SEQUENTIAL = 2;
     public const int POSIX_FADV_DONTNEED = 4;
     public const int FALLOC_FL_KEEP_SIZE = 1;
+    public const int FALLOC_FL_WRITE_ZEROES = 0x80; // Linux 6.17 (ext4), 7.3 (XFS): written, zeroed extents
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int open([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, int mode);
@@ -201,6 +234,18 @@ internal static unsafe class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int fdatasync(int fd);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int fsync(int fd);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int sync_file_range(int fd, long offset, long nbytes, uint flags);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern nint preadv(int fd, IoVec* iov, int count, long offset);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int ftruncate(int fd, long length);
 
     [DllImport(Libc)]
     public static extern int posix_fadvise(int fd, long offset, long length, int advice); // returns the error, no errno
@@ -230,6 +275,16 @@ internal static unsafe class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int munmap(void* address, nuint length);
 
+    public const int MADV_HUGEPAGE = 14;
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int madvise(void* address, nuint length, int advice);
+
+    public const int RLIMIT_MEMLOCK = 8;
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getrlimit(int resource, RLimit* limit);
+
     // ---- threads ----------------------------------------------------------------------------------
 
     [DllImport(Libc)]
@@ -237,6 +292,40 @@ internal static unsafe class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int sched_setaffinity(int pid, nuint size, ulong* mask);
+
+    public const int RUSAGE_THREAD = 1;
+
+    /// <summary>struct rusage is 144 bytes on 64-bit Linux; ru_nivcsw (involuntary context switches) is at 136.</summary>
+    [DllImport(Libc)]
+    public static extern int getrusage(int who, byte* usage);
+
+    /// <summary>Times the calling thread was preempted (involuntary context switches), or -1.</summary>
+    public static long InvoluntarySwitches()
+    {
+        byte* usage = stackalloc byte[144];
+        return getrusage(RUSAGE_THREAD, usage) == 0 ? *(long*)(usage + 136) : -1;
+    }
+
+    public const int PRIO_PROCESS = 0;
+
+    /// <summary>On Linux a "process" priority given a thread id applies to that thread only (nice is per task).</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int setpriority(int which, uint who, int prio);
+
+    // ---- futex ------------------------------------------------------------------------------------
+
+    private static long SYS_futex => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 98 : 202;
+    private const int FUTEX_WAIT_PRIVATE = 128 | 0;
+    private const int FUTEX_WAKE_PRIVATE = 128 | 1;
+
+    /// <summary>Sleeps while <c>*address == expected</c> (or until the timeout, in nanoseconds; negative = none).</summary>
+    public static void FutexWait(int* address, int expected, long timeoutNanoseconds = -1)
+    {
+        kernel_timespec timeout = new() { tv_sec = timeoutNanoseconds / 1_000_000_000, tv_nsec = timeoutNanoseconds % 1_000_000_000 };
+        syscall(SYS_futex, (long)address, FUTEX_WAIT_PRIVATE, expected, timeoutNanoseconds < 0 ? 0 : (long)&timeout, 0, 0);
+    }
+
+    public static void FutexWake(int* address, int count) => syscall(SYS_futex, (long)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
 
     [DllImport(Libc)]
     public static extern int clock_gettime(int clock, kernel_timespec* time);

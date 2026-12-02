@@ -61,6 +61,8 @@ internal sealed unsafe class IoRingEngine : RingEngine
 
     public override bool RegisteredBuffers => _registered;
 
+    public override string Description => "IoRing";
+
     // ---- Building -------------------------------------------------------------------------------
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -99,12 +101,11 @@ internal sealed unsafe class IoRingEngine : RingEngine
     }
 
     /// <summary><paramref name="pages"/>: one address per page (FILE_SEGMENT_ELEMENT).</summary>
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, bool gather, bool writeThrough, nuint userData)
+    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
     {
-        uint bytes = (uint)count * 4096;
         int hr = gather
-            ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
-            : BuildIoRingReadFileScatter(_handle, file, (uint)count, pages, bytes, (ulong)offset, userData, 0);
+            ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, (uint)bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
+            : BuildIoRingReadFileScatter(_handle, file, (uint)count, pages, (uint)bytes, (ulong)offset, userData, 0);
         if (hr >= 0)
             Built();
         return hr;
@@ -133,6 +134,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
         if (_unsubmitted == 0)
             return;
         uint submitted = 0;
+        KernelCalls++;
         int hr = SubmitIoRing(_handle, 0, 0, &submitted);
         _unsubmitted -= (int)submitted;
         ThrowIfFailed(hr);
@@ -141,6 +143,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     public override void SubmitAndWait(int count, uint milliseconds)
     {
         uint submitted = 0;
+        KernelCalls++;
         int hr = SubmitIoRing(_handle, (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight)), milliseconds, &submitted);
         _unsubmitted -= (int)submitted;
         if (hr < 0 && hr != unchecked((int)0x800705B4) /* ERROR_TIMEOUT: what SubmitIoRing returns */ && hr != unchecked((int)0x80070102) /* WAIT_TIMEOUT */)
@@ -162,6 +165,9 @@ internal sealed unsafe class IoRingEngine : RingEngine
         return true;
     }
 
+    /// <summary>The Windows ring has no way to peek: unknown, so false (only used to tune the adaptive spin, which Windows does not use).</summary>
+    public override bool HasCompletions => false;
+
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>
@@ -177,13 +183,18 @@ internal sealed unsafe class IoRingEngine : RingEngine
         return true;
     }
 
-    public override void Sleep()
+    public override void Sleep(int batch)
     {
+        KernelCalls++;
         nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
         WaitForMultipleObjects(2, handles, 0, INFINITE);
     }
 
-    public override void Wake() => SetEvent(_wakeEvent);
+    public override void Wake()
+    {
+        Interlocked.Increment(ref WakesSent);
+        SetEvent(_wakeEvent);
+    }
 
     // ---- Registration ---------------------------------------------------------------------------
 

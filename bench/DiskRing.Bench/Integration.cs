@@ -290,7 +290,14 @@ internal static partial class Quick
         {
             latency.Merge(load.MergedLatency());
             if (s_currentPool is { } current)
+            {
                 Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
+                RingPoolStatistics s = current.GetStatistics();
+                double ops = Math.Max(1, s.Operations);
+                long preemptions = current.Rings.Sum(r => r.Preemptions);
+                Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
+                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
+            }
             using Process self = Process.GetCurrentProcess();
             Console.WriteLine($"           p99.9 {latency.PercentileMicroseconds(99.9):N0} µs, max {latency.PercentileMicroseconds(100):N0} µs | " +
                 $"allocated {allocated / 1e6:F1} MB, working set {self.WorkingSet64 / 1e6:N0} MB, pool threads {ThreadPool.ThreadCount}{note?.Invoke()}");
@@ -303,7 +310,7 @@ internal static partial class Quick
     // =============================================================================================
 
     private static Setup Callers(Api api, int callers, int workMicroseconds = 0, Pressure pressure = Pressure.None, Func<RingPoolOptions, RingPoolOptions>? tweak = null,
-        bool write = false, FileShare? share = null)
+        bool write = false, FileShare? share = null, CancellationToken token = default)
     {
         Client client = Client.Open(api, tweak: tweak, write: write, share: share);
         var load = new Workload(callers);
@@ -317,13 +324,13 @@ internal static partial class Quick
             {
                 var mine = new List<Task>();
                 for (int w = ring; w < callers; w += rings)
-                    mine.Add(Caller(load, api, client, w, callers, passes, write));
+                    mine.Add(Caller(load, api, client, w, callers, passes, write, token));
                 await Task.WhenAll(mine);
             });
         }
         else
         {
-            all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(load, api, client, w, callers, passes, write))));
+            all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(load, api, client, w, callers, passes, write, token))));
         }
 
         // Steady state: every caller has completed its first read (bounded wait: a starved pool may never get there).
@@ -367,7 +374,7 @@ internal static partial class Quick
         });
     }
 
-    private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes, bool write = false)
+    private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes, bool write = false, CancellationToken token = default)
     {
         Histogram? latency = load.LatencyFor(w);
         RingFile? file = client.File;
@@ -392,11 +399,11 @@ internal static partial class Quick
                 if (file is null)
                     await RandomAccess.WriteAsync(client.Handle!, block, offset);
                 else
-                    await file.WriteAsync(offset, block);
+                    await file.WriteAsync(offset, block, cancellationToken: token);
             }
             else if (lease)
             {
-                using IoLease page = await file!.ReadAsync(offset, Small);
+                using IoLease page = await file!.ReadAsync(offset, Small, token);
                 Verify(page.Span, offset);
                 if (passes > 0)
                     sum += Work(page.Span, passes);
@@ -406,7 +413,7 @@ internal static partial class Quick
                 if (file is null)
                     await RandomAccess.ReadAsync(client.Handle!, block, offset);
                 else
-                    await file.ReadAsync(offset, block);
+                    await file.ReadAsync(offset, block, token);
                 Verify(block.Span, offset);
                 if (passes > 0)
                     sum += Work(block.Span, passes);
@@ -592,9 +599,9 @@ internal static partial class Quick
     // Synchronous code blocking on asynchronous reads
     // =============================================================================================
 
-    private static Setup Blocking(Api api, int loops, bool onPool, bool syncApi = false)
+    private static Setup Blocking(Api api, int loops, bool onPool, bool syncApi = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
     {
-        Client client = Client.Open(api, syncHandle: syncApi);
+        Client client = Client.Open(api, syncHandle: syncApi, tweak: tweak);
         var load = new Workload(loops);
         var done = new List<Task>();
         for (int w = 0; w < loops; w++)

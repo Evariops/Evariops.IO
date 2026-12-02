@@ -24,6 +24,11 @@ internal abstract unsafe class RingEngine : IDisposable
     protected int _unsubmitted;
     protected int _inFlight;
 
+    // Counters, read by RingPool.GetStatistics (racy reads). Single writer: the ring's owner, except WakesSent.
+    internal long KernelCalls;  // system calls that submit or wait
+    internal long WaitTimeouts; // waits that ended on their safety timeout instead of a completion or a wake-up
+    internal long WakesSent;    // wake-ups sent by other threads (one system call each)
+
     protected RingEngine(int bufferCount, int bufferSize)
     {
         _bufferCount = bufferCount;
@@ -32,10 +37,30 @@ internal abstract unsafe class RingEngine : IDisposable
             _slab = (byte*)NativeMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
     }
 
-    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options) =>
-        OperatingSystem.IsLinux()
-            ? new UringEngine(submissionQueueSize, options)
-            : new IoRingEngine(submissionQueueSize, options);
+    /// <summary>
+    /// The engine of one ring. Linux: io_uring, or blocking system calls on worker threads when io_uring is not
+    /// available to this process (sysctl, seccomp, old kernel, locked-memory limit) or is switched off.
+    /// </summary>
+    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options)
+    {
+        if (!OperatingSystem.IsLinux())
+            return new IoRingEngine(submissionQueueSize, options);
+        if (options.LinuxBackend == LinuxBackend.Threads)
+            return new ThreadEngine(submissionQueueSize, options, "threads requested by the options");
+        if (IoRingPlatform.LinuxRefusal() is { } refusal)
+            return new ThreadEngine(submissionQueueSize, options, refusal);
+        try
+        {
+            return new UringEngine(submissionQueueSize, options);
+        }
+        catch (UringUnavailableException e)
+        {
+            return new ThreadEngine(submissionQueueSize, options, e.Message);
+        }
+    }
+
+    /// <summary>What drives this ring, for <see cref="RingPool.Backend"/>.</summary>
+    public abstract string Description { get; }
 
     public int BufferCount => _bufferCount;
 
@@ -68,12 +93,22 @@ internal abstract unsafe class RingEngine : IDisposable
 
     public abstract int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData);
 
-    /// <summary>One operation for <paramref name="count"/> 4 KiB pages (<see cref="IoOp.SetPages"/> lays out the list); <paramref name="gather"/> = write.</summary>
-    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, bool gather, bool writeThrough, nuint userData);
+    /// <summary>
+    /// One operation over <paramref name="count"/> segments laid out by <see cref="IoOp.SetPages"/>: 4 KiB page
+    /// addresses on Windows, iovecs (contiguous pages merged) on Linux; <paramref name="gather"/> = write.
+    /// </summary>
+    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData);
 
     public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData);
 
     public abstract int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData);
+
+    /// <summary>
+    /// Whether the engine itself holds a flush issued "after preceding operations" until they complete. When it
+    /// does not, <see cref="RingThread"/> holds the flush back itself (io_uring's drain would also wait for the
+    /// wake-up request that always sits in the ring, so it never starts).
+    /// </summary>
+    public virtual bool KernelOrdersFlushes => true;
 
     // ---- Submitting and popping ---------------------------------------------------------------------
 
@@ -86,6 +121,18 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>Pops one completion.</summary>
     public abstract bool TryPop(out RingCompletion completion);
 
+    /// <summary>Pops up to <c>completions.Length</c> completions; returns how many.</summary>
+    public virtual int TryPopMany(Span<RingCompletion> completions)
+    {
+        int n = 0;
+        while (n < completions.Length && TryPop(out completions[n]))
+            n++;
+        return n;
+    }
+
+    /// <summary>Whether a completion can be popped right now (a cheap look, no system call).</summary>
+    public abstract bool HasCompletions { get; }
+
     // ---- Threads --------------------------------------------------------------------------------------
 
     /// <summary>Called once on the ring thread before its loop starts.</summary>
@@ -96,11 +143,17 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>Whether a thread other than the ring thread may build and submit (while holding the ring's turn).</summary>
     public virtual bool AcceptsOtherSubmitters => true;
 
+    /// <summary>Whether <see cref="Sleep"/> submits what was built (one system call for both) instead of needing <see cref="Submit"/> first.</summary>
+    public virtual bool SleepSubmits => false;
+
     /// <summary>Ring thread, about to sleep: true when the completion queue must be looked at once more first.</summary>
     public abstract bool PrepareSleep();
 
-    /// <summary>Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called.</summary>
-    public abstract void Sleep();
+    /// <summary>
+    /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called. <paramref name="batch"/> &gt; 1:
+    /// the caller would rather be woken once that many completions are queued (a hint, see RingPoolOptions.MinWait).
+    /// </summary>
+    public abstract void Sleep(int batch);
 
     /// <summary>Any thread: ends the current or next <see cref="Sleep"/>.</summary>
     public abstract void Wake();
@@ -137,3 +190,6 @@ internal abstract unsafe class RingEngine : IDisposable
         static void Throw(int hr) => throw new IoRingException(hr, -1);
     }
 }
+
+/// <summary>io_uring cannot be used by this process: the pool falls back to <see cref="ThreadEngine"/>.</summary>
+internal sealed class UringUnavailableException(string reason) : Exception(reason);

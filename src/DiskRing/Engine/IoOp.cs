@@ -21,7 +21,8 @@ internal enum OpKind : byte
 /// </summary>
 internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IThreadPoolWorkItem
 {
-    public readonly RingThread Ring;
+    /// <summary>The ring the operation runs on. Set again when an idle operation is rented for another ring (<see cref="OpCache"/>).</summary>
+    public RingThread Ring;
     public RingCompletionCore Core;
 
     public OpKind Kind;
@@ -44,12 +45,20 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public bool Done;
     public int InflightId = -1;
     public CancellationToken CancellationToken;
-    public CancellationTokenRegistration Registration;
+    public bool Watched;              // the ring watches its token (RingThread.Watch): one registration per token and ring
 
-    // scatter/gather: page addresses (pinned array, reused) and the pins that keep the pages in place
+    // Ordering of a flush "after preceding operations" when the engine does not order it (RingThread.TryHoldFlush)
+    public long Seq;                  // ring sequence number given when the operation started
+    public int Waits;                 // a held flush: operations on its file, started before it, not completed yet
+    public bool Released;             // a held flush whose preceding operations have completed
+
+    // scatter/gather: segment list (pinned array, reused) and the pins that keep the pages in place
     private ulong[]? _segments;
     private MemoryHandle[]? _pagePins;
     private int _pinned;
+
+    /// <summary>Entries in the segment list: one per page on Windows, one per run of contiguous pages on Linux.</summary>
+    public int Segments;
 
     public IoOp(RingThread ring) => Ring = ring;
 
@@ -64,11 +73,13 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 
     /// <summary>
     /// Pins each 4 KiB page and points <see cref="Address"/> at their list: one address per page on Windows
-    /// (FILE_SEGMENT_ELEMENT[]), one iovec (address, 4096) per page on Linux.
+    /// (FILE_SEGMENT_ELEMENT[]); on Linux one iovec per run of pages that follow each other in memory (pages of
+    /// one RingMemory block are one iovec, which also keeps the request under the device's segment limit).
     /// </summary>
     public void SetPages(ReadOnlySpan<Memory<byte>> pages)
     {
-        int stride = OperatingSystem.IsLinux() ? 2 : 1;
+        bool linux = OperatingSystem.IsLinux();
+        int stride = linux ? 2 : 1;
         if (_segments is null || _segments.Length < pages.Length * stride)
         {
             int capacity = Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)pages.Length));
@@ -76,6 +87,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             _pagePins = new MemoryHandle[capacity];
         }
 
+        int segments = 0;
         for (int i = 0; i < pages.Length; i++)
         {
             if (pages[i].Length != 4096)
@@ -84,11 +96,24 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             _pagePins![_pinned++] = pin;
             if (((nint)pin.Pointer & 4095) != 0)
                 ThrowBadPage(i);
-            _segments[i * stride] = (ulong)pin.Pointer;
-            if (stride == 2)
-                _segments[i * 2 + 1] = 4096;
+            ulong address = (ulong)pin.Pointer;
+            if (!linux)
+            {
+                _segments[segments++] = address;
+            }
+            else if (segments > 0 && _segments[segments * 2 - 2] + _segments[segments * 2 - 1] == address)
+            {
+                _segments[segments * 2 - 1] += 4096; // contiguous with the previous run
+            }
+            else
+            {
+                _segments[segments * 2] = address;
+                _segments[segments * 2 + 1] = 4096;
+                segments++;
+            }
         }
 
+        Segments = segments;
         Address = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segments));
     }
 
@@ -164,8 +189,6 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Pin = default;
         if (_pinned != 0)
             UnpinPages();
-        if (CancellationToken.CanBeCanceled)
-            Registration.Unregister();
 
         if (Target is { } target)
         {
@@ -212,16 +235,17 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         WantsBuffer = false;
         WriteThrough = false;
         AfterPreceding = false;
+        Waits = 0;
+        Released = false;
+        Segments = 0;
         Done = false;
         Result = 0;
         Bytes = 0;
         Tag = 0;
         CancellationToken = default;
-        Registration = default;
+        Watched = false;
         Core.Reset();
     }
-
-    public void RequestCancel() => Ring.Post(new CancelItem(this, Core.Version));
 
     // ---- IValueTaskSource -----------------------------------------------------------------------
 
@@ -280,9 +304,40 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             Ring.Recycle(this);
         }
     }
+}
 
-    private sealed class CancelItem(IoOp op, short version) : RingWorkItem
+/// <summary>
+/// A few idle operations kept by each thread outside the rings (P6). An operation recycled off-ring (its awaiter
+/// resumed on the thread pool) is rented again by that thread's next operation, for whatever ring, without the
+/// ring's shared lock.
+/// </summary>
+internal static class OpCache
+{
+    private const int Capacity = 8;
+
+    [ThreadStatic]
+    private static IoOp?[]? t_ops;
+
+    [ThreadStatic]
+    private static int t_count;
+
+    public static IoOp? TryTake()
     {
-        public override void Execute() => op.Ring.Cancel(op, version);
+        IoOp?[]? ops = t_ops;
+        if (ops is null || t_count == 0)
+            return null;
+        int i = --t_count;
+        IoOp op = ops[i]!;
+        ops[i] = null;
+        return op;
+    }
+
+    public static bool TryAdd(IoOp op)
+    {
+        IoOp?[] ops = t_ops ??= new IoOp?[Capacity];
+        if (t_count == ops.Length)
+            return false;
+        ops[t_count++] = op;
+        return true;
     }
 }

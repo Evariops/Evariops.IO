@@ -114,7 +114,7 @@ internal sealed unsafe class ScanWindow
             {
                 if (_memory[slot] != 0)
                     NativeMemory.AlignedFree((void*)_memory[slot]);
-                _memory[slot] = (nint)NativeMemory.AlignedAlloc((nuint)size, 4096);
+                _memory[slot] = (nint)LargeBuffers.Allocate((nuint)size);
                 _capacity[slot] = size;
                 _managers[slot] = null;
             }
@@ -148,6 +148,25 @@ internal sealed unsafe class ScanWindow
         GC.SuppressFinalize(this);
     }
 }
+/// <summary>
+/// Memory for large I/O (scan chunks, writer buffers). On Linux a block of 2 MiB or more is aligned on 2 MiB and
+/// asked to be backed by transparent huge pages (P8: honoured in the usual "madvise" mode): a 4 MiB read then pins
+/// 2 pages and maps 2 segments instead of 1,024. Free with <see cref="NativeMemory.AlignedFree"/>.
+/// </summary>
+internal static unsafe class LargeBuffers
+{
+    private const nuint HugePage = 2 << 20;
+
+    public static void* Allocate(nuint size)
+    {
+        if (!OperatingSystem.IsLinux() || size < HugePage)
+            return NativeMemory.AlignedAlloc(size, 4096);
+        void* memory = NativeMemory.AlignedAlloc(size, HugePage);
+        Interop.Linux.madvise(memory, size & ~(HugePage - 1), Interop.Linux.MADV_HUGEPAGE);
+        return memory;
+    }
+}
+
 internal sealed unsafe class NativeMemoryManager(byte* pointer, int length) : MemoryManager<byte>
 {
     public override Span<byte> GetSpan() => new(pointer, length);

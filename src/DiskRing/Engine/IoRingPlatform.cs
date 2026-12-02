@@ -7,14 +7,17 @@ namespace DiskRing;
 /// <summary>What the kernel I/O ring of this machine supports.</summary>
 /// <param name="MaxVersion">
 /// Windows: 300 adds writes and flush (Windows 11 22H2), 400 adds scatter/gather (24H2).
-/// Linux (io_uring): always 400, every operation is available.
+/// Linux: always 400, every operation is available (with io_uring or without it).
 /// </param>
 /// <param name="MaxSubmissionQueueSize">Largest submission queue a ring can have.</param>
 /// <param name="MaxCompletionQueueSize">Largest completion queue a ring can have.</param>
-/// <param name="Features">Windows: IORING_FEATURE_FLAGS. Linux: 0.</param>
+/// <param name="Features">Windows: IORING_FEATURE_FLAGS. Linux: IsEmulated when io_uring is not available to this process.</param>
 public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features)
 {
-    /// <summary>The ring is emulated in user mode (no kernel support): it works, without the performance.</summary>
+    /// <summary>
+    /// The ring is emulated (no kernel ring for this process): it works, without the performance. On Linux the
+    /// operations then run as blocking system calls on worker threads; <see cref="RingPool.Backend"/> says why.
+    /// </summary>
     public bool IsEmulated => (Features & IORING_FEATURE_UM_EMULATION) != 0;
 
     public bool SupportsWrites => MaxVersion >= 300;
@@ -36,7 +39,7 @@ internal static unsafe class IoRingPlatform
             if (!Environment.Is64BitProcess)
                 return false;
             if (OperatingSystem.IsLinux())
-                return LinuxRefusal() is null;
+                return true; // without io_uring, the operations run on worker threads
             try
             {
                 return OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && Capabilities.MaxVersion > 0;
@@ -53,20 +56,15 @@ internal static unsafe class IoRingPlatform
         if (!Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("DiskRing requires a 64-bit process.");
         if (OperatingSystem.IsLinux())
-        {
-            if (LinuxRefusal() is { } reason)
-                throw new PlatformNotSupportedException($"DiskRing cannot use io_uring: {reason}");
             return;
-        }
-
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
-            throw new PlatformNotSupportedException("DiskRing requires Windows 11 or later, or Linux with io_uring.");
+            throw new PlatformNotSupportedException("DiskRing requires Windows 11 or later, or Linux.");
     }
 
     private static IoRingCapabilities Query()
     {
         if (OperatingSystem.IsLinux())
-            return new IoRingCapabilities(400, 32768, 65536, 0);
+            return new IoRingCapabilities(400, 32768, 65536, LinuxRefusal() is null ? 0 : IORING_FEATURE_UM_EMULATION);
 
         IORING_CAPABILITIES caps;
         int hr = QueryIoRingCapabilities(&caps);
@@ -75,31 +73,61 @@ internal static unsafe class IoRingPlatform
         return new IoRingCapabilities(caps.MaxVersion, caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize, caps.FeatureFlags);
     }
 
-    /// <summary>Null when a ring can be created, otherwise why not (probed once).</summary>
-    private static string? LinuxRefusal()
+    /// <summary>
+    /// Null when this process can create an io_uring, otherwise why not (probed once). Switched off by the
+    /// environment variable DISKRING_IO_URING=0 or the AppContext switch DiskRing.DisableIoUring.
+    /// </summary>
+    public static string? LinuxRefusal()
     {
         if (s_linuxRefusal is { } known)
             return known.Length == 0 ? null : known;
 
-        io_uring_params p = default;
-        int fd = Linux.io_uring_setup(1, &p);
         string reason = "";
-        if (fd >= 0)
+        if (Environment.GetEnvironmentVariable("DISKRING_IO_URING") is "0" or "false"
+            || (AppContext.TryGetSwitch("DiskRing.DisableIoUring", out bool disabled) && disabled))
         {
-            Linux.close(fd);
+            reason = "switched off by DISKRING_IO_URING=0 or the DiskRing.DisableIoUring switch";
         }
         else
         {
-            int errno = Marshal.GetLastPInvokeError();
-            reason = errno switch
+            io_uring_params p = default;
+            int fd = Linux.io_uring_setup(1, &p);
+            if (fd >= 0)
             {
-                Linux.ENOSYS => "the kernel has no io_uring (Linux 5.4 or later is needed).",
-                Linux.EPERM or Linux.EACCES => "io_uring is disabled for this process (sysctl kernel.io_uring_disabled, or a seccomp profile: containers block it by default).",
-                _ => $"io_uring_setup failed: {Linux.ErrorMessage(errno)}.",
-            };
+                Linux.close(fd);
+            }
+            else
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                reason = errno switch
+                {
+                    Linux.ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
+                    Linux.EPERM or Linux.EACCES => $"io_uring is disabled for this process ({DisabledBy()})",
+                    _ => $"io_uring_setup failed: {Linux.ErrorMessage(errno)}",
+                };
+            }
         }
 
         s_linuxRefusal = reason;
         return reason.Length == 0 ? null : reason;
+    }
+
+    /// <summary>Which of the usual suspects disables io_uring: the sysctl, or (when it allows it) a seccomp profile.</summary>
+    public static string DisabledBy()
+    {
+        try
+        {
+            string value = File.ReadAllText("/proc/sys/kernel/io_uring_disabled").Trim();
+            return value switch
+            {
+                "2" => "sysctl kernel.io_uring_disabled = 2, the RHEL default",
+                "1" => "sysctl kernel.io_uring_disabled = 1: only members of kernel.io_uring_group may use it",
+                _ => "a seccomp profile: Docker and containerd block io_uring by default",
+            };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return "sysctl kernel.io_uring_disabled or a seccomp profile";
+        }
     }
 }

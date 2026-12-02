@@ -93,7 +93,7 @@ public sealed class RingStream : Stream
         get
         {
             ThrowIfDisposed();
-            return _writer is null ? _file.Length : Math.Max(_file.Length, _writer.Position);
+            return _writer is null ? _file.Length : _writer.Length;
         }
     }
 

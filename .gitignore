@@ -22,8 +22,14 @@ Thumbs.db
 
 # Local working notes (not part of the repository)
 *.local.md
+/research_notes/
+/reports/
 
 # Benchmark data files (generated, tens of GiB) and kernel traces — reports in bench/results/ are kept
 *.bin
 *.etl
 bench/results/traces/
+
+# Raw benchmark output (JSON, console logs): kept locally, summarized in docs/ (files already tracked stay tracked)
+bench/results/**/*.json
+bench/results/**/*.log

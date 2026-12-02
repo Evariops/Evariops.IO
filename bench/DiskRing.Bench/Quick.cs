@@ -382,10 +382,11 @@ internal static partial class Quick
         }, () => Done(ring, nul));
     }
 
+    /// <summary>F0 async. Linux: /dev/null, whose writes io_uring completes while it submits them (the floor of the Linux path).</summary>
     private static Setup AsyncNul(RingPoolOptions options)
     {
         RingPool pool = NewPool(options);
-        RingFile nul = RingFile.Open(@"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
+        RingFile nul = RingFile.Open(OperatingSystem.IsLinux() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
         return new Setup(() =>
         {
             long n = pool.Run(async () =>
