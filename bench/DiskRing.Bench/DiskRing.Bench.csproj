@@ -4,6 +4,7 @@
     <OutputType>Exe</OutputType>
     <TargetFramework />
     <TargetFrameworks>net10.0-windows;net11.0-windows</TargetFrameworks>
+    <TargetFrameworks Condition="'$(OS)' != 'Windows_NT'">net10.0;net11.0</TargetFrameworks>
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
     <TieredPGO>true</TieredPGO>
@@ -12,6 +13,12 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DiskRing\DiskRing.csproj" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(OS)' != 'Windows_NT'">
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>linux</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 
 </Project>

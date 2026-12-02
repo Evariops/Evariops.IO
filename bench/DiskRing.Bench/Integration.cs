@@ -219,7 +219,7 @@ internal static partial class Quick
             if (api == Api.Net)
             {
                 FileOptions fileOptions = (syncHandle ? FileOptions.None : FileOptions.Asynchronous) | NoBuffering;
-                return new Client(null, null, System.IO.File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
+                return new Client(null, null, Handles.Open(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
             }
 
             // What an application gets without tuning anything: the options of RingPool.Shared.
@@ -630,7 +630,7 @@ internal static partial class Quick
     {
         Histogram? latency = load.LatencyFor(w);
         // Synchronous code opens its own handle: a synchronous handle shared between threads serializes them.
-        using SafeFileHandle? own = syncApi ? File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, NoBuffering) : null;
+        using SafeFileHandle? own = syncApi ? Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, NoBuffering) : null;
         using RingMemory memory = RingMemory.Allocate(Small);
         Memory<byte> block = memory.Memory;
         RingFile? file = client.File;

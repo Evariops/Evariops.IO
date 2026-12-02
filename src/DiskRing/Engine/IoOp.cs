@@ -62,13 +62,18 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Address = window.Pointer(slot);
     }
 
-    /// <summary>Pins each 4 KiB page and points <see cref="Address"/> at their address array (FILE_SEGMENT_ELEMENT[]).</summary>
+    /// <summary>
+    /// Pins each 4 KiB page and points <see cref="Address"/> at their list: one address per page on Windows
+    /// (FILE_SEGMENT_ELEMENT[]), one iovec (address, 4096) per page on Linux.
+    /// </summary>
     public void SetPages(ReadOnlySpan<Memory<byte>> pages)
     {
-        if (_segments is null || _segments.Length < pages.Length)
+        int stride = OperatingSystem.IsLinux() ? 2 : 1;
+        if (_segments is null || _segments.Length < pages.Length * stride)
         {
-            _segments = GC.AllocateUninitializedArray<ulong>(Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)pages.Length)), pinned: true);
-            _pagePins = new MemoryHandle[_segments.Length];
+            int capacity = Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)pages.Length));
+            _segments = GC.AllocateUninitializedArray<ulong>(capacity * stride, pinned: true);
+            _pagePins = new MemoryHandle[capacity];
         }
 
         for (int i = 0; i < pages.Length; i++)
@@ -79,7 +84,9 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             _pagePins![_pinned++] = pin;
             if (((nint)pin.Pointer & 4095) != 0)
                 ThrowBadPage(i);
-            _segments[i] = (ulong)pin.Pointer;
+            _segments[i * stride] = (ulong)pin.Pointer;
+            if (stride == 2)
+                _segments[i * 2 + 1] = 4096;
         }
 
         Address = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segments));

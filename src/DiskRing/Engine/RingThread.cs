@@ -31,7 +31,6 @@ internal sealed unsafe class RingThread
     private readonly int _submitBatch;
     private readonly long _spinTicks;
     private readonly bool _batchedWaits;
-    private readonly bool _manualResetCompletion;
     private readonly nint _pinMask;
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
@@ -92,8 +91,6 @@ internal sealed unsafe class RingThread
     // cross-thread
     private readonly ConcurrentQueue<RingWorkItem> _inbox = new();
     private readonly ConcurrentQueue<int> _returnedBuffers = new();
-    private readonly nint _wakeEvent;
-    private readonly nint _completionEvent;
     private int _sleeping;
     private volatile bool _stopping;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -127,17 +124,16 @@ internal sealed unsafe class RingThread
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
         _spinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _batchedWaits = options.WaitMode == RingWaitMode.Batched;
-        _manualResetCompletion = options.ManualResetCompletionEvent;
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _directIo = options.DirectIo;
-        _callerSubmits = options.CallerSubmits && !_batchedWaits;
         _queueLimit = options.QueueLimit;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _pinMask = pinMask;
 
-        _engine = new RingEngine(_depth + CancelReserve, options.Buffers, options.BufferSize, options.RegisterBuffers, options.SkipBuilderChecks);
+        _engine = RingEngine.Create(_depth + CancelReserve, options);
+        _callerSubmits = options.CallerSubmits && !_batchedWaits && _engine.AcceptsOtherSubmitters;
         _inflight = new IoOp?[_depth];
         _freeIds = new int[_depth];
         for (int i = _depth - 1; i >= 0; i--)
@@ -146,11 +142,6 @@ internal sealed unsafe class RingThread
         _bufferLent = new byte[options.Buffers];
         for (int i = options.Buffers - 1; i >= 0; i--)
             _freeBuffers[_freeBufferCount++] = i;
-
-        _wakeEvent = CreateEventW(0, 0, 0, 0);
-        _completionEvent = CreateEventW(0, _manualResetCompletion ? 1 : 0, 0, 0);
-        if (!_batchedWaits)
-            _engine.SetCompletionEvent(_completionEvent);
 
         _context = new RingSynchronizationContext(this);
         _thread = new Thread(Loop, maxStackSize: 1 << 20)
@@ -214,11 +205,13 @@ internal sealed unsafe class RingThread
 
     public Task Exited => _exited.Task;
 
-    /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included).</summary>
+    /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included). Linux: nanoseconds of CPU time.</summary>
     public ulong CycleTime
     {
         get
         {
+            if (OperatingSystem.IsLinux())
+                return _tid != 0 ? (ulong)Linux.ClockNanoseconds(Linux.ThreadCpuClock(_tid)) : 0;
             ulong cycles = 0;
             if (_threadHandle != 0)
                 QueryThreadCycleTime(_threadHandle, &cycles);
@@ -227,6 +220,7 @@ internal sealed unsafe class RingThread
     }
 
     private nint _threadHandle;
+    private int _tid;
 
     public void Start() => _thread.Start();
 
@@ -238,13 +232,15 @@ internal sealed unsafe class RingThread
     {
         t_current = this;
         SynchronizationContext.SetSynchronizationContext(_context);
-        if (_pinMask != 0)
-            SetThreadAffinityMask(GetCurrentThread(), (nuint)_pinMask);
-        _threadHandle = OpenOwnThreadHandle();
+        if (OperatingSystem.IsLinux())
+            AttachLinuxThread();
+        else
+            AttachWindowsThread();
 
         Monitor.Enter(_turn);
         try
         {
+            _engine.Attach();
             while (true)
             {
                 Turns++;
@@ -284,14 +280,31 @@ internal sealed unsafe class RingThread
         {
             // _turn is never released again: callers go back to the inbox, which nobody drains any more
             _engine.Dispose();
-            CloseHandle(_wakeEvent);
-            CloseHandle(_completionEvent);
             if (_threadHandle != 0)
                 CloseHandle(_threadHandle);
             _threadHandle = 0;
             t_current = null;
             _exited.TrySetResult();
         }
+    }
+
+    // Platform calls live in their own methods: the JIT binds a [SuppressGCTransition] import when it compiles the
+    // calling method, even in a branch that never runs, and kernel32 does not exist on Linux.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AttachWindowsThread()
+    {
+        if (_pinMask != 0)
+            SetThreadAffinityMask(GetCurrentThread(), (nuint)_pinMask);
+        _threadHandle = OpenOwnThreadHandle();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AttachLinuxThread()
+    {
+        _tid = Linux.gettid();
+        ulong mask = (ulong)_pinMask;
+        if (mask != 0)
+            Linux.sched_setaffinity(0, sizeof(ulong), &mask);
     }
 
     private static nint OpenOwnThreadHandle()
@@ -421,7 +434,7 @@ internal sealed unsafe class RingThread
     {
         int reaped = 0;
         IoOp?[] inflight = _inflight;
-        while (_engine.TryPop(out IORING_CQE cqe))
+        while (_engine.TryPop(out RingCompletion cqe))
         {
             reaped++;
             nuint userData = cqe.UserData;
@@ -439,12 +452,22 @@ internal sealed unsafe class RingThread
             inflight[id] = null;
             _freeIds[_freeIdCount++] = id;
             op.InflightId = -1;
-            op.Complete(cqe.ResultCode, (int)cqe.Information); // may resume an awaiter inline
+            op.Complete(LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline
         }
 
         Completions += reaped;
         return reaped;
     }
+
+    /// <summary>
+    /// A read that starts at or beyond the end of the file fails with ERROR_HANDLE_EOF on Windows and transfers
+    /// 0 bytes on Linux: the library reports the Windows error on both (a read that crosses the end stays short).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int LinuxEndOfFile(int status, int bytes, IoOp op) =>
+        OperatingSystem.IsLinux() && status == 0 && bytes == 0 && op.Length != 0 && op.Kind is OpKind.Read or OpKind.ReadScatter
+            ? HRESULT_HANDLE_EOF
+            : status;
 
     private void Sleep()
     {
@@ -461,15 +484,8 @@ internal sealed unsafe class RingThread
             while (Stopwatch.GetTimestamp() < until);
         }
 
-        if (_manualResetCompletion && !_batchedWaits)
-        {
-            // The event stayed signaled while the ring was busy (completions then skip its lock). Clear it, then
-            // look at the queue once more: a completion published after this check signals it again. Done even
-            // with nothing in flight: a caller may submit an operation while this thread sleeps.
-            ResetEvent(_completionEvent);
-            if (Reap() > 0)
-                return;
-        }
+        if (_engine.PrepareSleep() && Reap() > 0)
+            return;
 
         Sleeps++;
         if (_batchedWaits && _engine.InFlight > 0)
@@ -489,9 +505,8 @@ internal sealed unsafe class RingThread
 
         // Asleep, the ring is free for a caller to submit its own operation into it: wait on completions too,
         // whatever is in flight now.
-        nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
         Monitor.Exit(_turn);
-        WaitForMultipleObjects(2, handles, 0, INFINITE);
+        _engine.Sleep();
         Monitor.Enter(_turn);
         Volatile.Write(ref _sleeping, 0);
     }
@@ -546,7 +561,7 @@ internal sealed unsafe class RingThread
     private void Wake()
     {
         if (Volatile.Read(ref _sleeping) == 1 && Interlocked.Exchange(ref _sleeping, 0) == 1)
-            SetEvent(_wakeEvent);
+            _engine.Wake();
     }
 
     public void Stop()
@@ -709,14 +724,7 @@ internal sealed unsafe class RingThread
         }
 
         byte* memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
-        NativeOverlapped position = default;
-        position.OffsetLow = (int)op.Offset;
-        position.OffsetHigh = (int)(op.Offset >> 32);
-        uint transferred = 0;
-        int ok = op.Kind == OpKind.Write
-            ? WriteFile(handle, memory, (uint)op.Length, &transferred, &position)
-            : ReadFile(handle, memory, (uint)op.Length, &transferred, &position);
-        int hr = ok != 0 ? 0 : unchecked((int)0x80070000 | System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+        (int hr, int transferred) = OperatingSystem.IsLinux() ? DirectLinux(op, (int)handle, memory) : DirectWindows(op, handle, memory);
 
         long t1 = Stopwatch.GetTimestamp();
         if (t1 - t0 > _directSlowTicks)
@@ -727,8 +735,39 @@ internal sealed unsafe class RingThread
         DirectOps++;
         op.Direct = true;
         Interlocked.Increment(ref _unconsumedDirect);
-        op.Complete(hr, (int)transferred);
+        op.Complete(hr, transferred);
         return true;
+    }
+
+    private static (int Status, int Bytes) DirectWindows(IoOp op, nint handle, byte* memory)
+    {
+        NativeOverlapped position = default;
+        position.OffsetLow = (int)op.Offset;
+        position.OffsetHigh = (int)(op.Offset >> 32);
+        uint transferred = 0;
+        int ok = op.Kind == OpKind.Write
+            ? WriteFile(handle, memory, (uint)op.Length, &transferred, &position)
+            : ReadFile(handle, memory, (uint)op.Length, &transferred, &position);
+        return (ok != 0 ? 0 : unchecked((int)0x80070000 | System.Runtime.InteropServices.Marshal.GetLastPInvokeError()), (int)transferred);
+    }
+
+    /// <summary>pread / pwritev2 (RWF_DSYNC for a write-through write: the Linux FUA) on the ring's descriptor of the file.</summary>
+    private static (int Status, int Bytes) DirectLinux(IoOp op, int fd, byte* memory)
+    {
+        nint result;
+        if (op.Kind == OpKind.Write)
+        {
+            IoVec vector = new() { iov_base = memory, iov_len = (nuint)op.Length };
+            result = Linux.pwritev2(fd, &vector, 1, op.Offset, op.WriteThrough ? (int)Linux.RWF_DSYNC : 0);
+        }
+        else
+        {
+            result = Linux.pread(fd, memory, (nuint)op.Length, op.Offset);
+        }
+
+        if (result < 0)
+            return (Linux.StatusFromErrno(System.Runtime.InteropServices.Marshal.GetLastPInvokeError()), 0);
+        return (LinuxEndOfFile(0, (int)result, op), (int)result);
     }
 
     private void EnqueuePending(IoOp op)

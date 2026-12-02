@@ -8,10 +8,14 @@ using DiskRing.Bench;
 //   compare  a.json b.json                                                      significant differences only
 //   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
 //   probe | diag                                                                platform assumptions, NTFS trap
-// common: --dir <bench dir>
+// common: --dir <bench dir> (Linux: /mnt/diskring/bench)
+// quick file sizes: --data-gib 32 --write-gib 16 --stream-gib 8 (smaller on a RAM disk)
 
 string command = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : "bench";
-string dir = Arg("--dir") ?? @"<bench dir>";
+string dir = Arg("--dir") ?? (OperatingSystem.IsWindows() ? @"<bench dir>" : "/mnt/diskring/bench");
+Sizes.DataGiB = (int)Num("--data-gib", Sizes.DataGiB);
+Sizes.WriteGiB = (int)Num("--write-gib", Sizes.WriteGiB);
+Sizes.StreamGiB = (int)Num("--stream-gib", Sizes.StreamGiB);
 
 switch (command)
 {

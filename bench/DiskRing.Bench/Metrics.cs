@@ -22,34 +22,48 @@ internal static unsafe class Cpu
     {
         get
         {
+            if (OperatingSystem.IsLinux())
+                return 1e9; // Linux counts process CPU time in nanoseconds
             if (s_cyclesPerSecond == 0)
-            {
-                nint thread = Native.GetCurrentThread();
-                ulong c0, c1;
-                Native.QueryThreadCycleTime(thread, &c0);
-                long t0 = Stopwatch.GetTimestamp();
-                while (Stopwatch.GetElapsedTime(t0).TotalMilliseconds < 150)
-                {
-                }
-
-                Native.QueryThreadCycleTime(thread, &c1);
-                s_cyclesPerSecond = (c1 - c0) / Stopwatch.GetElapsedTime(t0).TotalSeconds;
-            }
-
+                s_cyclesPerSecond = MeasureCycleRate();
             return s_cyclesPerSecond;
         }
     }
 
-    public static ulong ProcessCycles()
+    // Windows calls in their own methods: the JIT binds [SuppressGCTransition] imports when it compiles the caller.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static double MeasureCycleRate()
+    {
+        nint thread = Native.GetCurrentThread();
+        ulong c0, c1;
+        Native.QueryThreadCycleTime(thread, &c0);
+        long t0 = Stopwatch.GetTimestamp();
+        while (Stopwatch.GetElapsedTime(t0).TotalMilliseconds < 150)
+        {
+        }
+
+        Native.QueryThreadCycleTime(thread, &c1);
+        return (c1 - c0) / Stopwatch.GetElapsedTime(t0).TotalSeconds;
+    }
+
+    public static ulong ProcessCycles() =>
+        OperatingSystem.IsLinux()
+            ? (ulong)Linux.ClockNanoseconds(Linux.CLOCK_PROCESS_CPUTIME_ID) // every thread, io_uring workers included
+            : WindowsProcessCycles();
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static ulong WindowsProcessCycles()
     {
         ulong cycles;
         Native.QueryProcessCycleTime(Native.GetCurrentProcess(), &cycles);
         return cycles;
     }
 
-    /// <summary>Total DPC + interrupt time of all cores, in seconds.</summary>
+    /// <summary>Total DPC + interrupt time of all cores, in seconds (Linux: irq + softirq).</summary>
     public static double DpcAndInterruptSeconds()
     {
+        if (OperatingSystem.IsLinux())
+            return ProcStat.Read().Interrupts;
         int n = Environment.ProcessorCount;
         var info = stackalloc SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[n];
         uint returned;
@@ -63,6 +77,8 @@ internal static unsafe class Cpu
 
     public static double SystemBusySeconds()
     {
+        if (OperatingSystem.IsLinux())
+            return ProcStat.Read().Busy;
         long idle, kernel, user;
         return Native.GetSystemTimes(&idle, &kernel, &user) != 0 ? (kernel + user - idle) / 1e7 : 0;
     }
@@ -211,11 +227,15 @@ internal static unsafe class Fingerprint
 #endif
 
     /// <summary>Short runtime tag for file names and comparisons: net10, net11, net11-rtasync.</summary>
-    public static string RuntimeLabel => $"net{Environment.Version.Major}{(RuntimeAsync ? "-rtasync" : "")}";
+    public static string RuntimeLabel => $"net{Environment.Version.Major}{(RuntimeAsync ? "-rtasync" : "")}{(OperatingSystem.IsLinux() ? "-linux" : "")}";
 
     public static string RuntimeDescription => $".NET {Environment.Version}{(RuntimeAsync ? " with runtime async (library and benchmark compiled with runtime-async=on)" : "")}";
 
-    public static Dictionary<string, string> Collect(string? path)
+    public static Dictionary<string, string> Collect(string? path) =>
+        OperatingSystem.IsWindows() ? CollectWindows(path) : CollectLinux(path);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static Dictionary<string, string> CollectWindows(string? path)
     {
         var info = new Dictionary<string, string>
         {
@@ -237,6 +257,31 @@ internal static unsafe class Fingerprint
             info["bypassIo"] = Try(() => BypassIo(path));
             info["extents"] = Try(() => Extents(path).ToString());
             info["fileSystem"] = Try(() => new DriveInfo(Path.GetPathRoot(path)!).DriveFormat);
+        }
+
+        return info;
+    }
+
+    private static Dictionary<string, string> CollectLinux(string? path)
+    {
+        var info = new Dictionary<string, string>
+        {
+            ["cpu"] = Try(ProcStat.CpuModel),
+            ["logicalCpus"] = Environment.ProcessorCount.ToString(),
+            ["physicalCores"] = CpuTopology.PhysicalCores.Length.ToString(),
+            ["os"] = $"Linux {Try(ProcStat.Kernel)}",
+            ["dotnet"] = Environment.Version.ToString(),
+            ["runtime"] = RuntimeLabel,
+            ["ioring"] = "io_uring",
+        };
+
+        if (path is not null && File.Exists(path))
+        {
+            info["file"] = path;
+            info["fileSystem"] = Try(() => ProcStat.MountOf(path).FileSystem);
+            info["device"] = Try(() => ProcStat.MountOf(path).Device);
+            info["bitlocker"] = "n/a";
+            info["bypassIo"] = "n/a";
         }
 
         return info;
@@ -277,6 +322,7 @@ internal static unsafe class Fingerprint
         };
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static string BitLocker(string root)
     {
         Type? shell = Type.GetTypeFromProgID("Shell.Application");

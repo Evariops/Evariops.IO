@@ -74,7 +74,7 @@ public sealed unsafe class RingFile : IDisposable
         Handle = handle;
         Path = path;
         Unbuffered = unbuffered;
-        Alignment = unbuffered ? QuerySectorSize(handle) : 1;
+        Alignment = !unbuffered ? 1 : OperatingSystem.IsLinux() ? QueryDirectIoAlignment(handle) : QuerySectorSize(handle);
         AlignmentMask = Alignment - 1;
         Ref = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = handle.DangerousGetHandle() };
         _pool = pool;
@@ -98,7 +98,9 @@ public sealed unsafe class RingFile : IDisposable
         if (_access == 0 || ring.Pool != Pool)
             return Ref;
         IORING_HANDLE_REF[] refs = _ringRefs ?? InitRingRefs(ring.Pool.RingCount);
-        SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
+        SafeFileHandle reopened = OperatingSystem.IsLinux()
+            ? OpenLinux(Path, (int)_flags & ~(Linux.O_CREAT | Linux.O_EXCL | Linux.O_TRUNC)) // its own open file description: no shared reference count between rings
+            : ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
@@ -115,6 +117,8 @@ public sealed unsafe class RingFile : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal nint DirectHandleFor(RingThread ring, bool writeThrough)
     {
+        if (OperatingSystem.IsLinux())
+            return RefFor(ring).Handle; // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
         nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;
@@ -178,8 +182,9 @@ public sealed unsafe class RingFile : IDisposable
     /// <see cref="FileShare.ReadWrite"/> for a file opened for writing. A ring can only have its own file
     /// object when the share mode allows the file's own access, and writes through one file object serialize
     /// in the kernel (measured with 256 writers: 484K writes/s with ReadWrite, 237K with Read).
+    /// Linux has no share modes: ignored there, and every ring gets its own descriptor of the file.
     /// </param>
-    /// <param name="options">Unbuffered (default), write-through and cache hints.</param>
+    /// <param name="options">Unbuffered (default; O_DIRECT on Linux), write-through (O_DSYNC) and cache hints.</param>
     /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare? share = null, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
@@ -190,6 +195,8 @@ public sealed unsafe class RingFile : IDisposable
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Append is not supported: ring I/O is positional.");
 
         string fullPath = System.IO.Path.GetFullPath(path);
+        if (OperatingSystem.IsLinux())
+            return OpenLinux(fullPath, mode, access, options, pool);
         uint desired = (access.HasFlag(FileAccess.Read) ? GENERIC_READ : 0) | (access.HasFlag(FileAccess.Write) ? GENERIC_WRITE : 0);
         uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED; // a synchronous handle serializes the ring
         if (options.HasFlag(RingFileOptions.Unbuffered)) flags |= FILE_FLAG_NO_BUFFERING;
@@ -207,6 +214,49 @@ public sealed unsafe class RingFile : IDisposable
         }
 
         return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool, desired, (uint)sharing, flags);
+    }
+
+    /// <summary>
+    /// Linux: open(2). Unbuffered is O_DIRECT, WriteThrough is O_DSYNC, the cache hints become posix_fadvise.
+    /// There are no share modes: <see cref="FileShare"/> is ignored, as by most Linux programs.
+    /// </summary>
+    private static RingFile OpenLinux(string path, FileMode mode, FileAccess access, RingFileOptions options, RingPool? pool)
+    {
+        int flags = Linux.O_CLOEXEC | access switch
+        {
+            FileAccess.Read => Linux.O_RDONLY,
+            FileAccess.Write => Linux.O_WRONLY,
+            _ => Linux.O_RDWR,
+        } | mode switch
+        {
+            FileMode.CreateNew => Linux.O_CREAT | Linux.O_EXCL,
+            FileMode.Create => Linux.O_CREAT | Linux.O_TRUNC,
+            FileMode.OpenOrCreate => Linux.O_CREAT,
+            FileMode.Truncate => Linux.O_TRUNC,
+            _ => 0,
+        };
+        if (options.HasFlag(RingFileOptions.Unbuffered)) flags |= Linux.O_DIRECT;
+        if (options.HasFlag(RingFileOptions.WriteThrough)) flags |= Linux.O_DSYNC;
+
+        SafeFileHandle handle = OpenLinux(path, flags);
+        if (handle.IsInvalid)
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            string message = $"Cannot open '{path}': {Linux.ErrorMessage(errno)}";
+            throw errno == Linux.ENOENT ? new FileNotFoundException(message, path) : new IOException(message, Linux.StatusFromErrno(errno));
+        }
+
+        int advice = options.HasFlag(RingFileOptions.SequentialScan) ? Linux.POSIX_FADV_SEQUENTIAL : options.HasFlag(RingFileOptions.RandomAccess) ? Linux.POSIX_FADV_RANDOM : 0;
+        if (advice != 0)
+            Linux.posix_fadvise((int)handle.DangerousGetHandle(), 0, 0, advice);
+        return new RingFile(handle, path, options.HasFlag(RingFileOptions.Unbuffered), pool, access: (uint)access, share: 0, flags: (uint)flags);
+    }
+
+    private static SafeFileHandle OpenLinux(string path, int flags)
+    {
+        int fd = Linux.open(path, flags, 0x1B6 /* 0666, less the umask */);
+        return new SafeFileHandle(fd, ownsHandle: true);
     }
 
     /// <summary>
@@ -244,6 +294,17 @@ public sealed unsafe class RingFile : IDisposable
     public void Preallocate(long bytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        if (OperatingSystem.IsLinux())
+        {
+            if (bytes > 0 && Linux.fallocate((int)Handle.DangerousGetHandle(), Linux.FALLOC_FL_KEEP_SIZE, 0, bytes) != 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                throw new IOException($"Preallocate failed for '{Path}': {Linux.ErrorMessage(errno)}", Linux.StatusFromErrno(errno));
+            }
+
+            return;
+        }
+
         long allocation = bytes;
         if (SetFileInformationByHandle(Handle, FileAllocationInfo, &allocation, sizeof(long)) == 0)
             ThrowLastError("Preallocate");
@@ -254,11 +315,14 @@ public sealed unsafe class RingFile : IDisposable
     /// longer serialized as a file extension (no zero-fill). Needs SeManageVolumePrivilege (an elevated
     /// administrator); returns false when it is not available.
     /// </summary>
-    /// <remarks>Security: until it is overwritten, the range exposes whatever the disk held before.</remarks>
+    /// <remarks>
+    /// Security: until it is overwritten, the range exposes whatever the disk held before. Linux has no valid
+    /// data length (extending writes do not zero-fill): always false there.
+    /// </remarks>
     public bool TrySetValidLength(long length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (!TryEnablePrivilege("SeManageVolumePrivilege"))
+        if (OperatingSystem.IsLinux() || !TryEnablePrivilege("SeManageVolumePrivilege"))
             return false;
         if (Length < length)
             SetLength(length);
@@ -271,6 +335,12 @@ public sealed unsafe class RingFile : IDisposable
     /// </summary>
     public bool TryEnableBypassIo(out string? blockedBy)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            blockedBy = "BypassIO is a Windows feature (O_DIRECT already goes from the file system to the block layer).";
+            return false;
+        }
+
         byte* input = stackalloc byte[24];
         new Span<byte>(input, 24).Clear();
         *(int*)input = 1; // FS_BPIO_OP_ENABLE
@@ -566,6 +636,22 @@ public sealed unsafe class RingFile : IDisposable
             && System.Numerics.BitOperations.IsPow2(info.LogicalBytesPerSector))
         {
             return (int)info.LogicalBytesPerSector;
+        }
+
+        return 4096;
+    }
+
+    /// <summary>Linux: what O_DIRECT requires of offsets, lengths and memory (statx STATX_DIOALIGN, Linux 6.1), 4096 when unknown.</summary>
+    private static int QueryDirectIoAlignment(SafeFileHandle handle)
+    {
+        byte* statx = stackalloc byte[256];
+        new Span<byte>(statx, 256).Clear();
+        if (Linux.statx((int)handle.DangerousGetHandle(), "", Linux.AT_EMPTY_PATH, Linux.STATX_DIOALIGN, statx) == 0
+            && (*(uint*)statx & Linux.STATX_DIOALIGN) != 0)
+        {
+            uint alignment = Math.Max(*(uint*)(statx + 152), *(uint*)(statx + 156)); // memory, offset
+            if (alignment is > 0 and <= 4096 && System.Numerics.BitOperations.IsPow2(alignment))
+                return (int)alignment;
         }
 
         return 4096;

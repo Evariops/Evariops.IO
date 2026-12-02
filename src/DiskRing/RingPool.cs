@@ -177,6 +177,9 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool ManualResetCompletionEvent { get; init; } = true;
 
+    /// <summary>Linux: how io_uring delivers completions (DEFER_TASKRUN by default, with fallbacks for older kernels).</summary>
+    internal UringSetup LinuxSetup { get; init; } = UringSetup.Deferred;
+
     internal RingPoolOptions Validated()
     {
         if (Depth < 1 || Depth > 32768)
@@ -252,8 +255,8 @@ public readonly struct RingPoolStatistics
 }
 
 /// <summary>
-/// The executor behind every <see cref="RingFile"/>: a few dedicated threads, each owning one Windows
-/// I/O ring. Code that runs on a ring thread (<see cref="Run{T}(Func{ValueTask{T}})"/>) issues its I/O
+/// The executor behind every <see cref="RingFile"/>: a few dedicated threads, each owning one kernel
+/// I/O ring (the Windows I/O ring, or io_uring on Linux). Code that runs on a ring thread (<see cref="Run{T}(Func{ValueTask{T}})"/>) issues its I/O
 /// straight into the ring and resumes inline when it completes: no thread hop, no allocation.
 /// </summary>
 public sealed class RingPool : IAsyncDisposable
@@ -472,7 +475,7 @@ public sealed class RingPool : IAsyncDisposable
         return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, byCallers, refused, inFlight, waiting);
     }
 
-    /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included).</summary>
+    /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included). Linux: nanoseconds of CPU time.</summary>
     public ulong RingCycles
     {
         get

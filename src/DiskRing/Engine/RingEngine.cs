@@ -1,71 +1,47 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DiskRing.Interop;
-using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
-/// <summary>
-/// Mechanism only: one Windows I/O ring, its registered buffer slab, SQE building and CQE popping.
-/// No policy (when to submit, when to sleep): that belongs to <see cref="RingThread"/>.
-/// Not thread-safe: owned by a single thread.
-/// </summary>
-internal sealed unsafe class RingEngine : IDisposable
-{
-    private const nuint ControlUserData = 0xFFFF_FFFF; // above any in-flight id
+/// <summary>One completion popped from a ring, in the same terms on every platform.</summary>
+/// <param name="UserData">The id given when the operation was built.</param>
+/// <param name="Status">HRESULT: negative on failure (see <see cref="Linux.StatusFromErrno"/> on Linux).</param>
+/// <param name="Bytes">Bytes transferred.</param>
+internal readonly record struct RingCompletion(nuint UserData, int Status, int Bytes);
 
-    private nint _handle;
+/// <summary>
+/// Mechanism only: one kernel I/O ring (Windows IoRing or Linux io_uring), its buffer slab, building
+/// operations, popping completions, sleeping until one arrives and being woken from another thread.
+/// No policy (when to submit, when to sleep): that belongs to <see cref="RingThread"/>.
+/// Not thread-safe: owned by whoever holds the ring's turn.
+/// </summary>
+internal abstract unsafe class RingEngine : IDisposable
+{
     private byte* _slab;
-    private IORING_BUFFER_INFO* _bufferInfo;
     private readonly int _bufferCount;
     private readonly int _bufferSize;
-    private readonly bool _registered;
-    private int _unsubmitted;
-    private int _inFlight;
-    private bool _controlDone;
-    private int _controlResult;
+    protected int _unsubmitted;
+    protected int _inFlight;
 
-    public RingEngine(int submissionQueueSize, int bufferCount, int bufferSize, bool registerBuffers, bool skipBuilderChecks)
+    protected RingEngine(int bufferCount, int bufferSize)
     {
-        IoRingPlatform.ThrowIfUnsupported();
-        IoRingCapabilities caps = IoRingPlatform.Capabilities;
-        if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
-            throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
-
         _bufferCount = bufferCount;
         _bufferSize = bufferSize;
-        IORING_CREATE_FLAGS flags = default;
-        if (skipBuilderChecks)
-            flags.Advisory = IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS;
-
-        nint handle;
-        ThrowIfFailed(CreateIoRing(caps.MaxVersion, flags, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, &handle));
-        _handle = handle;
-        try
-        {
-            if (bufferCount > 0)
-            {
-                nuint bytes = (nuint)bufferCount * (nuint)bufferSize;
-                _slab = (byte*)NativeMemory.AlignedAlloc(bytes, 4096);
-                if (registerBuffers)
-                {
-                    NativeMemory.Clear(_slab, bytes); // registration pins every page: fault them in now
-                    _registered = TryRegisterBuffers();
-                }
-            }
-        }
-        catch
-        {
-            Dispose();
-            throw;
-        }
+        if (bufferCount > 0)
+            _slab = (byte*)NativeMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
     }
+
+    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options) =>
+        OperatingSystem.IsLinux()
+            ? new UringEngine(submissionQueueSize, options)
+            : new IoRingEngine(submissionQueueSize, options);
 
     public int BufferCount => _bufferCount;
 
     public int BufferSize => _bufferSize;
 
-    public bool RegisteredBuffers => _registered;
+    public abstract bool RegisteredBuffers { get; }
 
     public int Unsubmitted => _unsubmitted;
 
@@ -75,155 +51,61 @@ internal sealed unsafe class RingEngine : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte* Buffer(int index) => _slab + (nint)index * _bufferSize;
 
-    public void SetCompletionEvent(nint handle) => ThrowIfFailed(SetIoRingCompletionEvent(_handle, handle));
-
-    // ---- Building -------------------------------------------------------------------------------
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private IORING_BUFFER_REF BufferRef(int buffer, byte* raw)
-    {
-        IORING_BUFFER_REF r = default;
-        if (buffer >= 0 && _registered)
-        {
-            r.Kind = IORING_REF_REGISTERED;
-            r.BufferIndex = (uint)buffer;
-        }
-        else
-        {
-            r.Kind = IORING_REF_RAW;
-            r.Address = buffer >= 0 ? Buffer(buffer) : raw;
-        }
-
-        return r;
-    }
-
-    /// <summary>Reads into slab buffer <paramref name="buffer"/>, or into <paramref name="raw"/> when buffer is -1.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData)
-    {
-        int hr = BuildIoRingReadFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
+    /// <summary>The slab, for registration with the kernel.</summary>
+    protected byte* Slab => _slab;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData)
-    {
-        int hr = BuildIoRingWriteFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset,
-            writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    /// <summary>One operation for <paramref name="count"/> page buffers; <paramref name="gather"/> = write.</summary>
-    public int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, bool gather, bool writeThrough, nuint userData)
-    {
-        uint bytes = (uint)count * 4096;
-        int hr = gather
-            ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
-            : BuildIoRingReadFileScatter(_handle, file, (uint)count, pages, bytes, (ulong)offset, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData)
-    {
-        int hr = BuildIoRingFlushFile(_handle, file, mode, userData, afterPreceding ? IOSQE_FLAGS_DRAIN_PRECEDING_OPS : 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData)
-    {
-        int hr = BuildIoRingCancelRequest(_handle, file, target, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Built()
+    protected void Built()
     {
         _unsubmitted++;
         _inFlight++;
     }
 
-    // ---- Submitting and popping -----------------------------------------------------------------
+    // ---- Building: each returns a negative HRESULT when the operation could not be built ------------
+
+    /// <summary>Reads into slab buffer <paramref name="buffer"/>, or into <paramref name="raw"/> when buffer is -1.</summary>
+    public abstract int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData);
+
+    public abstract int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData);
+
+    /// <summary>One operation for <paramref name="count"/> 4 KiB pages (<see cref="IoOp.SetPages"/> lays out the list); <paramref name="gather"/> = write.</summary>
+    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, bool gather, bool writeThrough, nuint userData);
+
+    public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData);
+
+    public abstract int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData);
+
+    // ---- Submitting and popping ---------------------------------------------------------------------
 
     /// <summary>Hands every built operation to the kernel (one syscall), without waiting.</summary>
-    public void Submit()
-    {
-        if (_unsubmitted == 0)
-            return;
-        uint submitted = 0;
-        int hr = SubmitIoRing(_handle, 0, 0, &submitted);
-        _unsubmitted -= (int)submitted;
-        ThrowIfFailed(hr);
-    }
+    public abstract void Submit();
 
     /// <summary>Submits and blocks until <paramref name="count"/> completions are queued (or the timeout).</summary>
-    public void SubmitAndWait(int count, uint milliseconds)
+    public abstract void SubmitAndWait(int count, uint milliseconds);
+
+    /// <summary>Pops one completion.</summary>
+    public abstract bool TryPop(out RingCompletion completion);
+
+    // ---- Threads --------------------------------------------------------------------------------------
+
+    /// <summary>Called once on the ring thread before its loop starts.</summary>
+    public virtual void Attach()
     {
-        uint submitted = 0;
-        int hr = SubmitIoRing(_handle, (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight)), milliseconds, &submitted);
-        _unsubmitted -= (int)submitted;
-        if (hr < 0 && hr != unchecked((int)0x800705B4) /* ERROR_TIMEOUT: what SubmitIoRing returns */ && hr != unchecked((int)0x80070102) /* WAIT_TIMEOUT */)
-            ThrowIfFailed(hr);
     }
 
-    /// <summary>Pops one completion (user mode, no syscall).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TryPop(out IORING_CQE cqe)
-    {
-        IORING_CQE local;
-        if (PopIoRingCompletion(_handle, &local) != S_OK)
-        {
-            cqe = default;
-            return false;
-        }
+    /// <summary>Whether a thread other than the ring thread may build and submit (while holding the ring's turn).</summary>
+    public virtual bool AcceptsOtherSubmitters => true;
 
-        _inFlight--;
-        cqe = local;
-        return true;
-    }
+    /// <summary>Ring thread, about to sleep: true when the completion queue must be looked at once more first.</summary>
+    public abstract bool PrepareSleep();
 
-    // ---- Registration ---------------------------------------------------------------------------
+    /// <summary>Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called.</summary>
+    public abstract void Sleep();
 
-    private bool TryRegisterBuffers()
-    {
-        _bufferInfo = (IORING_BUFFER_INFO*)NativeMemory.Alloc((nuint)_bufferCount, (nuint)sizeof(IORING_BUFFER_INFO));
-        for (int i = 0; i < _bufferCount; i++)
-        {
-            _bufferInfo[i].Address = Buffer(i);
-            _bufferInfo[i].Length = (uint)_bufferSize;
-        }
+    /// <summary>Any thread: ends the current or next <see cref="Sleep"/>.</summary>
+    public abstract void Wake();
 
-        if (BuildIoRingRegisterBuffers(_handle, (uint)_bufferCount, _bufferInfo, ControlUserData) < 0)
-            return false;
-
-        Built();
-        _controlDone = false;
-        while (!_controlDone)
-        {
-            SubmitAndWait(1, INFINITE);
-            while (TryPop(out IORING_CQE cqe))
-            {
-                if (cqe.UserData == ControlUserData)
-                {
-                    _controlDone = true;
-                    _controlResult = cqe.ResultCode;
-                }
-            }
-        }
-
-        return _controlResult >= 0;
-    }
-
-    // ---- Lifetime -------------------------------------------------------------------------------
+    // ---- Lifetime ------------------------------------------------------------------------------------
 
     /// <summary>Waits for every operation still in flight; their completions are discarded.</summary>
     public void DrainDiscarding()
@@ -237,34 +119,13 @@ internal sealed unsafe class RingEngine : IDisposable
         }
     }
 
-    public void Dispose()
+    public abstract void Dispose();
+
+    /// <summary>Frees the slab: only once the kernel can no longer write into it.</summary>
+    protected void FreeSlab()
     {
-        if (_handle == 0)
-            return;
-
-        bool idle = _inFlight == 0;
-        if (!idle)
-        {
-            try
-            {
-                DrainDiscarding();
-                idle = true;
-            }
-            catch
-            {
-                // keep the memory alive below rather than risk the kernel writing into freed pages
-            }
-        }
-
-        CloseIoRing(_handle);
-        _handle = 0;
-        if (idle)
-        {
-            NativeMemory.AlignedFree(_slab);
-            NativeMemory.Free(_bufferInfo);
-            _slab = null;
-            _bufferInfo = null;
-        }
+        NativeMemory.AlignedFree(_slab);
+        _slab = null;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

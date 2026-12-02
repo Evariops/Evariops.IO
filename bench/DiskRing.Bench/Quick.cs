@@ -40,11 +40,11 @@ internal static partial class Quick
             Console.WriteLine($"{c.Id,-24} {c.Name}");
     }
 
-    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i."];
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u."];
 
-    private static QuickCase[] Select(string? filter) => Cases().Where(c => filter is null
+    private static QuickCase[] Select(string? filter) => Cases().Where(c => (filter is null
         ? !s_optIn.Any(p => c.Id.StartsWith(p))
-        : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+        : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)) && (OperatingSystem.IsWindows() || !IsWindowsOnly(c.Id))).ToArray();
 
     /// <returns>Process exit code: 2 when no case matches the filter.</returns>
     public static int Run(string dir, int reps, double seconds, string? filter, string? output)
@@ -59,13 +59,13 @@ internal static partial class Quick
         s_seconds = seconds;
         s_data = Path.Combine(dir, "data-uncached.bin");
         Log("checking the data files and generating random offsets (no disk activity yet)");
-        TestData.Ensure(s_data, 32L << 30);
+        TestData.Ensure(s_data, (long)Sizes.DataGiB << 30);
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
         s_write = Path.Combine(dir, "write-uncached.bin");
-        if (filter is null || filter.StartsWith('r') || filter.StartsWith("x.k15") || filter.StartsWith("x.def") || filter.StartsWith("i."))
+        if (filter is null || filter.StartsWith('r') || filter.StartsWith("x.k15") || filter.StartsWith("x.def") || filter.StartsWith("i.") || filter.StartsWith("u."))
         {
-            TestData.Ensure(s_write, 16L << 30);
-            s_writeOffsets = TestData.RandomBlockOffsets(16L << 30, 2 << 20, seed: 12);
+            TestData.Ensure(s_write, (long)Sizes.WriteGiB << 30);
+            s_writeOffsets = TestData.RandomBlockOffsets((long)Sizes.WriteGiB << 30, 2 << 20, seed: 12);
         }
 
         s_stream = Path.Combine(dir, "stream.bin");
@@ -328,6 +328,8 @@ internal static partial class Quick
             yield return c;
         foreach (QuickCase c in DefaultsCases())
             yield return c;
+        foreach (QuickCase c in LinuxCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
@@ -578,7 +580,7 @@ internal static partial class Quick
 
     // ---- T: Stream adapters ---------------------------------------------------------------------
 
-    private const long StreamBytes = 8L << 30;
+    private static long StreamBytes => (long)Sizes.StreamGiB << 30;
 
     private enum StreamMode { RingCopy, RingCopyOnRing, RingRead, FileCopy, FileCopy1M, FileRead }
 
@@ -760,7 +762,7 @@ internal static partial class Quick
     private static Setup SyncWrite(int threads)
     {
         SafeFileHandle[] handles = Enumerable.Range(0, threads)
-            .Select(_ => File.OpenHandle(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, NoBuffering)).ToArray();
+            .Select(_ => Handles.Open(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, NoBuffering)).ToArray();
         return new Setup(() =>
         {
             long total = 0;
@@ -825,7 +827,7 @@ internal static partial class Quick
 
     private static Setup NetRandom(int depth)
     {
-        SafeFileHandle handle = File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
+        SafeFileHandle handle = Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
         return new Setup(() =>
         {
             long n = Task.WhenAll(Enumerable.Range(0, depth).Select(Reader)).GetAwaiter().GetResult().Sum();
@@ -859,7 +861,7 @@ internal static partial class Quick
 
     // ---- S2: sequential scan, 1 MiB x QD8, 8 GiB ---------------------------------------------------
 
-    private const long ScanBytes = 8L << 30;
+    private static long ScanBytes => Math.Min(8L << 30, (long)Sizes.DataGiB << 30);
 
     private static void VerifyChunk(ReadOnlySpan<byte> chunk, long offset)
     {
@@ -970,7 +972,7 @@ internal static partial class Quick
 
     private static Setup NetLatency()
     {
-        SafeFileHandle handle = File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
+        SafeFileHandle handle = Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
         RingMemory memory = RingMemory.Allocate(Small);
         var histogram = new Histogram();
         return new Setup(() =>

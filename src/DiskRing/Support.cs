@@ -30,7 +30,9 @@ public sealed class IoRingException : IOException
 
     private static string Describe(int hresult, long offset)
     {
-        string reason = Marshal.GetExceptionForHR(hresult)?.Message ?? "unknown error";
+        string reason = Interop.Linux.IsErrnoStatus(hresult)
+            ? Interop.Linux.ErrorMessage(hresult & 0xFFFF)
+            : Marshal.GetExceptionForHR(hresult)?.Message ?? "unknown error";
         return offset >= 0
             ? $"I/O ring operation at offset {offset} failed (0x{hresult:X8}): {reason}"
             : $"I/O ring call failed (0x{hresult:X8}): {reason}";

@@ -265,7 +265,7 @@ public sealed class RingFileTests : IAsyncLifetime
             {
                 Rings = 8, Depth = 8, Buffers = 0, BufferSize = 4096, ExternalRouting = ExternalRouting.RoundRobin,
             });
-            using RingFile nul = RingFile.Open(@"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
+            using RingFile nul = RingFile.Open(OperatingSystem.IsWindows() ? @"\\.\NUL" : "/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
             long writes = 0;
             await Parallel.ForAsync(0, 64, new ParallelOptions { MaxDegreeOfParallelism = 64 }, async (task, _) =>
             {

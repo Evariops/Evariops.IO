@@ -14,7 +14,7 @@ public sealed class PullRingTests : IDisposable
 
     private static byte Expected(long position) => (byte)(position * 31 + (position >> 9));
 
-    [Fact]
+    [WindowsFact]
     public void Writer_with_odd_sizes_round_trips_and_trims_padding()
     {
         string path = NewPath();
@@ -54,7 +54,7 @@ public sealed class PullRingTests : IDisposable
         Assert.Equal(total, new FileInfo(path).Length);
     }
 
-    [Fact]
+    [WindowsFact]
     public void Random_writes_then_random_reads_return_every_block_once()
     {
         string path = NewPath();
@@ -91,7 +91,7 @@ public sealed class PullRingTests : IDisposable
         Assert.All(seen, Assert.True);
     }
 
-    [Fact]
+    [WindowsFact]
     public void Breaking_out_of_a_read_drains_the_ring_and_it_stays_usable()
     {
         string path = NewPath();
@@ -119,7 +119,7 @@ public sealed class PullRingTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void Scan_of_a_sub_range_clamps_the_last_chunk()
     {
         string path = NewPath();
@@ -138,7 +138,7 @@ public sealed class PullRingTests : IDisposable
         Assert.Equal(200_000, total);
     }
 
-    [Fact]
+    [WindowsFact]
     public void Unbuffered_files_reject_misaligned_requests_without_leaking_slots()
     {
         string path = NewPath();
@@ -159,7 +159,7 @@ public sealed class PullRingTests : IDisposable
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void Buffered_files_accept_any_offset()
     {
         string path = NewPath();
@@ -172,7 +172,7 @@ public sealed class PullRingTests : IDisposable
             Assert.True(block.Data.SequenceEqual(content.AsSpan(123, 777)));
     }
 
-    [Fact]
+    [WindowsFact]
     public void Failed_read_surfaces_as_IoRingException()
     {
         string path = NewPath();

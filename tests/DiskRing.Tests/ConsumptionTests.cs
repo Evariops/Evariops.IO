@@ -299,7 +299,10 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
 
         RingPoolStatistics statistics = pool.GetStatistics();
-        Assert.True(statistics.CallerSubmissions >= 25, $"only {statistics.CallerSubmissions} of 50 operations were submitted by their caller");
+        if (OperatingSystem.IsLinux())
+            Assert.Equal(0, statistics.CallerSubmissions); // io_uring ties a request to its submitting thread: only rings submit
+        else
+            Assert.True(statistics.CallerSubmissions >= 25, $"only {statistics.CallerSubmissions} of 50 operations were submitted by their caller");
     }
 
     [Fact]
