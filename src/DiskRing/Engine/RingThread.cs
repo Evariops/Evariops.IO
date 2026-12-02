@@ -31,6 +31,7 @@ internal sealed unsafe class RingThread
     private readonly int _submitBatch;
     private readonly long _spinTicks;
     private readonly bool _batchedWaits;
+    private readonly bool _manualResetCompletion;
     private readonly nint _pinMask;
 
     // in-flight table: userData = id
@@ -85,6 +86,7 @@ internal sealed unsafe class RingThread
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 4);
         _spinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _batchedWaits = options.WaitMode == RingWaitMode.Batched;
+        _manualResetCompletion = options.ManualResetCompletionEvent;
         _pinMask = pinMask;
 
         _engine = new RingEngine(_depth + CancelReserve, options.Buffers, options.BufferSize, options.RegisterBuffers, options.SkipBuilderChecks);
@@ -98,7 +100,7 @@ internal sealed unsafe class RingThread
             _freeBuffers[_freeBufferCount++] = i;
 
         _wakeEvent = CreateEventW(0, 0, 0, 0);
-        _completionEvent = CreateEventW(0, 0, 0, 0);
+        _completionEvent = CreateEventW(0, _manualResetCompletion ? 1 : 0, 0, 0);
         if (!_batchedWaits)
             _engine.SetCompletionEvent(_completionEvent);
 
@@ -288,6 +290,15 @@ internal sealed unsafe class RingThread
                 Thread.SpinWait(1);
             }
             while (Stopwatch.GetTimestamp() < until);
+        }
+
+        if (_manualResetCompletion && !_batchedWaits && _engine.InFlight > 0)
+        {
+            // The event stayed signaled while the ring was busy (completions then skip its lock). Clear it, then
+            // look at the queue once more: a completion published after this check signals it again.
+            ResetEvent(_completionEvent);
+            if (Reap() > 0)
+                return;
         }
 
         Sleeps++;

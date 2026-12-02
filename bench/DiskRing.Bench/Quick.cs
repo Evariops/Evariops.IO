@@ -62,7 +62,7 @@ internal static class Quick
         TestData.Ensure(s_data, 32L << 30);
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
         s_write = Path.Combine(dir, "write-uncached.bin");
-        if (filter is not null && filter.StartsWith('r'))
+        if (filter is not null && (filter.StartsWith('r') || filter.StartsWith("x.k15")))
         {
             TestData.Ensure(s_write, 16L << 30);
             s_writeOffsets = TestData.RandomBlockOffsets(16L << 30, 2 << 20, seed: 12);
@@ -258,6 +258,18 @@ internal static class Quick
         yield return new("x.x4.s8.batched", "X-4 S8 · batched waits", () => AsyncLatency(One(4, 4, Small) with { WaitMode = RingWaitMode.Batched }));
         yield return new("x.x10.s8.spin", "X-10 S8 · spin 2 ms before sleeping", () => AsyncLatency(One(4, 4, Small) with { SpinBeforeSleep = TimeSpan.FromMilliseconds(2) }));
 
+        // ---- K-15: auto-reset (default) vs manual-reset completion event (completions skip the event lock)
+        foreach (bool manual in new[] { false, true })
+        {
+            string m = manual ? "manual" : "auto";
+            yield return new($"x.k15.{m}.s1", $"K-15 {m}-reset · 1 ring x QD128, async on ring", () => AsyncRandomTasks(false, s1 with { ManualResetCompletionEvent = manual }));
+            yield return new($"x.k15.{m}.r32", $"K-15 {m}-reset · 32 rings x QD16, async on ring", () => AsyncMultiRing(32, 16, pin: false, manualReset: manual));
+            yield return new($"x.k15.{m}.r16", $"K-15 {m}-reset · 16 rings x QD32, async on ring", () => AsyncMultiRing(16, 32, pin: false, manualReset: manual));
+            yield return new($"x.k15.{m}.ext16", $"K-15 {m}-reset · 256 thread-pool tasks, 16 rings, inline + RR", () => ExternalMultiRing(16, 16, 256, ExternalRouting.RoundRobin, ExternalContinuations.Inline, manualReset: manual));
+            yield return new($"x.k15.{m}.w32", $"K-15 {m}-reset · write 32 rings x QD1, handle per ring", () => AsyncMultiRingWrite(32, 1, handlePerRing: true, manualReset: manual));
+            yield return new($"x.k15.{m}.s8", $"K-15 {m}-reset · dependent reads QD1", () => AsyncLatency(One(4, 4, Small) with { ManualResetCompletionEvent = manual }));
+        }
+
         // ---- multi-ring (phase 3): total QD 128-512 spread over rings
         foreach ((int rings, int depth) in new[] { (4, 64), (8, 32), (16, 32), (32, 16) })
             yield return new($"m.async.r{rings}", $"S1 · {rings} rings x QD{depth}, async on ring", () => AsyncMultiRing(rings, depth, pin: false));
@@ -445,13 +457,14 @@ internal static class Quick
             {
                 long[] offsets = s_offsets;
                 int stride = offsets.Length / Depth;
-                int i = w * stride;
+                int start = w * stride, i = 0;
                 long count = 0;
                 while (!Expired)
                 {
                     for (int k = 0; k < 16; k++)
                     {
-                        long offset = offsets[i++];
+                        long offset = offsets[start + i];
+                        i = i + 1 == stride ? 0 : i + 1;
                         using IoLease lease = await file.ReadAsync(offset, Small);
                         Verify(lease.Span, offset);
                     }
@@ -498,9 +511,9 @@ internal static class Quick
     }
 
     // Phase 3: one ring per core, each ring runs its own QD-deep set of readers on its own slice of offsets.
-    private static Setup AsyncMultiRing(int rings, int depth, bool pin, bool filePerRing = false)
+    private static Setup AsyncMultiRing(int rings, int depth, bool pin, bool filePerRing = false, bool manualReset = false)
     {
-        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = depth, BufferSize = Small, PinThreads = pin });
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = depth, BufferSize = Small, PinThreads = pin, ManualResetCompletionEvent = manualReset });
         RingFile[] files = filePerRing
             ? Enumerable.Range(0, rings).Select(i => RingFile.Open(C3File(i), pool: pool)).ToArray()
             : [RingFile.Open(s_data, pool: pool)];
@@ -676,9 +689,9 @@ internal static class Quick
             Verify(pages.GetSpan().Slice(i * Small, Small), offset + i * Small);
     }
 
-    private static Setup AsyncMultiRingWrite(int rings, int depth, bool handlePerRing = false)
+    private static Setup AsyncMultiRingWrite(int rings, int depth, bool handlePerRing = false, bool manualReset = false)
     {
-        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = 0, BufferSize = Small });
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = 0, BufferSize = Small, ManualResetCompletionEvent = manualReset });
         RingFile[] files = Enumerable.Range(0, handlePerRing ? rings : 1)
             .Select(_ => RingFile.Open(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, pool: pool)).ToArray();
         int workers = rings * depth;
@@ -767,9 +780,9 @@ internal static class Quick
     }
 
     // An app calling from the thread pool: each task is bound to one ring of the pool by its thread.
-    private static Setup ExternalMultiRing(int rings, int depthPerRing, int tasks, ExternalRouting routing, ExternalContinuations continuations)
+    private static Setup ExternalMultiRing(int rings, int depthPerRing, int tasks, ExternalRouting routing, ExternalContinuations continuations, bool manualReset = false)
     {
-        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depthPerRing, Buffers = depthPerRing, BufferSize = Small, ExternalRouting = routing, ExternalContinuations = continuations });
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depthPerRing, Buffers = depthPerRing, BufferSize = Small, ExternalRouting = routing, ExternalContinuations = continuations, ManualResetCompletionEvent = manualReset });
         RingFile file = RingFile.Open(s_data, pool: pool);
         return new Setup(() =>
         {
@@ -815,13 +828,14 @@ internal static class Quick
                 using RingMemory memory = RingMemory.Allocate(Small);
                 long[] offsets = s_offsets;
                 int stride = offsets.Length / depth;
-                int i = w * stride;
+                int start = w * stride, i = 0;
                 long count = 0;
                 while (!Expired)
                 {
                     for (int k = 0; k < 16; k++)
                     {
-                        long offset = offsets[i++];
+                        long offset = offsets[start + i];
+                        i = i + 1 == stride ? 0 : i + 1;
                         await RandomAccess.ReadAsync(handle, memory.Memory, offset);
                         Verify(memory.GetSpan(), offset);
                     }

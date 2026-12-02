@@ -216,6 +216,9 @@ internal static unsafe class Native
     public static extern int SetEvent(nint handle);
 
     [DllImport(Kernel32, ExactSpelling = true)]
+    public static extern int ResetEvent(nint handle);
+
+    [DllImport(Kernel32, ExactSpelling = true)]
     public static extern int CloseHandle(nint handle);
 
     [DllImport(Kernel32, ExactSpelling = true)]

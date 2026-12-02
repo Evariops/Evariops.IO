@@ -103,6 +103,12 @@ public sealed record RingPoolOptions
     /// <summary>K-6: IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS made no measurable difference.</summary>
     internal bool SkipBuilderChecks { get; init; }
 
+    /// <summary>
+    /// K-15: a manual-reset completion event stays signaled while the ring is busy, so completions skip its
+    /// dispatcher lock (busy ring: -9 % CPU per read; shallow rings that sleep after each batch: no change).
+    /// </summary>
+    internal bool ManualResetCompletionEvent { get; init; } = true;
+
     internal RingPoolOptions Validated()
     {
         if (Depth < 1 || Depth > 32768)
