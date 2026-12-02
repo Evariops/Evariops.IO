@@ -67,29 +67,31 @@ awaited read costs the same CPU as the synchronous pull loop of the proof of con
 
 Ryzen 9 7950X (16C/32T), Samsung 9100 PRO 4 TB (PCIe 5.0), Windows 11 build 26300 with HVCI and BitLocker,
 .NET 10. Cold cache, every block read verified, writes include a durable flush, median of 3. Full report:
-bench/results/20261202-0301.md; lab notebook:
-[docs/experiments.md](docs/experiments.md).
+bench/results/20261202-0949.md (sequential rewrite:
+20261202-0951.md); lab notebook: [docs/experiments.md](docs/experiments.md).
 
 | Scenario | DiskRing | Best .NET API | Throughput | CPU per op |
 |---|---|---|---:|---:|
-| Random read 4 KiB | **1,054,189 IOPS** (32 rings) | 915,895 (`RandomAccess.ReadAsync`, NoBuffering, QD512) | **1.15x** | 20.9 vs 23.4 µs |
-| Sequential read 1 MiB | **14.68 GB/s** (1 ring) | 11.72 GB/s (`ReadAsync`, NoBuffering, QD8) | **1.25x** | 43 vs 107 µs |
-| WAL: 4 KiB commits, each durable | **22,337/s**, p50/p99 41/84 µs | 15,995/s, 60/107 µs (write-through handle) | **1.40x** | 24 vs 51 µs |
-| New file, 1 MiB writes | 5.28 GB/s (8 rings) | 5.34 GB/s (`WriteAsync`, QD8) | 0.99x | 245 vs 293 µs |
-| Sequential rewrite 1 MiB | 10.48 GB/s (2 rings) | 12.40 GB/s (`WriteAsync`, QD8) | 0.85x | 215 vs 444 µs |
-| Random write 4 KiB | 246,418 IOPS (8 rings) | 380,710 (32 synchronous threads) | 0.65x | 42 vs 55 µs |
+| Random read 4 KiB | **1,082,724 IOPS** (32 rings) | 848,525 (`RandomAccess.ReadAsync`, NoBuffering, QD512) | **1.28x** | 20.0 vs 23.1 µs |
+| Sequential read 1 MiB | **14.68 GB/s** (1 ring) | 11.71 GB/s (`ReadAsync`, NoBuffering, QD8) | **1.25x** | 42 vs 104 µs |
+| Random write 4 KiB | **467,664 IOPS** (32 rings) | 372,813 (32 synchronous threads, NoBuffering) | **1.25x** | 41 vs 55 µs |
+| WAL: 4 KiB commits, each durable, 1 writer | **20,623/s**, p50/p99 44/90 µs | 15,058/s, 63/114 µs (write-through handle) | **1.37x** | 28 vs 54 µs |
+| WAL, 16 writers | 199,039/s (16 rings) | 229,010/s (16 synchronous threads) | 0.87x | 42 vs 44 µs |
+| Sequential rewrite 1 MiB | 11.05 GB/s (4 rings) | 11.50 GB/s (`WriteAsync`, NoBuffering, QD8) | 0.96x | 250 vs 506 µs |
+| New file, 1 MiB writes | 5.21 GB/s (8 rings) | 5.39 GB/s (`WriteAsync`, NoBuffering, QD8) | 0.97x | 262 vs 277 µs |
 | `Stream.CopyToAsync` of a whole file¹ | **14.10 GB/s** (`RingStream`) | 3.34 GB/s (`FileStream`, 1 MiB copy buffer) | **4.2x** | 98 vs 134 µs/MiB |
 
 ¹ `quick --filter t.`, mean of 3, into `Stream.Null`. With its defaults (80 KiB copy buffer), `FileStream` reads
 1.45 GB/s at 577 µs/MiB: 9.7x slower.
 
-- **Reads: DiskRing wins everywhere**, and uses 2.5x less CPU on scans. Against what most code uses (`FileStream`,
-  buffered `RandomAccess`, memory-mapped files), the gap is 5x on random reads and 2.6x on scans.
-- **Writes: DiskRing is the cheapest in CPU everywhere** and wins latency-bound commits, but at equal
-  concurrency the I/O ring write path is slower than synchronous `WriteFile` on this machine (open question,
-  needs a kernel trace).
+- **Reads: DiskRing wins everywhere**, with 2.5x less CPU on scans. Against what most code uses (`FileStream`,
+  buffered `RandomAccess`, memory-mapped files), the gap is 5.8x on random reads (vs 187K IOPS) and 2.7x on
+  scans (vs 5.42 GB/s).
+- **Writes: DiskRing wins random writes and single-writer commits**, now that each ring writes through its own
+  file object (K-14). Sequential writes run at the device ceiling, like the best .NET code, with half the CPU.
+  Many concurrent durable commits still trail synchronous threads (0.87x).
 - "Best .NET" needs the undocumented `(FileOptions)0x20000000` (NoBuffering); `MemoryMappedFile` reaches
-  143K IOPS and 2.1 GB/s cold.
+  131K IOPS and 1.94 GB/s cold.
 
 ## Usage rules
 

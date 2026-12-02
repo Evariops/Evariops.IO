@@ -129,6 +129,7 @@ internal sealed class Suite
         yield return new(SeqWrite, "MemoryMappedFile", "1 thread", false, () => MmfSeqWrite());
         yield return new(SeqWrite, "DiskRing RingWriter", "1 ring · 8 x 1 MiB", true, () => RingSeqWrite(1));
         yield return new(SeqWrite, "DiskRing RingWriter", "2 rings · 16 x 1 MiB", true, () => RingSeqWrite(2));
+        yield return new(SeqWrite, "DiskRing RingWriter", "4 rings · 32 x 1 MiB", true, () => RingSeqWrite(4));
 
         // ---- creating a new file (writes that extend the file)
         yield return new(Create, "FileStream", "sync · 1 thread", false, () => CreateFileStream());
@@ -818,9 +819,9 @@ internal sealed class Suite
 
     // One writer; with parallelism 2 its buffers are submitted alternately by two rings, which spreads the
     // kernel cost of a write (BitLocker encrypts on the submitting thread) over two cores.
-    private Counters RingSeqWrite(int parallelism) => RingStream(_writeUncached, FileMode.Open, parallelism, _seqWriteBytes, null);
+    private Counters RingSeqWrite(int parallelism) => RingWriterRun(_writeUncached, FileMode.Open, parallelism, _seqWriteBytes, null);
 
-    private Counters RingStream(string path, FileMode mode, int parallelism, long bytes, Action<RingFile>? prepare)
+    private Counters RingWriterRun(string path, FileMode mode, int parallelism, long bytes, Action<RingFile>? prepare)
     {
         RingPool pool = new(new RingPoolOptions { Rings = parallelism, Depth = 16, Buffers = 0, BufferSize = Large });
         RingFile file = RingFile.Open(path, mode, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
@@ -889,7 +890,7 @@ internal sealed class Suite
     }
 
     private Counters CreateRing(int rings, bool preallocate, bool validLength) =>
-        RingStream(_createUncached, FileMode.CreateNew, rings, _createBytes, file =>
+        RingWriterRun(_createUncached, FileMode.CreateNew, rings, _createBytes, file =>
         {
             if (preallocate)
                 file.Preallocate(_createBytes);
