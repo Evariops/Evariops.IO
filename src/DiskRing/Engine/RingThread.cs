@@ -611,12 +611,12 @@ internal sealed unsafe class RingThread
         if (op.Target is not null || (op.Kind != OpKind.Read && op.Kind != OpKind.Write) || op.CancellationToken.CanBeCanceled
             || Volatile.Read(ref _unconsumedDirect) != 0 || !_inbox.IsEmpty)
             return false;
-        long t0 = Stopwatch.GetTimestamp();
-        if (t0 < _directOffUntil)
+        if (_directOffUntil != 0 && Stopwatch.GetTimestamp() < _directOffUntil)
             return false;
-        nint handle = op.File!.DirectHandleFor(this, op.WriteThrough);
+        nint handle = op.File!.DirectHandleFor(this, op.WriteThrough); // opens the file object the first time
         if (handle == 0)
             return false;
+        long t0 = Stopwatch.GetTimestamp();
         if (op.WantsBuffer && op.Buffer < 0)
         {
             if (_freeBufferCount == 0)

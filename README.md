@@ -153,7 +153,7 @@ scatter/gather).
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 49 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 52 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)

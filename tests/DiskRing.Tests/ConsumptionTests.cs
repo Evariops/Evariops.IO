@@ -133,6 +133,87 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.False(onRingAfterDelay, $"a timer continuation ran on a ring thread (after the read: on ring = {onRingAfterRead})");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_solo_flow_gets_the_same_results_through_direct_calls_and_through_the_ring(bool direct)
+    {
+        byte[] content = Content(10_000); // not a multiple of the sector size: the last read is short
+        string path = Path.Combine(_dir, $"solo-{direct}.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct });
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
+
+        (int shortRead, string atEnd, bool written) = await pool.Run(async () =>
+        {
+            // dependent reads, one after the other: after a few of them a ring with direct I/O stops using the ring
+            for (int i = 0; i < 40; i++)
+            {
+                int offset = i % 2 * 4096;
+                using IoLease page = await file.ReadAsync(offset, 4096);
+                Assert.Equal(4096, page.Length);
+                Assert.True(page.Span.SequenceEqual(content.AsSpan(offset, 4096)));
+            }
+
+            int tail;
+            using (IoLease last = await file.ReadAsync(8192, 4096))
+            {
+                tail = last.Length;
+                Assert.True(last.Span.SequenceEqual(content.AsSpan(8192)));
+            }
+
+            string end;
+            try
+            {
+                using IoLease beyond = await file.ReadAsync(12288, 4096);
+                end = $"read {beyond.Length} bytes";
+            }
+            catch (IoRingException e)
+            {
+                end = $"error 0x{e.HResult:X8}";
+            }
+
+            using RingMemory memory = RingMemory.Allocate(4096);
+            memory.GetSpan().Fill(0x5A);
+            Assert.Equal(4096, await file.WriteAsync(4096, memory.Memory, writeThrough: true));
+            Assert.Equal(4096, await file.WriteAsync(4096, memory.Memory));
+            using IoLease check = await file.ReadAsync(4096, 4096);
+            return (tail, end, check.Span.IndexOfAnyExcept((byte)0x5A) < 0);
+        });
+
+        Assert.Equal(10_000 - 8192, shortRead);
+        Assert.Equal("error 0x80070026", atEnd); // ERROR_HANDLE_EOF, on both paths
+        Assert.True(written);
+        RingPoolStatistics statistics = pool.GetStatistics();
+        if (direct)
+            Assert.True(statistics.DirectOperations >= 5, $"only {statistics.DirectOperations} direct operations"); // a call slower than 1 ms (a busy test machine) suspends the direct path
+        else
+            Assert.Equal(0, statistics.DirectOperations);
+    }
+
+    [Fact]
+    public async Task Operations_issued_together_stay_concurrent_on_a_ring_with_direct_io()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        long directAfterPairs = await pool.Run(async () =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                // two reads issued before either result is read: a ring must never run them one after the other
+                ValueTask<IoLease> a = file.ReadAsync(i * 8192L, 4096);
+                ValueTask<IoLease> b = file.ReadAsync(i * 8192L + 4096, 4096);
+                using IoLease first = await a;
+                using IoLease second = await b;
+            }
+
+            return pool.GetStatistics().DirectOperations;
+        });
+
+        Assert.Equal(0, directAfterPairs);
+    }
+
     [Fact]
     public async Task Scans_read_large_chunks_whatever_the_size_of_the_pool_buffers()
     {
