@@ -14,6 +14,7 @@
     <Description>Async-only disk I/O for .NET on the Windows 11 I/O ring (IoRing): continuations resume on the ring thread, no thread hop and no allocation per operation.</Description>
     <PackageTags>ioring;io_uring;windows;nvme;async;file;io;performance</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 

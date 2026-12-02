@@ -1,127 +1,135 @@
 # DiskRing
 
-I/O disque pour .NET sur l'API **IoRing de Windows 11** (l'équivalent d'io_uring). Le thread qui soumet est
-aussi le thread qui récolte : pas de callback, pas de continuation, pas de saut de thread.
+Async-only disk I/O for .NET on the **Windows 11 I/O ring** (IoRing, the Windows counterpart of io_uring).
+Awaits resume on the ring thread that completed the I/O: no thread hop and no allocation per operation.
 
 ```csharp
-using var file = RingFile.Open(@"data.bin");          // overlapped + unbuffered
-using var ring = new IoRing(depth: 128, bufferSize: 4096);
+await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 128, Buffers = 128, BufferSize = 4096 });
+using RingFile file = RingFile.Open(@"data.bin", pool: pool);
 
-foreach (Block block in ring.Read(file, offsets))         // lectures aléatoires, ordre de complétion
-    Process(block.Index, block.Data);
+using (IoLease page = await file.ReadAsync(offset, 4096))         // zero copy, into a ring-owned buffer
+    Parse(page.Span);
 
-foreach (Block chunk in ring.Scan(file))                  // lecture séquentielle, ordre du fichier
-    Process(chunk.Offset, chunk.Data);
+await foreach (IoBlock block in file.ReadManyAsync(offsets))      // random reads, completion order
+    Index(block.Index, block.Span);
 
-Span<byte> buffer = ring.BeginWrite();                    // écriture zero-copy dans un slot du ring
-Fill(buffer);
-ring.CommitWrite(file, offset, buffer.Length);
-ring.Flush(file);                                         // attend les écritures + FlushFileBuffers
+await foreach (IoBlock chunk in file.ScanAsync())                 // sequential read-ahead, file order
+    Hash(chunk.Span);
 
-using RingWriter writer = ring.CreateWriter(file);       // IBufferWriter<byte> séquentiel, write-behind
+await file.WriteAsync(offset, record, writeThrough: true);        // durable 4 KiB commit, ~41 µs at p50
+
+await using RingWriter writer = file.CreateWriter();             // PipeWriter-shaped sequential writer
 ```
 
-## Le problème : le coût par complétion
+Fastest form: run the pipeline **on** a ring thread, so every await resumes inline:
 
-Avec io_uring comme avec IoRing, l'approche habituelle en .NET rend chaque complétion
-au ThreadPool (`QueueUserWorkItem`). On économise des syscalls, mais on paie un saut de thread par I/O.
+```csharp
+Value[] values = await pool.Run(async () =>
+{
+    var results = new Value[keys.Length];
+    for (int i = 0; i < keys.Length; i++)
+        results[i] = await LookupAsync(file, keys[i]);   // dependent reads, no thread hop between them
+    return results;
+});
+```
 
-DiskRing ne cherche pas où exécuter la continuation : **il n'y a pas de continuation**.
+## Why
 
-## Le design en quatre décisions
+io_uring-style APIs submit and complete I/O in batches through rings shared with the kernel. In .NET the
+benefit usually disappears in the completion path: each completion is handed to the thread pool, one hop per
+I/O.
 
-1. **Pull, pas push.** Récolter une complétion, c'est l'étape suivante d'un `foreach`. Le code qui consomme
-   les données tourne sur le thread qui possède le ring, inline, au moment où il le décide. Un énumérateur
-   `ref struct` ne fait aucune allocation. Un `break` ou une exception draine proprement les opérations en vol.
-2. **Le ring possède sa mémoire.** `depth` slots de `bufferSize` octets, alignés sur 4 KiB, pinnés et
-   pré-enregistrés dans le kernel (`IORING_REF_REGISTERED`). Un slot porte au plus une opération en vol.
-   Avec une file de complétion de taille 2 × `depth`, la file de soumission ne peut jamais être pleine et la
-   file de complétion ne peut jamais déborder. Aucune gestion d'overflow n'est nécessaire.
-3. **Des syscalls par lots.** `Build*` et `PopIoRingCompletion` sont des fonctions user-mode liées avec
-   `[SuppressGCTransition]`. Seul `SubmitIoRing` entre dans le kernel : on soumet par lots (`depth/4`) et on
-   se réveille par lots (`in-flight/4` complétions).
-4. **Un ring par thread pour monter en charge.** Le parallélisme passe par la file NVMe, pas par des threads.
-   Quand le coût kernel par I/O sature un cœur, on ajoute un ring sur un autre thread, sans aucun partage
-   entre eux.
+DiskRing keeps the async model and moves the continuation instead: each ring has a dedicated thread, and an
+`await` issued from that thread resumes inline on it when the completion is reaped. On a ring thread, an
+awaited read costs the same CPU as the synchronous pull loop of the proof of concept (measured: 0.50 vs 0.49
+µs/op on the floor, 10.0-10.5 vs 10.3 µs/op on a real NVMe read).
 
-## Résultats
+## How it works
 
-Ryzen 9 7950X (16C/32T), 64 Go, Samsung 9100 PRO 4 To (PCIe 5.0, volume BitLocker), Windows 11 build 26300
-(HVCI actif), .NET 10.0.15. Conditions : cache froid à chaque run, chaque bloc lu vérifié, flush durable compté
-dans le temps des écritures, médiane de 3 runs. Rapport complet :
-bench/results/20261202-0118.md.
+- **A `RingPool` is the executor.** A few dedicated threads, each owning one Windows I/O ring, a slab of
+  aligned, pinned, kernel-registered buffers, and an inbox for work posted from other threads.
+- **One turn of a ring:** drain the inbox, reap completions (resuming their awaiters inline, which issue new
+  operations), submit everything built during the turn in one syscall, then sleep on "completion OR inbox".
+- **Every operation is a pooled `IValueTaskSource`**: a steady stream of awaits allocates nothing (tested).
+- **Called from any other thread**, an operation goes through the inbox of a ring and its awaiter resumes on
+  the thread pool: still 2x cheaper per read than `RandomAccess.ReadAsync`.
+- **Streams adapt to their consumer:** on a ring thread, `ScanAsync`/`ReadManyAsync` return ready blocks
+  synchronously; elsewhere the ring keeps the read window full on its own and the consumer only waits when no
+  block is ready.
+- **Scale out with rings, not with QD:** the kernel I/O path costs several µs per operation, so one ring tops
+  out around 110-135K random 4K reads per core; 32 rings reach 1.05M+.
 
-| Scénario | DiskRing | Meilleur .NET | Débit | CPU du process |
-|---|---|---|---:|---|
-| Lecture aléatoire 4 KiB | **1 056 591 IOPS** (32 rings) | 758 846 IOPS (`ReadAsync` NoBuffering QD128) | **1,39×** | 13,0 contre 17,1 µs/op |
-| Lecture séquentielle 1 MiB | **12,5 Go/s** (1 ring) | 11,7 Go/s (`ReadAsync` NoBuffering QD8) | **1,07×** | 0,42 contre 0,94 cœur |
-| Écriture séquentielle 1 MiB | **11,98 Go/s** (2 rings) | 11,20 Go/s (`WriteAsync` NoBuffering QD8) | **1,07×** | 1,96 contre 3,73 cœurs |
-| Écriture aléatoire 4 KiB | 240 943 IOPS (32 rings) | **321 641 IOPS** (`Write` NoBuffering, 32 threads) | **0,75×** | 42,9 contre 49,6 µs/op |
+## Performance
 
-**Ce qu'il faut retenir :**
+Ryzen 9 7950X (16C/32T), Samsung 9100 PRO 4 TB (PCIe 5.0), Windows 11 build 26300 with HVCI and BitLocker,
+.NET 10. Cold cache, every block read verified, writes include a durable flush, median of 3. Full report:
+bench/results/20261202-0301.md; lab notebook:
+[docs/experiments.md](docs/experiments.md).
 
-- **Efficacité CPU.** Une lecture 4K coûte **5,1 µs** de CPU au process avec un ring (120K IOPS sur 0,61 cœur),
-  contre 17 µs pour le meilleur .NET. En séquentiel, un seul ring sature le disque : 12,5 à 14,65 Go/s selon
-  les runs, avec moins d'un demi-cœur.
-- **Le « meilleur .NET » triche un peu.** Il a besoin du flag non documenté `(FileOptions)0x20000000`.
-  Face à ce qu'on écrit avec les options publiques (`FileStream`, `RandomAccess` buffered), DiskRing fait
-  **5,7×** en lecture aléatoire, **2,3×** en lecture séquentielle et **3,5×** en écriture séquentielle.
-- **MemoryMappedFile** n'est jamais compétitif à froid : 7,6K IOPS sur 1 thread, 135K sur 32 threads, 1,9 Go/s
-  en séquentiel. Un défaut de page, c'est une I/O à QD1.
-- **L'écriture aléatoire est la limite honnête.** Elle plafonne vers ~270-280K IOPS quelle que soit la
-  configuration de rings (balayage 8-32 threads × QD1-8 :
-  bench/results/20261202-0119-random-write-sweep.md).
-  La machine est alors saturée côté système (BitLocker, kernel, DPC). DiskRing y reste 2× plus sobre en CPU
-  process par écriture (25 contre 50 µs/op à 8 threads × QD4), mais ne dépasse pas 32 threads synchrones.
-- **Bruit de mesure.** Pendant les campagnes, ~7 cœurs étaient occupés par d'autres process.
-  Cela pénalise surtout les configurations à 32 threads, et rend la colonne `sys cores`
-  du rapport brut peu fiable.
+| Scenario | DiskRing | Best .NET API | Throughput | CPU per op |
+|---|---|---|---:|---:|
+| Random read 4 KiB | **1,054,189 IOPS** (32 rings) | 915,895 (`RandomAccess.ReadAsync`, NoBuffering, QD512) | **1.15x** | 20.9 vs 23.4 µs |
+| Sequential read 1 MiB | **14.68 GB/s** (1 ring) | 11.72 GB/s (`ReadAsync`, NoBuffering, QD8) | **1.25x** | 43 vs 107 µs |
+| WAL: 4 KiB commits, each durable | **22,337/s**, p50/p99 41/84 µs | 15,995/s, 60/107 µs (write-through handle) | **1.40x** | 24 vs 51 µs |
+| New file, 1 MiB writes | 5.28 GB/s (8 rings) | 5.34 GB/s (`WriteAsync`, QD8) | 0.99x | 245 vs 293 µs |
+| Sequential rewrite 1 MiB | 10.48 GB/s (2 rings) | 12.40 GB/s (`WriteAsync`, QD8) | 0.85x | 215 vs 444 µs |
+| Random write 4 KiB | 246,418 IOPS (8 rings) | 380,710 (32 synchronous threads) | 0.65x | 42 vs 55 µs |
 
-## Ce que l'expérience a appris (Windows 11 build 26300, NVMe PCIe 5.0)
+- **Reads: DiskRing wins everywhere**, and uses 2.5x less CPU on scans. Against what most code uses (`FileStream`,
+  buffered `RandomAccess`, memory-mapped files), the gap is 5x on random reads and 2.6x on scans.
+- **Writes: DiskRing is the cheapest in CPU everywhere** and wins latency-bound commits, but at equal
+  concurrency the I/O ring write path is slower than synchronous `WriteFile` on this machine (open question,
+  needs a kernel trace).
+- "Best .NET" needs the undocumented `(FileOptions)0x20000000` (NoBuffering); `MemoryMappedFile` reaches
+  143K IOPS and 2.1 GB/s cold.
 
-- **IoRing sur un handle synchrone sérialise tout** : ~13K IOPS quelle que soit la profondeur. `RingFile`
-  ouvre donc toujours en `FILE_FLAG_OVERLAPPED`, et jamais via `File.OpenHandle`, qui lierait le handle à l'IOCP
-  du ThreadPool.
-- **Le plancher, c'est le chemin kernel par I/O**, pas l'API. Sur cette machine (HVCI actif, BitLocker,
-  8 minifilters), une lecture 4K coûte ~5 µs de CPU au thread qui soumet, plus les DPC de complétion qui
-  tombent sur le même cœur. Un ring plafonne donc vers ~120K IOPS par cœur, et on monte en charge avec un ring
-  par thread. Ni la stratégie de réveil (1re complétion ou lot, spin-poll) ni les handles de fichiers
-  enregistrés n'ont d'effet mesurable sur ce plancher.
-- **L'écriture coûte deux fois plus cher que la lecture côté kernel** : ~11 µs par écriture 4K avec un ring,
-  contre ~5 µs par lecture. Le travail se fait dans le thread qui soumet (chiffrement BitLocker et chemin NTFS).
-  Un writer séquentiel sur un seul ring sature donc un cœur vers ~9 Go/s, et il faut deux rings pour
-  atteindre le disque.
-- **Les complétions sont visibles en user mode sans syscall** (spin-poll : latence QD1 de 57 µs contre 72 µs
-  avec submit+wait). Le réglage existe (`SpinPolls`, interne) mais il est désactivé par défaut : il brûle un
-  cœur pour 15 µs.
-- **Piège NTFS : ne jamais mélanger accès caché et non caché sur un même fichier.** Après une seule passe
-  buffered, même suivie d'une purge du cache, les lectures non cachées synchrones sur ce fichier passent
-  de ~390K à ~8K IOPS, le temps que la section de cache soit libérée (en différé). Le bench utilise donc des
-  fichiers séparés pour les deux familles d'API (`dotnet run ... -- diag` reproduit l'effet).
-- **Purger le cache sans être admin** : ouvrir puis fermer un handle `FILE_FLAG_NO_BUFFERING` quand aucun
-  handle caché n'est ouvert vide la section de cache du fichier. Cela permet des mesures « à froid » honnêtes
-  pour FileStream et MemoryMappedFile.
+## Usage rules
 
-## Lancer
+- **Never block a ring thread** (code started with `pool.Run`/`ForEachRing`, or resumed by an await on a
+  ring): it would freeze every operation of that ring. `ConfigureAwait(false)` leaves the ring.
+- **Dispose every `IoLease` exactly once**: an undisposed lease keeps a ring buffer out of circulation.
+  `IoBlock`s of an enumeration are borrowed and returned automatically.
+- **Unbuffered files** (the default) need sector-aligned offsets, lengths and memory addresses. Use
+  `IoLease` buffers or `RingMemory.Allocate` for your own memory.
+- **Do not mix cached and uncached access to the same file**: once NTFS has a cache section for a file,
+  uncached I/O on it can drop from 390K to 8K IOPS (see `docs/experiments.md`, E-04).
+- `RingFile.Dispose` closes the handle: every operation on the file must have completed. Dispose a pool after
+  its leases.
+- Opening a file and changing its length are synchronous metadata calls, like `File.OpenHandle`.
+
+## API
+
+| Type | Role |
+|---|---|
+| `RingPool` | The executor: `Shared`, `Run`, `ForEachRing`, `DisposeAsync`. |
+| `RingPoolOptions` | `Rings`, `Depth` (operations in flight per ring), `Buffers` x `BufferSize` (ring-owned memory), `SpinBeforeSleep` (latency vs CPU). |
+| `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
+| `IoLease` / `IoBlock` | A read result in a ring buffer: owned (dispose it) / borrowed from an enumeration. |
+| `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
+| `RingMemory` | 4 KiB-aligned native memory, already pinned. |
+
+The public surface is tracked in [src/DiskRing/PublicAPI.Unshipped.txt](src/DiskRing/PublicAPI.Unshipped.txt).
+Targets `net8.0` and `net10.0`; requires 64-bit Windows 11 (22H2 or later for writes).
+
+## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release
-dotnet run -c Release --project bench/DiskRing.Bench -- probe        # hypothèses plateforme
-dotnet run -c Release --project bench/DiskRing.Bench -- bench        # campagne complète (~10 min, ~100 Go de fichiers de test)
-dotnet run -c Release --project bench/DiskRing.Bench -- bench --reps 1 --filter "Random read"
+dotnet test tests/DiskRing.Tests -c Release                                # 28 tests, net8.0 and net10.0
+dotnet run -c Release --project bench/DiskRing.Bench -- quick             # inner loop: CPU per op, 5 reps (~3 min)
+dotnet run -c Release --project bench/DiskRing.Bench -- quick --filter m  # multi-ring scaling
+dotnet run -c Release --project bench/DiskRing.Bench -- compare a.json b.json
+dotnet run -c Release --project bench/DiskRing.Bench -- bench             # full campaign vs every .NET API (~8 min, ~230 GB written)
 ```
 
-Options : `--dir` (défaut `<bench dir>`), `--reps`, `--seconds`, `--write-seconds`, `--data-gib`,
-`--seq-gib`, `--seq-write-gib`, `--filter`, `--write-sweep` (ajoute le balayage threads × QD des écritures
-aléatoires). Chaque campagne écrit son rapport dans `bench/results/`. Une campagne complète écrit ~150 Go sur
-le disque testé.
+Benchmarks default to `<bench dir>` (`--dir` to change it) and create ~100 GB of test files.
+`quick` measures exact process cycles plus DPC/interrupt time, prints a noise gate (other processes burning
+CPU), a line per case, and a watchdog dump if a case stalls. Results go to `bench/results/` as Markdown/JSON.
 
-## Limites et suite
+`tools/trace.ps1` records a kernel trace of one benchmark case (elevated terminal) to answer the open
+questions in the lab notebook.
 
-- Windows 11 (22H2+ pour les écritures), process 64 bits. Un ring n'est pas thread-safe : c'est voulu.
-- Pas encore d'API `async`. La suite logique est **un `await` par lot, pas par I/O** : `SetIoRingCompletionEvent`
-  et un seul enregistrement de wait par lot gardent la boucle pull. Le saut de thread est alors amorti sur des
-  centaines d'I/O au lieu d'être payé à chacune.
-- Pas encore de scatter/gather (IoRing v4 : `BuildIoRingReadFileScatter`), ni de mélange lectures/écritures
-  dans un même ring pendant une énumération (ex. copie de fichier zero-copy : transférer un slot lu
-  directement en écriture).
+## Status
+
+Experimental (0.2.0-preview). Not done yet: scatter/gather (IoRing v4), a fallback backend for Windows 10 and
+Windows Server, a `Stream` adapter, unencrypted-volume measurements (BypassIO is blocked by BitLocker on the
+test machine). License: MIT.

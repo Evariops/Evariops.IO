@@ -20,5 +20,10 @@ TestResults/
 Thumbs.db
 .DS_Store
 
-# Benchmark data files (generated, tens of GiB) — reports in bench/results/ are kept
+# Local working notes (not part of the repository)
+*.local.md
+
+# Benchmark data files (generated, tens of GiB) and kernel traces — reports in bench/results/ are kept
 *.bin
+*.etl
+bench/results/traces/
