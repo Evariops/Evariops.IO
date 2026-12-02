@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-pack:
+    # The I/O ring needs Windows 11 / Server 2025 (build 26100: I/O ring v4, writes and scatter/gather).
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+
+      - name: Build (warnings are errors)
+        run: dotnet build DiskRing.slnx -c Release -warnaserror
+
+      - name: Test (net8.0 and net10.0)
+        run: dotnet test tests/DiskRing.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
+
+      - name: Pack
+        run: dotnet pack src/DiskRing/DiskRing.csproj -c Release --no-build -o artifacts
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: diskring-${{ github.run_number }}
+          path: |
+            artifacts/*.nupkg
+            TestResults/**/*.trx
+          if-no-files-found: ignore
