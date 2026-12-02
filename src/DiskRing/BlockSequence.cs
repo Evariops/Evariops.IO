@@ -53,10 +53,13 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private readonly RingThread _ring;
     private readonly RingFile _file;
     private readonly bool _scan;
-    private readonly int _blockLength;
+    private int _blockLength;          // scan: grows while the consumer keeps up with the device (see Grow)
     private readonly ReadOnlyMemory<long> _offsets;
     private readonly long _end;
-    private readonly int _window;
+    private readonly int _window;      // operations in flight at most (and the size of the queue)
+    private readonly int _maxBlockLength;
+    private int _depth;                // scan: operations in flight right now, from 1 up to _window
+    private int _waits;                // scan: times the consumer had to wait for the device
     private readonly CancellationToken _cancellationToken;
 
     private Mode _mode;
@@ -95,11 +98,15 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (scan)
         {
             // A scan reads into its own window of large chunks, whatever the size of the pool's lease buffers.
-            _blockLength = length == 0 ? ScanWindow.DefaultChunk : length;
-            if (_blockLength < 1 || _blockLength > ScanWindow.MaxChunk)
+            // Read-ahead adapts to the consumer: one small chunk in flight at first, more and larger ones each
+            // time the consumer has to wait for the device. A chunk size given by the caller is kept.
+            if (length < 0 || length > ScanWindow.MaxChunk)
                 throw new ArgumentOutOfRangeException(nameof(length), length, $"A scan chunk is at most {ScanWindow.MaxChunk} bytes.");
+            _maxBlockLength = length == 0 ? ScanWindow.MaxAdaptiveChunk : length;
+            _blockLength = length == 0 ? Math.Max(ScanWindow.StartChunk, file.Alignment) : length;
             file.CheckAligned(start, _blockLength);
-            _window = Math.Min(ScanWindow.DepthFor(_blockLength, file.Pool.Options.ScanReadAhead), _ring.Depth);
+            _window = Math.Min(ScanWindow.DepthFor(_maxBlockLength, file.Pool.Options.ScanReadAhead), _ring.Depth);
+            _depth = 1;
         }
         else
         {
@@ -107,6 +114,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             if ((uint)_blockLength > (uint)_ring.BufferSize)
                 throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the pool buffer size ({_ring.BufferSize}).");
             _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount));
+            _maxBlockLength = _blockLength;
+            _depth = _window;
         }
 
         _queue = new IoOp[_window];
@@ -150,6 +159,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
 
         if (TryAdvance(out bool hasBlock))
             return new ValueTask<bool>(hasBlock);
+        Grow();
+        Refill();
         _core.Reset();
         _waiting = Waiting.MoveNext;
         return new ValueTask<bool>(this, _core.Version);
@@ -194,6 +205,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
                 }
                 else
                 {
+                    owner.Grow();
+                    owner.Refill();
                     owner._waiting = Waiting.MoveNext;
                 }
             }
@@ -248,6 +261,10 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             if (TryTake(out bool hasBlock))
                 return new ValueTask<bool>(hasBlock);
 
+            int depth = _depth, chunk = _blockLength;
+            Grow();
+            if (depth != _depth || chunk != _blockLength)
+                _ring.Post(_pump); // refill with the larger window
             _core.Reset();
             _core.RunAsynchronously = true; // never resume the consumer inside the ring's lock
             _consumerWaiting = true;
@@ -376,12 +393,27 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
 
     private bool HasMoreRequests => _scan ? _nextOffset < _end : _nextIndex < _offsets.Length;
 
+    /// <summary>
+    /// Scan: the consumer has to wait for the device, so more read-ahead would help: one more operation in
+    /// flight and chunks twice as large, up to the limits. A consumer slower than the device never comes here
+    /// after the first read and keeps its small window. (Ring thread; under _gate in pump mode.)
+    /// </summary>
+    private void Grow()
+    {
+        if (!_scan || _waits++ == 0)
+            return;
+        if (_depth < _window)
+            _depth++;
+        if (_blockLength < _maxBlockLength)
+            _blockLength = Math.Min(_blockLength * 2, _maxBlockLength);
+    }
+
     private void Refill()
     {
-        while (_outstanding < _window && HasMoreRequests)
+        while (_outstanding < _depth && HasMoreRequests)
         {
             int slot = -1;
-            if (_scan && !(_scanWindow ??= _file.Pool.RentScanWindow(_blockLength)).TryTake(out slot))
+            if (_scan && !(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out slot))
                 break; // every chunk is in flight or still with the consumer: its next MoveNext refills
 
             IoOp op = _ring.RentOp();

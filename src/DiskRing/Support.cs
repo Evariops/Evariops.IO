@@ -26,26 +26,34 @@ public sealed class IoRingException : IOException
 
 /// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
 /// <summary>
-/// Read-ahead memory of one sequential scan: a few large sector-aligned chunks, owned by the scan while it
-/// runs. Scans do not use the ring's lease buffers, so a pool tuned for small random reads still scans in
-/// large requests (measured with the default pool: 4.8 GB/s in 64 KiB requests, 9.7 GB/s and a fifth of the
-/// CPU in 1 MiB requests).
+/// Read-ahead memory of one sequential scan: a few sector-aligned chunks, owned by the scan while it runs.
+/// Scans do not use the ring's lease buffers, so a pool tuned for small random reads still scans in large
+/// requests. Each chunk is allocated when first used, at the size the scan asks for then: a scan whose
+/// consumer is slower than the device stays at one small chunk in flight, a fast one grows to a few large ones.
 /// </summary>
 internal sealed unsafe class ScanWindow
 {
-    public const int DefaultChunk = 1 << 20;
+    /// <summary>First chunk of a scan that chooses its own chunk size.</summary>
+    public const int StartChunk = 128 << 10;
+
+    /// <summary>Largest chunk such a scan grows to (measured: 60 µs of CPU per MiB at 4 MiB, 97 at 1 MiB, 150 at 256 KiB, same throughput).</summary>
+    public const int MaxAdaptiveChunk = 4 << 20;
+
+    /// <summary>Largest chunk a caller may ask for.</summary>
     public const int MaxChunk = 8 << 20;
 
-    private byte* _memory;
+    private readonly nint[] _memory;
+    private readonly int[] _capacity;
     private readonly NativeMemoryManager?[] _managers;
     private readonly int[] _free;
     private int _freeCount;
+    private bool _freed;
 
-    public ScanWindow(int chunkSize, int count)
+    public ScanWindow(int count)
     {
-        ChunkSize = chunkSize;
         Count = count;
-        _memory = (byte*)NativeMemory.AlignedAlloc((nuint)chunkSize * (nuint)count, 4096);
+        _memory = new nint[count];
+        _capacity = new int[count];
         _managers = new NativeMemoryManager?[count];
         _free = new int[count];
         for (int i = count - 1; i >= 0; i--)
@@ -54,19 +62,29 @@ internal sealed unsafe class ScanWindow
 
     ~ScanWindow() => Free(); // a scan that was never disposed
 
-    public int ChunkSize { get; }
-
     public int Count { get; }
+
+    /// <summary>Bytes currently allocated for this window.</summary>
+    public long Bytes
+    {
+        get
+        {
+            long total = 0;
+            foreach (int capacity in _capacity)
+                total += capacity;
+            return total;
+        }
+    }
 
     /// <summary>Requests in flight for a chunk size and a read-ahead in bytes: between 4 and 32 requests.</summary>
     public static int DepthFor(int chunkSize, int readAhead) => Math.Clamp(readAhead / chunkSize, 4, 32);
 
-    public byte* Pointer(int slot) => _memory + (nint)slot * ChunkSize;
+    public byte* Pointer(int slot) => (byte*)_memory[slot];
 
-    public NativeMemoryManager Manager(int slot) => _managers[slot] ??= new NativeMemoryManager(Pointer(slot), ChunkSize);
+    public NativeMemoryManager Manager(int slot) => _managers[slot] ??= new NativeMemoryManager((byte*)_memory[slot], _capacity[slot]);
 
-    /// <summary>A free chunk, if any: chunks the consumer still holds are not free yet.</summary>
-    public bool TryTake(out int slot)
+    /// <summary>A free chunk of at least <paramref name="size"/> bytes, if any: chunks the consumer still holds are not free yet.</summary>
+    public bool TryTake(int size, out int slot)
     {
         lock (_free)
         {
@@ -77,6 +95,15 @@ internal sealed unsafe class ScanWindow
             }
 
             slot = _free[--_freeCount];
+            if (_capacity[slot] < size)
+            {
+                if (_memory[slot] != 0)
+                    NativeMemory.AlignedFree((void*)_memory[slot]);
+                _memory[slot] = (nint)NativeMemory.AlignedAlloc((nuint)size, 4096);
+                _capacity[slot] = size;
+                _managers[slot] = null;
+            }
+
             return true;
         }
     }
@@ -89,14 +116,23 @@ internal sealed unsafe class ScanWindow
 
     public void Free()
     {
-        byte* memory = _memory;
-        _memory = null;
-        if (memory is not null)
-            NativeMemory.AlignedFree(memory);
+        lock (_free)
+        {
+            if (_freed)
+                return;
+            _freed = true;
+            for (int i = 0; i < _memory.Length; i++)
+            {
+                if (_memory[i] != 0)
+                    NativeMemory.AlignedFree((void*)_memory[i]);
+                _memory[i] = 0;
+                _capacity[i] = 0;
+            }
+        }
+
         GC.SuppressFinalize(this);
     }
 }
-
 internal sealed unsafe class NativeMemoryManager(byte* pointer, int length) : MemoryManager<byte>
 {
     public override Span<byte> GetSpan() => new(pointer, length);

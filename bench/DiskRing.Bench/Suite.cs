@@ -612,7 +612,7 @@ internal sealed partial class Suite
                     ops++;
                 }
 
-                return new Counters(ops, bytes);
+                return new Counters(bytes / Large, bytes); // per MiB, whatever the chunk size the scan chose
             }).GetAwaiter().GetResult();
         }
         finally

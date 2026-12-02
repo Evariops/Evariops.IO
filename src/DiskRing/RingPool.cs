@@ -359,22 +359,24 @@ public sealed class RingPool : IAsyncDisposable
     // Windows of the default shape are kept for the next scan: their pages are already faulted in.
     private readonly System.Collections.Concurrent.ConcurrentQueue<ScanWindow> _scanWindows = new();
     private int _scanWindowCount;
-    private const int CachedScanWindows = 4;
+    private const int CachedScanWindows = 2; // their chunks stay allocated: up to 20 MiB each after a fast scan
 
-    internal ScanWindow RentScanWindow(int chunkSize)
+    internal ScanWindow RentScanWindow(int chunks)
     {
-        if (chunkSize == ScanWindow.DefaultChunk && _scanWindows.TryDequeue(out ScanWindow? cached))
+        if (_scanWindows.TryDequeue(out ScanWindow? cached))
         {
             Interlocked.Decrement(ref _scanWindowCount);
-            return cached;
+            if (cached.Count >= chunks)
+                return cached;
+            cached.Free();
         }
 
-        return new ScanWindow(chunkSize, ScanWindow.DepthFor(chunkSize, Options.ScanReadAhead) + 1); // + the chunk the consumer is looking at
+        return new ScanWindow(chunks);
     }
 
     internal void ReturnScanWindow(ScanWindow window)
     {
-        bool cacheable = window.ChunkSize == ScanWindow.DefaultChunk && Volatile.Read(ref _disposed) == 0;
+        bool cacheable = Volatile.Read(ref _disposed) == 0;
         if (cacheable)
         {
             if (Interlocked.Increment(ref _scanWindowCount) <= CachedScanWindows)

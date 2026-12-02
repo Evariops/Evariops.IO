@@ -10,6 +10,8 @@ namespace DiskRing;
 /// <para>Async only: <c>Read</c>, <c>Write</c> and <c>CopyTo</c> throw <see cref="NotSupportedException"/>.
 /// <see cref="CopyToAsync(Stream, int, CancellationToken)"/> hands the ring buffers to the destination
 /// without an intermediate copy.</para>
+/// <para>Its awaits keep the caller's context on purpose: on a ring thread the stream then stays on the ring
+/// (a continuation without a context that completes on a ring thread is sent to the thread pool by the runtime).</para>
 /// <para>A write stream writes each buffer once it is full and the last, partial one when it is disposed:
 /// <see cref="FlushAsync(CancellationToken)"/> only waits for buffer space (back-pressure). Dispose it with
 /// <c>await using</c>; a synchronous <c>Dispose</c> blocks the calling thread and is refused on a ring thread.</para>
@@ -146,7 +148,7 @@ public sealed class RingStream : Stream
 
     private async ValueTask<int> ReadBlockAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
-        if (!await NextBlockAsync(cancellationToken).ConfigureAwait(false))
+        if (!await NextBlockAsync(cancellationToken))
             return 0;
         return CopyOut(buffer.Span);
     }
@@ -156,12 +158,12 @@ public sealed class RingStream : Stream
     {
         ValidateCopyToArguments(destination, bufferSize);
         ThrowIfNotReadable();
-        while (!_rest.IsEmpty || await NextBlockAsync(cancellationToken).ConfigureAwait(false))
+        while (!_rest.IsEmpty || await NextBlockAsync(cancellationToken))
         {
             ReadOnlyMemory<byte> chunk = _rest;
             _rest = default;
             _position += chunk.Length;
-            await destination.WriteAsync(chunk, cancellationToken).ConfigureAwait(false);
+            await destination.WriteAsync(chunk, cancellationToken);
         }
     }
 
@@ -185,7 +187,7 @@ public sealed class RingStream : Stream
                 if (_stale is { } stale)
                 {
                     _stale = null;
-                    await stale.DisposeAsync().ConfigureAwait(false);
+                    await stale.DisposeAsync();
                 }
 
                 if (_position >= _file.Length)
@@ -195,7 +197,7 @@ public sealed class RingStream : Stream
             }
 
             _block = default;
-            if (!await _blocks.MoveNextAsync().ConfigureAwait(false))
+            if (!await _blocks.MoveNextAsync())
             {
                 Retire(); // the file may grow: the next read looks at its length again
                 return false;
@@ -288,12 +290,12 @@ public sealed class RingStream : Stream
         try
         {
             if (_writer is not null)
-                await _writer.DisposeAsync().ConfigureAwait(false);
+                await _writer.DisposeAsync();
             Retire();
             if (_stale is { } stale)
             {
                 _stale = null;
-                await stale.DisposeAsync().ConfigureAwait(false);
+                await stale.DisposeAsync();
             }
         }
         finally

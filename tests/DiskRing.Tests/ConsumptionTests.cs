@@ -225,7 +225,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         var lengths = new List<int>();
         var copy = new MemoryStream();
-        await foreach (IoBlock chunk in file.ScanAsync())
+        await foreach (IoBlock chunk in file.ScanAsync(chunkSize: 1 << 20))
         {
             lengths.Add(chunk.Length);
             copy.Write(chunk.Span);
@@ -233,6 +233,107 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         Assert.Equal([1 << 20, 1 << 20, 1 << 20, 123], lengths);
         Assert.Equal(content, copy.ToArray());
+    }
+
+    [Fact]
+    public async Task A_scan_grows_its_chunks_while_the_consumer_keeps_up_with_the_device()
+    {
+        byte[] content = Content(48 << 20);
+        string path = Path.Combine(_dir, "fast.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        var lengths = new List<int>();
+        long position = 0;
+        bool intact = true;
+        await foreach (IoBlock chunk in file.ScanAsync())
+        {
+            lengths.Add(chunk.Length);
+            intact &= chunk.Offset == position && chunk.Span.SequenceEqual(content.AsSpan((int)position, chunk.Length));
+            position += chunk.Length;
+        }
+
+        Assert.True(intact);
+        Assert.Equal(content.Length, position);
+        Assert.Equal(128 << 10, lengths[0]);
+        Assert.Equal(4 << 20, lengths.Max()); // a consumer that only compares bytes waits for the device: the chunks grow to the limit
+    }
+
+    [Fact]
+    public async Task A_scan_keeps_a_small_window_for_a_consumer_slower_than_the_device()
+    {
+        string path = NewContentFile(4 << 20);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        var lengths = new List<int>();
+        await foreach (IoBlock chunk in file.ScanAsync())
+        {
+            lengths.Add(chunk.Length);
+            await Task.Delay(5); // the next chunk is ready long before the consumer asks for it
+        }
+
+        Assert.Equal(4 << 20, lengths.Sum());
+        Assert.True(lengths.Max() <= 256 << 10, $"a slow consumer got chunks of {lengths.Max()} bytes");
+    }
+
+    [Fact]
+    public async Task A_stream_copied_on_a_ring_stays_on_it_and_grows_its_chunks()
+    {
+        byte[] content = Content(48 << 20);
+        string path = Path.Combine(_dir, "copy.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+        var sink = new RecordingStream();
+
+        await pool.Run(async () =>
+        {
+            await using RingStream stream = file.CreateReadStream();
+            await stream.CopyToAsync(sink);
+        });
+
+        Assert.Equal(content.Length, sink.Sizes.Sum(s => (long)s));
+        Assert.True(sink.OffRing == 0, $"{sink.OffRing} of {sink.Sizes.Count} writes ran off the ring");
+        Assert.True(sink.Sizes.Max() == 4 << 20, $"largest chunk {sink.Sizes.Max()}, {sink.Sizes.Count} writes");
+    }
+
+    private sealed class RecordingStream : Stream
+    {
+        public List<int> Sizes { get; } = [];
+
+        public int OffRing { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Sizes.Add(buffer.Length);
+            if (!OnRingThread)
+                OffRing++;
+            return default;
+        }
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     [Fact]

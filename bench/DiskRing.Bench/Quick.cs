@@ -904,7 +904,7 @@ internal static partial class Quick
                     n++;
                 }
 
-                return (n, bytes);
+                return (bytes / Large, bytes); // per MiB, whatever the chunk size the scan chose
             }
         }, async () =>
         {
