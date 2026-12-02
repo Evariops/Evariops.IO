@@ -454,7 +454,6 @@ public sealed unsafe class RingFile : IDisposable
         op.Offset = offset;
         op.Length = length;
         op.CancellationToken = cancellationToken;
-        op.Core.RunAsynchronously = !onRing && Pool.Options.ExternalContinuations == ExternalContinuations.ThreadPool;
         return op;
     }
 

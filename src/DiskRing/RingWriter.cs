@@ -346,7 +346,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         _core.Reset();
         RingThread? current = RingThread.Current;
         _core.RunAsynchronously = (current is null || current.Pool != _file.Pool)
-            && _file.Pool.Options.ExternalContinuations == ExternalContinuations.ThreadPool;
+            && _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
     }
 
     private void ThrowIfFailed()

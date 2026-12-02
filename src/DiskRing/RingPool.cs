@@ -29,14 +29,27 @@ internal enum ExternalRouting
 /// <summary>Where the awaiter of an operation started outside the pool resumes.</summary>
 internal enum ExternalContinuations
 {
-    /// <summary>On the thread pool (safe default: user code never runs on a ring thread unless asked).</summary>
+    /// <summary>Always on the thread pool (its high-priority queue, like the I/O completions of .NET).</summary>
     ThreadPool,
 
     /// <summary>
-    /// Inline on the ring thread: the async flow moves onto the ring and its next operations are issued
-    /// directly. Faster, but that code must never block.
+    /// Always inline on the ring thread, under the ring's context: the async flow moves onto the ring and
+    /// stays there. Fastest, but that code must never block.
     /// </summary>
     Inline,
+
+    /// <summary>
+    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (default).
+    /// A turn of the ring runs continuations inline for at most <see cref="RingPoolOptions.InlineBudget"/>
+    /// (the rest of the turn goes to the thread pool); a continuation that runs longer than 8 budgets
+    /// suspends inlining on that ring for 100 times its duration. Short continuations (a lookup, a parse of
+    /// one block) cost no thread hop, long or blocking ones cannot hold a ring for more than about 1 % of its
+    /// time, and CPU-heavy consumers keep the whole thread pool. When the thread pool stops starting what a
+    /// ring hands to it (starvation), the ring keeps its continuations instead. The continuation runs without
+    /// the ring's context: unlike <see cref="Inline"/>, awaits of other things inside it do not come back
+    /// to the ring.
+    /// </summary>
+    Adaptive,
 }
 
 public sealed record RingPoolOptions
@@ -79,11 +92,21 @@ public sealed record RingPoolOptions
 
     internal ThreadPriority Priority { get; init; } = ThreadPriority.Normal;
 
+    private readonly ExternalContinuations _externalContinuations = ExternalContinuations.Adaptive;
+
+    /// <summary>Where awaiters without a ring context resume. <see cref="ResumeCallersOnRing"/> forces Inline.</summary>
     internal ExternalContinuations ExternalContinuations
     {
-        get => ResumeCallersOnRing ? ExternalContinuations.Inline : ExternalContinuations.ThreadPool;
-        init => ResumeCallersOnRing = value == ExternalContinuations.Inline;
+        get => ResumeCallersOnRing ? ExternalContinuations.Inline : _externalContinuations;
+        init
+        {
+            ResumeCallersOnRing = value == ExternalContinuations.Inline;
+            _externalContinuations = value == ExternalContinuations.Inline ? ExternalContinuations.Adaptive : value;
+        }
     }
+
+    /// <summary>Time a ring spends per turn in inline continuations of callers that are not bound to it (Adaptive).</summary>
+    internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(50);
 
     /// <summary>
     /// A-8: which ring serves callers outside the pool. Round-robin measured 1.7-3.7x the throughput of a

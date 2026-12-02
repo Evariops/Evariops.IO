@@ -11,7 +11,7 @@ namespace DiskRing.Bench;
 /// plus DPC/ISR time, 5 alternating repetitions. Decides the parity question (A-0 in docs/experiments.md) and every
 /// micro-decision after it. <c>bench quick [--reps 5] [--seconds 2] [--filter id] [--out file.json]</c>
 /// </summary>
-internal static class Quick
+internal static partial class Quick
 {
     private const FileOptions NoBuffering = (FileOptions)0x20000000;
     private const int Small = 4096;
@@ -40,7 +40,7 @@ internal static class Quick
             Console.WriteLine($"{c.Id,-24} {c.Name}");
     }
 
-    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t."];
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i."];
 
     private static QuickCase[] Select(string? filter) => Cases().Where(c => filter is null
         ? !s_optIn.Any(p => c.Id.StartsWith(p))
@@ -319,6 +319,9 @@ internal static class Quick
             yield return new($"e.ring.r{rings}.inline.rr", $"S1 off ring · 256 thread-pool tasks, {rings} rings, inline + round-robin", () => ExternalMultiRing(rings, d, 256, ExternalRouting.RoundRobin, ExternalContinuations.Inline));
         }
         yield return new("e.net.qd256", "S1 off ring · RandomAccess.ReadAsync NoBuffering QD256", () => NetRandom(256));
+
+        foreach (QuickCase c in IntegrationCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>

@@ -20,7 +20,8 @@ internal interface IOpTarget
 /// Continuation machinery shared by every awaitable of the executor (a ring-aware
 /// <see cref="ManualResetValueTaskSourceCore{TResult}"/>). The rule that makes the executor cheap:
 /// a completion signaled on a ring thread resumes an awaiter of that same ring <b>inline</b>, with no
-/// allocation, no queue and no thread hop. Anything else goes to the thread pool or to the captured context.
+/// allocation, no queue and no thread hop. An awaiter without a context (thread-pool code) resumes inline too
+/// while the ring has time for it, and on the thread pool otherwise (see <see cref="ExternalContinuations"/>).
 /// </summary>
 internal struct RingCompletionCore
 {
@@ -32,6 +33,9 @@ internal struct RingCompletionCore
     private object? _scheduler;
     private Exception? _error;
     private volatile bool _completed;
+    private bool _pinned;                    // the awaiter runs under the signaling ring's context: always inline
+    private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier
+    private object? _queuedState;
 
     public short Version;
 
@@ -52,6 +56,9 @@ internal struct RingCompletionCore
         _executionContext = null;
         _scheduler = null;
         _error = null;
+        _pinned = false;
+        _queued = null;
+        _queuedState = null;
         RunAsynchronously = false;
     }
 
@@ -106,6 +113,8 @@ internal struct RingCompletionCore
             {
                 if (owner is null || ring.Ring != owner)
                     _scheduler = context; // another ring: go back to it
+                else
+                    _pinned = true;       // code that lives on this ring (RingPool.Run): it stays there
             }
             else if (context is not null && context.GetType() != typeof(SynchronizationContext))
             {
@@ -130,19 +139,42 @@ internal struct RingCompletionCore
             // Never run inline here, that would recurse into the awaiter's MoveNext while it is still on
             // the stack. An awaiter that asked to resume on the ring still goes to the ring, so the behavior
             // does not depend on timing.
-            if (!RunAsynchronously && owner is not null && _scheduler is null && _executionContext is null)
+            if (!RunAsynchronously && owner is not null && _scheduler is null && _executionContext is null
+                && (_pinned || owner.ExternalMode == ExternalContinuations.Inline))
                 owner.Post(new Invocation(continuation, state));
             else
                 Dispatch(continuation, state, forceAsync: true);
         }
     }
 
-    public void SetResult() => Signal();
+    public void SetResult() => Signal(null, null);
 
     public void SetException(Exception error)
     {
         _error = error;
-        Signal();
+        Signal(null, null);
+    }
+
+    /// <summary>
+    /// Completion of an operation of <paramref name="ring"/>, signaled on its thread. <paramref name="carrier"/>
+    /// is the object that owns this core: it carries the continuation to the thread pool when needed.
+    /// </summary>
+    public void SetResult(RingThread ring, IThreadPoolWorkItem carrier) => Signal(ring, carrier);
+
+    public void SetException(Exception error, RingThread ring, IThreadPoolWorkItem carrier)
+    {
+        _error = error;
+        Signal(ring, carrier);
+    }
+
+    /// <summary>Thread pool: runs the continuation queued by <see cref="Signal"/> through the carrier.</summary>
+    public void RunQueued()
+    {
+        Action<object?> continuation = _queued!;
+        object? state = _queuedState;
+        _queued = null;
+        _queuedState = null;
+        continuation(state); // may recycle this core: nothing is touched afterwards
     }
 
     // Order matters. Claim the continuation slot first, then publish completion: once an awaiter can observe
@@ -150,15 +182,42 @@ internal struct RingCompletionCore
     // thread must not write to it any more. (Publishing first let a late CompareExchange plant the
     // "completed" sentinel into the next use of a recycled operation: double resumption, found by the
     // multi-ring stress in bench quick, see docs/experiments.md.)
-    private void Signal()
+    private void Signal(RingThread? ring, IThreadPoolWorkItem? carrier)
     {
         Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);
         object? state = _state;
         bool runAsynchronously = RunAsynchronously;
         SignalWindowHook?.Invoke();
         _completed = true;
-        if (continuation is not null)
+        if (continuation is null)
+            return; // no awaiter yet: it may consume the result from now on, the core is no longer ours
+
+        // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
+        if (ring is null || runAsynchronously || _scheduler is not null || _executionContext is not null)
+        {
             Dispatch(continuation, state, runAsynchronously);
+            return;
+        }
+
+        ExternalContinuations mode = _pinned ? ExternalContinuations.Inline : ring.ExternalMode;
+        if (mode == ExternalContinuations.Inline)
+        {
+            continuation(state);
+        }
+        else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
+        {
+            ring.RunInline(continuation, state);
+        }
+        else if (carrier is not null)
+        {
+            _queued = continuation;
+            _queuedState = state;
+            ThreadPoolHighPriority.Queue(carrier);
+        }
+        else
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(continuation, state, preferLocal: false);
+        }
     }
 
     private static readonly bool s_checkDispatches = IoOp.TraceResets;
@@ -209,6 +268,40 @@ internal struct RingCompletionCore
     private sealed class ContextInvocation(ExecutionContext context, Invocation invocation)
     {
         public void Run() => ExecutionContext.Run(context, static s => ((Invocation)s!).Invoke(), invocation);
+    }
+}
+
+/// <summary>
+/// The thread pool's high-priority queue, where .NET itself runs the continuations of its I/O completions:
+/// work queued there overtakes ordinary work items, so I/O keeps flowing when the pool is saturated or
+/// starved. The entry point is internal to the runtime: without it, the ordinary queue is used.
+/// </summary>
+internal static class ThreadPoolHighPriority
+{
+    private static readonly Action<IThreadPoolWorkItem>? s_queue = Find();
+
+    public static bool IsAvailable => s_queue is not null;
+
+    public static void Queue(IThreadPoolWorkItem item)
+    {
+        if (s_queue is { } queue)
+            queue(item);
+        else
+            ThreadPool.UnsafeQueueUserWorkItem(item, preferLocal: false);
+    }
+
+    private static Action<IThreadPoolWorkItem>? Find()
+    {
+        try
+        {
+            return typeof(ThreadPool)
+                .GetMethod("UnsafeQueueHighPriorityWorkItemInternal", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static, [typeof(IThreadPoolWorkItem)])
+                ?.CreateDelegate<Action<IThreadPoolWorkItem>>();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
     }
 }
 

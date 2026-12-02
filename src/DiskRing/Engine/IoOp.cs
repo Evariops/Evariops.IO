@@ -19,7 +19,7 @@ internal enum OpKind : byte
 /// One pooled I/O operation and its awaitable. Recycled once its result is read (or by its target), so a
 /// steady stream of operations allocates nothing.
 /// </summary>
-internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>
+internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IThreadPoolWorkItem
 {
     public readonly RingThread Ring;
     public RingCompletionCore Core;
@@ -160,14 +160,21 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         try
         {
             if (hr < 0)
-                Core.SetException(ToException());
+                Core.SetException(ToException(), Ring, this);
             else
-                Core.SetResult();
+                Core.SetResult(Ring, this);
         }
         catch (InvalidOperationException e) when (TraceResets)
         {
             throw new InvalidOperationException(e.Message + History(), e);
         }
+    }
+
+    /// <summary>Thread pool: the awaiter's continuation, when the ring handed it over instead of running it inline.</summary>
+    void IThreadPoolWorkItem.Execute()
+    {
+        Ring.NoteShedRun();
+        Core.RunQueued();
     }
 
     public Exception ToException()

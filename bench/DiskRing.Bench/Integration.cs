@@ -1,0 +1,424 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace DiskRing.Bench;
+
+// Integration scenarios ("i." cases): how a data-intensive application behaves when it consumes the library
+// the way applications do, from thread-pool code, next to its own CPU work, under starvation and overload.
+// Every case runs the same consumer code against the best .NET API (RandomAccess.ReadAsync, NoBuffering) and
+// against DiskRing in its consumption modes, with the pool options an application gets by default.
+//
+// Shape of a case: the workload starts during setup and reaches a steady state; the measured body only
+// counts what completes during the window; cleanup stops it.
+internal static partial class Quick
+{
+    private enum Api
+    {
+        /// <summary>RandomAccess.ReadAsync on an asynchronous NoBuffering handle, caller memory.</summary>
+        Net,
+
+        /// <summary>DiskRing from the thread pool, leases (default options: adaptive resumption).</summary>
+        Ring,
+
+        /// <summary>DiskRing from the thread pool, leases, continuations always on the thread pool.</summary>
+        RingTp,
+
+        /// <summary>DiskRing from the thread pool, caller memory (default options).</summary>
+        RingMem,
+
+        /// <summary>DiskRing from the thread pool with ResumeCallersOnRing: callers move to the rings.</summary>
+        RingResume,
+
+        /// <summary>DiskRing with the callers started on the rings (ForEachRing).</summary>
+        RingOnRing,
+    }
+
+    private enum Pressure
+    {
+        None,
+
+        /// <summary>Every thread-pool worker is blocked (the textbook starvation: sync-over-async somewhere else in the app).</summary>
+        Starved,
+
+        /// <summary>The thread pool is saturated by CPU-bound work items of 2 ms.</summary>
+        Busy,
+    }
+
+    private static string Id(Api api) => api switch
+    {
+        Api.Net => "net",
+        Api.Ring => "ring",
+        Api.RingTp => "ring.tp",
+        Api.RingMem => "ring.mem",
+        Api.RingResume => "ring.resume",
+        _ => "ring.on",
+    };
+
+    private static string Name(Api api) => api switch
+    {
+        Api.Net => "RandomAccess.ReadAsync NoBuffering",
+        Api.Ring => "DiskRing leases (default)",
+        Api.RingTp => "DiskRing leases, pool continuations",
+        Api.RingMem => "DiskRing caller memory (default)",
+        Api.RingResume => "DiskRing ResumeCallersOnRing",
+        _ => "DiskRing callers on the rings",
+    };
+
+    private static IEnumerable<QuickCase> IntegrationCases()
+    {
+        Api[] all = [Api.Net, Api.Ring, Api.RingTp, Api.RingMem, Api.RingResume, Api.RingOnRing];
+        Api[] modes = [Api.Net, Api.Ring, Api.RingTp, Api.RingResume, Api.RingOnRing];
+
+        // I-1 / I-2: callers that await one 4K read at a time, from 1 (latency) to 4096 (throughput)
+        foreach (int callers in new[] { 1, 16, 256, 4096 })
+            foreach (Api api in all)
+                yield return new($"i.load.c{callers}.{Id(api)}", $"I-1 {callers} callers · {Name(api)}", () => Callers(api, callers));
+
+        // I-3: CPU work on every block (a lookup: 5 µs, a decode: 50 µs, a heavy parse: 500 µs), 256 callers
+        foreach (int work in new[] { 5, 50, 500 })
+            foreach (Api api in modes)
+                yield return new($"i.work.w{work}.{Id(api)}", $"I-3 256 callers, {work} µs of CPU per block · {Name(api)}", () => Callers(api, 256, work));
+
+        // I-4: the rest of the application starves the thread pool while 64 callers read
+        foreach (Api api in modes)
+            yield return new($"i.starved.{Id(api)}", $"I-4 64 callers, thread pool starved · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Starved));
+
+        // I-5: the rest of the application keeps every thread-pool worker busy with CPU work
+        foreach (Api api in modes)
+            yield return new($"i.busy.{Id(api)}", $"I-5 64 callers, thread pool busy · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Busy));
+
+        // I-6: far more callers than the device can serve at once
+        foreach (int callers in new[] { 10_000, 100_000 })
+            foreach (Api api in new[] { Api.Net, Api.Ring, Api.RingResume })
+                yield return new($"i.over.c{callers / 1000}k.{Id(api)}", $"I-6 {callers:N0} callers · {Name(api)}", () => Callers(api, callers));
+
+        // Inline budget of the adaptive mode (x.budget.*): what a turn may spend in inline continuations
+        foreach (int budget in new[] { 10, 25, 50, 100, 200, 400 })
+        {
+            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { InlineBudget = TimeSpan.FromMicroseconds(budget) };
+            yield return new($"x.budget.b{budget}.c16", $"budget {budget} µs · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"x.budget.b{budget}.c256", $"budget {budget} µs · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"x.budget.b{budget}.w5", $"budget {budget} µs · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"x.budget.b{budget}.w50", $"budget {budget} µs · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
+            yield return new($"x.budget.b{budget}.busy", $"budget {budget} µs · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+        }
+
+        // I-7: synchronous code that blocks on asynchronous reads, on its own threads and on the thread pool
+        foreach (bool onPool in new[] { false, true })
+        {
+            string where = onPool ? "pool" : "threads";
+            string label = onPool ? "64 blocking loops on the thread pool" : "64 blocking threads";
+            yield return new($"i.sync.{where}.net.sync", $"I-7 {label} · RandomAccess.Read (synchronous API)", () => Blocking(Api.Net, 64, onPool, syncApi: true));
+            yield return new($"i.sync.{where}.net", $"I-7 {label} · RandomAccess.ReadAsync + .Result", () => Blocking(Api.Net, 64, onPool));
+            yield return new($"i.sync.{where}.ring", $"I-7 {label} · DiskRing ReadAsync + .Result", () => Blocking(Api.RingMem, 64, onPool));
+            yield return new($"i.sync.{where}.ring.resume", $"I-7 {label} · DiskRing ResumeCallersOnRing + .Result", () => Blocking(Api.RingResume, 64, onPool));
+        }
+    }
+
+    // =============================================================================================
+    // Workload plumbing
+    // =============================================================================================
+
+    private sealed class Workload
+    {
+        public volatile bool Stop;
+        public volatile bool Measuring;
+        public long[] Counts = [];      // one slot per caller, 64 bytes apart
+        public Histogram[] Latency = []; // the first callers only
+        public long Checksum;
+
+        public Workload(int callers)
+        {
+            Counts = new long[callers * 8];
+            Latency = Enumerable.Range(0, Math.Min(callers, 64)).Select(_ => new Histogram()).ToArray();
+        }
+
+        public long Total()
+        {
+            long sum = 0;
+            long[] counts = Counts;
+            for (int i = 0; i < counts.Length; i += 8)
+                sum += Volatile.Read(ref counts[i]);
+            return sum;
+        }
+
+        public Histogram MergedLatency()
+        {
+            var merged = new Histogram();
+            foreach (Histogram h in Latency)
+                merged.Merge(h);
+            return merged;
+        }
+    }
+
+    private sealed class Client(RingPool? pool, RingFile? file, SafeFileHandle? handle)
+    {
+        public RingPool? Pool => pool;
+
+        public RingFile? File => file;
+
+        public SafeFileHandle? Handle => handle;
+
+        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
+        {
+            if (api == Api.Net)
+            {
+                FileOptions fileOptions = (syncHandle ? FileOptions.None : FileOptions.Asynchronous) | NoBuffering;
+                return new Client(null, null, System.IO.File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, fileOptions));
+            }
+
+            // What an application gets without tuning anything: the options of RingPool.Shared.
+            var options = new RingPoolOptions { ResumeCallersOnRing = api == Api.RingResume };
+            if (api == Api.RingTp)
+                options = options with { ExternalContinuations = ExternalContinuations.ThreadPool };
+            RingPool pool = NewPool(tweak is null ? options : tweak(options));
+            return new Client(pool, RingFile.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool), null);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            handle?.Dispose();
+            file?.Dispose();
+            if (pool is not null)
+                await pool.DisposeAsync();
+        }
+    }
+
+    private static readonly Lazy<double> s_passesPerMicrosecond = new(() =>
+    {
+        byte[] block = new byte[Small];
+        Work(block, 2000); // warm up
+        long t0 = Stopwatch.GetTimestamp();
+        Work(block, 20_000);
+        return 20_000 / Stopwatch.GetElapsedTime(t0).TotalMicroseconds;
+    });
+
+    /// <summary>CPU work proportional to the data: <paramref name="passes"/> hashing passes over the block.</summary>
+    private static long Work(ReadOnlySpan<byte> data, int passes)
+    {
+        long h = 1469598103934665603;
+        ReadOnlySpan<long> words = MemoryMarshal.Cast<byte, long>(data);
+        for (int p = 0; p < passes; p++)
+        {
+            foreach (long word in words)
+                h = (h ^ word) * 1099511628211;
+        }
+
+        return h;
+    }
+
+    private static void Burn(TimeSpan duration)
+    {
+        long until = Stopwatch.GetTimestamp() + (long)(duration.TotalSeconds * Stopwatch.Frequency);
+        while (Stopwatch.GetTimestamp() < until)
+            Thread.SpinWait(50);
+    }
+
+    /// <summary>The measured window: count what completes while the workload is in its steady state.</summary>
+    private static Setup Window(Workload load, Func<ValueTask> cleanup, Func<string>? note = null)
+    {
+        long allocated = 0;
+        var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
+        return new Setup(() =>
+        {
+            long allocated0 = GC.GetTotalAllocatedBytes();
+            load.Measuring = true;
+            long before = load.Total();
+            Thread.Sleep(TimeSpan.FromSeconds(s_seconds));
+            long n = load.Total() - before;
+            load.Measuring = false;
+            allocated = GC.GetTotalAllocatedBytes() - allocated0;
+            return (Math.Max(n, 1), n * Small);
+        }, async () =>
+        {
+            latency.Merge(load.MergedLatency());
+            if (s_currentPool is { } current)
+                Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
+            using Process self = Process.GetCurrentProcess();
+            Console.WriteLine($"           p99.9 {latency.PercentileMicroseconds(99.9):N0} µs, max {latency.PercentileMicroseconds(100):N0} µs | " +
+                $"allocated {allocated / 1e6:F1} MB, working set {self.WorkingSet64 / 1e6:N0} MB, pool threads {ThreadPool.ThreadCount}{note?.Invoke()}");
+            await cleanup();
+        }, latency);
+    }
+
+    // =============================================================================================
+    // Asynchronous callers
+    // =============================================================================================
+
+    private static Setup Callers(Api api, int callers, int workMicroseconds = 0, Pressure pressure = Pressure.None, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
+    {
+        Client client = Client.Open(api, tweak: tweak);
+        var load = new Workload(callers);
+        int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
+
+        Task all;
+        if (api == Api.RingOnRing)
+        {
+            int rings = client.Pool!.RingCount;
+            all = client.Pool.ForEachRing(async ring =>
+            {
+                var mine = new List<Task>();
+                for (int w = ring; w < callers; w += rings)
+                    mine.Add(Caller(load, api, client, w, callers, passes));
+                await Task.WhenAll(mine);
+            });
+        }
+        else
+        {
+            all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(load, api, client, w, callers, passes))));
+        }
+
+        // Steady state: every caller has completed its first read (bounded wait: a starved pool may never get there).
+        long deadline = Stopwatch.GetTimestamp() + 10 * Stopwatch.Frequency;
+        while (load.Total() < callers && Stopwatch.GetTimestamp() < deadline)
+            Thread.Sleep(20);
+
+        var background = new List<Task>();
+        ManualResetEventSlim? gate = null;
+        if (pressure == Pressure.Starved)
+        {
+            gate = new ManualResetEventSlim(false);
+            for (int k = 0; k < 4096; k++)
+                ThreadPool.UnsafeQueueUserWorkItem(static g => ((ManualResetEventSlim)g!).Wait(), gate);
+            Thread.Sleep(300); // every worker has taken a blocker
+        }
+        else if (pressure == Pressure.Busy)
+        {
+            for (int k = 0; k < Environment.ProcessorCount * 2; k++)
+            {
+                background.Add(Task.Run(async () =>
+                {
+                    while (!load.Stop)
+                    {
+                        Burn(TimeSpan.FromMilliseconds(2));
+                        await Task.Yield();
+                    }
+                }));
+            }
+
+            Thread.Sleep(300);
+        }
+
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            gate?.Set();
+            await all;
+            await Task.WhenAll(background);
+            await client.DisposeAsync();
+        });
+    }
+
+    private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes)
+    {
+        Histogram? latency = w < load.Latency.Length ? load.Latency[w] : null;
+        RingFile? file = client.File;
+        bool lease = api is Api.Ring or Api.RingTp or Api.RingResume or Api.RingOnRing;
+        using RingMemory? memory = lease ? null : RingMemory.Allocate(Small);
+        Memory<byte> block = memory?.Memory ?? default;
+
+        long[] offsets = s_offsets;
+        int stride = Math.Max(1, offsets.Length / callers);
+        int start = Math.Min((int)((long)w * stride % offsets.Length), offsets.Length - stride), i = 0;
+        long[] counts = load.Counts;
+        int slot = w * 8;
+        long sum = 0;
+        while (!load.Stop)
+        {
+            long offset = offsets[start + i];
+            i = i + 1 == stride ? 0 : i + 1;
+            long t0 = latency is null ? 0 : Stopwatch.GetTimestamp();
+            if (lease)
+            {
+                using IoLease page = await file!.ReadAsync(offset, Small);
+                Verify(page.Span, offset);
+                if (passes > 0)
+                    sum += Work(page.Span, passes);
+            }
+            else
+            {
+                if (file is null)
+                    await RandomAccess.ReadAsync(client.Handle!, block, offset);
+                else
+                    await file.ReadAsync(offset, block);
+                Verify(block.Span, offset);
+                if (passes > 0)
+                    sum += Work(block.Span, passes);
+            }
+
+            if (latency is not null && load.Measuring)
+                latency.Record(Stopwatch.GetTimestamp() - t0);
+            counts[slot]++;
+        }
+
+        Interlocked.Add(ref load.Checksum, sum);
+    }
+
+    // =============================================================================================
+    // Synchronous code blocking on asynchronous reads
+    // =============================================================================================
+
+    private static Setup Blocking(Api api, int loops, bool onPool, bool syncApi = false)
+    {
+        Client client = Client.Open(api, syncHandle: syncApi);
+        var load = new Workload(loops);
+        var done = new List<Task>();
+        for (int w = 0; w < loops; w++)
+        {
+            int worker = w;
+            if (onPool)
+            {
+                done.Add(Task.Run(() => BlockingLoop(load, client, worker, loops, syncApi)));
+            }
+            else
+            {
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                new Thread(() =>
+                {
+                    BlockingLoop(load, client, worker, loops, syncApi);
+                    finished.SetResult();
+                })
+                { IsBackground = true, Name = $"blocking caller {w}" }.Start();
+                done.Add(finished.Task);
+            }
+        }
+
+        Thread.Sleep(500);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await Task.WhenAll(done);
+            await client.DisposeAsync();
+        });
+    }
+
+    private static void BlockingLoop(Workload load, Client client, int w, int loops, bool syncApi)
+    {
+        Histogram? latency = w < load.Latency.Length ? load.Latency[w] : null;
+        using RingMemory memory = RingMemory.Allocate(Small);
+        Memory<byte> block = memory.Memory;
+        RingFile? file = client.File;
+        long[] offsets = s_offsets;
+        int stride = offsets.Length / loops;
+        int start = w * stride, i = 0;
+        long[] counts = load.Counts;
+        int slot = w * 8;
+        while (!load.Stop)
+        {
+            long offset = offsets[start + i];
+            i = i + 1 == stride ? 0 : i + 1;
+            long t0 = Stopwatch.GetTimestamp();
+            if (syncApi)
+                RandomAccess.Read(client.Handle!, block.Span, offset);
+            else if (file is null)
+                RandomAccess.ReadAsync(client.Handle!, block, offset).AsTask().GetAwaiter().GetResult();
+            else
+                file.ReadAsync(offset, block).AsTask().GetAwaiter().GetResult();
+            Verify(block.Span, offset);
+            if (latency is not null && load.Measuring)
+                latency.Record(Stopwatch.GetTimestamp() - t0);
+            counts[slot]++;
+        }
+    }
+}

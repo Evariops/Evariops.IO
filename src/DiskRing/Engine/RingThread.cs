@@ -34,6 +34,20 @@ internal sealed unsafe class RingThread
     private readonly bool _manualResetCompletion;
     private readonly nint _pinMask;
 
+    // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
+    private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
+    private const int OverrunFactor = 8;   // a continuation is an overrun beyond 8 budgets (a preemption or a DPC is not one)
+    private readonly long _inlineBudget;   // Stopwatch ticks per turn
+    private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
+    private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
+    private long _inlineTurnStart;
+    private long _noInlineUntil;
+    private long _shedRun;                 // handed-over continuations started by the thread pool (written by its threads)
+    private long _shedRunSeen;
+    private long _shedProgressStamp;
+    private bool _poolStalled;
+    private int _buffersWanted;            // operations are waiting for a slab buffer: returning one must wake the ring
+
     // in-flight table: userData = id
     private readonly IoOp?[] _inflight;
     private readonly int[] _freeIds;
@@ -70,10 +84,15 @@ internal sealed unsafe class RingThread
     internal long Submits;
     internal long PartialSubmits;
     internal long Completions;
+    internal long Inlined;
+    internal long Shed;
+    internal long InlineOverruns;
+    internal long PoolStalls;
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, inbox {_inbox.Count}, " +
         $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _sleeping)}, stopping {_stopping}";
@@ -87,6 +106,9 @@ internal sealed unsafe class RingThread
         _spinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _batchedWaits = options.WaitMode == RingWaitMode.Batched;
         _manualResetCompletion = options.ManualResetCompletionEvent;
+        ExternalMode = options.ExternalContinuations;
+        _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
+        _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _pinMask = pinMask;
 
         _engine = new RingEngine(_depth + CancelReserve, options.Buffers, options.BufferSize, options.RegisterBuffers, options.SkipBuilderChecks);
@@ -120,6 +142,9 @@ internal sealed unsafe class RingThread
     public static RingThread? Current => t_current;
 
     public bool IsCurrent => t_current == this;
+
+    /// <summary>Where awaiters that are not bound to this ring resume.</summary>
+    public ExternalContinuations ExternalMode { get; }
 
     public int BufferSize => _engine.BufferSize;
 
@@ -162,6 +187,7 @@ internal sealed unsafe class RingThread
             while (true)
             {
                 Turns++;
+                _inlineStamp = 0; // a new turn: a new inline budget
                 bool progress = DrainInbox();
                 progress |= DrainReturnedBuffers();
                 if (_pendingCount > 0)
@@ -221,6 +247,87 @@ internal sealed unsafe class RingThread
     {
         Submits++;
         _engine.Submit();
+    }
+
+    // =============================================================================================
+    // Adaptive resumption
+    // =============================================================================================
+
+    /// <summary>
+    /// Ring thread: may the continuation of an awaiter that is not bound to this ring run inline now?
+    /// Yes while this turn has spent less than the budget in such continuations, and the ring is not paying
+    /// for an earlier overrun.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryBeginInline()
+    {
+        long now = _inlineStamp;
+        if (now == 0)
+        {
+            now = Stopwatch.GetTimestamp();
+            _inlineStamp = now;
+            _inlineTurnStart = now;
+            ObservePool(now);
+        }
+
+        // A stuck thread pool (starved by blocking code elsewhere in the application) would hold every
+        // continuation handed to it: the turn budget no longer applies. The backoff after an overrun still does.
+        if (now < _noInlineUntil || (now - _inlineTurnStart >= _inlineBudget && !_poolStalled))
+        {
+            Shed++;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Once per turn: is the thread pool starting the continuations this ring handed to it?</summary>
+    private void ObservePool(long now)
+    {
+        long run = Volatile.Read(ref _shedRun);
+        if (run != _shedRunSeen || run == Shed)
+        {
+            _shedRunSeen = run;
+            _shedProgressStamp = now;
+            _poolStalled = false;
+        }
+        else if (now - _shedProgressStamp > _poolStallTicks)
+        {
+            if (!_poolStalled)
+                PoolStalls++;
+            _poolStalled = true;
+        }
+    }
+
+    /// <summary>Thread pool: a continuation handed over by this ring starts running.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void NoteShedRun() => Interlocked.Increment(ref _shedRun);
+
+    /// <summary>
+    /// Ring thread: runs a continuation inline, without the ring's context (what it awaits next does not come
+    /// back here on its own), and charges its duration to the turn.
+    /// </summary>
+    public void RunInline(Action<object?> continuation, object? state)
+    {
+        Inlined++;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            continuation(state);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(_context);
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        long burst = now - _inlineStamp;
+        _inlineStamp = now;
+        if (burst > _inlineBudget * OverrunFactor)
+        {
+            InlineOverruns++;
+            _noInlineUntil = now + burst * InlineBackoff;
+        }
     }
 
     private bool DrainInbox()
@@ -439,7 +546,11 @@ internal sealed unsafe class RingThread
         if (op.WantsBuffer && op.Buffer < 0)
         {
             if (_freeBufferCount == 0)
+            {
+                _buffersWanted = 1; // read by other threads after they enqueue a buffer; Sleep re-checks that queue behind a barrier
                 return false;
+            }
+
             op.Buffer = TakeBuffer();
         }
 
@@ -495,6 +606,9 @@ internal sealed unsafe class RingThread
             _pendingHead = (_pendingHead + 1) % _pending.Length;
             _pendingCount--;
         }
+
+        if (_pendingCount == 0)
+            _buffersWanted = 0;
     }
 
     /// <summary>Ring thread: asks the kernel to cancel an operation still in flight.</summary>
@@ -550,8 +664,11 @@ internal sealed unsafe class RingThread
         }
         else
         {
+            // The ring picks returned buffers up at its next turn. Waking it is only worth a syscall (and a
+            // context switch) when operations are waiting for a buffer.
             _returnedBuffers.Enqueue(buffer);
-            Wake();
+            if (Volatile.Read(ref _buffersWanted) != 0)
+                Wake();
         }
     }
 

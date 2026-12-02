@@ -154,7 +154,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private short HopVersion(RingWorkItem item)
     {
         _core.Reset();
-        _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations == ExternalContinuations.ThreadPool;
+        _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
         short version = _core.Version;
         _ring.Post(item);
         return version;
