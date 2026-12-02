@@ -161,6 +161,15 @@ internal struct RingCompletionCore
     /// </summary>
     public void SetResult(RingThread ring, IThreadPoolWorkItem carrier) => Signal(ring, carrier);
 
+    /// <summary>Completion of something that is not bound to one ring's policy (enumerators, writers).</summary>
+    public void SetResult(IThreadPoolWorkItem carrier) => Signal(null, carrier);
+
+    public void SetException(Exception error, IThreadPoolWorkItem carrier)
+    {
+        _error = error;
+        Signal(null, carrier);
+    }
+
     public void SetException(Exception error, RingThread ring, IThreadPoolWorkItem carrier)
     {
         _error = error;
@@ -195,7 +204,7 @@ internal struct RingCompletionCore
         // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
         if (ring is null || runAsynchronously || _scheduler is not null || _executionContext is not null)
         {
-            Dispatch(continuation, state, runAsynchronously);
+            Dispatch(continuation, state, runAsynchronously, carrier);
             return;
         }
 
@@ -225,7 +234,7 @@ internal struct RingCompletionCore
     /// <summary>Test hook: runs between the two steps of a completion signal, to widen that race window.</summary>
     internal static Action? SignalWindowHook;
 
-    private void Dispatch(Action<object?> continuation, object? state, bool forceAsync)
+    private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IThreadPoolWorkItem? carrier = null)
     {
         if (s_checkDispatches && Interlocked.Increment(ref _dispatches) > 1)
             throw new InvalidOperationException($"Continuation dispatched twice for version {Version} (forceAsync {forceAsync}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
@@ -249,10 +258,20 @@ internal struct RingCompletionCore
             return;
         }
 
-        if (forceAsync)
-            ThreadPool.UnsafeQueueUserWorkItem(continuation, state, preferLocal: false);
-        else
+        if (!forceAsync)
+        {
             continuation(state);
+        }
+        else if (carrier is not null)
+        {
+            _queued = continuation;
+            _queuedState = state;
+            ThreadPoolHighPriority.Queue(carrier);
+        }
+        else
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(continuation, state, preferLocal: false);
+        }
     }
 
     private static void ThrowMisuse() =>

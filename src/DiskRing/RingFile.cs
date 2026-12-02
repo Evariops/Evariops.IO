@@ -412,7 +412,8 @@ public sealed unsafe class RingFile : IDisposable
 
     /// <summary>
     /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until
-    /// the next iteration. Chunk size = <paramref name="chunkSize"/> (default: the pool buffer size).
+    /// the next iteration. The scan reads into its own window of chunks (about 8 MiB in flight), not into the
+    /// pool's lease buffers. Chunk size = <paramref name="chunkSize"/> (default 1 MiB, at most 8 MiB).
     /// </summary>
     public BlockSequence ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) =>
         new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
@@ -427,7 +428,7 @@ public sealed unsafe class RingFile : IDisposable
 
     /// <summary>A seekable read <see cref="Stream"/> with read-ahead, starting at <paramref name="offset"/> (any offset). The stream does not own the file.</summary>
     /// <param name="offset">Initial position.</param>
-    /// <param name="chunkSize">Size of each read (default: the pool buffer size; sector multiple, at most the pool buffer size).</param>
+    /// <param name="chunkSize">Size of each read (default 1 MiB; sector multiple, at most 8 MiB).</param>
     public RingStream CreateReadStream(long offset = 0, int chunkSize = 0) =>
         RingStream.ForReading(this, offset, chunkSize, ownsFile: false);
 

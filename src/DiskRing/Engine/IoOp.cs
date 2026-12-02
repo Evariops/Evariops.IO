@@ -30,6 +30,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public long Offset;
     public int Length;
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
+    public int Slot = -1;             // chunk of a scan window (the memory is then Address)
     public byte* Address;             // caller memory when Buffer == -1
     public MemoryHandle Pin;
     public bool WriteThrough;
@@ -52,6 +53,13 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public IoOp(RingThread ring) => Ring = ring;
 
     public bool Succeeded => Result >= 0;
+
+    /// <summary>Reads into chunk <paramref name="slot"/> of a scan window.</summary>
+    public void UseChunk(ScanWindow window, int slot)
+    {
+        Slot = slot;
+        Address = window.Pointer(slot);
+    }
 
     /// <summary>Pins each 4 KiB page and points <see cref="Address"/> at their address array (FILE_SEGMENT_ELEMENT[]).</summary>
     public void SetPages(ReadOnlySpan<Memory<byte>> pages)
@@ -190,6 +198,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         File = null;
         Target = null;
         Buffer = -1;
+        Slot = -1;
         Address = null;
         WantsBuffer = false;
         WriteThrough = false;

@@ -34,6 +34,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private bool _waitingForBuffer;
     private bool _waitingForDrain;
     private RingCompletionCore _core;
+    private readonly QueuedContinuation _carrier;
 
     // consumer side
     private int _current = -1;
@@ -52,6 +53,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         file.CheckAligned(offset, 0);
 
         _file = file;
+        _carrier = new QueuedContinuation(this);
         _position = offset;
         _bufferSize = bufferSize;
 
@@ -325,7 +327,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
 
         if (signal)
-            _core.SetResult();
+            _core.SetResult(_carrier);
     }
 
     private ValueTask DrainAsync()
@@ -339,6 +341,12 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
 
         return new ValueTask(this, _core.Version);
+    }
+
+    /// <summary>Carries the caller's continuation to the thread pool when the ring hands it over.</summary>
+    private sealed class QueuedContinuation(RingWriter owner) : IThreadPoolWorkItem
+    {
+        public void Execute() => owner._core.RunQueued();
     }
 
     private void Arm()

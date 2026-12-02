@@ -38,6 +38,15 @@ public readonly unsafe struct IoBlock
 {
     private readonly RingThread? _ring;
     private readonly int _buffer;
+    private readonly NativeMemoryManager? _chunk; // a chunk of a scan window, instead of a ring buffer
+
+    internal IoBlock(NativeMemoryManager chunk, int index, long offset, int length)
+    {
+        _chunk = chunk;
+        Index = index;
+        Offset = offset;
+        Length = length;
+    }
 
     internal IoBlock(RingThread ring, int buffer, int index, long offset, int length)
     {
@@ -55,9 +64,15 @@ public readonly unsafe struct IoBlock
 
     public int Length { get; }
 
-    public ReadOnlySpan<byte> Span => _ring is null ? default : new ReadOnlySpan<byte>(_ring.BufferPointer(_buffer), Length);
+    public ReadOnlySpan<byte> Span =>
+        _chunk is not null ? _chunk.GetSpan()[..Length]
+        : _ring is null ? default
+        : new ReadOnlySpan<byte>(_ring.BufferPointer(_buffer), Length);
 
-    public ReadOnlyMemory<byte> Memory => _ring is null ? default : _ring.BufferMemory(_buffer)[..Length];
+    public ReadOnlyMemory<byte> Memory =>
+        _chunk is not null ? _chunk.Memory[..Length]
+        : _ring is null ? default
+        : _ring.BufferMemory(_buffer)[..Length];
 }
 
 /// <summary>

@@ -65,6 +65,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private int _issued;
     private int _outstanding;          // issued and not yet taken by the consumer
     private readonly IoOp[] _queue;    // scan: issue order; read-many: completion order
+    private ScanWindow? _scanWindow;   // scan: the chunks being read ahead (rented at the first read)
     private int _head;
     private int _count;
     private IoOp? _current;
@@ -77,6 +78,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private readonly object _gate = new();
     private readonly ConcurrentQueue<IoOp> _released = new();
     private readonly PumpItem _pump;
+    private readonly QueuedContinuation _carrier;
     private readonly DisposeItem _disposeItem;
     private bool _consumerWaiting;
     private bool _consumerDisposing;
@@ -90,16 +92,27 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         _offsets = offsets;
         _nextOffset = start;
         _end = end;
-        _blockLength = length == 0 ? _ring.BufferSize : length;
-        if ((uint)_blockLength > (uint)_ring.BufferSize)
-            throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the pool buffer size ({_ring.BufferSize}).");
         if (scan)
+        {
+            // A scan reads into its own window of large chunks, whatever the size of the pool's lease buffers.
+            _blockLength = length == 0 ? ScanWindow.DefaultChunk : length;
+            if (_blockLength < 1 || _blockLength > ScanWindow.MaxChunk)
+                throw new ArgumentOutOfRangeException(nameof(length), length, $"A scan chunk is at most {ScanWindow.MaxChunk} bytes.");
             file.CheckAligned(start, _blockLength);
+            _window = Math.Min(ScanWindow.DepthFor(_blockLength), _ring.Depth);
+        }
+        else
+        {
+            _blockLength = length == 0 ? _ring.BufferSize : length;
+            if ((uint)_blockLength > (uint)_ring.BufferSize)
+                throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the pool buffer size ({_ring.BufferSize}).");
+            _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount));
+        }
 
-        _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount));
         _queue = new IoOp[_window];
         _cancellationToken = cancellationToken;
         _pump = new PumpItem(this);
+        _carrier = new QueuedContinuation(this);
         _disposeItem = new DisposeItem(this);
     }
 
@@ -111,7 +124,9 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             if (op is null)
                 return default;
             int length = _scan ? (int)Math.Min(op.Bytes, _end - op.Offset) : op.Bytes;
-            return new IoBlock(_ring, op.Buffer, op.Tag, op.Offset, length);
+            return op.Slot >= 0 && _scanWindow is { } window
+                ? new IoBlock(window.Manager(op.Slot), op.Tag, op.Offset, length)
+                : new IoBlock(_ring, op.Buffer, op.Tag, op.Offset, length);
         }
     }
 
@@ -151,6 +166,12 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         return new ValueTask(this, _core.Version);
     }
 
+    /// <summary>Carries the consumer's continuation to the thread pool when the ring hands it over.</summary>
+    private sealed class QueuedContinuation(BlockEnumerator owner) : IThreadPoolWorkItem
+    {
+        public void Execute() => owner._core.RunQueued();
+    }
+
     private short HopVersion(RingWorkItem item)
     {
         _core.Reset();
@@ -169,7 +190,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
                 if (owner.TryAdvance(out bool hasBlock))
                 {
                     owner._result = hasBlock;
-                    owner._core.SetResult();
+                    owner._core.SetResult(owner._carrier);
                 }
                 else
                 {
@@ -178,7 +199,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             }
             catch (Exception e)
             {
-                owner._core.SetException(e);
+                owner._core.SetException(e, owner._carrier);
             }
         }
     }
@@ -288,9 +309,9 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         }
 
         if (failure is not null)
-            _core.SetException(failure);
+            _core.SetException(failure, _carrier);
         else if (signal)
-            _core.SetResult();
+            _core.SetResult(_carrier);
     }
 
     private ValueTask PumpDispose()
@@ -319,7 +340,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             lock (owner._gate)
                 done = owner.TryDispose();
             if (done)
-                owner._core.SetResult();
+                owner._core.SetResult(owner._carrier);
             else
                 owner._waiting = Waiting.Dispose;
         }
@@ -334,7 +355,23 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (op.Buffer >= 0)
             _ring.ReleaseBuffer(op.Buffer);
         op.Buffer = -1;
+        if (op.Slot >= 0)
+        {
+            _scanWindow?.Return(op.Slot);
+            op.Slot = -1;
+        }
+
         _ring.Recycle(op);
+    }
+
+    /// <summary>The scan is over and nothing is in flight: its window can serve another scan.</summary>
+    private void ReleaseWindow()
+    {
+        if (_scanWindow is { } window)
+        {
+            _scanWindow = null;
+            _file.Pool.ReturnScanWindow(window);
+        }
     }
 
     private bool HasMoreRequests => _scan ? _nextOffset < _end : _nextIndex < _offsets.Length;
@@ -343,14 +380,18 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     {
         while (_outstanding < _window && HasMoreRequests)
         {
+            int slot = -1;
+            if (_scan && !(_scanWindow ??= _file.Pool.RentScanWindow(_blockLength)).TryTake(out slot))
+                break; // every chunk is in flight or still with the consumer: its next MoveNext refills
+
             IoOp op = _ring.RentOp();
             op.Kind = OpKind.Read;
-            op.WantsBuffer = true;
             op.File = _file;
             op.Target = this;
             op.Tag = _issued++;
             if (_scan)
             {
+                op.UseChunk(_scanWindow!, slot);
                 long remaining = _end - _nextOffset;
                 op.Offset = _nextOffset;
                 op.Length = remaining >= _blockLength ? _blockLength : (int)((remaining + _file.Alignment - 1) & -(long)_file.Alignment);
@@ -359,6 +400,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             }
             else
             {
+                op.WantsBuffer = true;
                 long offset = _offsets.Span[_nextIndex++];
                 if (!_file.IsAligned(offset, _blockLength))
                 {
@@ -411,10 +453,12 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         {
             Retire(op);
             _outstanding--;
+            if (_outstanding == 0)
+                ReleaseWindow();
             if (_outstanding == 0 && _waiting == Waiting.Dispose)
             {
                 _waiting = Waiting.None;
-                _core.SetResult();
+                _core.SetResult(_carrier);
             }
 
             return;
@@ -442,13 +486,13 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             {
                 _waiting = Waiting.None;
                 _result = hasBlock;
-                _core.SetResult();
+                _core.SetResult(_carrier);
             }
         }
         catch (Exception e)
         {
             _waiting = Waiting.None;
-            _core.SetException(e);
+            _core.SetException(e, _carrier);
         }
     }
 
@@ -476,6 +520,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             }
         }
 
+        if (_outstanding == 0)
+            ReleaseWindow();
         return _outstanding == 0;
     }
 

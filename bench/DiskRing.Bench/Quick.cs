@@ -69,7 +69,7 @@ internal static partial class Quick
         }
 
         s_stream = Path.Combine(dir, "stream.bin");
-        if (filter is not null && filter.StartsWith('t'))
+        if (filter is not null && (filter.StartsWith('t') || filter.StartsWith("i.scan")))
             TestData.Ensure(s_stream, StreamBytes);
 
         if (filter is not null && filter.StartsWith("c3"))
@@ -568,7 +568,7 @@ internal static partial class Quick
 
     private static string C3File(int i) => Path.Combine(Path.GetDirectoryName(s_data)!, $"c3-{i}.bin");
 
-    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("t.");
+    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("t.") || id.StartsWith("i.scan");
 
     // ---- T: Stream adapters ---------------------------------------------------------------------
 

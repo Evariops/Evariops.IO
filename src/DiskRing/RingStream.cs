@@ -43,8 +43,8 @@ public sealed class RingStream : Stream
 
     internal static RingStream ForReading(RingFile file, long offset, int chunkSize, bool ownsFile)
     {
-        if (chunkSize < 0 || (chunkSize & file.AlignmentMask) != 0 || chunkSize > file.Pool.Options.BufferSize)
-            throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, $"chunkSize must be a multiple of {file.Alignment} up to the pool buffer size ({file.Pool.Options.BufferSize}).");
+        if (chunkSize < 0 || (chunkSize & file.AlignmentMask) != 0 || chunkSize > ScanWindow.MaxChunk)
+            throw new ArgumentOutOfRangeException(nameof(chunkSize), chunkSize, $"chunkSize must be a multiple of {file.Alignment}, at most {ScanWindow.MaxChunk}.");
         return new RingStream(file, ownsFile, offset, chunkSize, writer: null);
     }
 

@@ -93,6 +93,17 @@ internal static partial class Quick
             foreach (Api api in new[] { Api.Net, Api.Ring, Api.RingResume })
                 yield return new($"i.over.c{callers / 1000}k.{Id(api)}", $"I-6 {callers:N0} callers · {Name(api)}", () => Callers(api, callers));
 
+        // I-8: one sequential reader of a whole file (1 MiB reads), alone and next to a busy thread pool
+        foreach (Pressure pressure in new[] { Pressure.None, Pressure.Busy })
+        {
+            string p = pressure == Pressure.None ? "idle" : "busy";
+            string label = pressure == Pressure.None ? "sequential read" : "sequential read, thread pool busy";
+            yield return new($"i.scan.{p}.fs", $"I-8 {label} · FileStream.ReadAsync 1 MiB", () => Scans(ScanApi.FileStream, pressure));
+            yield return new($"i.scan.{p}.ring.stream", $"I-8 {label} · RingStream.ReadAsync 1 MiB (default pool)", () => Scans(ScanApi.RingStream, pressure));
+            yield return new($"i.scan.{p}.ring.scan", $"I-8 {label} · ScanAsync (default pool)", () => Scans(ScanApi.RingScan, pressure));
+            yield return new($"i.scan.{p}.ring.scan1m", $"I-8 {label} · ScanAsync (16 x 1 MiB buffers)", () => Scans(ScanApi.RingScan, pressure, bigBuffers: true));
+        }
+
         // Inline budget of the adaptive mode (x.budget.*): what a turn may spend in inline continuations
         foreach (int budget in new[] { 10, 25, 50, 100, 200, 400 })
         {
@@ -216,7 +227,7 @@ internal static partial class Quick
     }
 
     /// <summary>The measured window: count what completes while the workload is in its steady state.</summary>
-    private static Setup Window(Workload load, Func<ValueTask> cleanup, Func<string>? note = null)
+    private static Setup Window(Workload load, Func<ValueTask> cleanup, Func<string>? note = null, int unit = 0)
     {
         long allocated = 0;
         var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
@@ -229,6 +240,8 @@ internal static partial class Quick
             long n = load.Total() - before;
             load.Measuring = false;
             allocated = GC.GetTotalAllocatedBytes() - allocated0;
+            if (unit > 0)
+                return (Math.Max(n / unit, 1), n); // the workload counts bytes
             return (Math.Max(n, 1), n * Small);
         }, async () =>
         {
@@ -353,6 +366,88 @@ internal static partial class Quick
         }
 
         Interlocked.Add(ref load.Checksum, sum);
+    }
+
+    // =============================================================================================
+    // One sequential reader
+    // =============================================================================================
+
+    private enum ScanApi { FileStream, RingStream, RingScan }
+
+    private static Setup Scans(ScanApi api, Pressure pressure, bool bigBuffers = false)
+    {
+        TestData.PurgeCache(s_stream);
+        var load = new Workload(1);
+        RingPool? pool = api == ScanApi.FileStream ? null
+            : NewPool(bigBuffers ? new RingPoolOptions { BufferSize = Large, Buffers = 16, Depth = 16 } : new RingPoolOptions());
+        RingFile? file = pool is null ? null : RingFile.Open(s_stream, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool);
+        Task reader = Task.Run(() => api switch
+        {
+            ScanApi.FileStream => ReadStream(load, new FileStream(s_stream, new FileStreamOptions
+            {
+                Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.ReadWrite, BufferSize = 0,
+                Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+            })),
+            ScanApi.RingStream => ReadStream(load, file!.CreateReadStream()),
+            _ => ReadScan(load, file!),
+        });
+
+        var background = new List<Task>();
+        if (pressure == Pressure.Busy)
+        {
+            for (int k = 0; k < Environment.ProcessorCount * 2; k++)
+            {
+                background.Add(Task.Run(async () =>
+                {
+                    while (!load.Stop)
+                    {
+                        Burn(TimeSpan.FromMilliseconds(2));
+                        await Task.Yield();
+                    }
+                }));
+            }
+        }
+
+        Thread.Sleep(300);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await reader;
+            await Task.WhenAll(background);
+            file?.Dispose();
+            if (pool is not null)
+                await pool.DisposeAsync();
+        }, unit: Large);
+    }
+
+    private static async Task ReadStream(Workload load, Stream stream)
+    {
+        await using (stream)
+        {
+            byte[] buffer = GC.AllocateUninitializedArray<byte>(Large);
+            long[] counts = load.Counts;
+            while (!load.Stop)
+            {
+                int n = await stream.ReadAsync(buffer);
+                if (n == 0)
+                    stream.Position = 0;
+                counts[0] += n;
+            }
+        }
+    }
+
+    private static async Task ReadScan(Workload load, RingFile file)
+    {
+        long[] counts = load.Counts;
+        while (!load.Stop)
+        {
+            await foreach (IoBlock block in file.ScanAsync())
+            {
+                counts[0] += block.Length;
+                if (load.Stop)
+                    break;
+            }
+        }
     }
 
     // =============================================================================================

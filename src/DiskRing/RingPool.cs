@@ -287,6 +287,39 @@ public sealed class RingPool : IAsyncDisposable
         return ring;
     }
 
+    // Windows of the default shape are kept for the next scan: their pages are already faulted in.
+    private readonly System.Collections.Concurrent.ConcurrentQueue<ScanWindow> _scanWindows = new();
+    private int _scanWindowCount;
+    private const int CachedScanWindows = 4;
+
+    internal ScanWindow RentScanWindow(int chunkSize)
+    {
+        if (chunkSize == ScanWindow.DefaultChunk && _scanWindows.TryDequeue(out ScanWindow? cached))
+        {
+            Interlocked.Decrement(ref _scanWindowCount);
+            return cached;
+        }
+
+        return new ScanWindow(chunkSize, ScanWindow.CountFor(chunkSize));
+    }
+
+    internal void ReturnScanWindow(ScanWindow window)
+    {
+        bool cacheable = window.ChunkSize == ScanWindow.DefaultChunk && Volatile.Read(ref _disposed) == 0;
+        if (cacheable)
+        {
+            if (Interlocked.Increment(ref _scanWindowCount) <= CachedScanWindows)
+            {
+                _scanWindows.Enqueue(window);
+                return;
+            }
+
+            Interlocked.Decrement(ref _scanWindowCount);
+        }
+
+        window.Free();
+    }
+
     internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)_rings.Length)];
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included).</summary>
@@ -310,6 +343,8 @@ public sealed class RingPool : IAsyncDisposable
             ring.Stop();
         foreach (RingThread ring in _rings)
             await ring.Exited.ConfigureAwait(false);
+        while (_scanWindows.TryDequeue(out ScanWindow? window))
+            window.Free();
         if (s_shared == this)
             Interlocked.CompareExchange(ref s_shared, null, this);
     }
