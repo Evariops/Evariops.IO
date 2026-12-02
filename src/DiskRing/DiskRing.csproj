@@ -9,9 +9,9 @@
     <NoWarn>$(NoWarn);CS1591</NoWarn>
 
     <PackageId>DiskRing</PackageId>
-    <Version>0.2.0-preview</Version>
+    <Version>0.3.0-preview</Version>
     <Authors>Raphaël Ducom</Authors>
-    <Description>Async-only disk I/O for .NET on the Windows 11 I/O ring (IoRing): continuations resume on the ring thread, no thread hop and no allocation per operation.</Description>
+    <Description>Async-only disk I/O for .NET on the Windows 11 I/O ring (IoRing): continuations resume on the ring thread whenever that is safe: no thread hop, no allocation per operation, nothing to tune.</Description>
     <PackageTags>ioring;io_uring;windows;nvme;async;file;io;performance</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

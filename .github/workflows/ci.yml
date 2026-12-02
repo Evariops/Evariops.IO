@@ -25,11 +25,12 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+            11.0.x
 
       - name: Build (warnings are errors)
         run: dotnet build DiskRing.slnx -c Release -warnaserror
 
-      - name: Test (net8.0 and net10.0)
+      - name: Test (net8.0, net10.0 and net11.0)
         run: dotnet test tests/DiskRing.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - name: Pack
