@@ -7,4 +7,20 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Optimize Condition="'$(Configuration)' == 'Release'">true</Optimize>
   </PropertyGroup>
+
+  <!--
+    -p:RuntimeAsync=true builds the net11.0 targets with runtime async (the runtime, not the compiler,
+    implements async methods). Opt-in in .NET 11; its own bin/obj folders so both builds stay side by side:
+      dotnet build bench/DiskRing.Bench -c Release -f net11.0-windows -p:RuntimeAsync=true
+      -> bench/DiskRing.Bench/bin/rtasync/Release/net11.0-windows/DiskRing.Bench.exe
+  -->
+  <PropertyGroup Condition="'$(RuntimeAsync)' == 'true'">
+    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\obj\rtasync\</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildProjectDirectory)\bin\rtasync\</BaseOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
+    <DefineConstants>$(DefineConstants);RUNTIME_ASYNC</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(RuntimeAsync)' == 'true' and $(TargetFramework.StartsWith('net11'))">
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
 </Project>

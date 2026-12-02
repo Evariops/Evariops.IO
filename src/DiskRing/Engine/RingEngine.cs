@@ -47,9 +47,11 @@ internal sealed unsafe class RingEngine : IDisposable
             {
                 nuint bytes = (nuint)bufferCount * (nuint)bufferSize;
                 _slab = (byte*)NativeMemory.AlignedAlloc(bytes, 4096);
-                NativeMemory.Clear(_slab, bytes); // commit and fault the pages now, not on the I/O path
                 if (registerBuffers)
+                {
+                    NativeMemory.Clear(_slab, bytes); // registration pins every page: fault them in now
                     _registered = TryRegisterBuffers();
+                }
             }
         }
         catch

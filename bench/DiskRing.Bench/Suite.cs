@@ -20,7 +20,7 @@ internal sealed record Row(Case Case, Sample Sample, double P50Us, double P99Us)
 /// DiskRing vs every file API shipped with .NET: cold cache, every read verified, writes made durable (flush
 /// included in the time), CPU per operation from exact cycle counts plus DPC/ISR time. Medians of N runs.
 /// </summary>
-internal sealed class Suite
+internal sealed partial class Suite
 {
     private const FileOptions NoBuffering = (FileOptions)0x20000000; // honored by .NET, not publicly named
     private const int Small = 4096;
@@ -99,11 +99,14 @@ internal sealed class Suite
         yield return new(RandomRead, "RandomAccess.ReadAsync", "async · QD128", false, () => AsyncRandomRead(128, FileOptions.None));
         yield return new(RandomRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD128", false, () => AsyncRandomRead(128, NoBuffering));
         yield return new(RandomRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD512", false, () => AsyncRandomRead(512, NoBuffering));
+        yield return new(RandomRead, "FileStream", "sync · 32 streams", false, () => FileStreamRandomRead(32));
+        yield return new(RandomRead, "FileStream (useAsync)", "async · 128 streams", false, () => FileStreamRandomReadAsync(128));
         yield return new(RandomRead, "MemoryMappedFile", "1 thread", false, () => MmfRandomRead(1));
         yield return new(RandomRead, "MemoryMappedFile", "32 threads", false, () => MmfRandomRead(32));
         yield return new(RandomRead, "DiskRing", "1 ring · QD128", true, () => RingRandomRead(1, 128));
         yield return new(RandomRead, "DiskRing", "16 rings · QD32", true, () => RingRandomRead(16, 32));
         yield return new(RandomRead, "DiskRing", "32 rings · QD16", true, () => RingRandomRead(32, 16));
+        yield return new(RandomRead, "DiskRing", $"512 callers · {FromPool}", true, () => PoolRandomRead(512));
 
         // ---- sequential 1 MiB reads
         yield return new(SeqRead, "FileStream", "sync · 1 thread", false, () => FileStreamSeqRead());
@@ -112,15 +115,19 @@ internal sealed class Suite
         yield return new(SeqRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD8", false, () => AsyncSeqRead(8));
         yield return new(SeqRead, "MemoryMappedFile", "1 thread", false, () => MmfSeqRead());
         yield return new(SeqRead, "DiskRing ScanAsync", "1 ring · QD8", true, () => RingScan(8));
+        yield return new(SeqRead, "DiskRing ScanAsync", FromPool, true, () => PoolScan());
+        yield return new(SeqRead, "DiskRing RingStream", $"ReadAsync 1 MiB · {FromPool}", true, () => PoolStreamRead());
 
         // ---- random 4K writes
         yield return new(RandomWrite, "RandomAccess.Write", "sync · 32 threads", false, () => SyncRandomWrite(32, FileOptions.None));
         yield return new(RandomWrite, "RandomAccess.Write +NoBuffering", "sync · 32 threads", false, () => SyncRandomWrite(32, NoBuffering));
         yield return new(RandomWrite, "RandomAccess.WriteAsync +NoBuffering", "async · QD128", false, () => AsyncRandomWrite(128));
+        yield return new(RandomWrite, "FileStream", "sync · 32 streams", false, () => FileStreamRandomWrite(32));
         yield return new(RandomWrite, "MemoryMappedFile", "32 threads", false, () => MmfRandomWrite(32));
         yield return new(RandomWrite, "DiskRing", "1 ring · QD128", true, () => RingRandomWrite(1, 128));
         yield return new(RandomWrite, "DiskRing", "8 rings · QD4", true, () => RingRandomWrite(8, 4));
         yield return new(RandomWrite, "DiskRing", "32 rings · QD16", true, () => RingRandomWrite(32, 16));
+        yield return new(RandomWrite, "DiskRing", $"512 callers · {FromPool}", true, () => PoolRandomWrite(512));
 
         // ---- sequential 1 MiB rewrites
         yield return new(SeqWrite, "FileStream", "sync · 1 thread", false, () => FileStreamSeqWrite());
@@ -130,6 +137,8 @@ internal sealed class Suite
         yield return new(SeqWrite, "DiskRing RingWriter", "1 ring · 8 x 1 MiB", true, () => RingSeqWrite(1));
         yield return new(SeqWrite, "DiskRing RingWriter", "2 rings · 16 x 1 MiB", true, () => RingSeqWrite(2));
         yield return new(SeqWrite, "DiskRing RingWriter", "4 rings · 32 x 1 MiB", true, () => RingSeqWrite(4));
+        yield return new(SeqWrite, "DiskRing RingWriter", $"4 rings · {FromPool}", true, () => PoolSeqWrite(_writeUncached, FileMode.Open, _seqWriteBytes, stream: false));
+        yield return new(SeqWrite, "DiskRing RingStream", $"WriteAsync 1 MiB · {FromPool}", true, () => PoolSeqWrite(_writeUncached, FileMode.Open, _seqWriteBytes, stream: true));
 
         // ---- creating a new file (writes that extend the file)
         yield return new(Create, "FileStream", "sync · 1 thread", false, () => CreateFileStream());
@@ -137,6 +146,7 @@ internal sealed class Suite
         yield return new(Create, "DiskRing RingWriter", "1 ring", true, () => CreateRing(1, preallocate: false, validLength: false));
         yield return new(Create, "DiskRing RingWriter", "8 rings", true, () => CreateRing(8, preallocate: false, validLength: false));
         yield return new(Create, "DiskRing RingWriter", "1 ring · Preallocate", true, () => CreateRing(1, preallocate: true, validLength: false));
+        yield return new(Create, "DiskRing RingWriter", $"4 rings · {FromPool}", true, () => PoolSeqWrite(_createUncached, FileMode.CreateNew, _createBytes, stream: false));
         if (_canSetValidLength)
             yield return new(Create, "DiskRing RingWriter", "1 ring · TrySetValidLength", true, () => CreateRing(1, preallocate: false, validLength: true));
 
@@ -144,6 +154,7 @@ internal sealed class Suite
         yield return new(Wal, "FileStream", "Write + Flush(true) · 1 writer", false, () => WalFileStream());
         yield return new(Wal, "RandomAccess.Write", "WriteThrough · 1 writer", false, () => WalSync(1, FileOptions.WriteThrough, flush: false));
         yield return new(Wal, "RandomAccess.Write +NoBuffering", "+ FlushFileBuffers · 1 writer", false, () => WalSync(1, NoBuffering, flush: true));
+        yield return new(Wal, "RandomAccess.Write +NoBuffering", "WriteThrough · 1 writer", false, () => WalSync(1, NoBuffering | FileOptions.WriteThrough, flush: false));
         yield return new(Wal, "RandomAccess.Write +NoBuffering", "WriteThrough · 16 writers", false, () => WalSync(16, NoBuffering | FileOptions.WriteThrough, flush: false));
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 1 writer", true, () => WalRing(1, 1, flush: false));
         yield return new(Wal, "DiskRing", "WriteAsync + FlushAsync · 1 writer", true, () => WalRing(1, 1, flush: true));
@@ -152,6 +163,8 @@ internal sealed class Suite
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 8 rings", true, () => WalRing(16, 8, flush: false));
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 16 writers, 16 rings, spin 100 µs", true, () => WalRing(16, 16, flush: false, spinMicroseconds: 100));
         yield return new(Wal, "DiskRing", "WriteAsync(writeThrough) · 1 writer, spin 100 µs", true, () => WalRing(1, 1, flush: false, spinMicroseconds: 100));
+        yield return new(Wal, "DiskRing", $"WriteAsync(writeThrough) · 1 writer · {FromPool}", true, () => PoolWal(1));
+        yield return new(Wal, "DiskRing", $"WriteAsync(writeThrough) · 16 writers · {FromPool}", true, () => PoolWal(16));
     }
 
     // =============================================================================================
@@ -196,7 +209,7 @@ internal sealed class Suite
             Console.WriteLine();
         }
 
-        string stamp = $"{DateTime.Now:yyyyMMdd-HHmm}";
+        string stamp = $"{DateTime.Now:yyyyMMdd-HHmm}-{Fingerprint.RuntimeLabel}";
         string report = Markdown(rows, environment, idle, busy);
         Console.WriteLine(report);
         string dir = Quick.ResultsDir();
@@ -250,7 +263,7 @@ internal sealed class Suite
     private string Markdown(List<Row> rows, Dictionary<string, string> environment, double idle, List<(string Name, double Cores)> busy)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"# DiskRing vs .NET file APIs — {DateTime.Now:yyyy-MM-dd HH:mm}");
+        sb.AppendLine($"# DiskRing vs .NET file APIs — {DateTime.Now:yyyy-MM-dd HH:mm} — {Fingerprint.RuntimeDescription}");
         sb.AppendLine();
         sb.AppendLine($"- {environment["cpu"]}, {environment["physicalCores"]} cores / {environment["logicalCpus"]} threads, Windows {environment["os"]}, .NET {environment["dotnet"]}, power scheme: {environment["powerScheme"]}");
         sb.AppendLine($"- Volume `{Path.GetPathRoot(_dataCached)}` ({environment.GetValueOrDefault("fileSystem")}), BitLocker {environment.GetValueOrDefault("bitlocker")}, HVCI {environment["hvci"]}, BypassIO: {environment.GetValueOrDefault("bypassIo")}, data file extents: {environment.GetValueOrDefault("extents")}");

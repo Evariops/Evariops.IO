@@ -160,7 +160,7 @@ internal static partial class Quick
             Environment = Fingerprint.Collect(s_data),
             Cases = report,
         }, new JsonSerializerOptions { WriteIndented = true });
-        string file = output ?? Path.Combine(ResultsDir(), $"quick-{DateTime.Now:yyyyMMdd-HHmmss}.json");
+        string file = output ?? Path.Combine(ResultsDir(), $"quick-{DateTime.Now:yyyyMMdd-HHmmss}-{Fingerprint.RuntimeLabel}.json");
         File.WriteAllText(file, json);
         Console.WriteLine($"\nsaved {file}");
         return 0;
@@ -206,7 +206,11 @@ internal static partial class Quick
 
     internal static string ResultsDir()
     {
-        string dir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "results"));
+        // bench/results of the repository, whatever the build flavor (bin/Release/..., bin/rtasync/Release/...)
+        string? root = AppContext.BaseDirectory;
+        while (root is not null && !File.Exists(Path.Combine(root, "DiskRing.slnx")))
+            root = Path.GetDirectoryName(root);
+        string dir = root is null ? Path.Combine(AppContext.BaseDirectory, "results") : Path.Combine(root, "bench", "results");
         Directory.CreateDirectory(dir);
         return dir;
     }

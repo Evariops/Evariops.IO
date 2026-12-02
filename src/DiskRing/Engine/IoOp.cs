@@ -31,6 +31,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public int Length;
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
     public int Slot = -1;             // chunk of a scan window (the memory is then Address)
+    public bool Direct;               // completed by a synchronous call on the ring thread (see RingThread.TryDirect)
     public byte* Address;             // caller memory when Buffer == -1
     public MemoryHandle Pin;
     public bool WriteThrough;
@@ -199,6 +200,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Target = null;
         Buffer = -1;
         Slot = -1;
+        Direct = false;
         Address = null;
         WantsBuffer = false;
         WriteThrough = false;

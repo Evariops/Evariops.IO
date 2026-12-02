@@ -189,6 +189,13 @@ internal static unsafe class Native
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int FlushFileBuffers(SafeFileHandle handle);
 
+    // Synchronous positional I/O on a handle opened without FILE_FLAG_OVERLAPPED (the offset travels in the OVERLAPPED).
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern int ReadFile(nint handle, byte* buffer, uint length, uint* read, NativeOverlapped* overlapped);
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern int WriteFile(nint handle, byte* buffer, uint length, uint* written, NativeOverlapped* overlapped);
+
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int GetFileInformationByHandleEx(SafeFileHandle handle, int fileInformationClass, void* info, uint size);
 

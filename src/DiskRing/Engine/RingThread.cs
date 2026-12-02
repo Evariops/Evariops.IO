@@ -36,7 +36,7 @@ internal sealed unsafe class RingThread
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
     private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
-    private const int OverrunFactor = 8;   // a continuation is an overrun beyond 8 budgets (a preemption or a DPC is not one)
+    private const int OverrunFactor = 4;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
     private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
@@ -47,6 +47,14 @@ internal sealed unsafe class RingThread
     private long _shedProgressStamp;
     private bool _poolStalled;
     private int _buffersWanted;            // operations are waiting for a slab buffer: returning one must wake the ring
+
+    // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
+    private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
+    private readonly bool _directIo;
+    private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
+    private int _soloStreak;
+    private int _unconsumedDirect;         // direct results not read yet: an operation issued now is not a dependent one
+    private long _directOffUntil;
 
     // in-flight table: userData = id
     private readonly IoOp?[] _inflight;
@@ -88,11 +96,12 @@ internal sealed unsafe class RingThread
     internal long Shed;
     internal long InlineOverruns;
     internal long PoolStalls;
+    internal long DirectOps;
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, inbox {_inbox.Count}, " +
         $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _sleeping)}, stopping {_stopping}";
@@ -109,6 +118,8 @@ internal sealed unsafe class RingThread
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
+        _directIo = options.DirectIo;
+        _directSlowTicks = Stopwatch.Frequency / 1000;
         _pinMask = pinMask;
 
         _engine = new RingEngine(_depth + CancelReserve, options.Buffers, options.BufferSize, options.RegisterBuffers, options.SkipBuilderChecks);
@@ -510,6 +521,8 @@ internal sealed unsafe class RingThread
         op.Note(IoOp.Ev.Recycle);
         if (op.File is null)
             throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
+        if (op.Direct)
+            Interlocked.Decrement(ref _unconsumedDirect);
         op.Reset();
         if (IsCurrent)
         {
@@ -539,6 +552,19 @@ internal sealed unsafe class RingThread
         {
             op.Complete(HRESULT_OPERATION_ABORTED, 0);
             return true;
+        }
+
+        // An operation issued while nothing else is in flight, several times in a row, each one after the
+        // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
+        // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
+        if (_engine.InFlight == 0 && _pendingCount == 0)
+        {
+            if (++_soloStreak > DirectAfter && _directIo && TryDirect(op))
+                return true;
+        }
+        else
+        {
+            _soloStreak = 0;
         }
 
         if (_freeIdCount == 0)
@@ -577,6 +603,47 @@ internal sealed unsafe class RingThread
         op.Note(IoOp.Ev.Start);
         if (op.CancellationToken.CanBeCanceled)
             op.Registration = op.CancellationToken.UnsafeRegister(static s => ((IoOp)s!).RequestCancel(), op);
+        return true;
+    }
+
+    private bool TryDirect(IoOp op)
+    {
+        if (op.Target is not null || (op.Kind != OpKind.Read && op.Kind != OpKind.Write) || op.CancellationToken.CanBeCanceled
+            || Volatile.Read(ref _unconsumedDirect) != 0 || !_inbox.IsEmpty)
+            return false;
+        long t0 = Stopwatch.GetTimestamp();
+        if (t0 < _directOffUntil)
+            return false;
+        nint handle = op.File!.DirectHandleFor(this, op.WriteThrough);
+        if (handle == 0)
+            return false;
+        if (op.WantsBuffer && op.Buffer < 0)
+        {
+            if (_freeBufferCount == 0)
+                return false;
+            op.Buffer = TakeBuffer();
+        }
+
+        byte* memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
+        NativeOverlapped position = default;
+        position.OffsetLow = (int)op.Offset;
+        position.OffsetHigh = (int)(op.Offset >> 32);
+        uint transferred = 0;
+        int ok = op.Kind == OpKind.Write
+            ? WriteFile(handle, memory, (uint)op.Length, &transferred, &position)
+            : ReadFile(handle, memory, (uint)op.Length, &transferred, &position);
+        int hr = ok != 0 ? 0 : unchecked((int)0x80070000 | System.Runtime.InteropServices.Marshal.GetLastPInvokeError());
+
+        long t1 = Stopwatch.GetTimestamp();
+        if (t1 - t0 > _directSlowTicks)
+            _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
+        _inlineStamp = t1;      // the wait is not CPU time of the caller's continuation
+        _inlineTurnStart = t1;
+        Completions++;
+        DirectOps++;
+        op.Direct = true;
+        Interlocked.Increment(ref _unconsumedDirect);
+        op.Complete(hr, (int)transferred);
         return true;
     }
 

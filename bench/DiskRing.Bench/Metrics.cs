@@ -204,6 +204,17 @@ internal sealed class Histogram
 /// <summary>Environment fingerprint attached to every report: results only mean something with it.</summary>
 internal static unsafe class Fingerprint
 {
+#if RUNTIME_ASYNC
+    private const bool RuntimeAsync = true;
+#else
+    private const bool RuntimeAsync = false;
+#endif
+
+    /// <summary>Short runtime tag for file names and comparisons: net10, net11, net11-rtasync.</summary>
+    public static string RuntimeLabel => $"net{Environment.Version.Major}{(RuntimeAsync ? "-rtasync" : "")}";
+
+    public static string RuntimeDescription => $".NET {Environment.Version}{(RuntimeAsync ? " with runtime async (library and benchmark compiled with runtime-async=on)" : "")}";
+
     public static Dictionary<string, string> Collect(string? path)
     {
         var info = new Dictionary<string, string>
@@ -213,6 +224,7 @@ internal static unsafe class Fingerprint
             ["physicalCores"] = CpuTopology.PhysicalCores.Length.ToString(),
             ["os"] = Environment.OSVersion.Version.ToString(),
             ["dotnet"] = Environment.Version.ToString(),
+            ["runtime"] = RuntimeLabel,
             ["ioring"] = RingPool.Capabilities.ToString(),
             ["hvci"] = Try(() => Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", "?")?.ToString() ?? "?"),
             ["powerScheme"] = Try(PowerScheme),

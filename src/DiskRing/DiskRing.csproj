@@ -3,7 +3,7 @@
   <PropertyGroup>
     <!-- The library only uses P/Invoke, no Windows-specific BCL API: plain TFMs, Windows declared below. -->
     <TargetFramework />
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net8.0;net10.0;net11.0</TargetFrameworks>
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>

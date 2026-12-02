@@ -64,6 +64,11 @@ public sealed unsafe class RingFile : IDisposable
     private IORING_HANDLE_REF[]? _ringRefs;
     private SafeFileHandle?[]? _ringHandles;
 
+    // Synchronous file objects, per ring and per write-through flavor, for operations a ring runs alone
+    // (RingThread.TryDirect). Opened lazily by the ring; a slot holds 0 (not tried), a handle, or -1 (refused).
+    private nint[]? _directHandles;
+    private SafeFileHandle?[]? _directSafeHandles;
+
     internal RingFile(SafeFileHandle handle, string path, bool unbuffered, RingPool? pool, uint access = 0, uint share = 0, uint flags = 0)
     {
         Handle = handle;
@@ -104,6 +109,40 @@ public sealed unsafe class RingFile : IDisposable
         _ringHandles![ring.Index] = reopened;
         refs[ring.Index] = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = reopened.DangerousGetHandle() };
         return refs[ring.Index];
+    }
+
+    /// <summary>The synchronous handle of a ring for this file, or 0 when it cannot have one (ring thread only).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal nint DirectHandleFor(RingThread ring, bool writeThrough)
+    {
+        nint[]? handles = _directHandles;
+        int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
+        nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;
+        if (handle == 0)
+            handle = OpenDirectHandle(ring, slot, writeThrough);
+        return handle > 0 ? handle : 0;
+    }
+
+    private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough)
+    {
+        if (_access == 0 || ring.Pool != Pool)
+            return -1;
+        lock (Handle)
+        {
+            _directHandles ??= new nint[ring.Pool.RingCount * 2];
+            _directSafeHandles ??= new SafeFileHandle?[ring.Pool.RingCount * 2];
+        }
+
+        uint flags = (_flags & 0xFFFF0000 & ~FILE_FLAG_OVERLAPPED) | (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0);
+        SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, flags);
+        if (reopened.IsInvalid)
+        {
+            reopened.Dispose();
+            return _directHandles[slot] = -1; // the share mode does not allow another file object
+        }
+
+        _directSafeHandles[slot] = reopened;
+        return _directHandles[slot] = reopened.DangerousGetHandle();
     }
 
     private IORING_HANDLE_REF[] InitRingRefs(int count)
@@ -176,6 +215,12 @@ public sealed unsafe class RingFile : IDisposable
         if (_ringHandles is { } handles)
         {
             foreach (SafeFileHandle? handle in handles)
+                handle?.Dispose();
+        }
+
+        if (_directSafeHandles is { } direct)
+        {
+            foreach (SafeFileHandle? handle in direct)
                 handle?.Dispose();
         }
 

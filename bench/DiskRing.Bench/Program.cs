@@ -4,6 +4,7 @@ using DiskRing.Bench;
 // dotnet run -c Release --project bench/DiskRing.Bench -- <command> [options]
 //   quick    [--reps 5] [--seconds 2] [--filter id-prefix] [--out file.json]   inner loop: cost per operation
 //   cases                                                                       list the quick case ids
+//   matrix   --campaign a.json,b.json --quick x.json,y.json --out file.md        the complete comparison, runtimes side by side
 //   compare  a.json b.json                                                      significant differences only
 //   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
 //   probe | diag                                                                platform assumptions, NTFS trap
@@ -25,6 +26,9 @@ switch (command)
     case "cases":
         Quick.ListCases();
         break;
+    case "matrix":
+        return Matrix.Run((Arg("--campaign") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries),
+            (Arg("--quick") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), Arg("--out") ?? "comparison.md");
     case "compare":
         Quick.Compare(args[1], args[2]);
         break;
@@ -40,7 +44,7 @@ switch (command)
             seqWriteGiB: (int)Num("--seq-write-gib", 8)).Run();
         break;
     default:
-        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | compare | bench | probe | diag)");
+        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | compare | matrix | bench | probe | diag)");
         return 1;
 }
 

@@ -41,7 +41,7 @@ internal enum ExternalContinuations
     /// <summary>
     /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (default).
     /// A turn of the ring runs continuations inline for at most <see cref="RingPoolOptions.InlineBudget"/>
-    /// (the rest of the turn goes to the thread pool); a continuation that runs longer than 8 budgets
+    /// (100 µs; the rest of the turn goes to the thread pool); a continuation that runs longer than 4 budgets
     /// suspends inlining on that ring for 100 times its duration. Short continuations (a lookup, a parse of
     /// one block) cost no thread hop, long or blocking ones cannot hold a ring for more than about 1 % of its
     /// time, and CPU-heavy consumers keep the whole thread pool. When the thread pool stops starting what a
@@ -55,8 +55,10 @@ internal enum ExternalContinuations
 public sealed record RingPoolOptions
 {
     /// <summary>
-    /// Number of rings, one dedicated thread each. Default: one per physical core, up to 16. The kernel path of
-    /// an I/O costs several µs, so throughput scales with rings, not with queue depth.
+    /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32. The kernel
+    /// path of an I/O costs several µs, so throughput scales with rings, not with queue depth (measured from
+    /// thread-pool callers on 16 cores / 32 threads: 881K reads/s with 16 rings, 1.10M with 32, at the same
+    /// CPU per read). An idle ring costs a sleeping thread.
     /// </summary>
     public int Rings { get; init; }
 
@@ -66,7 +68,7 @@ public sealed record RingPoolOptions
     /// <summary>Size of each ring-owned buffer, the unit of <see cref="RingFile.ReadAsync(long, int, CancellationToken)"/> and scans. Default 64 KiB.</summary>
     public int BufferSize { get; init; } = 64 * 1024;
 
-    /// <summary>Ring-owned buffers per ring (pinned and registered with the kernel). Default 32.</summary>
+    /// <summary>Ring-owned buffers per ring, the memory behind leases. Default 32. Their pages are only committed when first used.</summary>
     public int Buffers { get; init; } = 32;
 
     /// <summary>
@@ -105,8 +107,15 @@ public sealed record RingPoolOptions
         }
     }
 
+    /// <summary>
+    /// K-16: a ring that has nothing in flight and receives single operations one after the other (a commit
+    /// loop, dependent lookups) runs them with a synchronous call instead of a round trip through the I/O ring:
+    /// the thread is woken by the kernel inside the call, like a thread blocked in WriteFile.
+    /// </summary>
+    internal bool DirectIo { get; init; } = true;
+
     /// <summary>Time a ring spends per turn in inline continuations of callers that are not bound to it (Adaptive).</summary>
-    internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(50);
+    internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(100);
 
     /// <summary>
     /// A-8: which ring serves callers outside the pool. Round-robin measured 1.7-3.7x the throughput of a
@@ -120,8 +129,11 @@ public sealed record RingPoolOptions
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 4.</summary>
     internal int SubmitBatch { get; init; }
 
-    /// <summary>K-3: registered buffers vs raw pointers made no measurable difference.</summary>
-    internal bool RegisterBuffers { get; init; } = true;
+    /// <summary>
+    /// K-3: registering the buffers with the kernel made no measurable difference, and it pins every page up
+    /// front (2 MiB per ring with the defaults): off, so a buffer only costs memory once it has been used.
+    /// </summary>
+    internal bool RegisterBuffers { get; init; }
 
     /// <summary>K-6: IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS made no measurable difference.</summary>
     internal bool SkipBuilderChecks { get; init; }
@@ -142,9 +154,49 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (SpinBeforeSleep < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(SpinBeforeSleep));
-        int rings = Rings > 0 ? Rings : Math.Clamp(CpuTopology.PhysicalCores.Length, 1, 16);
+        int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
         return this with { Rings = rings };
     }
+}
+
+/// <summary>A snapshot of <see cref="RingPool.GetStatistics"/>.</summary>
+public readonly struct RingPoolStatistics
+{
+    internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps)
+    {
+        Operations = operations;
+        DirectOperations = direct;
+        InlineContinuations = inline;
+        HandedOverContinuations = handedOver;
+        InlineOverruns = overruns;
+        ThreadPoolStalls = stalls;
+        Submissions = submissions;
+        Sleeps = sleeps;
+    }
+
+    /// <summary>Operations completed by the rings.</summary>
+    public long Operations { get; }
+
+    /// <summary>Operations among them that a ring ran through a synchronous call, because it had nothing else in flight and they came one after the other (a commit loop, dependent lookups).</summary>
+    public long DirectOperations { get; }
+
+    /// <summary>Continuations of callers without a ring context that a ring ran inline (no thread hop).</summary>
+    public long InlineContinuations { get; }
+
+    /// <summary>Continuations of such callers that a ring handed to the thread pool instead (its turn budget was spent, or it was paying for an overrun).</summary>
+    public long HandedOverContinuations { get; }
+
+    /// <summary>Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code. Each one suspends inlining on its ring for 100 times its duration.</summary>
+    public long InlineOverruns { get; }
+
+    /// <summary>Times a ring found that the thread pool was not starting the continuations handed to it (starvation), and kept its continuations.</summary>
+    public long ThreadPoolStalls { get; }
+
+    /// <summary>Kernel submissions (one syscall each, for any number of operations).</summary>
+    public long Submissions { get; }
+
+    /// <summary>Times a ring thread went to sleep because it had nothing to do.</summary>
+    public long Sleeps { get; }
 }
 
 /// <summary>
@@ -321,6 +373,29 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)_rings.Length)];
+
+    /// <summary>
+    /// Counters since the pool started, summed over its rings. Reading them costs nothing to the rings: use
+    /// them to see how an application's code meets the rings (how many continuations ran on ring threads,
+    /// how many went to the thread pool, whether some held a ring too long).
+    /// </summary>
+    public RingPoolStatistics GetStatistics()
+    {
+        long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0;
+        foreach (RingThread ring in _rings)
+        {
+            operations += Volatile.Read(ref ring.Completions);
+            direct += Volatile.Read(ref ring.DirectOps);
+            inline += Volatile.Read(ref ring.Inlined);
+            handedOver += Volatile.Read(ref ring.Shed);
+            overruns += Volatile.Read(ref ring.InlineOverruns);
+            stalls += Volatile.Read(ref ring.PoolStalls);
+            submissions += Volatile.Read(ref ring.Submits);
+            sleeps += Volatile.Read(ref ring.Sleeps);
+        }
+
+        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps);
+    }
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included).</summary>
     public ulong RingCycles

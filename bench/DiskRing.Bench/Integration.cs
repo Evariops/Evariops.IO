@@ -73,7 +73,7 @@ internal static partial class Quick
         // I-1 / I-2: callers that await one 4K read at a time, from 1 (latency) to 4096 (throughput)
         foreach (int callers in new[] { 1, 16, 256, 4096 })
             foreach (Api api in all)
-                yield return new($"i.load.c{callers}.{Id(api)}", $"I-1 {callers} callers · {Name(api)}", () => Callers(api, callers));
+                yield return new($"i.load.c{callers}.{Id(api)}", $"I-1 {callers} caller{(callers == 1 ? "" : "s")} · {Name(api)}", () => Callers(api, callers));
 
         // I-3: CPU work on every block (a lookup: 5 µs, a decode: 50 µs, a heavy parse: 500 µs), 256 callers
         foreach (int work in new[] { 5, 50, 500 })
@@ -115,6 +115,31 @@ internal static partial class Quick
             yield return new($"x.budget.b{budget}.busy", $"budget {budget} µs · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
 
+        // K-16: solo operations through a synchronous call (direct) or through the I/O ring
+        foreach (bool direct in new[] { false, true })
+        {
+            string d = direct ? "direct" : "ring";
+            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { DirectIo = direct };
+            yield return new($"x.k16.{d}.s8", $"K-16 {d} · dependent reads on a ring", () => AsyncLatency(One(4, 4, Small) with { DirectIo = direct }));
+            yield return new($"x.k16.{d}.c1", $"K-16 {d} · 1 caller", () => Callers(Api.Ring, 1, tweak: tweak));
+            yield return new($"x.k16.{d}.c16", $"K-16 {d} · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"x.k16.{d}.c256", $"K-16 {d} · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"x.k16.{d}.w5", $"K-16 {d} · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"x.k16.{d}.busy", $"K-16 {d} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+        }
+
+        // Number of rings of the default pool, for callers on the thread pool (x.rings.*)
+        foreach (int rings in new[] { 8, 16, 24, 32 })
+        {
+            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { Rings = rings };
+            yield return new($"x.rings.r{rings}.c16", $"{rings} rings · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"x.rings.r{rings}.c256", $"{rings} rings · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"x.rings.r{rings}.c4096", $"{rings} rings · 4096 callers", () => Callers(Api.Ring, 4096, tweak: tweak));
+            yield return new($"x.rings.r{rings}.w5", $"{rings} rings · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"x.rings.r{rings}.w50", $"{rings} rings · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
+            yield return new($"x.rings.r{rings}.busy", $"{rings} rings · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+        }
+
         // I-7: synchronous code that blocks on asynchronous reads, on its own threads and on the thread pool
         foreach (bool onPool in new[] { false, true })
         {
@@ -136,14 +161,19 @@ internal static partial class Quick
         public volatile bool Stop;
         public volatile bool Measuring;
         public long[] Counts = [];      // one slot per caller, 64 bytes apart
-        public Histogram[] Latency = []; // the first callers only
+        public Histogram[] Latency = []; // 64 callers spread over the population
         public long Checksum;
+        private readonly int _latencyStep;
 
         public Workload(int callers)
         {
             Counts = new long[callers * 8];
+            _latencyStep = Math.Max(1, callers / 64);
             Latency = Enumerable.Range(0, Math.Min(callers, 64)).Select(_ => new Histogram()).ToArray();
         }
+
+        /// <summary>The latency histogram of caller <paramref name="w"/>, if it is one of the sampled callers.</summary>
+        public Histogram? LatencyFor(int w) => w % _latencyStep == 0 && w / _latencyStep < Latency.Length ? Latency[w / _latencyStep] : null;
 
         public long Total()
         {
@@ -325,7 +355,7 @@ internal static partial class Quick
 
     private static async Task Caller(Workload load, Api api, Client client, int w, int callers, int passes)
     {
-        Histogram? latency = w < load.Latency.Length ? load.Latency[w] : null;
+        Histogram? latency = load.LatencyFor(w);
         RingFile? file = client.File;
         bool lease = api is Api.Ring or Api.RingTp or Api.RingResume or Api.RingOnRing;
         using RingMemory? memory = lease ? null : RingMemory.Allocate(Small);
@@ -490,7 +520,9 @@ internal static partial class Quick
 
     private static void BlockingLoop(Workload load, Client client, int w, int loops, bool syncApi)
     {
-        Histogram? latency = w < load.Latency.Length ? load.Latency[w] : null;
+        Histogram? latency = load.LatencyFor(w);
+        // Synchronous code opens its own handle: a synchronous handle shared between threads serializes them.
+        using SafeFileHandle? own = syncApi ? File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, NoBuffering) : null;
         using RingMemory memory = RingMemory.Allocate(Small);
         Memory<byte> block = memory.Memory;
         RingFile? file = client.File;
@@ -505,7 +537,7 @@ internal static partial class Quick
             i = i + 1 == stride ? 0 : i + 1;
             long t0 = Stopwatch.GetTimestamp();
             if (syncApi)
-                RandomAccess.Read(client.Handle!, block.Span, offset);
+                RandomAccess.Read(own!, block.Span, offset);
             else if (file is null)
                 RandomAccess.ReadAsync(client.Handle!, block, offset).AsTask().GetAwaiter().GetResult();
             else
