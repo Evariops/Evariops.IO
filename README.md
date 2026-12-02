@@ -122,7 +122,10 @@ device with a 50 µs latency, XFS; see [docs/comparison-linux.md](docs/compariso
 asynchronous file I/O at all: `RandomAccess.ReadAsync` is a blocking `pread` on a thread-pool thread. The same
 consumer code, .NET 10: 256 callers 1.13M reads/s with DiskRing vs 251K, 100,000 callers 1.07M vs 315K, one
 caller 6 times less CPU per read, 256 writers 872K vs 314K, a sequential read 11.2 vs 2.94 GB/s. fio (native,
-io_uring) on the same files: 1.07M random reads/s, 943K writes, 13.3 GB/s.
+io_uring) on the same files: 1.07M random reads/s, 943K writes, 13.3 GB/s. After the performance audit of the
+Linux backend (phase 11 in the lab notebook): 16 callers 1.27x at 0.62x the CPU per read, sequential reads
+14.8 to 15.8 GB/s (above fio), durable commits and new files 1.6x, 1.1 to 1.5x next to a busy or starved
+thread pool or with blocking callers, unchanged at saturation.
 
 ## Using it well
 
@@ -163,12 +166,13 @@ io_uring) on the same files: 1.07M random reads/s, 943K writes, 13.3 GB/s.
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
 | `RingStream` | A `Stream` for code that takes one: `RingStream.OpenRead`/`OpenWrite`, or `RingFile.CreateReadStream` (seekable, read-ahead) / `CreateWriteStream` (write-behind). Async only; `CopyToAsync` hands the chunks to the destination without a copy. |
 | `RingMemory` | 4 KiB-aligned native memory, already pinned. |
-| `RingPoolStatistics` | Counters of a pool: operations, direct operations, inline and handed-over continuations, overruns, thread-pool stalls, submissions (and those made by callers), sleeps, refused operations; gauges: in flight, waiting. |
+| `RingPoolStatistics` | Counters of a pool: operations, direct operations, inline and handed-over continuations, overruns, thread-pool stalls, submissions (and those made by callers), sleeps, refused operations, kernel calls, wake-ups, wait timeouts; gauges: in flight, waiting, active rings. `RingPool.Backend` names the engine. |
 | `RingOverloadedException` | An operation refused because its ring's backlog reached `QueueLimit`. |
 
 The public surface is tracked in [src/DiskRing/PublicAPI.Unshipped.txt](src/DiskRing/PublicAPI.Unshipped.txt).
 Targets `net8.0`, `net10.0` and `net11.0`; requires 64-bit Windows 11 (22H2 or later for writes, 24H2 for
-scatter/gather) or 64-bit Linux with io_uring (6.1 or later for the default mode; 5.4 is enough with fallbacks).
+scatter/gather) or 64-bit Linux: io_uring on 6.1 or later (6.18 recommended), and blocking calls on worker
+threads where io_uring is not available to the process.
 
 ## Linux (io_uring)
 
@@ -176,26 +180,38 @@ The same library, the same API and the same executor run on Linux: the ring engi
 driven through raw system calls (no liburing, no native dependency). What differs:
 
 - `RingFileOptions.Unbuffered` is `O_DIRECT` (alignment from `statx`), `WriteThrough` is `O_DSYNC`, a
-  write-through write is `RWF_DSYNC`. `FileShare` is ignored (Linux has no share modes); each ring opens its
-  own descriptor of the file. `TrySetValidLength` and `TryEnableBypassIo` return false.
-- A ring is created with `SINGLE_ISSUER | DEFER_TASKRUN`: completions are posted when the ring thread asks for
-  them, in batches, without interrupting it. Only ring threads submit: io_uring runs a request's completion
-  work on the thread that submitted it and cancels a thread's requests when that thread exits, so callers on
-  the thread pool always go through the inbox (an eventfd read pending in each ring wakes it).
+  write-through write is `RWF_DSYNC`. `FileShare` is ignored (Linux has no share modes); every ring uses the
+  file's descriptor (a descriptor per ring, as on Windows, measured no faster). `TryEnableBypassIo` returns false.
+- Durable commits: a write-through write into a range made ready by `TrySetValidLength` (written, zeroed
+  extents) is a single FUA write, with no flush and no kernel worker thread; a write followed by `FlushAsync`
+  costs a round trip through one. `RingWriter` extends a growing file ahead of its writes (a write that
+  extends a file cannot be issued without blocking) and sets the exact length when it completes.
+- A ring is created with `SINGLE_ISSUER | DEFER_TASKRUN | NO_SQARRAY`, its descriptor registered with its
+  thread: completions are posted when the ring thread asks for them, in batches, and it submits in the same
+  system call as it sleeps. Only ring threads submit: io_uring runs a request's completion work on the thread
+  that submitted it and cancels a thread's requests when that thread exits, so callers on the thread pool go
+  through the inbox (a multishot poll on an eventfd wakes the ring). Callers are routed to as many rings as
+  the load needs, and a ring with several operations in flight on a fast device polls for them instead of
+  sleeping.
+- Without io_uring (RHEL's `kernel.io_uring_disabled`, the default seccomp profiles of Docker, containerd and
+  Podman, an old kernel, a low `RLIMIT_MEMLOCK`), or with `DISKRING_IO_URING=0`, the same rings run their
+  operations as blocking system calls on worker threads: everything works, with the throughput of .NET's own
+  file I/O. `RingPool.Backend` says which engine runs and why; `RingPool.Capabilities.IsEmulated` is true then.
 - Errors keep their Windows HRESULTs where the library gives them a meaning (end of file, cancellation);
   other `errno` values arrive as `0xA000xxxx` with the Linux message.
 
 `tools/linux/` sets up a test machine from Windows: a fresh WSL 2 distribution (`provision.sh`), a RAM-backed
 block device that behaves like an NVMe drive (`null_blk`: data in memory, completion from a timer after a
 chosen latency, one hardware queue per CPU; `null-blk-module.sh` builds the module the WSL kernel lacks),
-formatted XFS (`ramdisk.sh`), a copy of the working tree built on the Linux file system (`sync-build.sh`) and
-the native reference (`fio-reference.sh`). Numbers measured this way show the software path (the library,
-.NET, the kernel's io_uring and block layers inside a VM), not a device.
+formatted XFS (`ramdisk.sh`), a copy of the working tree built on the Linux file system (`sync-build.sh`),
+the native reference (`fio-reference.sh`) and kernel counters for any command (`trace-counters.sh`: system
+calls, waits, requests handed to kernel workers, wake-ups per operation). Numbers measured this way show the
+software path (the library, .NET, the kernel's io_uring and block layers inside a VM), not a device.
 
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 57 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 68 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)
@@ -203,12 +219,12 @@ dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- matri
 dotnet build bench/DiskRing.Bench -c Release -f net11.0-windows -p:RuntimeAsync=true          # .NET 11 with runtime async, in bin/rtasync
 ```
 
-On Linux the same commands use `-f net10.0` (the 7 tests of the Windows PoC API are skipped), and `quick`
-takes smaller files for a RAM disk:
+On Linux the same commands use `-f net10.0` (the 7 tests of the Windows PoC API are skipped; with
+`DISKRING_IO_URING=0` the whole suite runs on the fallback engine), and `quick` takes smaller files for a RAM disk:
 
 ```sh
 dotnet run -c Release -f net10.0 --project bench/DiskRing.Bench -- quick --filter i. --dir /mnt/diskring/bench --data-gib 10 --write-gib 6 --stream-gib 4
-dotnet run -c Release -f net10.0 --project bench/DiskRing.Bench -- quick --filter u.   # io_uring setups, registered buffers
+dotnet run -c Release -f net10.0 --project bench/DiskRing.Bench -- quick --filter u.   # Linux experiments: io_uring setups, adaptive rings and spin, commits, fallback...
 ```
 
 Benchmarks default to `<bench dir>` (`--dir` to change it) and create about 110 GB of test files.
@@ -224,6 +240,6 @@ breaks it down per context, module and function. The lab notebook, with every ex
 
 Experimental (0.3.0-preview). Not done: a fallback backend for Windows 10 and Windows Server (the same
 executor on classic overlapped I/O measured within a few percent), packing flows on fewer rings when the
-load is light (half the CPU per read, at the price of latency today), measurements on an unencrypted volume
+load is light on Windows (done on Linux), measurements on an unencrypted volume
 (BypassIO is blocked by BitLocker on the test machine), Linux measurements on bare metal with a real NVMe
 drive (so far a VM and a RAM-backed device). License: MIT.
