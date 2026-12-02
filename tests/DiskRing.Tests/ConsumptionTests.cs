@@ -236,6 +236,73 @@ public sealed class ConsumptionTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_queue_limit_refuses_operations_instead_of_queueing_them()
+    {
+        byte[] content = Content(4 << 20);
+        string path = Path.Combine(_dir, "limit.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, QueueLimit = 8 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        // 400 reads issued at once on one ring that keeps 4 in the kernel and lets 8 wait
+        (int completed, int refused, bool intact) = await pool.Run(async () =>
+        {
+            var reads = new List<(long Offset, ValueTask<IoLease> Read)>();
+            int refusedNow = 0;
+            for (int i = 0; i < 400; i++)
+            {
+                try
+                {
+                    reads.Add((i * 4096L, file.ReadAsync(i * 4096L, 4096)));
+                }
+                catch (RingOverloadedException)
+                {
+                    refusedNow++;
+                }
+            }
+
+            bool ok = true;
+            foreach ((long offset, ValueTask<IoLease> read) in reads)
+            {
+                using IoLease page = await read;
+                ok &= page.Span.SequenceEqual(content.AsSpan((int)offset, 4096));
+            }
+
+            return (reads.Count, refusedNow, ok);
+        });
+
+        Assert.True(intact);
+        Assert.Equal(400, completed + refused);
+        Assert.InRange(completed, 12, 20); // 4 in flight + 8 waiting, a little more if some completed meanwhile
+        RingPoolStatistics statistics = pool.GetStatistics();
+        Assert.Equal(refused, statistics.RefusedOperations);
+        Assert.Equal(0, statistics.Waiting);
+        Assert.Equal(0, statistics.InFlight);
+
+        // the ring is idle again: nothing is refused
+        using IoLease after = await file.ReadAsync(0, 4096);
+        Assert.Equal(4096, after.Length);
+    }
+
+    [Fact]
+    public async Task Thread_pool_callers_find_an_idle_ring_and_submit_themselves()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ResumeCallersOnRing = false });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+
+        for (int i = 0; i < 50; i++)
+        {
+            // each read starts on this (non-ring) thread while the ring sleeps
+            Assert.Equal(4096, await Task.Run(async () => await file.ReadAsync(i * 4096L, memory.Memory)));
+            await Task.Delay(1);
+        }
+
+        RingPoolStatistics statistics = pool.GetStatistics();
+        Assert.True(statistics.CallerSubmissions >= 25, $"only {statistics.CallerSubmissions} of 50 operations were submitted by their caller");
+    }
+
+    [Fact]
     public async Task A_scan_grows_its_chunks_while_the_consumer_keeps_up_with_the_device()
     {
         byte[] content = Content(48 << 20);

@@ -98,6 +98,12 @@ internal static partial class Quick
             foreach (Api api in new[] { Api.Net, Api.RingMem, Api.RingOnRing })
                 yield return new($"i.write.c{callers}.{Id(api)}", $"I-9 {callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync NoBuffering" : Name(api))}", () => Callers(api, callers, write: true));
 
+        // I-10: open loop on a pool of 4 rings (about 500K reads/s). Requests arrive at 1M per second whether or
+        // not the previous ones are done: no limit, a queue limit (refusals are exceptions), and a caller that
+        // looks at RingPool.Waiting before it starts a request
+        yield return new("i.flood.free", "I-10 1M requests/s on 4 rings · no limit", () => Flood(1_000_000, queueLimit: 0, shed: false));
+        yield return new("i.flood.limit", "I-10 1M requests/s on 4 rings · QueueLimit 256 per ring", () => Flood(1_000_000, queueLimit: 256, shed: false));
+        yield return new("i.flood.shed", "I-10 1M requests/s on 4 rings · QueueLimit 256, caller sheds on Waiting", () => Flood(1_000_000, queueLimit: 256, shed: true));
         // I-8: one sequential reader of a whole file (1 MiB reads), alone and next to a busy thread pool
         foreach (Pressure pressure in new[] { Pressure.None, Pressure.Busy })
         {
@@ -206,7 +212,7 @@ internal static partial class Quick
 
         public SafeFileHandle? Handle => handle;
 
-        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null, bool write = false, FileShare share = FileShare.ReadWrite)
+        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null, bool write = false, FileShare? share = null)
         {
             string path = write ? s_write : s_data;
             FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
@@ -297,7 +303,7 @@ internal static partial class Quick
     // =============================================================================================
 
     private static Setup Callers(Api api, int callers, int workMicroseconds = 0, Pressure pressure = Pressure.None, Func<RingPoolOptions, RingPoolOptions>? tweak = null,
-        bool write = false, FileShare share = FileShare.ReadWrite)
+        bool write = false, FileShare? share = null)
     {
         Client client = Client.Open(api, tweak: tweak, write: write, share: share);
         var load = new Workload(callers);
@@ -414,6 +420,92 @@ internal static partial class Quick
         Interlocked.Add(ref load.Checksum, sum);
     }
 
+    // =============================================================================================
+    // Open loop: arrivals do not wait for completions
+    // =============================================================================================
+
+    private static Setup Flood(double ratePerSecond, int queueLimit, bool shed)
+    {
+        const int Generators = 8;
+        Client client = Client.Open(Api.Ring, tweak: o => o with { Rings = 4, QueueLimit = queueLimit });
+        RingPool pool = client.Pool!;
+        RingFile file = client.File!;
+        var load = new Workload(256); // counters and histograms striped by thread
+        long issued = 0, refused = 0, done = 0;
+        int shedAbove = queueLimit * pool.RingCount / 2;
+
+        async Task One(long offset)
+        {
+            long started = Stopwatch.GetTimestamp();
+            try
+            {
+                using IoLease page = await file.ReadAsync(offset, Small);
+                Verify(page.Span, offset);
+                int stripe = Environment.CurrentManagedThreadId & 255;
+                if (load.Measuring)
+                    load.Latency[stripe & 63].Record(Stopwatch.GetTimestamp() - started);
+                load.Counts[stripe * 8]++;
+            }
+            catch (RingOverloadedException)
+            {
+                Interlocked.Increment(ref refused);
+            }
+
+            Interlocked.Increment(ref done);
+        }
+
+        var threads = new Thread[Generators];
+        for (int g = 0; g < Generators; g++)
+        {
+            int id = g;
+            threads[g] = new Thread(() =>
+            {
+                long[] offsets = s_offsets;
+                int stride = offsets.Length / Generators, i = 0, at = id * stride;
+                double perTick = ratePerSecond / Generators / Stopwatch.Frequency;
+                long start = Stopwatch.GetTimestamp(), sent = 0, mine = 0, shedByMe = 0;
+                while (!load.Stop)
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (sent >= (long)((now - start) * perTick))
+                    {
+                        Thread.SpinWait(10);
+                        continue;
+                    }
+
+                    sent++;
+                    if (shed && pool.Waiting >= shedAbove)
+                    {
+                        shedByMe++;
+                        continue; // what an application does: answer "busy" without starting anything
+                    }
+
+                    mine++;
+                    _ = One(offsets[at + i]);
+                    i = i + 1 == stride ? 0 : i + 1;
+                }
+
+                Interlocked.Add(ref issued, mine);
+                Interlocked.Add(ref refused, shedByMe);
+            })
+            { IsBackground = true, Name = $"arrivals {g}" };
+            threads[g].Start();
+        }
+
+        Thread.Sleep(500);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            foreach (Thread thread in threads)
+                thread.Join();
+            int backlog = pool.Waiting;
+            long deadline = Stopwatch.GetTimestamp() + 60 * Stopwatch.Frequency;
+            while (Volatile.Read(ref done) < Volatile.Read(ref issued) && Stopwatch.GetTimestamp() < deadline)
+                Thread.Sleep(10);
+            Console.WriteLine($"           arrivals started {issued:N0}, refused or shed {refused:N0}, waiting when the arrivals stopped {backlog:N0}");
+            await client.DisposeAsync();
+        });
+    }
     // =============================================================================================
     // One sequential reader
     // =============================================================================================

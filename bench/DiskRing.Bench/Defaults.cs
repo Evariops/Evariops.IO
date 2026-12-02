@@ -7,6 +7,25 @@ internal static partial class Quick
 {
     private static IEnumerable<QuickCase> DefaultsCases()
     {
+        // Caller submits: an operation issued from outside the rings while its ring sleeps is built and
+        // submitted by the caller (on) or posted to the inbox for the ring thread (off)
+        foreach (bool on in new[] { false, true })
+        {
+            string s = on ? "on" : "off";
+            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { CallerSubmits = on };
+            Func<RingPoolOptions, RingPoolOptions> pool = o => o with { CallerSubmits = on, ExternalContinuations = ExternalContinuations.ThreadPool };
+            yield return new($"x.def.caller.{s}.tp.c1", $"Caller submits {s} · pool continuations, 1 caller", () => Callers(Api.Ring, 1, tweak: pool));
+            yield return new($"x.def.caller.{s}.tp.c16", $"Caller submits {s} · pool continuations, 16 callers", () => Callers(Api.Ring, 16, tweak: pool));
+            yield return new($"x.def.caller.{s}.tp.c256", $"Caller submits {s} · pool continuations, 256 callers", () => Callers(Api.Ring, 256, tweak: pool));
+            yield return new($"x.def.caller.{s}.c16", $"Caller submits {s} · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"x.def.caller.{s}.c256", $"Caller submits {s} · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"x.def.caller.{s}.w50", $"Caller submits {s} · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
+            yield return new($"x.def.caller.{s}.w500", $"Caller submits {s} · 256 callers, 500 µs of CPU per block", () => Callers(Api.Ring, 256, 500, tweak: tweak));
+            yield return new($"x.def.caller.{s}.busy", $"Caller submits {s} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+            yield return new($"x.def.caller.{s}.wr16", $"Caller submits {s} · 16 writers", () => Callers(Api.RingMem, 16, tweak: tweak, write: true));
+            yield return new($"x.def.caller.{s}.wr256", $"Caller submits {s} · 256 writers", () => Callers(Api.RingMem, 256, tweak: tweak, write: true));
+        }
+
         // Depth: operations a ring keeps in the kernel (caller memory: leases are bounded by Buffers first)
         foreach (int depth in new[] { 16, 32, 64, 128, 256 })
         {

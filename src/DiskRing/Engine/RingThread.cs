@@ -53,6 +53,18 @@ internal sealed unsafe class RingThread
     private readonly bool _directIo;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
     private int _soloStreak;
+
+    // The ring's state belongs to whoever holds _turn: the ring thread whenever it is awake, and, while it
+    // sleeps, a caller that submits its own operation (TryIssueFromCaller).
+    private readonly object _turn = new();
+
+    // Admission: operations waiting for this ring (posted and not taken yet, or behind a slot or a buffer)
+    private readonly int _queueLimit;
+    private long _postedOps;   // by the threads that post
+    private long _takenOps;    // by the ring thread
+    internal long Refused;
+    private readonly bool _callerSubmits;
+    private bool _callerInside;
     private int _unconsumedDirect;         // direct results not read yet: an operation issued now is not a dependent one
     private long _directOffUntil;
 
@@ -97,11 +109,12 @@ internal sealed unsafe class RingThread
     internal long InlineOverruns;
     internal long PoolStalls;
     internal long DirectOps;
+    internal long CallerSubmits;
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, by callers {CallerSubmits:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, inbox {_inbox.Count}, " +
         $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _sleeping)}, stopping {_stopping}";
@@ -119,6 +132,8 @@ internal sealed unsafe class RingThread
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _directIo = options.DirectIo;
+        _callerSubmits = options.CallerSubmits && !_batchedWaits;
+        _queueLimit = options.QueueLimit;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _pinMask = pinMask;
 
@@ -153,6 +168,40 @@ internal sealed unsafe class RingThread
     public static RingThread? Current => t_current;
 
     public bool IsCurrent => t_current == this;
+
+    /// <summary>Operations in the kernel (read from any thread: approximate).</summary>
+    public int InFlight => _engine.InFlight;
+
+    /// <summary>Operations waiting for this ring (read from any thread: approximate).</summary>
+    public int Waiting => (int)(Volatile.Read(ref _postedOps) - Volatile.Read(ref _takenOps)) + Volatile.Read(ref _pendingCount);
+
+    /// <summary>Any thread, before an operation is prepared: refuses it when too many already wait (QueueLimit).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Admit()
+    {
+        if (_queueLimit > 0 && Waiting >= _queueLimit)
+            Refuse();
+    }
+
+    private void Refuse()
+    {
+        Interlocked.Increment(ref Refused);
+        throw new RingOverloadedException(Waiting, _queueLimit);
+    }
+
+    /// <summary>Any thread: hands an operation to the ring thread.</summary>
+    public void PostOperation(IoOp op)
+    {
+        Interlocked.Increment(ref _postedOps);
+        Post(op);
+    }
+
+    /// <summary>Ring thread: an operation posted by <see cref="PostOperation"/> arrives.</summary>
+    public void IssuePosted(IoOp op)
+    {
+        Volatile.Write(ref _takenOps, _takenOps + 1);
+        Issue(op);
+    }
 
     /// <summary>Where awaiters that are not bound to this ring resume.</summary>
     public ExternalContinuations ExternalMode { get; }
@@ -193,6 +242,7 @@ internal sealed unsafe class RingThread
             SetThreadAffinityMask(GetCurrentThread(), (nuint)_pinMask);
         _threadHandle = OpenOwnThreadHandle();
 
+        Monitor.Enter(_turn);
         try
         {
             while (true)
@@ -232,6 +282,7 @@ internal sealed unsafe class RingThread
         }
         finally
         {
+            // _turn is never released again: callers go back to the inbox, which nobody drains any more
             _engine.Dispose();
             CloseHandle(_wakeEvent);
             CloseHandle(_completionEvent);
@@ -410,10 +461,11 @@ internal sealed unsafe class RingThread
             while (Stopwatch.GetTimestamp() < until);
         }
 
-        if (_manualResetCompletion && !_batchedWaits && _engine.InFlight > 0)
+        if (_manualResetCompletion && !_batchedWaits)
         {
             // The event stayed signaled while the ring was busy (completions then skip its lock). Clear it, then
-            // look at the queue once more: a completion published after this check signals it again.
+            // look at the queue once more: a completion published after this check signals it again. Done even
+            // with nothing in flight: a caller may submit an operation while this thread sleeps.
             ResetEvent(_completionEvent);
             if (Reap() > 0)
                 return;
@@ -435,17 +487,49 @@ internal sealed unsafe class RingThread
             return;
         }
 
-        if (_engine.InFlight > 0)
-        {
-            nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
-            WaitForMultipleObjects(2, handles, 0, INFINITE);
-        }
-        else
-        {
-            WaitForSingleObject(_wakeEvent, INFINITE);
-        }
-
+        // Asleep, the ring is free for a caller to submit its own operation into it: wait on completions too,
+        // whatever is in flight now.
+        nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
+        Monitor.Exit(_turn);
+        WaitForMultipleObjects(2, handles, 0, INFINITE);
+        Monitor.Enter(_turn);
         Volatile.Write(ref _sleeping, 0);
+    }
+
+    /// <summary>
+    /// Any thread: the ring thread sleeps and nothing waits before this operation, so the caller builds and
+    /// submits it itself. That saves a wake-up of the ring thread (and the syscall that asks for it), and the
+    /// kernel's submission work runs on the caller's processor, as it would with a plain ReadFile. Returns
+    /// false when the ring is awake or busy: the inbox is then the cheap path (the ring batches).
+    /// </summary>
+    public bool TryIssueFromCaller(IoOp op)
+    {
+        if (!_callerSubmits || Volatile.Read(ref _sleeping) != 1 || op.Target is not null || !Monitor.TryEnter(_turn))
+            return false;
+        try
+        {
+            if (_stopping || _pendingCount != 0 || !_inbox.IsEmpty)
+                return false; // first in, first out: the ring thread takes them in order
+            _callerInside = true;
+            if (op.WantsBuffer && _freeBufferCount == 0)
+                DrainReturnedBuffers();
+            if (!TryStart(op))
+                return false; // no slot or no buffer: the ring thread queues it
+            CallerSubmits++;
+            if (_engine.Unsubmitted > 0)
+            {
+                Submit();
+                if (_engine.Unsubmitted > 0)
+                    Wake(); // the kernel took only part of the queue: the ring thread finishes
+            }
+
+            return true;
+        }
+        finally
+        {
+            _callerInside = false;
+            Monitor.Exit(_turn);
+        }
     }
 
     // =============================================================================================
@@ -608,7 +692,7 @@ internal sealed unsafe class RingThread
 
     private bool TryDirect(IoOp op)
     {
-        if (op.Target is not null || (op.Kind != OpKind.Read && op.Kind != OpKind.Write) || op.CancellationToken.CanBeCanceled
+        if (_callerInside || op.Target is not null || (op.Kind != OpKind.Read && op.Kind != OpKind.Write) || op.CancellationToken.CanBeCanceled
             || Volatile.Read(ref _unconsumedDirect) != 0 || !_inbox.IsEmpty)
             return false;
         if (_directOffUntil != 0 && Stopwatch.GetTimestamp() < _directOffUntil)

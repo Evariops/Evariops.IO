@@ -334,7 +334,7 @@ public sealed unsafe class RingFile : IDisposable
     /// </summary>
     public ValueTask<IoLease> ReadAsync(long offset, int length, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Admit();
         if ((uint)length > (uint)ring.BufferSize)
             throw new ArgumentOutOfRangeException(nameof(length), length, $"A leased read cannot exceed the pool buffer size ({ring.BufferSize}); read into your own memory instead.");
         CheckAligned(offset, length);
@@ -347,7 +347,7 @@ public sealed unsafe class RingFile : IDisposable
     /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read (short at end of file).</summary>
     public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Admit();
         MemoryHandle pin = destination.Pin();
         if (!IsAligned(offset, destination.Length, pin.Pointer))
         {
@@ -369,7 +369,7 @@ public sealed unsafe class RingFile : IDisposable
     /// <param name="cancellationToken">Cancels the write if it has not completed.</param>
     public ValueTask<int> WriteAsync(long offset, ReadOnlyMemory<byte> source, bool writeThrough = false, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Admit();
         MemoryHandle pin = source.Pin();
         if (!IsAligned(offset, source.Length, pin.Pointer))
         {
@@ -390,7 +390,7 @@ public sealed unsafe class RingFile : IDisposable
     /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
     public ValueTask FlushAsync(FlushMode mode = FlushMode.Full, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Admit();
         IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
         op.FlushMode = (int)mode;
         op.AfterPreceding = afterPrecedingOperations;
@@ -431,7 +431,7 @@ public sealed unsafe class RingFile : IDisposable
             throw new ArgumentException("At least one page is needed.", nameof(pages));
         CheckAligned(offset, pages.Length * 4096);
 
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Admit();
         IoOp op = Prepare(ring, kind, offset, pages.Length * 4096, cancellationToken, out bool onRing);
         op.WriteThrough = writeThrough;
         try
@@ -502,6 +502,15 @@ public sealed unsafe class RingFile : IDisposable
     // Plumbing
     // =============================================================================================
 
+    /// <summary>The ring that serves the caller's next operation, unless too many already wait for it (QueueLimit).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private RingThread Admit()
+    {
+        RingThread ring = Pool.RingForCaller();
+        ring.Admit();
+        return ring;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private IoOp Prepare(RingThread ring, OpKind kind, long offset, int length, CancellationToken cancellationToken, out bool onRing)
     {
@@ -525,8 +534,8 @@ public sealed unsafe class RingFile : IDisposable
             throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
         if (onRing)
             ring.Issue(op);
-        else
-            ring.Post(op);
+        else if (!ring.TryIssueFromCaller(op))
+            ring.PostOperation(op);
         return version;
     }
 

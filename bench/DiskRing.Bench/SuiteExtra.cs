@@ -86,7 +86,7 @@ internal sealed partial class Suite
     private T WithDefaultPool<T>(string path, FileMode mode, FileAccess access, Func<RingFile, T> body)
     {
         RingPool pool = new(new RingPoolOptions());
-        RingFile file = RingFile.Open(path, mode, access, FileShare.ReadWrite, pool: pool);
+        RingFile file = RingFile.Open(path, mode, access, pool: pool); // default share mode
         try
         {
             return body(file);
@@ -171,7 +171,7 @@ internal sealed partial class Suite
         if (stream)
         {
             byte[] buffer = GC.AllocateUninitializedArray<byte>(Large);
-            await using (RingStream output = file.CreateWriteStream(0, parallelism: 4, bufferCount: 32))
+            await using (RingStream output = file.CreateWriteStream())
             {
                 for (long position = 0; position < bytes; position += Large)
                 {
@@ -184,7 +184,7 @@ internal sealed partial class Suite
         }
         else
         {
-            RingWriter writer = file.CreateWriter(0, parallelism: 4, bufferCount: 32, bufferSize: Large);
+            RingWriter writer = file.CreateWriter();
             for (long position = 0; position < bytes; position += Large)
             {
                 await writer.FlushAsync();

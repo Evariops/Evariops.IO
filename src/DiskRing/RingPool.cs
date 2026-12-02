@@ -81,6 +81,16 @@ public sealed record RingPoolOptions
     public int Buffers { get; init; } = 32;
 
     /// <summary>
+    /// Admission control: operations that may wait for one ring, beyond the <see cref="Depth"/> it keeps in
+    /// the kernel. An operation issued while that many already wait is refused with
+    /// <see cref="RingOverloadedException"/> instead of queued. Default 0: no limit, every operation waits its
+    /// turn (100,000 waiting callers cost about 20 MB and no throughput, but each waits 100 ms). With a limit,
+    /// the latency of what is accepted stays near (Depth + QueueLimit) / throughput of a ring. Scans and
+    /// writers are not subject to it: their windows bound them.
+    /// </summary>
+    public int QueueLimit { get; init; }
+
+    /// <summary>
     /// How long an idle ring keeps polling its completion queue before sleeping (default: never).
     /// Trades CPU for latency: measured on one NVMe, 2 ms of spin took QD1 reads from p50/p99 63/97 µs to
     /// 54/73 µs, at three times the CPU per read.
@@ -128,6 +138,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool DirectIo { get; init; } = true;
 
+    /// <summary>
+    /// A caller outside the rings that finds its ring asleep builds and submits its operation itself, on its
+    /// own thread, instead of posting it to the inbox and waking the ring thread to do it.
+    /// </summary>
+    internal bool CallerSubmits { get; init; } = true;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 
@@ -171,6 +187,8 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (SpinBeforeSleep < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(SpinBeforeSleep));
+        if (QueueLimit < 0)
+            throw new ArgumentOutOfRangeException(nameof(QueueLimit));
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
         return this with { Rings = rings };
     }
@@ -179,8 +197,13 @@ public sealed record RingPoolOptions
 /// <summary>A snapshot of <see cref="RingPool.GetStatistics"/>.</summary>
 public readonly struct RingPoolStatistics
 {
-    internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps)
+    internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps,
+        long byCallers, long refused, int inFlight, int waiting)
     {
+        CallerSubmissions = byCallers;
+        RefusedOperations = refused;
+        InFlight = inFlight;
+        Waiting = waiting;
         Operations = operations;
         DirectOperations = direct;
         InlineContinuations = inline;
@@ -214,6 +237,18 @@ public readonly struct RingPoolStatistics
 
     /// <summary>Times a ring thread went to sleep because it had nothing to do.</summary>
     public long Sleeps { get; }
+
+    /// <summary>Operations that a caller outside the rings built and submitted itself because its ring was asleep.</summary>
+    public long CallerSubmissions { get; }
+
+    /// <summary>Operations refused by <see cref="RingPoolOptions.QueueLimit"/>.</summary>
+    public long RefusedOperations { get; }
+
+    /// <summary>Operations in the kernel right now (a gauge, not a counter).</summary>
+    public int InFlight { get; }
+
+    /// <summary>Operations waiting for a ring right now: the load beyond what the rings keep in the kernel (a gauge).</summary>
+    public int Waiting { get; }
 }
 
 /// <summary>
@@ -394,13 +429,30 @@ public sealed class RingPool : IAsyncDisposable
     internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)_rings.Length)];
 
     /// <summary>
+    /// Operations waiting for a ring right now, beyond what the rings keep in the kernel: 0 when the pool keeps
+    /// up. Cheap enough to read before every request: an application that sheds load when this grows never
+    /// pays for a <see cref="RingOverloadedException"/>.
+    /// </summary>
+    public int Waiting
+    {
+        get
+        {
+            int waiting = 0;
+            foreach (RingThread ring in _rings)
+                waiting += ring.Waiting;
+            return waiting;
+        }
+    }
+
+    /// <summary>
     /// Counters since the pool started, summed over its rings. Reading them costs nothing to the rings: use
     /// them to see how an application's code meets the rings (how many continuations ran on ring threads,
     /// how many went to the thread pool, whether some held a ring too long).
     /// </summary>
     public RingPoolStatistics GetStatistics()
     {
-        long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0;
+        long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, byCallers = 0, refused = 0;
+        int inFlight = 0, waiting = 0;
         foreach (RingThread ring in _rings)
         {
             operations += Volatile.Read(ref ring.Completions);
@@ -411,9 +463,13 @@ public sealed class RingPool : IAsyncDisposable
             stalls += Volatile.Read(ref ring.PoolStalls);
             submissions += Volatile.Read(ref ring.Submits);
             sleeps += Volatile.Read(ref ring.Sleeps);
+            byCallers += Volatile.Read(ref ring.CallerSubmits);
+            refused += Volatile.Read(ref ring.Refused);
+            inFlight += ring.InFlight;
+            waiting += ring.Waiting;
         }
 
-        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps);
+        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, byCallers, refused, inFlight, waiting);
     }
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included).</summary>

@@ -107,7 +107,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             throw new InvalidOperationException($"I/O operation of ring {Ring.Index} executed on ring {RingThread.Current?.Index}.");
         if (File is null)
             throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}). Last reset:{Environment.NewLine}{LastReset}");
-        Ring.Issue(this);
+        Ring.IssuePosted(this);
     }
 
     // Diagnostics for lifetime bugs: DISKRING_TRACE_OPS=1 records where each operation was last reset, and

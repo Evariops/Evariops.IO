@@ -72,6 +72,7 @@ DiskRing.RingFileOptions.SequentialScan = 4 -> DiskRing.RingFileOptions
 DiskRing.RingFileOptions.Unbuffered = 1 -> DiskRing.RingFileOptions
 DiskRing.RingFileOptions.WriteThrough = 2 -> DiskRing.RingFileOptions
 DiskRing.RingMemory
+DiskRing.RingOverloadedException
 DiskRing.RingPool
 DiskRing.RingPool.DisposeAsync() -> System.Threading.Tasks.ValueTask
 DiskRing.RingPool.ForEachRing(System.Func<int, System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
@@ -82,6 +83,7 @@ DiskRing.RingPool.RingCycles.get -> ulong
 DiskRing.RingPool.RingPool(DiskRing.RingPoolOptions? options = null) -> void
 DiskRing.RingPool.Run(System.Func<System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
 DiskRing.RingPool.Run<T>(System.Func<System.Threading.Tasks.ValueTask<T>>! body) -> System.Threading.Tasks.Task<T>!
+DiskRing.RingPool.Waiting.get -> int
 DiskRing.RingPoolOptions
 DiskRing.RingPoolOptions.Buffers.get -> int
 DiskRing.RingPoolOptions.Buffers.init -> void
@@ -89,6 +91,8 @@ DiskRing.RingPoolOptions.BufferSize.get -> int
 DiskRing.RingPoolOptions.BufferSize.init -> void
 DiskRing.RingPoolOptions.Depth.get -> int
 DiskRing.RingPoolOptions.Depth.init -> void
+DiskRing.RingPoolOptions.QueueLimit.get -> int
+DiskRing.RingPoolOptions.QueueLimit.init -> void
 DiskRing.RingPoolOptions.ResumeCallersOnRing.get -> bool
 DiskRing.RingPoolOptions.ResumeCallersOnRing.init -> void
 DiskRing.RingPoolOptions.Rings.get -> int
@@ -96,15 +100,19 @@ DiskRing.RingPoolOptions.Rings.init -> void
 DiskRing.RingPoolOptions.SpinBeforeSleep.get -> System.TimeSpan
 DiskRing.RingPoolOptions.SpinBeforeSleep.init -> void
 DiskRing.RingPoolStatistics
+DiskRing.RingPoolStatistics.CallerSubmissions.get -> long
 DiskRing.RingPoolStatistics.DirectOperations.get -> long
 DiskRing.RingPoolStatistics.HandedOverContinuations.get -> long
+DiskRing.RingPoolStatistics.InFlight.get -> int
 DiskRing.RingPoolStatistics.InlineContinuations.get -> long
 DiskRing.RingPoolStatistics.InlineOverruns.get -> long
 DiskRing.RingPoolStatistics.Operations.get -> long
+DiskRing.RingPoolStatistics.RefusedOperations.get -> long
 DiskRing.RingPoolStatistics.RingPoolStatistics() -> void
 DiskRing.RingPoolStatistics.Sleeps.get -> long
 DiskRing.RingPoolStatistics.Submissions.get -> long
 DiskRing.RingPoolStatistics.ThreadPoolStalls.get -> long
+DiskRing.RingPoolStatistics.Waiting.get -> int
 DiskRing.RingStream
 DiskRing.RingStream.File.get -> DiskRing.RingFile!
 DiskRing.RingWriter

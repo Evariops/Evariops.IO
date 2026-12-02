@@ -296,7 +296,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (onRing)
             ring.Issue(op);
         else
-            ring.Post(op);
+            ring.PostOperation(op);
     }
 
     void IOpTarget.OnOpCompleted(IoOp op)

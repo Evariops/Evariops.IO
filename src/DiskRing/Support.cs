@@ -3,6 +3,19 @@ using System.Runtime.InteropServices;
 
 namespace DiskRing;
 
+/// <summary>
+/// An operation was refused because too many operations already wait for its ring
+/// (<see cref="RingPoolOptions.QueueLimit"/>). Nothing was started: the caller can retry later, or shed the
+/// request it was serving.
+/// </summary>
+public sealed class RingOverloadedException : IOException
+{
+    internal RingOverloadedException(int waiting, int limit)
+        : base($"{waiting} operations already wait for this ring (QueueLimit: {limit}).")
+    {
+    }
+}
+
 public sealed class IoRingException : IOException
 {
     public IoRingException(int hresult, long offset)

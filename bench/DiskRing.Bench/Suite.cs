@@ -137,7 +137,7 @@ internal sealed partial class Suite
         yield return new(SeqWrite, "DiskRing RingWriter", "1 ring · 8 x 1 MiB", true, () => RingSeqWrite(1));
         yield return new(SeqWrite, "DiskRing RingWriter", "2 rings · 16 x 1 MiB", true, () => RingSeqWrite(2));
         yield return new(SeqWrite, "DiskRing RingWriter", "4 rings · 32 x 1 MiB", true, () => RingSeqWrite(4));
-        yield return new(SeqWrite, "DiskRing RingWriter", $"4 rings · {FromPool}", true, () => PoolSeqWrite(_writeUncached, FileMode.Open, _seqWriteBytes, stream: false));
+        yield return new(SeqWrite, "DiskRing RingWriter", FromPool, true, () => PoolSeqWrite(_writeUncached, FileMode.Open, _seqWriteBytes, stream: false));
         yield return new(SeqWrite, "DiskRing RingStream", $"WriteAsync 1 MiB · {FromPool}", true, () => PoolSeqWrite(_writeUncached, FileMode.Open, _seqWriteBytes, stream: true));
 
         // ---- creating a new file (writes that extend the file)
@@ -146,7 +146,7 @@ internal sealed partial class Suite
         yield return new(Create, "DiskRing RingWriter", "1 ring", true, () => CreateRing(1, preallocate: false, validLength: false));
         yield return new(Create, "DiskRing RingWriter", "8 rings", true, () => CreateRing(8, preallocate: false, validLength: false));
         yield return new(Create, "DiskRing RingWriter", "1 ring · Preallocate", true, () => CreateRing(1, preallocate: true, validLength: false));
-        yield return new(Create, "DiskRing RingWriter", $"4 rings · {FromPool}", true, () => PoolSeqWrite(_createUncached, FileMode.CreateNew, _createBytes, stream: false));
+        yield return new(Create, "DiskRing RingWriter", FromPool, true, () => PoolSeqWrite(_createUncached, FileMode.CreateNew, _createBytes, stream: false));
         if (_canSetValidLength)
             yield return new(Create, "DiskRing RingWriter", "1 ring · TrySetValidLength", true, () => CreateRing(1, preallocate: false, validLength: true));
 

@@ -32,6 +32,7 @@ internal static class Matrix
         ("ring.scan1m", "ScanAsync, tuned pool"), ("ring.scan", "ScanAsync"), ("ring.mem", "DiskRing, caller memory"),
         ("ring.tp", "DiskRing, pool continuations"), ("ring.on", "DiskRing, callers on rings"), ("ring", "DiskRing (default)"),
         ("net", ".NET (best)"), ("fs", "FileStream"),
+        ("free", "DiskRing, no limit"), ("limit", "DiskRing, QueueLimit 256 per ring"), ("shed", "QueueLimit 256, caller sheds on `Waiting`"),
     ];
 
     public static int Run(string[] campaignFiles, string[] quickFiles, string output)
@@ -156,22 +157,30 @@ internal static class Matrix
             sb.AppendLine();
             sb.AppendLine("## 3. Consuming the library: integration scenarios");
             sb.AppendLine();
-            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess.ReadAsync` on a NoBuffering handle, or `FileStream` for sequential reads) and against DiskRing with the default pool: 4 KiB random reads unless stated, from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, from blocking code. Reads per second (GB/s for sequential reads), CPU per operation, p50 latency.");
+            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess` on a NoBuffering handle, or `FileStream` for sequential reads) and against DiskRing with the default pool and every option at its default: from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, writers, one sequential reader, blocking code, and requests arriving faster than they can be served. Operations per second (GB/s for sequential reads), CPU per operation, p50 latency.");
             foreach (string runtime in runtimes)
             {
                 var mine = scenarios.Where(s => s.Runtime == runtime).ToList();
                 if (mine.Count == 0)
                     continue;
-                var modes = s_modes.Select(m => m.Suffix).Where(m => mine.Any(s => s.Mode == m)).OrderBy(m => Array.FindIndex(s_modeOrder, o => o == m)).ToList();
                 sb.AppendLine();
                 sb.AppendLine($"### {runtime}");
-                sb.AppendLine();
-                sb.AppendLine($"| Scenario | {string.Join(" | ", modes.Select(m => s_modes.First(x => x.Suffix == m).Title))} |");
-                sb.AppendLine($"|---|{string.Concat(modes.Select(_ => "---:|"))}");
-                foreach (var scenario in mine.GroupBy(s => s.Id))
+                foreach ((string title, string[] families) in s_tables)
                 {
-                    double top = scenario.Max(s => s.Id.StartsWith("i.scan") ? s.GBps : s.Iops);
-                    sb.AppendLine($"| {scenario.First().Label} | {string.Join(" | ", modes.Select(m => ScenarioCell(scenario.FirstOrDefault(s => s.Mode == m), top)))} |");
+                    var rows = mine.Where(s => families.Contains(s.Id.Split('.')[1])).ToList();
+                    if (rows.Count == 0)
+                        continue;
+                    var modes = s_modes.Select(m => m.Suffix).Where(m => rows.Any(s => s.Mode == m)).OrderBy(m => Array.FindIndex(s_modeOrder, o => o == m)).ToList();
+                    sb.AppendLine();
+                    sb.AppendLine($"{title}:");
+                    sb.AppendLine();
+                    sb.AppendLine($"| Scenario | {string.Join(" | ", modes.Select(m => s_modes.First(x => x.Suffix == m).Title))} |");
+                    sb.AppendLine($"|---|{string.Concat(modes.Select(_ => "---:|"))}");
+                    foreach (var scenario in rows.GroupBy(s => s.Id))
+                    {
+                        double top = scenario.Max(s => s.Id.StartsWith("i.scan") ? s.GBps : s.Iops);
+                        sb.AppendLine($"| {scenario.First().Label} | {string.Join(" | ", modes.Select(m => ScenarioCell(scenario.FirstOrDefault(s => s.Mode == m), top)))} |");
+                    }
                 }
             }
         }
@@ -201,7 +210,17 @@ internal static class Matrix
         return 0;
     }
 
-    private static readonly string[] s_modeOrder = ["net.sync", "fs", "net", "ring", "ring.mem", "ring.stream", "ring.scan", "ring.scan1m", "ring.tp", "ring.resume", "ring.on"];
+    private static readonly string[] s_modeOrder = ["net.sync", "fs", "net", "ring", "ring.mem", "ring.stream", "ring.scan", "ring.scan1m", "ring.tp", "ring.resume", "ring.on", "free", "limit", "shed"];
+
+    // One table per kind of consumer: only the modes that exist for it
+    private static readonly (string Title, string[] Families)[] s_tables =
+    [
+        ("Callers reading 4 KiB blocks", ["load", "work", "starved", "busy", "over"]),
+        ("Callers writing 4 KiB blocks", ["write"]),
+        ("One sequential reader", ["scan"]),
+        ("Blocking callers", ["sync"]),
+        ("Requests arriving faster than they are served (open loop, pool of 4 rings): served per second, p50 and p99 latency", ["flood"]),
+    ];
 
     /// <summary>The WAL group holds two scenarios: one writer (latency-bound) and sixteen (throughput).</summary>
     private static IEnumerable<(string Title, string Group, Func<Measure, bool> Filter)> SplitGroup(string group)
@@ -240,15 +259,25 @@ internal static class Matrix
     {
         if (s is null)
             return "";
+        if (s.Id.StartsWith("i.flood"))
+            return $"{(s.Iops >= top * 0.999 ? $"**{Count(s.Iops)}**" : Count(s.Iops))} · p50 {Latency(s.P50)} · p99 {Latency(s.P99)}"; // CPU would count the arrival generators
         bool scan = s.Id.StartsWith("i.scan");
         double value = scan ? s.GBps : s.Iops;
         string text = scan ? $"{s.GBps.ToString("F2", CultureInfo.InvariantCulture)} GB/s" : Count(s.Iops);
         if (value >= top * 0.999)
             text = $"**{text}**";
         string cpu = scan ? "" : $" · {s.CpuUs.ToString(s.CpuUs < 100 ? "F1" : "F0", CultureInfo.InvariantCulture)} µs";
-        string latency = s.P50 > 0 ? $" · p50 {(s.P50 >= 10_000 ? $"{s.P50 / 1000:F0} ms" : $"{s.P50:F0} µs")}" : "";
+        string latency = s.P50 > 0 ? $" · p50 {Latency(s.P50)}" : "";
         return text + cpu + latency;
     }
+
+    private static string Latency(double microseconds) => microseconds switch
+    {
+        >= 1_000_000 => $"{(microseconds / 1e6).ToString("F1", CultureInfo.InvariantCulture)} s",
+        >= 10_000 => $"{(microseconds / 1e3).ToString("F0", CultureInfo.InvariantCulture)} ms",
+        >= 1000 => $"{(microseconds / 1e3).ToString("F1", CultureInfo.InvariantCulture)} ms",
+        _ => $"{microseconds.ToString("F0", CultureInfo.InvariantCulture)} µs",
+    };
 
     private static string Count(double value) => value switch
     {
