@@ -130,6 +130,12 @@ public sealed unsafe class RingFile : IDisposable
 
     public void SetLength(long length) => RandomAccess.SetLength(Handle, length);
 
+    /// <summary>Opens a file for ring I/O: always overlapped, never bound to the thread pool.</summary>
+    /// <param name="path">File path.</param>
+    /// <param name="mode">How to open or create it (Append is not supported: ring I/O is positional).</param>
+    /// <param name="access">Read, write or both.</param>
+    /// <param name="share">What other handles may do. Allow your own access (e.g. ReadWrite for a writable file) so each ring gets its own file object, which keeps concurrent writes fast.</param>
+    /// <param name="options">Unbuffered (default), write-through and cache hints.</param>
     /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare share = FileShare.Read, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
@@ -307,6 +313,9 @@ public sealed unsafe class RingFile : IDisposable
 
     /// <summary>Writes caller memory (zero copy). Returns the number of bytes written.</summary>
     /// <param name="writeThrough">Force this write through the device cache (FUA), whatever the file options.</param>
+    /// <param name="offset">File offset (sector-aligned for unbuffered files).</param>
+    /// <param name="source">The bytes to write, from memory that stays valid until the write completes.</param>
+    /// <param name="cancellationToken">Cancels the write if it has not completed.</param>
     public ValueTask<int> WriteAsync(long offset, ReadOnlyMemory<byte> source, bool writeThrough = false, CancellationToken cancellationToken = default)
     {
         RingThread ring = Pool.RingForCaller();
@@ -326,6 +335,8 @@ public sealed unsafe class RingFile : IDisposable
 
     /// <summary>Persists completed writes (FlushFileBuffers through the ring).</summary>
     /// <param name="afterPrecedingOperations">Start only once every operation issued before it on the same ring has completed.</param>
+    /// <param name="mode">What to persist.</param>
+    /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
     public ValueTask FlushAsync(FlushMode mode = FlushMode.Full, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
     {
         RingThread ring = Pool.RingForCaller();
@@ -344,6 +355,7 @@ public sealed unsafe class RingFile : IDisposable
     /// (<see cref="IoBlock.Index"/> says which offset). Each block is valid until the next iteration.
     /// </summary>
     /// <param name="length">Bytes per block (default: the pool buffer size).</param>
+    /// <param name="offsets">File offset of each block (sector-aligned for unbuffered files).</param>
     public BlockSequence ReadManyAsync(ReadOnlyMemory<long> offsets, int length = 0) =>
         new(this, offsets, length, 0, 0, scan: false);
 
@@ -356,6 +368,9 @@ public sealed unsafe class RingFile : IDisposable
 
     /// <summary>Sequential write-behind stream starting at <paramref name="offset"/>.</summary>
     /// <param name="parallelism">Rings that share the writes: more than one spreads the kernel submission cost over several cores.</param>
+    /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
+    /// <param name="bufferCount">Buffers owned by the writer: how many can be in flight at once.</param>
+    /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
     public RingWriter CreateWriter(long offset = 0, int parallelism = 1, int bufferCount = 8, int bufferSize = 0) =>
         new(this, offset, parallelism, bufferCount, bufferSize);
 

@@ -41,14 +41,17 @@ internal enum ExternalContinuations
 
 public sealed record RingPoolOptions
 {
-    /// <summary>Number of rings, one dedicated thread each. Default: 4 (capped by the number of physical cores).</summary>
+    /// <summary>
+    /// Number of rings, one dedicated thread each. Default: one per physical core, up to 16. The kernel path of
+    /// an I/O costs several µs, so throughput scales with rings, not with queue depth.
+    /// </summary>
     public int Rings { get; init; }
 
     /// <summary>Maximum operations in flight per ring. Default 128.</summary>
     public int Depth { get; init; } = 128;
 
-    /// <summary>Size of each ring-owned buffer, the unit of <see cref="RingFile.ReadAsync(long, int, CancellationToken)"/> and scans. Default 128 KiB.</summary>
-    public int BufferSize { get; init; } = 128 * 1024;
+    /// <summary>Size of each ring-owned buffer, the unit of <see cref="RingFile.ReadAsync(long, int, CancellationToken)"/> and scans. Default 64 KiB.</summary>
+    public int BufferSize { get; init; } = 64 * 1024;
 
     /// <summary>Ring-owned buffers per ring (pinned and registered with the kernel). Default 32.</summary>
     public int Buffers { get; init; } = 32;
@@ -60,6 +63,15 @@ public sealed record RingPoolOptions
     /// </summary>
     public TimeSpan SpinBeforeSleep { get; init; }
 
+    /// <summary>
+    /// When code outside the pool (thread pool, ASP.NET...) awaits an operation, resume it on the ring thread
+    /// instead of the thread pool: from then on that code runs on the ring and its next operations skip the
+    /// inbox. About 30 % less CPU per operation, and the fastest way to call DiskRing from ordinary async code
+    /// (measured: 880K random reads/s on 16 rings vs 856K for RandomAccess.ReadAsync). The price: that code
+    /// must never block, or it freezes the ring. Default: false.
+    /// </summary>
+    public bool ResumeCallersOnRing { get; init; }
+
     // ---- Internal knobs: measured without a gain worth an API (see docs/experiments.md), kept for experiments ----
 
     /// <summary>Pin each ring thread to its own physical core (C-1: -4.5 % on 16 rings).</summary>
@@ -67,11 +79,17 @@ public sealed record RingPoolOptions
 
     internal ThreadPriority Priority { get; init; } = ThreadPriority.Normal;
 
-    /// <summary>A-5: resuming external awaiters inline saved only 14 %.</summary>
-    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.ThreadPool;
+    internal ExternalContinuations ExternalContinuations
+    {
+        get => ResumeCallersOnRing ? ExternalContinuations.Inline : ExternalContinuations.ThreadPool;
+        init => ResumeCallersOnRing = value == ExternalContinuations.Inline;
+    }
 
-    /// <summary>A-8: which ring serves callers outside the pool.</summary>
-    internal ExternalRouting ExternalRouting { get; init; } = ExternalRouting.Thread;
+    /// <summary>
+    /// A-8: which ring serves callers outside the pool. Round-robin measured 1.7-3.7x the throughput of a
+    /// ring bound per thread (thread-pool continuations land unevenly on threads, so rings get unequal load).
+    /// </summary>
+    internal ExternalRouting ExternalRouting { get; init; } = ExternalRouting.RoundRobin;
 
     /// <summary>X-4: batched waits made no measurable difference.</summary>
     internal RingWaitMode WaitMode { get; init; } = RingWaitMode.Events;
@@ -95,7 +113,7 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (SpinBeforeSleep < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(SpinBeforeSleep));
-        int rings = Rings > 0 ? Rings : Math.Max(1, Math.Min(4, CpuTopology.PhysicalCores.Length));
+        int rings = Rings > 0 ? Rings : Math.Clamp(CpuTopology.PhysicalCores.Length, 1, 16);
         return this with { Rings = rings };
     }
 }

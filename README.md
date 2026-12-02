@@ -51,8 +51,10 @@ awaited read costs the same CPU as the synchronous pull loop of the proof of con
 - **One turn of a ring:** drain the inbox, reap completions (resuming their awaiters inline, which issue new
   operations), submit everything built during the turn in one syscall, then sleep on "completion OR inbox".
 - **Every operation is a pooled `IValueTaskSource`**: a steady stream of awaits allocates nothing (tested).
-- **Called from any other thread**, an operation goes through the inbox of a ring and its awaiter resumes on
-  the thread pool: still 2x cheaper per read than `RandomAccess.ReadAsync`.
+- **Called from any other thread**, an operation goes to the next ring's inbox and its awaiter resumes on the
+  thread pool: two thread handoffs, so it costs about what `RandomAccess.ReadAsync` costs. Set
+  `ResumeCallersOnRing` to resume those awaiters on the ring instead: the calling code then stays on the ring
+  (880K random reads/s from 256 thread-pool tasks on 16 rings, vs 856K for `ReadAsync`, with 16 % less CPU).
 - **Streams adapt to their consumer:** on a ring thread, `ScanAsync`/`ReadManyAsync` return ready blocks
   synchronously; elsewhere the ring keeps the read window full on its own and the consumer only waits when no
   block is ready.
@@ -91,6 +93,12 @@ bench/results/20261202-0301.md; lab notebook:
   `IoBlock`s of an enumeration are borrowed and returned automatically.
 - **Unbuffered files** (the default) need sector-aligned offsets, lengths and memory addresses. Use
   `IoLease` buffers or `RingMemory.Allocate` for your own memory.
+- **Open writable files with `FileShare.ReadWrite`** when several rings write to them: each ring then gets its
+  own file object. Writes through one file object serialize in the kernel (235K vs 338K random 4K writes on
+  8 rings); with a stricter share mode the rings fall back to one shared handle.
+- **Where your code runs decides the cost:** on a ring (`Run`, `ForEachRing`, or `ResumeCallersOnRing`) an
+  operation costs ~10 µs of CPU end to end on the test machine; from the thread pool without
+  `ResumeCallersOnRing`, ~23 µs, like `RandomAccess.ReadAsync`.
 - **Do not mix cached and uncached access to the same file**: once NTFS has a cache section for a file,
   uncached I/O on it can drop from 390K to 8K IOPS (see `docs/experiments.md`, E-04).
 - `RingFile.Dispose` closes the handle: every operation on the file must have completed. Dispose a pool after
@@ -102,7 +110,7 @@ bench/results/20261202-0301.md; lab notebook:
 | Type | Role |
 |---|---|
 | `RingPool` | The executor: `Shared`, `Run`, `ForEachRing`, `DisposeAsync`. |
-| `RingPoolOptions` | `Rings`, `Depth` (operations in flight per ring), `Buffers` x `BufferSize` (ring-owned memory), `SpinBeforeSleep` (latency vs CPU). |
+| `RingPoolOptions` | `Rings` (default: one per physical core, up to 16), `Depth` (operations in flight per ring), `Buffers` x `BufferSize` (ring-owned memory), `SpinBeforeSleep` (latency vs CPU), `ResumeCallersOnRing`. |
 | `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
 | `IoLease` / `IoBlock` | A read result in a ring buffer: owned (dispose it) / borrowed from an enumeration. |
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |

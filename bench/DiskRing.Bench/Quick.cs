@@ -261,13 +261,14 @@ internal static class Quick
         yield return new("c3.files.8x32", "C-3 · 8 rings x QD32, one file per ring", () => AsyncMultiRing(8, 32, pin: false, filePerRing: true));
 
         // ---- external callers (an app calling from the thread pool), A-8
-        foreach (int rings in new[] { 4, 8 })
+        foreach (int rings in new[] { 4, 8, 16 })
         {
             int d = 256 / rings;
             yield return new($"e.ring.r{rings}.thread", $"S1 off ring · 256 thread-pool tasks, {rings} rings, bound per thread", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Thread, ExternalContinuations.ThreadPool));
             yield return new($"e.ring.r{rings}.cpu", $"S1 off ring · 256 thread-pool tasks, {rings} rings, by processor", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Processor, ExternalContinuations.ThreadPool));
             yield return new($"e.ring.r{rings}.rr", $"S1 off ring · 256 thread-pool tasks, {rings} rings, round-robin", () => ExternalMultiRing(rings, d, 256, ExternalRouting.RoundRobin, ExternalContinuations.ThreadPool));
             yield return new($"e.ring.r{rings}.inline", $"S1 off ring · 256 thread-pool tasks, {rings} rings, continuations inline", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Thread, ExternalContinuations.Inline));
+            yield return new($"e.ring.r{rings}.inline.rr", $"S1 off ring · 256 thread-pool tasks, {rings} rings, inline + round-robin", () => ExternalMultiRing(rings, d, 256, ExternalRouting.RoundRobin, ExternalContinuations.Inline));
         }
         yield return new("e.net.qd256", "S1 off ring · RandomAccess.ReadAsync NoBuffering QD256", () => NetRandom(256));
     }

@@ -106,3 +106,5 @@ static DiskRing.RingPool.Capabilities.get -> DiskRing.IoRingCapabilities
 static DiskRing.RingPool.IsOnRingThread.get -> bool
 static DiskRing.RingPool.IsSupported.get -> bool
 static DiskRing.RingPool.Shared.get -> DiskRing.RingPool!
+DiskRing.RingPoolOptions.ResumeCallersOnRing.get -> bool
+DiskRing.RingPoolOptions.ResumeCallersOnRing.init -> void

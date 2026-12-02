@@ -6,7 +6,7 @@ internal sealed unsafe partial class PullRing
     /// Reads one block at each offset, keeping up to <see cref="Depth"/> reads in flight. Blocks are
     /// yielded in completion order; <see cref="PullBlock.Index"/> tells which offset each one answers.
     /// </summary>
-    /// <param name="length">Bytes per block (default: <see cref="BufferSize"/>).</param>
+    /// <remarks><c>length</c>: bytes per block (default: <see cref="BufferSize"/>).</remarks>
     /// <remarks>A block's data is valid until the next iteration. Nothing is allocated.</remarks>
     public PullBlockReader Read(RingFile file, ReadOnlySpan<long> offsets, int length = 0)
     {
