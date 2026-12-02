@@ -45,11 +45,56 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public bool Succeeded => Result >= 0;
 
     /// <summary>An operation requested from outside the ring arrives here, on the ring thread.</summary>
-    public override void Execute() => Ring.Issue(this);
+    public override void Execute()
+    {
+        Note(Ev.Execute);
+        if (!Ring.IsCurrent)
+            throw new InvalidOperationException($"I/O operation of ring {Ring.Index} executed on ring {RingThread.Current?.Index}.");
+        if (File is null)
+            throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}). Last reset:{Environment.NewLine}{LastReset}");
+        Ring.Issue(this);
+    }
+
+    // Diagnostics for lifetime bugs: DISKRING_TRACE_OPS=1 records where each operation was last reset, and
+    // keeps a cheap history of its last 64 events (event, version, thread, in-flight id).
+    internal static readonly bool TraceResets = Environment.GetEnvironmentVariable("DISKRING_TRACE_OPS") == "1";
+    internal string? LastReset;
+
+    internal enum Ev : byte { Rent = 1, Post, Execute, Start, Complete, OnCompleted, GetResult, Recycle, Pending }
+
+    private readonly long[]? _history = TraceResets ? new long[64] : null;
+    private int _historyCount;
+
+    internal void Note(Ev e)
+    {
+        if (_history is null)
+            return;
+        int i = Interlocked.Increment(ref _historyCount) - 1;
+        _history[i & 63] = (long)e | ((long)(ushort)Core.Version << 8) | ((long)(Environment.CurrentManagedThreadId & 0xFFFF) << 24)
+            | ((long)(ushort)InflightId << 40) | ((long)(RingThread.Current?.Index ?? 0xFF) << 56);
+    }
+
+    internal string History()
+    {
+        if (_history is null)
+            return "(set DISKRING_TRACE_OPS=1 for the history)";
+        var lines = new System.Text.StringBuilder();
+        int count = Volatile.Read(ref _historyCount);
+        for (int i = Math.Max(0, count - 64); i < count; i++)
+        {
+            long h = _history[i & 63];
+            lines.Append($"{Environment.NewLine}  #{i} {(Ev)(h & 0xFF)} v{(ushort)(h >> 8)} thread {(h >> 24) & 0xFFFF} id {(short)((h >> 40) & 0xFFFF)} ring {(h >> 56) & 0xFF}");
+        }
+
+        return lines.ToString();
+    }
 
     /// <summary>Ring thread: the operation finished (or could not start).</summary>
     public void Complete(int hr, int bytes)
     {
+        Note(Ev.Complete);
+        if (Done)
+            throw new InvalidOperationException($"I/O operation completed twice (ring {Ring.Index}, offset {Offset}).{History()}");
         Result = hr;
         Bytes = bytes;
         Done = true;
@@ -64,10 +109,17 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             return;
         }
 
-        if (hr < 0)
-            Core.SetException(ToException());
-        else
-            Core.SetResult();
+        try
+        {
+            if (hr < 0)
+                Core.SetException(ToException());
+            else
+                Core.SetResult();
+        }
+        catch (InvalidOperationException e) when (TraceResets)
+        {
+            throw new InvalidOperationException(e.Message + History(), e);
+        }
     }
 
     public Exception ToException()
@@ -102,12 +154,16 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 
     public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
 
-    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    {
+        Note(Ev.OnCompleted);
         Core.OnCompleted(Ring, continuation, state, token, flags);
+    }
 
     void IValueTaskSource.GetResult(short token)
     {
-        Core.Validate(token);
+        Note(Ev.GetResult);
+        Core.ValidateCompleted(token); // a pending operation must never be recycled
         try
         {
             Core.ThrowIfFailed();
@@ -120,7 +176,8 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 
     int IValueTaskSource<int>.GetResult(short token)
     {
-        Core.Validate(token);
+        Note(Ev.GetResult);
+        Core.ValidateCompleted(token); // a pending operation must never be recycled
         try
         {
             Core.ThrowIfFailed();
@@ -134,7 +191,8 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 
     IoLease IValueTaskSource<IoLease>.GetResult(short token)
     {
-        Core.Validate(token);
+        Note(Ev.GetResult);
+        Core.ValidateCompleted(token); // a pending operation must never be recycled
         int buffer = Buffer;
         Buffer = -1;
         try

@@ -24,7 +24,10 @@ internal static class Quick
     private sealed record Setup(Func<(long Ops, long Bytes)> Body, Func<ValueTask> Cleanup, Histogram? Latency = null);
 
     private static string s_data = "";
+    private static string s_write = "";
     private static long[] s_offsets = [];
+    private static long[] s_writeOffsets = [];
+    private static long[] s_c3Offsets = [];
     private static double s_seconds;
     private static long s_deadline;
     private static bool Expired => Stopwatch.GetTimestamp() > s_deadline;
@@ -33,9 +36,22 @@ internal static class Quick
     {
         s_seconds = seconds;
         s_data = Path.Combine(dir, "data-uncached.bin");
-        Log("checking the data file and generating random offsets (no disk activity yet)");
+        Log("checking the data files and generating random offsets (no disk activity yet)");
         TestData.Ensure(s_data, 32L << 30);
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
+        s_write = Path.Combine(dir, "write-uncached.bin");
+        if (filter is not null && filter.StartsWith('r'))
+        {
+            TestData.Ensure(s_write, 16L << 30);
+            s_writeOffsets = TestData.RandomBlockOffsets(16L << 30, 2 << 20, seed: 12);
+        }
+
+        if (filter is not null && filter.StartsWith("c3"))
+        {
+            for (int i = 0; i < 8; i++)
+                TestData.Ensure(C3File(i), 2L << 30);
+            s_c3Offsets = TestData.RandomBlockOffsets(2L << 30, 1 << 19, seed: 13);
+        }
         StartWatchdog(seconds);
 
         Log($"DiskRing quick | {reps} reps x {seconds}s | cycle counter {Cpu.CyclesPerSecond / 1e9:F3} GHz | measuring idle noise (2 s)");
@@ -44,8 +60,9 @@ internal static class Quick
         string noise = string.Join(", ", busy.Select(b => $"{b.Name} {b.Cores:F1}"));
         Console.WriteLine($"noise gate: idle machine load {idle:F2} cores{(idle > 0.5 ? "  ** NOISY: results less reliable **" : "")}{(busy.Count > 0 ? $" ({noise})" : "")}\n");
 
+        string[] optIn = ["x.", "m.", "r.", "c3.", "e."];
         QuickCase[] cases = Cases().Where(c => filter is null
-            ? !c.Id.StartsWith("x.") && !c.Id.StartsWith("m.")
+            ? !optIn.Any(p => c.Id.StartsWith(p))
             : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
         var samples = cases.ToDictionary(c => c.Id, _ => new List<Sample>());
         var latencies = cases.ToDictionary(c => c.Id, _ => new Histogram());
@@ -223,6 +240,36 @@ internal static class Quick
             yield return new($"m.async.r{rings}", $"S1 · {rings} rings x QD{depth}, async on ring", () => AsyncMultiRing(rings, depth, pin: false));
         yield return new("m.async.r16.pin", "S1 · 16 rings x QD32 pinned to physical cores", () => AsyncMultiRing(16, 32, pin: true));
         yield return new("m.net.qd512", "S1 · RandomAccess.ReadAsync NoBuffering QD512", () => NetRandom(512));
+
+        // ---- R-2: classic overlapped I/O + private completion port, same execution model as a ring
+        yield return new("r.read.ring.1x128", "R-2 read · 1 ring x QD128 (async on ring)", () => AsyncMultiRing(1, 128, pin: false));
+        yield return new("r.read.iocp.1x128", "R-2 read · 1 thread x QD128, ReadFile + IOCP", () => Iocp(write: false, 1, 128));
+        yield return new("r.read.ring.32x16", "R-2 read · 32 rings x QD16", () => AsyncMultiRing(32, 16, pin: false));
+        yield return new("r.read.iocp.32x16", "R-2 read · 32 threads x QD16, ReadFile + IOCP", () => Iocp(write: false, 32, 16));
+        yield return new("r.write.ring.32x1", "R-2 write · 32 rings x QD1", () => AsyncMultiRingWrite(32, 1));
+        yield return new("r.write.iocp.32x1", "R-2 write · 32 threads x QD1, WriteFile + IOCP", () => Iocp(write: true, 32, 1));
+        yield return new("r.write.sync.32", "R-2 write · 32 threads, RandomAccess.Write NoBuffering", () => SyncWrite(32));
+        yield return new("r.write.ring.32x1.h", "R-2 write · 32 rings x QD1, one handle per ring", () => AsyncMultiRingWrite(32, 1, handlePerRing: true));
+        yield return new("r.write.ring.8x4", "R-2 write · 8 rings x QD4", () => AsyncMultiRingWrite(8, 4));
+        yield return new("r.write.ring.8x4.h", "R-2 write · 8 rings x QD4, one handle per ring", () => AsyncMultiRingWrite(8, 4, handlePerRing: true));
+        yield return new("r.write.iocp.8x4", "R-2 write · 8 threads x QD4, WriteFile + IOCP", () => Iocp(write: true, 8, 4));
+        yield return new("r.write.ring.1x128", "R-2 write · 1 ring x QD128", () => AsyncMultiRingWrite(1, 128));
+        yield return new("r.write.iocp.1x128", "R-2 write · 1 thread x QD128, WriteFile + IOCP", () => Iocp(write: true, 1, 128));
+
+        // ---- C-3: is the multi-ring contention per file?
+        yield return new("c3.same.8x32", "C-3 · 8 rings x QD32 on one file", () => AsyncMultiRing(8, 32, pin: false));
+        yield return new("c3.files.8x32", "C-3 · 8 rings x QD32, one file per ring", () => AsyncMultiRing(8, 32, pin: false, filePerRing: true));
+
+        // ---- external callers (an app calling from the thread pool), A-8
+        foreach (int rings in new[] { 4, 8 })
+        {
+            int d = 256 / rings;
+            yield return new($"e.ring.r{rings}.thread", $"S1 off ring · 256 thread-pool tasks, {rings} rings, bound per thread", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Thread, ExternalContinuations.ThreadPool));
+            yield return new($"e.ring.r{rings}.cpu", $"S1 off ring · 256 thread-pool tasks, {rings} rings, by processor", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Processor, ExternalContinuations.ThreadPool));
+            yield return new($"e.ring.r{rings}.rr", $"S1 off ring · 256 thread-pool tasks, {rings} rings, round-robin", () => ExternalMultiRing(rings, d, 256, ExternalRouting.RoundRobin, ExternalContinuations.ThreadPool));
+            yield return new($"e.ring.r{rings}.inline", $"S1 off ring · 256 thread-pool tasks, {rings} rings, continuations inline", () => ExternalMultiRing(rings, d, 256, ExternalRouting.Thread, ExternalContinuations.Inline));
+        }
+        yield return new("e.net.qd256", "S1 off ring · RandomAccess.ReadAsync NoBuffering QD256", () => NetRandom(256));
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
@@ -414,19 +461,23 @@ internal static class Quick
     }
 
     // Phase 3: one ring per core, each ring runs its own QD-deep set of readers on its own slice of offsets.
-    private static Setup AsyncMultiRing(int rings, int depth, bool pin)
+    private static Setup AsyncMultiRing(int rings, int depth, bool pin, bool filePerRing = false)
     {
         RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = depth, BufferSize = Small, PinThreads = pin });
-        RingFile file = RingFile.Open(s_data, pool: pool);
+        RingFile[] files = filePerRing
+            ? Enumerable.Range(0, rings).Select(i => RingFile.Open(C3File(i), pool: pool)).ToArray()
+            : [RingFile.Open(s_data, pool: pool)];
+        long[] offsets = filePerRing ? s_c3Offsets : s_offsets;
         int workers = rings * depth;
         return new Setup(() =>
         {
             long total = 0;
             pool.ForEachRing(async ring =>
             {
+                RingFile file = files[filePerRing ? ring : 0];
                 var tasks = new Task<long>[depth];
                 for (int w = 0; w < depth; w++)
-                    tasks[w] = Reader(ring * depth + w);
+                    tasks[w] = Reader(file, filePerRing ? w : ring * depth + w, filePerRing ? depth : workers);
                 long sum = 0;
                 foreach (Task<long> t in tasks)
                     sum += await t;
@@ -434,12 +485,11 @@ internal static class Quick
             }).GetAwaiter().GetResult();
             return (total, total * Small);
 
-            async Task<long> Reader(int w)
+            async Task<long> Reader(RingFile file, int w, int count)
             {
-                long[] offsets = s_offsets;
-                int stride = offsets.Length / workers;
+                int stride = offsets.Length / count;
                 int start = w * stride, i = 0;
-                long count = 0;
+                long n = 0;
                 while (!Expired)
                 {
                     for (int k = 0; k < 16; k++)
@@ -450,13 +500,141 @@ internal static class Quick
                         Verify(lease.Span, offset);
                     }
 
-                    count += 16;
+                    n += 16;
+                }
+
+                return n;
+            }
+        }, async () =>
+        {
+            foreach (RingFile file in files)
+                file.Dispose();
+            await pool.DisposeAsync();
+        });
+    }
+
+    private static string C3File(int i) => Path.Combine(Path.GetDirectoryName(s_data)!, $"c3-{i}.bin");
+
+    private static Setup AsyncMultiRingWrite(int rings, int depth, bool handlePerRing = false)
+    {
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depth, Buffers = 0, BufferSize = Small });
+        RingFile[] files = Enumerable.Range(0, handlePerRing ? rings : 1)
+            .Select(_ => RingFile.Open(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, pool: pool)).ToArray();
+        int workers = rings * depth;
+        return new Setup(() =>
+        {
+            long total = 0;
+            pool.ForEachRing(async ring =>
+            {
+                RingFile file = files[handlePerRing ? ring : 0];
+                var tasks = new Task<long>[depth];
+                for (int w = 0; w < depth; w++)
+                    tasks[w] = Writer(file, ring * depth + w);
+                long sum = 0;
+                foreach (Task<long> t in tasks)
+                    sum += await t;
+                Interlocked.Add(ref total, sum);
+            }).GetAwaiter().GetResult();
+            return (total, total * Small);
+
+            async Task<long> Writer(RingFile file, int w)
+            {
+                using RingMemory memory = RingMemory.Allocate(Small);
+                long[] offsets = s_writeOffsets;
+                int stride = offsets.Length / workers;
+                int start = w * stride, i = 0;
+                long n = 0;
+                while (!Expired)
+                {
+                    for (int k = 0; k < 16; k++)
+                    {
+                        long offset = offsets[start + i];
+                        i = i + 1 == stride ? 0 : i + 1;
+                        MemoryMarshal.Write(memory.GetSpan(), in offset);
+                        await file.WriteAsync(offset, memory.Memory);
+                    }
+
+                    n += 16;
+                }
+
+                return n;
+            }
+        }, async () =>
+        {
+            foreach (RingFile file in files)
+                file.Dispose();
+            await pool.DisposeAsync();
+        });
+    }
+
+    private static Setup Iocp(bool write, int threads, int depth) =>
+        new(() =>
+        {
+            long n = IocpBaseline.Run(write ? s_write : s_data, write, threads, depth, write ? s_writeOffsets : s_offsets, () => Expired);
+            return (n, n * Small);
+        }, () => default);
+
+    private static Setup SyncWrite(int threads)
+    {
+        SafeFileHandle[] handles = Enumerable.Range(0, threads)
+            .Select(_ => File.OpenHandle(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, NoBuffering)).ToArray();
+        return new Setup(() =>
+        {
+            long total = 0;
+            var workers = Enumerable.Range(0, threads).Select(t => new Thread(() =>
+            {
+                using RingMemory memory = RingMemory.Allocate(Small);
+                long[] offsets = s_writeOffsets;
+                int stride = offsets.Length / threads;
+                int start = t * stride, i = 0;
+                long n = 0;
+                while (!Expired)
+                {
+                    long offset = offsets[start + i];
+                    i = i + 1 == stride ? 0 : i + 1;
+                    MemoryMarshal.Write(memory.GetSpan(), in offset);
+                    RandomAccess.Write(handles[t], memory.GetSpan(), offset);
+                    n++;
+                }
+
+                Interlocked.Add(ref total, n);
+            })).ToList();
+            workers.ForEach(w => w.Start());
+            workers.ForEach(w => w.Join());
+            return (total, total * Small);
+        }, () => Done(handles));
+    }
+
+    // An app calling from the thread pool: each task is bound to one ring of the pool by its thread.
+    private static Setup ExternalMultiRing(int rings, int depthPerRing, int tasks, ExternalRouting routing, ExternalContinuations continuations)
+    {
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = depthPerRing, Buffers = depthPerRing, BufferSize = Small, ExternalRouting = routing, ExternalContinuations = continuations });
+        RingFile file = RingFile.Open(s_data, pool: pool);
+        return new Setup(() =>
+        {
+            long n = Task.WhenAll(Enumerable.Range(0, tasks).Select(w => Task.Run(() => Reader(w)))).GetAwaiter().GetResult().Sum();
+            return (n, n * Small);
+
+            async Task<long> Reader(int w)
+            {
+                long[] offsets = s_offsets;
+                int stride = offsets.Length / tasks;
+                int start = w * stride, i = 0;
+                long count = 0;
+                while (!Expired)
+                {
+                    long offset = offsets[start + i];
+                    i = i + 1 == stride ? 0 : i + 1;
+                    using IoLease lease = await file.ReadAsync(offset, Small);
+                    Verify(lease.Span, offset);
+                    count++;
                 }
 
                 return count;
             }
         }, async () =>
         {
+            Console.WriteLine(pool.DebugState);
             file.Dispose();
             await pool.DisposeAsync();
         });

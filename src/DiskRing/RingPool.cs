@@ -13,6 +13,19 @@ internal enum RingWaitMode
     Batched,
 }
 
+/// <summary>Which ring serves an operation started outside the pool.</summary>
+internal enum ExternalRouting
+{
+    /// <summary>Each calling thread is bound to one ring (round-robin on first use).</summary>
+    Thread,
+
+    /// <summary>The ring of the processor the caller runs on.</summary>
+    Processor,
+
+    /// <summary>Every operation goes to the next ring.</summary>
+    RoundRobin,
+}
+
 /// <summary>Where the awaiter of an operation started outside the pool resumes.</summary>
 internal enum ExternalContinuations
 {
@@ -56,6 +69,9 @@ public sealed record RingPoolOptions
 
     /// <summary>A-5: resuming external awaiters inline saved only 14 %.</summary>
     internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.ThreadPool;
+
+    /// <summary>A-8: which ring serves callers outside the pool.</summary>
+    internal ExternalRouting ExternalRouting { get; init; } = ExternalRouting.Thread;
 
     /// <summary>X-4: batched waits made no measurable difference.</summary>
     internal RingWaitMode WaitMode { get; init; } = RingWaitMode.Events;
@@ -208,6 +224,14 @@ public sealed class RingPool : IAsyncDisposable
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this)
             return current;
+        switch (Options.ExternalRouting)
+        {
+            case ExternalRouting.Processor:
+                return _rings[(uint)Thread.GetCurrentProcessorId() % (uint)_rings.Length];
+            case ExternalRouting.RoundRobin:
+                return NextRing();
+        }
+
         if (t_lastPool == this)
             return t_lastRing!;
         RingThread ring = NextRing();

@@ -262,7 +262,9 @@ internal sealed unsafe class RingThread
             }
 
             int id = (int)userData;
-            IoOp op = inflight[id]!;
+            IoOp? op = inflight[id];
+            if (op is null || op.InflightId != id)
+                throw new InvalidOperationException($"Ring {Index}: completion for id {id} but the slot holds {(op is null ? "nothing" : $"an operation with id {op.InflightId}")}.");
             inflight[id] = null;
             _freeIds[_freeIdCount++] = id;
             op.InflightId = -1;
@@ -387,6 +389,9 @@ internal sealed unsafe class RingThread
     /// <summary>Returns an operation to a pool, from any thread.</summary>
     public void Recycle(IoOp op)
     {
+        op.Note(IoOp.Ev.Recycle);
+        if (op.File is null)
+            throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
         op.Reset();
         if (IsCurrent)
         {
@@ -410,6 +415,8 @@ internal sealed unsafe class RingThread
 
     private bool TryStart(IoOp op)
     {
+        if (op.InflightId >= 0 || op.Done || op.File is null)
+            throw new InvalidOperationException($"Ring {Index}: starting an operation that is in flight ({op.InflightId}), done ({op.Done}) or reset ({op.File is null}).{op.History()}");
         if (op.CancellationToken.IsCancellationRequested)
         {
             op.Complete(HRESULT_OPERATION_ABORTED, 0);
@@ -427,11 +434,12 @@ internal sealed unsafe class RingThread
 
         int id = _freeIds[--_freeIdCount];
         RingFile file = op.File!;
+        IORING_HANDLE_REF handle = file.RefFor(this);
         int hr = op.Kind switch
         {
-            OpKind.Read => _engine.TryBuildRead(file.Ref, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
-            OpKind.Write => _engine.TryBuildWrite(file.Ref, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
-            _ => _engine.TryBuildFlush(file.Ref, op.FlushMode, op.AfterPreceding, (nuint)id),
+            OpKind.Read => _engine.TryBuildRead(handle, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
+            OpKind.Write => _engine.TryBuildWrite(handle, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
+            _ => _engine.TryBuildFlush(handle, op.FlushMode, op.AfterPreceding, (nuint)id),
         };
 
         if (hr < 0)
@@ -443,6 +451,7 @@ internal sealed unsafe class RingThread
 
         _inflight[id] = op;
         op.InflightId = id;
+        op.Note(IoOp.Ev.Start);
         if (op.CancellationToken.CanBeCanceled)
             op.Registration = op.CancellationToken.UnsafeRegister(static s => ((IoOp)s!).RequestCancel(), op);
         return true;
@@ -491,7 +500,7 @@ internal sealed unsafe class RingThread
             return;
         }
 
-        if (_engine.TryBuildCancel(op.File!.Ref, (nuint)op.InflightId, CancelUserData) >= 0)
+        if (_engine.TryBuildCancel(op.File!.RefFor(this), (nuint)op.InflightId, CancelUserData) >= 0)
             _cancelsInFlight++;
     }
 

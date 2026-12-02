@@ -55,7 +55,16 @@ public sealed unsafe class RingFile : IDisposable
     internal readonly long AlignmentMask;
     private readonly RingPool? _pool;
 
-    internal RingFile(SafeFileHandle handle, string path, bool unbuffered, RingPool? pool)
+    // One file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
+    // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
+    // 8 rings); reads do not care. When the share mode forbids reopening, every ring uses the main handle.
+    private readonly uint _access;
+    private readonly uint _share;
+    private readonly uint _flags;
+    private IORING_HANDLE_REF[]? _ringRefs;
+    private SafeFileHandle?[]? _ringHandles;
+
+    internal RingFile(SafeFileHandle handle, string path, bool unbuffered, RingPool? pool, uint access = 0, uint share = 0, uint flags = 0)
     {
         Handle = handle;
         Path = path;
@@ -64,6 +73,46 @@ public sealed unsafe class RingFile : IDisposable
         AlignmentMask = Alignment - 1;
         Ref = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = handle.DangerousGetHandle() };
         _pool = pool;
+        _access = access;
+        _share = share;
+        _flags = flags;
+    }
+
+    /// <summary>The handle a ring uses for this file: its own file object when possible (ring thread only).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal IORING_HANDLE_REF RefFor(RingThread ring)
+    {
+        IORING_HANDLE_REF[]? refs = _ringRefs;
+        if (refs is not null && ring.Index < refs.Length && refs[ring.Index].Handle != 0)
+            return refs[ring.Index];
+        return OpenRingHandle(ring);
+    }
+
+    private IORING_HANDLE_REF OpenRingHandle(RingThread ring)
+    {
+        if (_access == 0 || ring.Pool != Pool)
+            return Ref;
+        IORING_HANDLE_REF[] refs = _ringRefs ?? InitRingRefs(ring.Pool.RingCount);
+        SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
+        if (reopened.IsInvalid)
+        {
+            reopened.Dispose();
+            refs[ring.Index] = Ref; // sharing mode does not allow it: share the main handle
+            return Ref;
+        }
+
+        _ringHandles![ring.Index] = reopened;
+        refs[ring.Index] = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = reopened.DangerousGetHandle() };
+        return refs[ring.Index];
+    }
+
+    private IORING_HANDLE_REF[] InitRingRefs(int count)
+    {
+        lock (Handle)
+        {
+            _ringHandles ??= new SafeFileHandle?[count];
+            return _ringRefs ??= new IORING_HANDLE_REF[count];
+        }
     }
 
     public SafeFileHandle Handle { get; }
@@ -106,11 +155,26 @@ public sealed unsafe class RingFile : IDisposable
             throw new IOException($"Cannot open '{fullPath}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
         }
 
-        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool);
+        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool, desired, (uint)share, flags);
     }
 
-    /// <summary>Closes the handle. Every operation on the file must have completed.</summary>
-    public void Dispose() => Handle.Dispose();
+    /// <summary>
+    /// Closes the file. Every operation on it must have completed.
+    /// </summary>
+    /// <remarks>
+    /// For the fastest concurrent writes, open writable files with <see cref="FileShare.ReadWrite"/>: each ring then
+    /// gets its own file object. A more restrictive share mode makes the rings share one handle.
+    /// </remarks>
+    public void Dispose()
+    {
+        if (_ringHandles is { } handles)
+        {
+            foreach (SafeFileHandle? handle in handles)
+                handle?.Dispose();
+        }
+
+        Handle.Dispose();
+    }
 
     // =============================================================================================
     // Metadata (synchronous kernel calls)
@@ -304,6 +368,7 @@ public sealed unsafe class RingFile : IDisposable
     {
         onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
+        op.Note(IoOp.Ev.Rent);
         op.Kind = kind;
         op.File = this;
         op.Offset = offset;
@@ -317,6 +382,9 @@ public sealed unsafe class RingFile : IDisposable
     private static short Start(RingThread ring, IoOp op, bool onRing)
     {
         short version = op.Core.Version;
+        op.Note(IoOp.Ev.Post);
+        if (op.Ring != ring)
+            throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
         if (onRing)
             ring.Issue(op);
         else

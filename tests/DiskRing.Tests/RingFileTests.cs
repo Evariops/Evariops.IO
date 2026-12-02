@@ -186,6 +186,70 @@ public sealed class RingFileTests : IAsyncLifetime
         });
     }
 
+    // Regression: the completion core used to publish "completed" before claiming the continuation slot, so a
+    // fast awaiter could recycle an operation while the ring was still writing to it (double resumption,
+    // operations issued twice, wrong data). Many short reads from many threads over several rings hit it.
+    // Writes to \\.\NUL complete in microseconds, so operations routinely finish before their awaiter
+    // registers; the hook pauses the ring between the two steps of a completion signal, which is where the
+    // old code let a fast awaiter recycle the operation under the ring's feet.
+    [Fact]
+    public async Task Fast_completions_stay_correct_when_the_ring_pauses_inside_a_signal()
+    {
+        int signals = 0;
+        RingCompletionCore.SignalWindowHook = () =>
+        {
+            if ((Interlocked.Increment(ref signals) & 31) == 0)
+                Thread.SpinWait(20_000);
+        };
+        try
+        {
+            await using var pool = new RingPool(new RingPoolOptions
+            {
+                Rings = 8, Depth = 8, Buffers = 0, BufferSize = 4096, ExternalRouting = ExternalRouting.RoundRobin,
+            });
+            using RingFile nul = RingFile.Open(@"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
+            long writes = 0;
+            await Parallel.ForAsync(0, 64, new ParallelOptions { MaxDegreeOfParallelism = 64 }, async (task, _) =>
+            {
+                using RingMemory memory = RingMemory.Allocate(4096);
+                for (int i = 0; i < 3_000; i++)
+                {
+                    if (await nul.WriteAsync(0, memory.Memory) != 4096)
+                        Assert.Fail("short write");
+                    Interlocked.Increment(ref writes);
+                }
+            });
+            Assert.Equal(64 * 3_000, writes);
+        }
+        finally
+        {
+            RingCompletionCore.SignalWindowHook = null;
+        }
+    }
+
+    [Fact]
+    public async Task Stress_external_callers_over_several_rings_get_the_right_data()
+    {
+        await using var pool = new RingPool(new RingPoolOptions
+        {
+            Rings = 4, Depth = 8, Buffers = 8, BufferSize = 4096, ExternalRouting = ExternalRouting.RoundRobin,
+        });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        long reads = 0;
+        await Parallel.ForAsync(0, 64, new ParallelOptions { MaxDegreeOfParallelism = 64 }, async (task, _) =>
+        {
+            for (int i = 0; i < 1500; i++)
+            {
+                long offset = ((task * 7919 + i) % 256) * 4096L;
+                using IoLease lease = await file.ReadAsync(offset, 4096);
+                if (lease.Span[0] != Expected(offset) || lease.Span[4095] != Expected(offset + 4095))
+                    Assert.Fail($"wrong data at {offset}");
+                Interlocked.Increment(ref reads);
+            }
+        });
+        Assert.Equal(64 * 1500, reads);
+    }
+
     [Fact]
     public async Task Steady_state_on_ring_reads_allocate_nothing()
     {

@@ -175,6 +175,9 @@ internal static unsafe class Native
         uint creationDisposition, uint flagsAndAttributes, nint templateFile);
 
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint desiredAccess, uint shareMode, uint flagsAndAttributes);
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int FlushFileBuffers(SafeFileHandle handle);
 
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]

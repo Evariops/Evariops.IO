@@ -40,9 +40,12 @@ internal struct RingCompletionCore
 
     public readonly bool IsCompleted => _completed;
 
+    private int _dispatches;
+
     public void Reset()
     {
         Version++;
+        _dispatches = 0;
         _completed = false;
         _continuation = null;
         _state = null;
@@ -56,6 +59,15 @@ internal struct RingCompletionCore
     {
         if (token != Version)
             ThrowMisuse();
+    }
+
+    /// <summary>For GetResult: the token matches and the operation has completed (nothing is touched otherwise).</summary>
+    public readonly void ValidateCompleted(short token)
+    {
+        if (token != Version)
+            ThrowMisuse();
+        if (!_completed)
+            throw new InvalidOperationException($"GetResult was called on a pending operation (version {Version}).");
     }
 
     public readonly ValueTaskSourceStatus GetStatus(short token)
@@ -109,9 +121,15 @@ internal struct RingCompletionCore
         Action<object?>? previous = Interlocked.CompareExchange(ref _continuation, continuation, null);
         if (previous is not null)
         {
-            // Completed in the meantime (cross-thread race): never run inline here, that would recurse
-            // into the awaiter's MoveNext while it is still on the stack. An awaiter that asked to resume
-            // on the ring still goes to the ring, so the behavior does not depend on timing.
+            // Completed in the meantime (cross-thread race). The signaler claims the slot just before it
+            // publishes completion: wait for that publication so GetResult sees a completed operation.
+            SpinWait spin = default;
+            while (!_completed)
+                spin.SpinOnce();
+
+            // Never run inline here, that would recurse into the awaiter's MoveNext while it is still on
+            // the stack. An awaiter that asked to resume on the ring still goes to the ring, so the behavior
+            // does not depend on timing.
             if (!RunAsynchronously && owner is not null && _scheduler is null && _executionContext is null)
                 owner.Post(new Invocation(continuation, state));
             else
@@ -127,17 +145,31 @@ internal struct RingCompletionCore
         Signal();
     }
 
+    // Order matters. Claim the continuation slot first, then publish completion: once an awaiter can observe
+    // _completed it may consume the result and recycle this core for the next operation, so the signaling
+    // thread must not write to it any more. (Publishing first let a late CompareExchange plant the
+    // "completed" sentinel into the next use of a recycled operation: double resumption, found by the
+    // multi-ring stress in bench quick, see docs/experiments.md.)
     private void Signal()
     {
+        Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);
+        object? state = _state;
+        bool runAsynchronously = RunAsynchronously;
+        SignalWindowHook?.Invoke();
         _completed = true;
-        Action<object?>? continuation = Volatile.Read(ref _continuation)
-            ?? Interlocked.CompareExchange(ref _continuation, s_completed, null);
         if (continuation is not null)
-            Dispatch(continuation, _state, RunAsynchronously);
+            Dispatch(continuation, state, runAsynchronously);
     }
 
-    private readonly void Dispatch(Action<object?> continuation, object? state, bool forceAsync)
+    private static readonly bool s_checkDispatches = IoOp.TraceResets;
+
+    /// <summary>Test hook: runs between the two steps of a completion signal, to widen that race window.</summary>
+    internal static Action? SignalWindowHook;
+
+    private void Dispatch(Action<object?> continuation, object? state, bool forceAsync)
     {
+        if (s_checkDispatches && Interlocked.Increment(ref _dispatches) > 1)
+            throw new InvalidOperationException($"Continuation dispatched twice for version {Version} (forceAsync {forceAsync}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
         switch (_scheduler)
         {
             case SynchronizationContext context:
