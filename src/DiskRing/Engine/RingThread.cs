@@ -449,8 +449,9 @@ internal sealed class RingThread
     private static nint OpenOwnThreadHandle()
     {
         // GetCurrentThread returns a pseudo-handle valid only on this thread; duplicate a real one.
+        // (With 0x0400, THREAD_SET_LIMITED_INFORMATION, every QueryThreadCycleTime failed: RingPool.RingCycles stayed 0.)
         nint process = GetCurrentProcess();
-        return DuplicateHandle(process, GetCurrentThread(), process, out nint real, 0x0400 /* THREAD_QUERY_INFORMATION */, 0, 0) != 0 ? real : 0;
+        return DuplicateHandle(process, GetCurrentThread(), process, out nint real, THREAD_QUERY_LIMITED_INFORMATION, 0, 0) != 0 ? real : 0;
     }
 
     private void Submit()

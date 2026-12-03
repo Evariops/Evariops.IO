@@ -436,4 +436,52 @@ public sealed class EngineTests : IAsyncLifetime
         if (OperatingSystem.IsLinux() && !RingPool.Capabilities.IsEmulated)
             Assert.StartsWith("io_uring", pool.Backend);
     }
+
+    // The thread handle of a ring was opened with THREAD_SET_LIMITED_INFORMATION instead of a query right: every
+    // QueryThreadCycleTime failed and the ring threads reported no processor time on Windows.
+    [Fact]
+    public async Task Ring_threads_report_the_processor_time_they_use()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        for (int i = 0; i < 20; i++)
+            (await file.ReadAsync(i * 4096L, 4096)).Dispose();
+        Assert.True(pool.RingCycles > 0);
+    }
+
+    // ---- Windows privileges ----------------------------------------------------------------------------
+
+    // LUID_AND_ATTRIBUTES is aligned on 4 bytes: laid out with the natural alignment of a long, the LUID was read at
+    // the wrong offset and AdjustTokenPrivileges enabled nothing (TrySetValidLength could never succeed).
+    [Fact]
+    public void Token_privileges_have_the_native_layout()
+    {
+        Assert.Equal(4, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Interop.Native.TOKEN_PRIVILEGES>(nameof(Interop.Native.TOKEN_PRIVILEGES.Luid)));
+        Assert.Equal(12, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Interop.Native.TOKEN_PRIVILEGES>(nameof(Interop.Native.TOKEN_PRIVILEGES.Attributes)));
+        Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Interop.Native.TOKEN_PRIVILEGES>());
+    }
+
+    [WindowsFact]
+    public void A_privilege_the_token_holds_can_be_enabled() =>
+        Assert.True(RingFile.TryEnablePrivilege("SeChangeNotifyPrivilege")); // bypass traverse checking: in every token
+
+    // ---- fallback engine: its worker threads -----------------------------------------------------------
+
+    // A worker between two items takes the next one itself. The ring used to start a thread (on its own thread, with
+    // the allocations that go with it) whenever no worker was waiting at that very moment: for a caller that waits for
+    // each result, that is when the only worker is on its way back from the previous one.
+    [LinuxFact]
+    public async Task Fallback_engine_starts_no_thread_for_a_caller_that_waits_for_each_operation()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        (await file.ReadAsync(0, 4096)).Dispose(); // the first worker, if this process has none yet
+        int threads = ThreadEngine.WorkerThreads;
+        await pool.Run(async () =>
+        {
+            for (int i = 0; i < 2000; i++)
+                (await file.ReadAsync(i % 256 * 4096L, 4096)).Dispose();
+        });
+        Assert.Equal(threads, ThreadEngine.WorkerThreads);
+    }
 }

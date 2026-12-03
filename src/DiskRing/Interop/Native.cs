@@ -289,6 +289,9 @@ internal static class Native
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern int DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, out nint target, uint access, int inherit, uint options);
 
+    /// <summary>The access QueryThreadCycleTime needs at least.</summary>
+    public const uint THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
+
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern int QueryThreadCycleTime(nint thread, out ulong cycles);
 
@@ -306,7 +309,11 @@ internal static class Native
     public const uint SE_PRIVILEGE_ENABLED = 2;
     public const int ERROR_NOT_ALL_ASSIGNED = 1300;
 
-    [StructLayout(LayoutKind.Sequential)]
+    /// <summary>
+    /// One privilege. A LUID is two 32-bit halves, aligned on 4 bytes: it sits at offset 4, not 8 (Pack = 4). With the
+    /// natural alignment of a long, AdjustTokenPrivileges read a wrong LUID and enabled nothing.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     public struct TOKEN_PRIVILEGES
     {
         public uint PrivilegeCount;

@@ -476,7 +476,7 @@ public sealed class RingFile : IDisposable
         return false;
     }
 
-    private static bool TryEnablePrivilege(string name)
+    internal static bool TryEnablePrivilege(string name)
     {
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out nint token) == 0)
             return false;

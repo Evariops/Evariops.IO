@@ -42,6 +42,9 @@ internal sealed class ThreadEngine : RingEngine
 
     public override string Description => $"threads (io_uring unavailable: {_reason})";
 
+    /// <summary>Worker threads started so far in this process (tests).</summary>
+    internal static int WorkerThreads => Workers.Threads;
+
     public override bool RegisteredBuffers => false;
 
     /// <summary>A flush after preceding operations is held back by RingThread until they complete.</summary>
@@ -163,6 +166,7 @@ internal sealed class ThreadEngine : RingEngine
     /// <summary>Worker thread: an operation finished (a lock-free push, then the futex).</summary>
     private void Complete(Work work, int status, int bytes)
     {
+        Workers.Released(); // first: the ring, woken below, may queue its next operation before this thread is back
         work.Status = status;
         work.Bytes = bytes;
         bool referenced = TryReferenceSignal(); // always, in practice: the engine waits for its work before it closes
@@ -310,16 +314,25 @@ internal sealed class ThreadEngine : RingEngine
     }
 
     /// <summary>
-    /// Worker threads shared by every fallback ring of the process. A thread is added whenever work is queued and
-    /// none is idle, up to <see cref="MaxThreads"/>: blocking calls in flight at once = threads. A worker claims a unit
-    /// of the futex count, then takes work from the rings' queues, starting where it stopped last time.
+    /// Worker threads shared by every fallback ring of the process. A thread is added when the items queued and not
+    /// claimed yet outnumber the threads that hold none, up to <see cref="MaxThreads"/>: blocking calls in flight at
+    /// once = threads. A worker claims an item of the count, then takes work from the rings' queues, starting where
+    /// it stopped last time.
     /// </summary>
+    /// <remarks>
+    /// The two counts share one 64-bit word, changed atomically: items queued and not claimed yet in the low half (also
+    /// the futex word: x86-64 and arm64 are little-endian), threads that hold no item in the high half. A claim takes
+    /// an item and a free thread in one exchange, so the thread that queues an item compares both as of one instant. In
+    /// two words, a queuing thread that read one count before a claim and the other after it started a worker for an
+    /// item already taken (a caller that waits for each result, measured: one extra thread every few hundred reads).
+    /// </remarks>
     private static class Workers
     {
         private const int MaxQueues = 4096;
+        private const long OneFree = 1L << 32;
         private static readonly Submissions?[] s_queues = new Submissions?[MaxQueues];
         private static int s_queueCount;                       // slots used so far (the highest + 1)
-        private static readonly nint s_available = Allocate(); // futex word: queued items not claimed yet (native: never moves, never freed)
+        private static readonly nint s_state = Allocate();     // unclaimed items | free threads << 32 (native: never moves, never freed)
         private static int s_waiters;
         private static int s_threads;
         private static readonly int MaxThreads = Math.Clamp(Environment.ProcessorCount * 8, 32, 512);
@@ -371,22 +384,35 @@ internal sealed class ThreadEngine : RingEngine
         private static nint Allocate()
         {
             nint word = RawMemory.AlignedAlloc(64, 64);
-            RawMemory.Clear(word, sizeof(int));
+            RawMemory.Clear(word, sizeof(long));
             return word;
         }
 
-        /// <summary>The futex word, for atomic operations.</summary>
-        private static unsafe ref int Available => ref *(int*)s_available;
+        /// <summary>The state word, for atomic operations (its low half is the futex word).</summary>
+        private static unsafe ref long State => ref *(long*)s_state;
+
+        private static int Unclaimed(long state) => (int)state;
+
+        private static int Free(long state) => (int)(state >> 32);
 
         public static void Enqueue(Submissions queue, Work work)
         {
             queue.Publish(work);
-            Interlocked.Increment(ref Available); // after the item is published: a claim always finds one
+            long state = Interlocked.Increment(ref State); // one more unclaimed item, once it is published: a claim always finds one
             if (Volatile.Read(ref s_waiters) > 0)
-                FutexWake(s_available, 1);
-            else if (Volatile.Read(ref s_threads) < MaxThreads)
+                FutexWake(s_state, 1);
+
+            // A worker between two items (its result just handed over) takes the next one itself. Counting only the
+            // waiting workers, the ring started a thread for nothing (and allocated it) whenever its caller issued
+            // operations one after the other: each one found the worker on its way back.
+            if (Unclaimed(state) > Free(state) && Volatile.Read(ref s_threads) < MaxThreads)
                 Start();
         }
+
+        /// <summary>Worker thread: its item is done (before the result is handed over: the ring may queue the next one at once).</summary>
+        public static void Released() => Interlocked.Add(ref State, OneFree);
+
+        public static int Threads => Volatile.Read(ref s_threads);
 
         private static void Start()
         {
@@ -396,6 +422,7 @@ internal sealed class ThreadEngine : RingEngine
                 return;
             }
 
+            Interlocked.Add(ref State, OneFree); // free from now on: the items queued next count on it
             new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "DiskRing worker" }.Start();
         }
 
@@ -403,27 +430,28 @@ internal sealed class ThreadEngine : RingEngine
         {
             while (true)
             {
-                int available = Volatile.Read(ref Available);
-                if (available > 0)
+                long state = Volatile.Read(ref State);
+                if (Unclaimed(state) > 0)
                 {
-                    if (Interlocked.CompareExchange(ref Available, available - 1, available) != available)
+                    // One item fewer, one free thread fewer, in one exchange
+                    if (Interlocked.CompareExchange(ref State, state - 1 - OneFree, state) != state)
                         continue;
 
                     // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
                     // there for us. Should the search still miss it, give the claim back and start over.
                     if (TakeAny() is not { } work)
                     {
-                        Interlocked.Increment(ref Available);
+                        Interlocked.Add(ref State, 1 + OneFree);
                         continue;
                     }
 
-                    work.Run();
+                    work.Run(); // free again once the call returns (Released)
                     continue;
                 }
 
                 Interlocked.Increment(ref s_waiters);
-                if (Volatile.Read(ref Available) == 0)
-                    FutexWait(s_available, 0);
+                if (Unclaimed(Volatile.Read(ref State)) == 0)
+                    FutexWait(s_state, 0);
                 Interlocked.Decrement(ref s_waiters);
             }
         }
