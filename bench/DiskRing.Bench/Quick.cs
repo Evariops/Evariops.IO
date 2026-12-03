@@ -40,7 +40,7 @@ internal static partial class Quick
             Console.WriteLine($"{c.Id,-24} {c.Name}");
     }
 
-    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u.", "p12.", "p13."];
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u.", "p12.", "p13.", "p14."];
 
     /// <summary>The cases whose id starts with one of the comma-separated prefixes of <paramref name="filter"/>.</summary>
     private static QuickCase[] Select(string? filter) => Cases().Where(c => (filter is null
@@ -344,6 +344,8 @@ internal static partial class Quick
         foreach (QuickCase c in Phase12Cases())
             yield return c;
         foreach (QuickCase c in Phase13Cases())
+            yield return c;
+        foreach (QuickCase c in Phase14Cases())
             yield return c;
     }
 
