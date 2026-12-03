@@ -1,6 +1,6 @@
 namespace DiskRing;
 
-internal sealed unsafe partial class PullRing
+internal sealed partial class PullRing
 {
     /// <summary>
     /// Reads one block at each offset, keeping up to <see cref="Depth"/> reads in flight. Blocks are
@@ -35,7 +35,7 @@ internal sealed unsafe partial class PullRing
     {
         ref Slot s = ref SlotRef(slot);
         int bytes = (int)Math.Min(s.Bytes, limit);
-        return new PullBlock(s.Tag, s.Offset, new ReadOnlySpan<byte>(SlotPointer(slot), bytes));
+        return new PullBlock(s.Tag, s.Offset, RawMemory.ReadOnlySpan(SlotAddress(slot), bytes));
     }
 }
 

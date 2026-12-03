@@ -15,13 +15,13 @@ namespace DiskRing;
 /// <c>foreach</c>. At most <see cref="Depth"/> operations in flight with a completion queue twice that
 /// size, so the submission queue never fills and the completion queue never overflows.
 /// </remarks>
-internal sealed unsafe partial class PullRing : IDisposable
+internal sealed partial class PullRing : IDisposable
 {
     private const nuint ControlUserData = 0xFFFF_FFFF;   // slots are < 2^31, so this never collides
 
     private nint _handle;
-    private byte* _memory;
-    private IORING_BUFFER_INFO* _bufferInfo;
+    private nint _memory;
+    private nint _bufferInfo; // IORING_BUFFER_INFO[depth], native: the kernel reads it when the registration is submitted
     private readonly int _depth;
     private readonly int _bufferSize;
     private readonly bool _registered;
@@ -68,14 +68,13 @@ internal sealed unsafe partial class PullRing : IDisposable
         for (int i = depth - 1; i >= 0; i--)
             _free[_freeCount++] = i;
 
-        nint handle;
-        ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)depth, (uint)depth * 2, &handle));
+        ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)depth, (uint)depth * 2, out nint handle));
         _handle = handle;
         try
         {
             nuint bytes = (nuint)depth * (nuint)bufferSize;
-            _memory = (byte*)NativeMemory.AlignedAlloc(bytes, 4096);
-            NativeMemory.Clear(_memory, bytes); // commit and fault the pages now, not on the I/O path
+            _memory = RawMemory.AlignedAlloc(bytes, 4096);
+            RawMemory.Clear(_memory, bytes); // commit and fault the pages now, not on the I/O path
             if (registerBuffers)
                 _registered = TryRegisterBuffers();
         }
@@ -116,7 +115,7 @@ internal sealed unsafe partial class PullRing : IDisposable
         if (_unsubmitted == 0)
             return;
         uint submitted = 0;
-        int hr = SubmitIoRing(_handle, 0, 0, &submitted);
+        int hr = SubmitIoRing(_handle, 0, 0, ref submitted);
         _unsubmitted -= (int)submitted;
         ThrowIfFailed(hr);
     }
@@ -169,10 +168,10 @@ internal sealed unsafe partial class PullRing : IDisposable
         _handle = 0;
         if (idle)
         {
-            NativeMemory.AlignedFree(_memory);
-            NativeMemory.Free(_bufferInfo);
-            _memory = null;
-            _bufferInfo = null;
+            RawMemory.AlignedFree(_memory);
+            RawMemory.Free(_bufferInfo);
+            _memory = 0;
+            _bufferInfo = 0;
         }
     }
 
@@ -193,15 +192,15 @@ internal sealed unsafe partial class PullRing : IDisposable
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal byte* SlotPointer(int slot) => _memory + (nint)slot * _bufferSize;
+    internal nint SlotAddress(int slot) => _memory + (nint)slot * _bufferSize;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal Span<byte> SlotSpan(int slot) => new(SlotPointer(slot), _bufferSize);
+    internal Span<byte> SlotSpan(int slot) => RawMemory.Span(SlotAddress(slot), _bufferSize);
 
     internal Memory<byte> SlotMemory(int slot)
     {
         _memoryManagers ??= new NativeMemoryManager?[_depth];
-        return (_memoryManagers[slot] ??= new NativeMemoryManager(SlotPointer(slot), _bufferSize)).Memory;
+        return (_memoryManagers[slot] ??= new NativeMemoryManager(SlotAddress(slot), _bufferSize)).Memory;
     }
 
     internal ref Slot SlotRef(int slot) => ref _slots[slot];
@@ -261,7 +260,7 @@ internal sealed unsafe partial class PullRing : IDisposable
         else
         {
             r.Kind = IORING_REF_RAW;
-            r.Address = SlotPointer(slot);
+            r.Address = SlotAddress(slot);
         }
 
         return r;
@@ -338,10 +337,9 @@ internal sealed unsafe partial class PullRing : IDisposable
     /// <summary>Pops every available completion (user mode, no syscall). Returns how many were reaped.</summary>
     internal int Reap()
     {
-        IORING_CQE cqe;
         nint handle = _handle;
         int reaped = 0;
-        while (PopIoRingCompletion(handle, &cqe) == S_OK)
+        while (PopIoRingCompletion(handle, out IORING_CQE cqe) == S_OK)
         {
             reaped++;
             _inFlight--;
@@ -405,7 +403,7 @@ internal sealed unsafe partial class PullRing : IDisposable
 
         uint submitted = 0;
         int batch = Math.Max(1, _inFlight / _waitDivisor);
-        int hr = SubmitIoRing(_handle, (uint)batch, INFINITE, &submitted);
+        int hr = SubmitIoRing(_handle, (uint)batch, INFINITE, ref submitted);
         _unsubmitted -= (int)submitted;
         ThrowIfFailed(hr);
     }
@@ -480,11 +478,12 @@ internal sealed unsafe partial class PullRing : IDisposable
 
     private bool TryRegisterBuffers()
     {
-        _bufferInfo = (IORING_BUFFER_INFO*)NativeMemory.Alloc((nuint)_depth, (nuint)sizeof(IORING_BUFFER_INFO));
+        _bufferInfo = RawMemory.Alloc<IORING_BUFFER_INFO>(_depth);
+        Span<IORING_BUFFER_INFO> buffers = RawMemory.Span<IORING_BUFFER_INFO>(_bufferInfo, _depth);
         for (int i = 0; i < _depth; i++)
         {
-            _bufferInfo[i].Address = SlotPointer(i);
-            _bufferInfo[i].Length = (uint)_bufferSize;
+            buffers[i].Address = SlotAddress(i);
+            buffers[i].Length = (uint)_bufferSize;
         }
 
         if (BuildIoRingRegisterBuffers(_handle, (uint)_depth, _bufferInfo, ControlUserData) < 0)

@@ -4,7 +4,7 @@ using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
-internal sealed unsafe partial class PullRing
+internal sealed partial class PullRing
 {
     /// <summary>
     /// Returns a free slot buffer to fill in place (zero copy), blocking only when every slot is in flight.

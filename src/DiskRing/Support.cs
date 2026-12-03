@@ -55,7 +55,7 @@ public sealed class IoRingException : IOException
 /// One owner at a time: the ring thread of the scan that rented it (its consumer hands every chunk back to that
 /// thread), then the pool's cache, whose atomic exchanges order the hand-over. Nothing here is shared.
 /// </remarks>
-internal sealed unsafe class ScanWindow
+internal sealed class ScanWindow
 {
     /// <summary>First chunk of a scan that chooses its own chunk size.</summary>
     public const int StartChunk = 128 << 10;
@@ -109,9 +109,9 @@ internal sealed unsafe class ScanWindow
     /// <summary>Requests in flight for a chunk size and a read-ahead in bytes: between 4 and 32 requests.</summary>
     public static int DepthFor(int chunkSize, int readAhead) => Math.Clamp(readAhead / chunkSize, 4, 32);
 
-    public byte* Pointer(int slot) => (byte*)_memory[slot];
+    public nint Address(int slot) => _memory[slot];
 
-    public NativeMemoryManager Manager(int slot) => _managers[slot] ??= new NativeMemoryManager((byte*)_memory[slot], _capacity[slot]);
+    public NativeMemoryManager Manager(int slot) => _managers[slot] ??= new NativeMemoryManager(_memory[slot], _capacity[slot]);
 
     /// <summary>A free chunk of at least <paramref name="size"/> bytes, if any: chunks the consumer still holds are not free yet.</summary>
     public bool TryTake(int size, out int slot)
@@ -125,9 +125,8 @@ internal sealed unsafe class ScanWindow
         slot = _free[--_freeCount];
         if (_capacity[slot] < size)
         {
-            if (_memory[slot] != 0)
-                NativeMemory.AlignedFree((void*)_memory[slot]);
-            _memory[slot] = (nint)LargeBuffers.Allocate((nuint)size);
+            RawMemory.AlignedFree(_memory[slot]);
+            _memory[slot] = LargeBuffers.Allocate((nuint)size);
             _capacity[slot] = size;
             _managers[slot] = null;
         }
@@ -143,8 +142,7 @@ internal sealed unsafe class ScanWindow
             return;
         for (int i = 0; i < _memory.Length; i++)
         {
-            if (_memory[i] != 0)
-                NativeMemory.AlignedFree((void*)_memory[i]);
+            RawMemory.AlignedFree(_memory[i]);
             _memory[i] = 0;
             _capacity[i] = 0;
         }
@@ -155,28 +153,121 @@ internal sealed unsafe class ScanWindow
 /// <summary>
 /// Memory for large I/O (scan chunks, writer buffers). On Linux a block of 2 MiB or more is aligned on 2 MiB and
 /// asked to be backed by transparent huge pages (P8: honoured in the usual "madvise" mode): a 4 MiB read then pins
-/// 2 pages and maps 2 segments instead of 1,024. Free with <see cref="NativeMemory.AlignedFree"/>.
+/// 2 pages and maps 2 segments instead of 1,024. Free with <see cref="RawMemory.AlignedFree"/>.
 /// </summary>
-internal static unsafe class LargeBuffers
+internal static class LargeBuffers
 {
     private const nuint HugePage = 2 << 20;
 
-    public static void* Allocate(nuint size)
+    public static nint Allocate(nuint size)
     {
         if (!OperatingSystem.IsLinux() || size < HugePage)
-            return NativeMemory.AlignedAlloc(size, 4096);
-        void* memory = NativeMemory.AlignedAlloc(size, HugePage);
+            return RawMemory.AlignedAlloc(size, 4096);
+        nint memory = RawMemory.AlignedAlloc(size, HugePage);
         Interop.Linux.madvise(memory, size & ~(HugePage - 1), Interop.Linux.MADV_HUGEPAGE);
         return memory;
     }
 }
 
-/// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
-internal sealed unsafe class NativeMemoryManager(byte* pointer, int length) : MemoryManager<byte>
+/// <summary>
+/// The one place where an address becomes memory: native allocations, spans over them, pins of them. The rest of the
+/// library carries addresses as <see cref="nint"/>, the same machine word as a pointer, and never dereferences them.
+/// Each method is one expression, inlined: the code generated is that of the pointer code it replaces.
+/// </summary>
+/// <remarks>
+/// Nothing here checks an address: a span over memory that was freed, or over the wrong length, is still a bug. What
+/// this buys is a short list of places to read when looking for one. Memory that the kernel reads or writes after the
+/// call that handed it over must stay allocated until the operation completes (see the engines' Dispose).
+/// </remarks>
+internal static class RawMemory
 {
-    public override Span<byte> GetSpan() => new(pointer, length);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint AlignedAlloc(nuint size, nuint alignment)
+    {
+        unsafe { return (nint)NativeMemory.AlignedAlloc(size, alignment); }
+    }
 
-    public override MemoryHandle Pin(int elementIndex = 0) => new(pointer + elementIndex);
+    /// <summary>Frees memory from <see cref="AlignedAlloc"/>; 0 is ignored.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AlignedFree(nint address)
+    {
+        unsafe { NativeMemory.AlignedFree((void*)address); }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint AllocZeroed(nuint size)
+    {
+        unsafe { return (nint)NativeMemory.AllocZeroed(size); }
+    }
+
+    /// <summary>Room for <paramref name="count"/> structures, not cleared.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint Alloc<T>(int count) where T : unmanaged
+    {
+        unsafe { return (nint)NativeMemory.Alloc((nuint)count, (nuint)sizeof(T)); }
+    }
+
+    /// <summary>Frees memory from <see cref="AllocZeroed"/> or <see cref="Alloc{T}"/>; 0 is ignored.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Free(nint address)
+    {
+        unsafe { NativeMemory.Free((void*)address); }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Clear(nint address, nuint length)
+    {
+        unsafe { NativeMemory.Clear((void*)address, length); }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Span<byte> Span(nint address, int length)
+    {
+        unsafe { return new Span<byte>((void*)address, length); }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ReadOnlySpan<byte> ReadOnlySpan(nint address, int length)
+    {
+        unsafe { return new ReadOnlySpan<byte>((void*)address, length); }
+    }
+
+    /// <summary><paramref name="count"/> structures at <paramref name="address"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Span<T> Span<T>(nint address, int count) where T : unmanaged
+    {
+        unsafe { return new Span<T>((void*)address, count); }
+    }
+
+    /// <summary>The address a pin holds.</summary>
+    /// <remarks>By ref, not in: MemoryHandle is not a readonly struct, and reading it through an in parameter copies it first.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint Address(ref MemoryHandle pin)
+    {
+        unsafe { return (nint)pin.Pointer; }
+    }
+
+    /// <summary>The address of the first element of an array allocated on the pinned heap (GC.AllocateArray with pinned: true): it never moves.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint AddressOfPinned<T>(T[] array) where T : unmanaged
+    {
+        unsafe { return (nint)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array)); }
+    }
+
+    /// <summary>A pin of native memory: nothing to release.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static MemoryHandle Pin(nint address)
+    {
+        unsafe { return new MemoryHandle((void*)address); }
+    }
+}
+
+/// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
+internal sealed class NativeMemoryManager(nint address, int length) : MemoryManager<byte>
+{
+    public override Span<byte> GetSpan() => RawMemory.Span(address, length);
+
+    public override MemoryHandle Pin(int elementIndex = 0) => RawMemory.Pin(address + elementIndex);
 
     public override void Unpin()
     {

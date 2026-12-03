@@ -70,7 +70,7 @@ internal static unsafe class IocpBaseline
         if (handle.IsInvalid)
             throw new IOException($"open failed: {Marshal.GetLastPInvokeError()}");
         nint port = CreateIoCompletionPort(handle, 0, 0, 1);
-        Native.SetFileCompletionNotificationModes(handle, FileSkipCompletionPortOnSuccess | Native.FILE_SKIP_SET_EVENT_ON_HANDLE);
+        BenchNative.SetFileCompletionNotificationModes(handle, FileSkipCompletionPortOnSuccess | BenchNative.FILE_SKIP_SET_EVENT_ON_HANDLE);
 
         const int Block = 4096;
         byte* slab = (byte*)NativeMemory.AlignedAlloc((nuint)(depth * Block), 4096);

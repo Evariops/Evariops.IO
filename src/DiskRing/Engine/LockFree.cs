@@ -97,7 +97,7 @@ internal struct IndexStack
     // (tag << 32) | (index + 1), 0 when empty; alone on its cache line
     [FieldOffset(64)] private long _head;
 
-    public readonly bool IsEmpty => (int)Volatile.Read(ref Unsafe.AsRef(in _head)) == 0;
+    public readonly bool IsEmpty => (int)Volatile.Read(in _head) == 0;
 
     public void Push<T>(IndexRegistry<T> registry, int index) where T : class => PushChain(registry, index, index);
 
@@ -161,7 +161,7 @@ internal struct IndexStack
     public readonly int CountApproximately<T>(IndexRegistry<T> registry) where T : class
     {
         int count = 0, limit = registry.Count;
-        for (int i = (int)Volatile.Read(ref Unsafe.AsRef(in _head)) - 1; i >= 0 && count < limit; i = Volatile.Read(ref registry.Next(i)))
+        for (int i = (int)Volatile.Read(in _head) - 1; i >= 0 && count < limit; i = Volatile.Read(ref registry.Next(i)))
             count++;
         return count;
     }

@@ -20,7 +20,7 @@ namespace DiskRing;
 /// The ring's state belongs to its thread alone; other threads reach it only through lock-free structures
 /// (the inbox, the bitmap of returned buffers, the shared stack of operations).
 /// </remarks>
-internal sealed unsafe class RingThread
+internal sealed class RingThread
 {
     private const nuint CancelUserData = 0xFFFF_FFFE; // above any in-flight id
     private const int CancelReserve = 8;
@@ -304,10 +304,7 @@ internal sealed unsafe class RingThread
         {
             if (OperatingSystem.IsLinux())
                 return _tid != 0 ? (ulong)Linux.ClockNanoseconds(Linux.ThreadCpuClock(_tid)) : 0;
-            ulong cycles = 0;
-            if (_threadHandle != 0)
-                QueryThreadCycleTime(_threadHandle, &cycles);
-            return cycles;
+            return _threadHandle != 0 && QueryThreadCycleTime(_threadHandle, out ulong cycles) != 0 ? cycles : 0;
         }
     }
 
@@ -433,7 +430,7 @@ internal sealed unsafe class RingThread
         _tid = Linux.gettid();
         ulong mask = (ulong)_pinMask;
         if (mask != 0)
-            Linux.sched_setaffinity(0, sizeof(ulong), &mask);
+            Linux.sched_setaffinity(0, sizeof(ulong), in mask);
 
         // B5: .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
         // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.
@@ -453,12 +450,8 @@ internal sealed unsafe class RingThread
     {
         // GetCurrentThread returns a pseudo-handle valid only on this thread; duplicate a real one.
         nint process = GetCurrentProcess();
-        nint real;
-        return DuplicateHandle(process, GetCurrentThread(), process, &real, 0x0400 /* THREAD_QUERY_INFORMATION */, 0, 0) != 0 ? real : 0;
+        return DuplicateHandle(process, GetCurrentThread(), process, out nint real, 0x0400 /* THREAD_QUERY_INFORMATION */, 0, 0) != 0 ? real : 0;
     }
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern int DuplicateHandle(nint sourceProcess, nint source, nint targetProcess, nint* target, uint access, int inherit, uint options);
 
     private void Submit()
     {
@@ -1083,7 +1076,7 @@ internal sealed unsafe class RingThread
         {
             OpKind.Read => _engine.TryBuildRead(handle, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
             OpKind.Write => _engine.TryBuildWrite(handle, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
-            OpKind.ReadScatter or OpKind.WriteGather => _engine.TryBuildScatterGather(handle, op.Offset, (ulong*)op.Address, op.Segments, op.Length, op.Kind == OpKind.WriteGather, op.WriteThrough, (nuint)id),
+            OpKind.ReadScatter or OpKind.WriteGather => _engine.TryBuildScatterGather(handle, op.Offset, op.Address, op.Segments, op.Length, op.Kind == OpKind.WriteGather, op.WriteThrough, (nuint)id),
             _ => _engine.TryBuildFlush(handle, op.FlushMode, op.AfterPreceding, (nuint)id),
         };
 
@@ -1328,7 +1321,7 @@ internal sealed unsafe class RingThread
             op.Buffer = TakeBuffer();
         }
 
-        byte* memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
+        nint memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
         (int hr, int transferred) = linux ? DirectLinux(op, (int)handle, memory) : DirectWindows(op, handle, memory);
 
         long t1 = Stopwatch.GetTimestamp();
@@ -1348,15 +1341,15 @@ internal sealed unsafe class RingThread
         return true;
     }
 
-    private static (int Status, int Bytes) DirectWindows(IoOp op, nint handle, byte* memory)
+    private static (int Status, int Bytes) DirectWindows(IoOp op, nint handle, nint memory)
     {
         NativeOverlapped position = default;
         position.OffsetLow = (int)op.Offset;
         position.OffsetHigh = (int)(op.Offset >> 32);
         uint transferred = 0;
         int ok = op.Kind == OpKind.Write
-            ? WriteFile(handle, memory, (uint)op.Length, &transferred, &position)
-            : ReadFile(handle, memory, (uint)op.Length, &transferred, &position);
+            ? WriteFile(handle, memory, (uint)op.Length, ref transferred, ref position)
+            : ReadFile(handle, memory, (uint)op.Length, ref transferred, ref position);
         return (ok != 0 ? 0 : unchecked((int)0x80070000 | System.Runtime.InteropServices.Marshal.GetLastPInvokeError()), (int)transferred);
     }
 
@@ -1364,13 +1357,12 @@ internal sealed unsafe class RingThread
     /// pread / pwritev2 (RWF_DSYNC for a write-through write: the Linux FUA) / fsync, fdatasync or sync_file_range
     /// (a flush: io_uring would hand it to a worker thread) on the ring's descriptor of the file.
     /// </summary>
-    private static (int Status, int Bytes) DirectLinux(IoOp op, int fd, byte* memory)
+    private static (int Status, int Bytes) DirectLinux(IoOp op, int fd, nint memory)
     {
         nint result;
         if (op.Kind == OpKind.Write)
         {
-            IoVec vector = new() { iov_base = memory, iov_len = (nuint)op.Length };
-            result = Linux.pwritev2(fd, &vector, 1, op.Offset, op.WriteThrough ? (int)Linux.RWF_DSYNC : 0);
+            result = Linux.PWriteOne(fd, memory, (nuint)op.Length, op.Offset, op.WriteThrough ? (int)Linux.RWF_DSYNC : 0);
         }
         else if (op.Kind == OpKind.Flush)
         {
@@ -1488,14 +1480,14 @@ internal sealed unsafe class RingThread
         }
     }
 
-    /// <summary>Any thread: the memory of a slab buffer (read from the callers' view, not from the engine the ring works on).</summary>
+    /// <summary>Any thread: the address of a slab buffer (read from the callers' view, not from the engine the ring works on).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte* BufferPointer(int buffer) => (byte*)_view.Slab + (nint)buffer * _view.BufferSize;
+    public nint BufferAddress(int buffer) => _view.Slab + (nint)buffer * _view.BufferSize;
 
     public Memory<byte> BufferMemory(int buffer)
     {
         NativeMemoryManager?[] managers = Volatile.Read(ref _view.BufferMemory) ?? InitBufferMemory();
-        return (managers[buffer] ??= new NativeMemoryManager(BufferPointer(buffer), _view.BufferSize)).Memory;
+        return (managers[buffer] ??= new NativeMemoryManager(BufferAddress(buffer), _view.BufferSize)).Memory;
     }
 
     private NativeMemoryManager?[] InitBufferMemory()

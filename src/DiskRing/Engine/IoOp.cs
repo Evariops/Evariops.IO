@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using static DiskRing.Interop.Native;
 
@@ -20,7 +19,7 @@ internal enum OpKind : byte
 /// One pooled I/O operation and its awaitable. Recycled once its result is read (or by its target), so a
 /// steady stream of operations allocates nothing.
 /// </summary>
-internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IPoolCarrier
+internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IPoolCarrier
 {
     private IPoolCarrier? _nextCaptive;
 
@@ -43,7 +42,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
     public int Slot = -1;             // chunk of a scan window (the memory is then Address)
     public bool Direct;               // completed by a synchronous call on the ring thread (see RingThread.TryDirect)
-    public byte* Address;             // caller memory when Buffer == -1
+    public nint Address;              // caller memory when Buffer == -1 (scatter/gather: the segment list)
     public MemoryHandle Pin;
     public bool WriteThrough;
     public int FlushMode;
@@ -94,7 +93,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public void UseChunk(ScanWindow window, int slot)
     {
         Slot = slot;
-        Address = window.Pointer(slot);
+        Address = window.Address(slot);
     }
 
     /// <summary>
@@ -120,9 +119,9 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
                 ThrowBadPage(i);
             MemoryHandle pin = pages[i].Pin();
             _pagePins![_pinned++] = pin;
-            if (((nint)pin.Pointer & 4095) != 0)
+            if ((RawMemory.Address(ref pin) & 4095) != 0)
                 ThrowBadPage(i);
-            ulong address = (ulong)pin.Pointer;
+            ulong address = (ulong)RawMemory.Address(ref pin);
             if (!linux)
             {
                 _segments[segments++] = address;
@@ -140,7 +139,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         }
 
         Segments = segments;
-        Address = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_segments));
+        Address = RawMemory.AddressOfPinned(_segments);
     }
 
     private static void ThrowBadPage(int index) =>
@@ -320,7 +319,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Buffer = -1;
         Slot = -1;
         Direct = false;
-        Address = null;
+        Address = 0;
         WantsBuffer = false;
         WriteThrough = false;
         AfterPreceding = false;

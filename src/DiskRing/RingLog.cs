@@ -25,7 +25,7 @@ namespace DiskRing;
 /// with the others; the batch is closed by CAS when it is full or when a write slot is free, and any thread may
 /// install the batch that follows it.</para>
 /// </remarks>
-public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
+public sealed class RingLog : IAsyncDisposable, IOpTarget
 {
     // The state of a batch, one word changed by CAS: generation (bits 0-21: the installation the word belongs to, so
     // that a thread holding a batch recycled meanwhile fails its CAS), reserved bytes (22-46), writers still copying
@@ -126,7 +126,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             LogRecord waiter = unused = RentRecord();
             (Batch batch, int place) = Reserve(record.Length); // throws when the log is full
             unused = null;
-            record.CopyTo(new Span<byte>(batch.Memory + place, record.Length));
+            record.CopyTo(RawMemory.Span(batch.Memory + place, record.Length));
             waiter.Arm(_file.Pool);
             waiter.InBatch = place;
             short version = waiter.Core.Version;
@@ -304,7 +304,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 
         int fill = Reserved(Volatile.Read(ref batch.State));
         int length = Aligned(fill);
-        new Span<byte>(batch.Memory + fill, length - fill).Clear(); // padding
+        RawMemory.Span(batch.Memory + fill, length - fill).Clear(); // padding
         RingThread ring = current ?? _file.Pool.RingForCaller();
         bool onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
@@ -433,14 +433,14 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         if (Interlocked.Exchange(ref _drained, 1) != 0)
             return;
         for (int i = 0; i < _batches.Count; i++)
-            NativeMemory.AlignedFree(_batches[i].Memory);
+            RawMemory.AlignedFree(_batches[i].Memory);
         _drain.Core.SetResult(_drain);
     }
 
     private sealed class Batch(int size)
     {
         public int Index;
-        public readonly byte* Memory = (byte*)NativeMemory.AlignedAlloc((nuint)size, 4096);
+        public readonly nint Memory = RawMemory.AlignedAlloc((nuint)size, 4096);
         public long State;
         public long Offset;
         public LogRecord? Waiters; // a stack: writers push, the completion takes it whole

@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Runtime.InteropServices;
 
 namespace DiskRing;
 
@@ -7,7 +6,7 @@ namespace DiskRing;
 /// A ring-owned buffer holding the result of a read. Dispose it to give the buffer back to the ring (an
 /// undisposed lease keeps a buffer out of circulation). Dispose exactly once.
 /// </summary>
-public readonly unsafe struct IoLease : IDisposable
+public readonly struct IoLease : IDisposable
 {
     private readonly RingThread? _ring;
     private readonly int _buffer;
@@ -25,7 +24,7 @@ public readonly unsafe struct IoLease : IDisposable
     /// <summary>Bytes read (less than requested at end of file).</summary>
     public int Length { get; }
 
-    public Span<byte> Span => _ring is null ? default : new Span<byte>(_ring.BufferPointer(_buffer), Length);
+    public Span<byte> Span => _ring is null ? default : RawMemory.Span(_ring.BufferAddress(_buffer), Length);
 
     /// <summary>The same bytes as <see cref="Memory{T}"/>: already pinned, so it can be written back with <see cref="RingFile.WriteAsync"/> without copy.</summary>
     public Memory<byte> Memory => _ring is null ? default : _ring.BufferMemory(_buffer)[..Length];
@@ -34,7 +33,7 @@ public readonly unsafe struct IoLease : IDisposable
 }
 
 /// <summary>One block of a <see cref="BlockSequence"/>, borrowed until the enumeration moves on.</summary>
-public readonly unsafe struct IoBlock
+public readonly struct IoBlock
 {
     private readonly RingThread? _ring;
     private readonly int _buffer;
@@ -67,7 +66,7 @@ public readonly unsafe struct IoBlock
     public ReadOnlySpan<byte> Span =>
         _chunk is not null ? _chunk.GetSpan()[..Length]
         : _ring is null ? default
-        : new ReadOnlySpan<byte>(_ring.BufferPointer(_buffer), Length);
+        : RawMemory.ReadOnlySpan(_ring.BufferAddress(_buffer), Length);
 
     public ReadOnlyMemory<byte> Memory =>
         _chunk is not null ? _chunk.Memory[..Length]
@@ -79,16 +78,16 @@ public readonly unsafe struct IoBlock
 /// 4 KiB-aligned native memory for I/O on unbuffered files. Already pinned: passing it to
 /// <see cref="RingFile.ReadAsync(long, Memory{byte}, CancellationToken)"/> or <see cref="RingFile.WriteAsync"/> costs nothing extra.
 /// </summary>
-public sealed unsafe class RingMemory : MemoryManager<byte>
+public sealed class RingMemory : MemoryManager<byte>
 {
-    private byte* _pointer;
+    private nint _address;
     private readonly int _length;
 
     private RingMemory(int length)
     {
-        _pointer = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(length, 1), 4096);
+        _address = RawMemory.AlignedAlloc((nuint)Math.Max(length, 1), 4096);
         _length = length;
-        NativeMemory.Clear(_pointer, (nuint)length);
+        RawMemory.Clear(_address, (nuint)length);
     }
 
     /// <summary>Allocates <paramref name="length"/> bytes aligned on 4 KiB. Dispose to free them.</summary>
@@ -98,9 +97,9 @@ public sealed unsafe class RingMemory : MemoryManager<byte>
         return new RingMemory(length);
     }
 
-    public override Span<byte> GetSpan() => new(_pointer, _length);
+    public override Span<byte> GetSpan() => RawMemory.Span(_address, _length);
 
-    public override MemoryHandle Pin(int elementIndex = 0) => new(_pointer + elementIndex);
+    public override MemoryHandle Pin(int elementIndex = 0) => RawMemory.Pin(_address + elementIndex);
 
     public override void Unpin()
     {
@@ -108,10 +107,10 @@ public sealed unsafe class RingMemory : MemoryManager<byte>
 
     protected override void Dispose(bool disposing)
     {
-        if (_pointer != null)
+        if (_address != 0)
         {
-            NativeMemory.AlignedFree(_pointer);
-            _pointer = null;
+            RawMemory.AlignedFree(_address);
+            _address = 0;
         }
     }
 }

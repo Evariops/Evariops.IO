@@ -26,7 +26,12 @@ internal enum UringSetup
 /// in io_uring_enter until a completion arrives, and submits what it built in the same call; other threads wake
 /// it through an eventfd watched by a multishot poll that stays in the ring.
 /// </summary>
-internal sealed unsafe class UringEngine : RingEngine
+/// <remarks>
+/// The rings are memory shared with the kernel, read and written for every operation: they are the one place of the
+/// library that dereferences pointers on the I/O path (fields and methods marked unsafe below). Every index into
+/// them is masked by the ring's size.
+/// </remarks>
+internal sealed class UringEngine : RingEngine
 {
     private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id
     private const ulong EngineCancelUserData = 0xFFFF_FFFC; // cancels the wake-up request when the ring closes
@@ -49,22 +54,22 @@ internal sealed unsafe class UringEngine : RingEngine
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
     private bool _attached;
 
-    private void* _rings;
+    private nint _rings;
     private nuint _ringsSize;
-    private io_uring_sqe* _sqes;
+    private unsafe io_uring_sqe* _sqes;
     private nuint _sqesSize;
-    private readonly uint* _sqHead;
-    private readonly uint* _sqTail;
-    private readonly uint* _sqFlags;
+    private readonly unsafe uint* _sqHead;
+    private readonly unsafe uint* _sqTail;
+    private readonly unsafe uint* _sqFlags;
     private readonly uint _sqMask;
     private readonly uint _sqEntries;
     private uint _sqLocalTail;            // published to the kernel only before a system call
-    private readonly uint* _cqHead;
-    private readonly uint* _cqTail;
+    private readonly unsafe uint* _cqHead;
+    private readonly unsafe uint* _cqTail;
     private readonly uint _cqMask;
-    private readonly io_uring_cqe* _cqes;
+    private readonly unsafe io_uring_cqe* _cqes;
 
-    private ulong* _wakeValue;            // what a wake-up read writes into (read mode only)
+    private nint _wakeValue;              // what a wake-up read writes into (read mode only)
     private bool _wakeArmed;
     private int _closing;
     private int _eventFdRefs = 1;         // the engine's reference and those of the threads inside Wake: the last one closes the eventfd
@@ -82,7 +87,7 @@ internal sealed unsafe class UringEngine : RingEngine
             p = default;
             p.flags = flags | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
             p.cq_entries = entries * 2;
-            _fd = io_uring_setup(entries, &p);
+            _fd = io_uring_setup(entries, ref p);
             if (_fd >= 0)
             {
                 _setupFlags = flags;
@@ -116,34 +121,37 @@ internal sealed unsafe class UringEngine : RingEngine
 
             bool noSqArray = (_setupFlags & IORING_SETUP_NO_SQARRAY) != 0;
             uint sqRing = noSqArray ? p.sq_off.flags + 4 : p.sq_off.array + p.sq_entries * 4u;
-            _ringsSize = Math.Max(sqRing, p.cq_off.cqes + p.cq_entries * (uint)sizeof(io_uring_cqe));
-            _rings = Map(_ringsSize, IORING_OFF_SQ_RING);
-            _sqesSize = p.sq_entries * (nuint)sizeof(io_uring_sqe);
-            _sqes = (io_uring_sqe*)Map(_sqesSize, IORING_OFF_SQES);
-
-            byte* rings = (byte*)_rings;
-            _sqHead = (uint*)(rings + p.sq_off.head);
-            _sqTail = (uint*)(rings + p.sq_off.tail);
-            _sqFlags = (uint*)(rings + p.sq_off.flags);
-            _sqMask = *(uint*)(rings + p.sq_off.ring_mask);
             _sqEntries = p.sq_entries;
-            if (!noSqArray)
+            unsafe
             {
-                uint* array = (uint*)(rings + p.sq_off.array);
-                for (uint i = 0; i < p.sq_entries; i++)
-                    array[i] = i; // SQE i sits in slot i, once and for all
-            }
+                _ringsSize = Math.Max(sqRing, p.cq_off.cqes + p.cq_entries * (uint)sizeof(io_uring_cqe));
+                _rings = Map(_ringsSize, IORING_OFF_SQ_RING);
+                _sqesSize = p.sq_entries * (nuint)sizeof(io_uring_sqe);
+                _sqes = (io_uring_sqe*)Map(_sqesSize, IORING_OFF_SQES);
 
-            _sqLocalTail = *_sqTail;
-            _cqHead = (uint*)(rings + p.cq_off.head);
-            _cqTail = (uint*)(rings + p.cq_off.tail);
-            _cqMask = *(uint*)(rings + p.cq_off.ring_mask);
-            _cqes = (io_uring_cqe*)(rings + p.cq_off.cqes);
+                byte* rings = (byte*)_rings;
+                _sqHead = (uint*)(rings + p.sq_off.head);
+                _sqTail = (uint*)(rings + p.sq_off.tail);
+                _sqFlags = (uint*)(rings + p.sq_off.flags);
+                _sqMask = *(uint*)(rings + p.sq_off.ring_mask);
+                if (!noSqArray)
+                {
+                    uint* array = (uint*)(rings + p.sq_off.array);
+                    for (uint i = 0; i < p.sq_entries; i++)
+                        array[i] = i; // SQE i sits in slot i, once and for all
+                }
+
+                _sqLocalTail = *_sqTail;
+                _cqHead = (uint*)(rings + p.cq_off.head);
+                _cqTail = (uint*)(rings + p.cq_off.tail);
+                _cqMask = *(uint*)(rings + p.cq_off.ring_mask);
+                _cqes = (io_uring_cqe*)(rings + p.cq_off.cqes);
+            }
 
             _eventFd = eventfd(0, EFD_CLOEXEC);
             if (_eventFd < 0)
                 throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
-            _wakeValue = (ulong*)NativeMemory.AlignedAlloc(64, 64);
+            _wakeValue = RawMemory.AlignedAlloc(64, 64);
 
             if (options.RegisterBuffers && BufferCount > 0)
                 _registered = TryRegisterBuffers();
@@ -183,16 +191,15 @@ internal sealed unsafe class UringEngine : RingEngine
 
     private static string MemlockLimit()
     {
-        RLimit limit;
-        if (getrlimit(RLIMIT_MEMLOCK, &limit) != 0)
+        if (getrlimit(RLIMIT_MEMLOCK, out RLimit limit) != 0)
             return "unknown";
         return limit.rlim_cur == ulong.MaxValue ? "unlimited" : $"{limit.rlim_cur / 1024} KiB";
     }
 
-    private void* Map(nuint size, long offset)
+    private nint Map(nuint size, long offset)
     {
-        void* address = mmap(null, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, _fd, offset);
-        if (address == (void*)-1)
+        nint address = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, _fd, offset);
+        if (address == MAP_FAILED)
             throw new UringUnavailableException($"mmap of the ring failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
         return address;
     }
@@ -221,7 +228,7 @@ internal sealed unsafe class UringEngine : RingEngine
         if ((_setupFlags & IORING_SETUP_R_DISABLED) != 0)
         {
             // SINGLE_ISSUER: the thread that enables the ring becomes its only submitter
-            if (io_uring_register(_fd, IORING_REGISTER_ENABLE_RINGS, null, 0) < 0)
+            if (io_uring_register(_fd, IORING_REGISTER_ENABLE_RINGS, Span<byte>.Empty) < 0)
                 throw new IoRingException(StatusFromErrno(Marshal.GetLastPInvokeError()), -1);
         }
 
@@ -229,7 +236,7 @@ internal sealed unsafe class UringEngine : RingEngine
 
         // The ring's descriptor registered with this thread: io_uring_enter skips looking it up (fget/fput) each time.
         io_uring_rsrc_update update = new() { offset = uint.MaxValue, data = (ulong)_fd };
-        if (_registerRing && io_uring_register(_fd, IORING_REGISTER_RING_FDS, &update, 1) == 1)
+        if (_registerRing && io_uring_register(_fd, IORING_REGISTER_RING_FDS, new Span<io_uring_rsrc_update>(ref update)) == 1)
         {
             _enterFd = (int)update.offset;
             _enterFlags = IORING_ENTER_REGISTERED_RING;
@@ -239,8 +246,8 @@ internal sealed unsafe class UringEngine : RingEngine
         // Each ring thread has its own io-wq: bound the workers a burst of punted requests (fsync) can create.
         if (_ioWorkers > 0)
         {
-            uint* limits = stackalloc uint[2] { (uint)_ioWorkers, 0 };
-            io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits, 2);
+            Span<uint> limits = stackalloc uint[2] { (uint)_ioWorkers, 0 };
+            io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits);
         }
 
         ArmWake();
@@ -251,7 +258,7 @@ internal sealed unsafe class UringEngine : RingEngine
 
     /// <summary>Fills the next SQE. The tail is published to the kernel only before the next system call.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufferIndex = 0)
+    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufferIndex = 0)
     {
         uint tail = _sqLocalTail;
         if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries)
@@ -270,7 +277,7 @@ internal sealed unsafe class UringEngine : RingEngine
         return 0;
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData)
+    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData)
     {
         int hr = buffer >= 0 && _registered
             ? Prep(IORING_OP_READ_FIXED, (int)file.Handle, (ulong)Buffer(buffer), (uint)length, (ulong)offset, 0, userData, bufferIndex: (ushort)buffer)
@@ -280,7 +287,7 @@ internal sealed unsafe class UringEngine : RingEngine
         return hr;
     }
 
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData)
+    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData)
     {
         uint flags = writeThrough ? RWF_DSYNC : 0;
         int hr = buffer >= 0 && _registered
@@ -292,7 +299,7 @@ internal sealed unsafe class UringEngine : RingEngine
     }
 
     /// <summary><paramref name="pages"/>: <paramref name="count"/> iovecs.</summary>
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
+    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
     {
         int hr = Prep(gather ? IORING_OP_WRITEV : IORING_OP_READV, (int)file.Handle, (ulong)pages, (uint)count, (ulong)offset,
             gather && writeThrough ? RWF_DSYNC : 0, userData);
@@ -353,9 +360,9 @@ internal sealed unsafe class UringEngine : RingEngine
 
     // ---- Submitting and popping -----------------------------------------------------------------
 
-    /// <summary>io_uring_enter; returns the result or -errno.</summary>
+    /// <summary>io_uring_enter; returns the result or -errno. <paramref name="arg"/>: the address of an io_uring_getevents_arg, or 0.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int Enter(uint toSubmit, uint minComplete, uint flags, void* arg = null, nuint argSize = 0)
+    private unsafe int Enter(uint toSubmit, uint minComplete, uint flags, nint arg = 0, nuint argSize = 0)
     {
         Volatile.Write(ref *_sqTail, _sqLocalTail); // release: the kernel reads the entries only after it sees the tail
         KernelCalls++;
@@ -363,7 +370,7 @@ internal sealed unsafe class UringEngine : RingEngine
         return r >= 0 ? r : -Marshal.GetLastPInvokeError();
     }
 
-    private void Submitted(int r)
+    private unsafe void Submitted(int r)
     {
         // What the kernel has not taken yet, read from the ring itself rather than counted: it cannot drift.
         _unsubmitted = (int)(_sqLocalTail - Volatile.Read(ref *_sqHead));
@@ -391,14 +398,17 @@ internal sealed unsafe class UringEngine : RingEngine
         }
 
         kernel_timespec timeout = new() { tv_sec = milliseconds / 1000, tv_nsec = milliseconds % 1000 * 1_000_000L };
-        io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
-        Submitted(Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, (nuint)sizeof(io_uring_getevents_arg)));
+        unsafe
+        {
+            io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
+            Submitted(Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg)));
+        }
     }
 
     public override bool TryPop(out RingCompletion completion)
     {
         completion = default;
-        return TryPopMany(MemoryMarshal.CreateSpan(ref completion, 1)) == 1;
+        return TryPopMany(new Span<RingCompletion>(ref completion)) == 1;
     }
 
     /// <summary>
@@ -407,7 +417,7 @@ internal sealed unsafe class UringEngine : RingEngine
     /// built: it runs between the continuations of a turn, and a submission there (tens of µs for a few dozen
     /// requests) ate the turn's inline budget: 22 % of the continuations went to the thread pool instead of 0.02 %.
     /// </summary>
-    public override int TryPopMany(Span<RingCompletion> completions)
+    public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {
         uint head = *_cqHead;
         uint tail = Volatile.Read(ref *_cqTail);
@@ -442,7 +452,7 @@ internal sealed unsafe class UringEngine : RingEngine
         return n;
     }
 
-    public override bool HasCompletions =>
+    public override unsafe bool HasCompletions =>
         *_cqHead != Volatile.Read(ref *_cqTail) || (_taskrunFlag && (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0);
 
     // ---- Sleeping -------------------------------------------------------------------------------
@@ -453,7 +463,7 @@ internal sealed unsafe class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override void Sleep(int batch, bool brief = false)
+    public override unsafe void Sleep(int batch, bool brief = false)
     {
         kernel_timespec timeout = brief ? new() { tv_nsec = BriefMilliseconds * 1_000_000 } : new() { tv_sec = WaitTimeoutSeconds };
         io_uring_getevents_arg arg = new() { ts = _waitTimeout || brief ? (ulong)&timeout : 0 };
@@ -466,7 +476,7 @@ internal sealed unsafe class UringEngine : RingEngine
         }
 
         int r = _waitTimeout || brief || arg.min_wait_usec != 0
-            ? Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, (nuint)sizeof(io_uring_getevents_arg))
+            ? Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg))
             : Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS);
         if (r == -ETIME && _inFlight > 0 && !brief)
             WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
@@ -490,8 +500,7 @@ internal sealed unsafe class UringEngine : RingEngine
             refs = seen;
         }
 
-        ulong one = 1;
-        WriteIgnoringErrno(_eventFd, &one, 8);
+        SignalEventFd(_eventFd);
         Interlocked.Increment(ref WakesSent);
         ReleaseEventFd();
     }
@@ -507,21 +516,14 @@ internal sealed unsafe class UringEngine : RingEngine
     /// <summary>Pins the slab once: reads and writes into it skip pinning their pages each time (READ_FIXED/WRITE_FIXED).</summary>
     private bool TryRegisterBuffers()
     {
-        IoVec* vectors = (IoVec*)NativeMemory.Alloc((nuint)BufferCount, (nuint)sizeof(IoVec));
-        try
+        var vectors = new IoVec[BufferCount]; // read by the call itself, not after it
+        for (int i = 0; i < vectors.Length; i++)
         {
-            for (int i = 0; i < BufferCount; i++)
-            {
-                vectors[i].iov_base = Buffer(i);
-                vectors[i].iov_len = (nuint)BufferSize;
-            }
+            vectors[i].iov_base = Buffer(i);
+            vectors[i].iov_len = (nuint)BufferSize;
+        }
 
-            return io_uring_register(_fd, IORING_REGISTER_BUFFERS, vectors, (uint)BufferCount) >= 0; // fails beyond RLIMIT_MEMLOCK
-        }
-        finally
-        {
-            NativeMemory.Free(vectors);
-        }
+        return io_uring_register(_fd, IORING_REGISTER_BUFFERS, vectors.AsSpan()) >= 0; // fails beyond RLIMIT_MEMLOCK
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -559,24 +561,28 @@ internal sealed unsafe class UringEngine : RingEngine
         if (_ringRegistered)
         {
             io_uring_rsrc_update update = new() { offset = (uint)_enterFd };
-            io_uring_register(_fd, IORING_UNREGISTER_RING_FDS, &update, 1);
+            io_uring_register(_fd, IORING_UNREGISTER_RING_FDS, new Span<io_uring_rsrc_update>(ref update));
             _ringRegistered = false;
         }
 
-        if (_sqes is not null)
-            munmap(_sqes, _sqesSize);
-        if (_rings is not null)
+        unsafe
+        {
+            if (_sqes is not null)
+                munmap((nint)_sqes, _sqesSize);
+            _sqes = null;
+        }
+
+        if (_rings != 0)
             munmap(_rings, _ringsSize);
-        _sqes = null;
-        _rings = null;
+        _rings = 0;
         close(_fd);
         _fd = -1;
         ReleaseEventFd(); // the engine's reference: closed now, or by the last thread still inside Wake
         if (idle)
         {
             FreeSlab();
-            NativeMemory.AlignedFree(_wakeValue);
-            _wakeValue = null;
+            RawMemory.AlignedFree(_wakeValue);
+            _wakeValue = 0;
         }
     }
 }

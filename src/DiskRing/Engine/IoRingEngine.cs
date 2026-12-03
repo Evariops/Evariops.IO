@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using DiskRing.Interop;
 using static DiskRing.Interop.Native;
 
@@ -9,12 +8,12 @@ namespace DiskRing;
 /// The Windows I/O ring (IoRing, Windows 11). The ring thread sleeps on two events: the ring's completion
 /// event and a wake event for work posted by other threads.
 /// </summary>
-internal sealed unsafe class IoRingEngine : RingEngine
+internal sealed class IoRingEngine : RingEngine
 {
     private const nuint ControlUserData = 0xFFFF_FFFF; // above any in-flight id
 
     private nint _handle;
-    private IORING_BUFFER_INFO* _bufferInfo;
+    private nint _bufferInfo; // IORING_BUFFER_INFO[BufferCount], native: the kernel reads it when the registration is submitted
     private readonly bool _registered;
     private readonly nint _wakeEvent;
     private readonly nint _completionEvent;
@@ -36,14 +35,13 @@ internal sealed unsafe class IoRingEngine : RingEngine
         if (options.SkipBuilderChecks)
             flags.Advisory = IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS;
 
-        nint handle;
-        ThrowIfFailed(CreateIoRing(caps.MaxVersion, flags, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, &handle));
+        ThrowIfFailed(CreateIoRing(caps.MaxVersion, flags, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
         _handle = handle;
         try
         {
             if (options.Buffers > 0 && options.RegisterBuffers)
             {
-                NativeMemory.Clear(Slab, (nuint)options.Buffers * (nuint)options.BufferSize); // registration pins every page: fault them in now
+                RawMemory.Clear(Slab, (nuint)options.Buffers * (nuint)options.BufferSize); // registration pins every page: fault them in now
                 _registered = TryRegisterBuffers();
             }
 
@@ -66,7 +64,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     // ---- Building -------------------------------------------------------------------------------
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private IORING_BUFFER_REF BufferRef(int buffer, byte* raw)
+    private IORING_BUFFER_REF BufferRef(int buffer, nint raw)
     {
         IORING_BUFFER_REF r = default;
         if (buffer >= 0 && _registered)
@@ -83,7 +81,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
         return r;
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData)
+    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData)
     {
         int hr = BuildIoRingReadFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset, userData, 0);
         if (hr >= 0)
@@ -91,7 +89,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
         return hr;
     }
 
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData)
+    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData)
     {
         int hr = BuildIoRingWriteFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset,
             writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0);
@@ -101,7 +99,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     }
 
     /// <summary><paramref name="pages"/>: one address per page (FILE_SEGMENT_ELEMENT).</summary>
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
+    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
     {
         int hr = gather
             ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, (uint)bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
@@ -135,7 +133,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
             return;
         uint submitted = 0;
         KernelCalls++;
-        int hr = SubmitIoRing(_handle, 0, 0, &submitted);
+        int hr = SubmitIoRing(_handle, 0, 0, ref submitted);
         _unsubmitted -= (int)submitted;
         ThrowIfFailed(hr);
     }
@@ -144,7 +142,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     {
         uint submitted = 0;
         KernelCalls++;
-        int hr = SubmitIoRing(_handle, (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight)), milliseconds, &submitted);
+        int hr = SubmitIoRing(_handle, (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight)), milliseconds, ref submitted);
         _unsubmitted -= (int)submitted;
         if (hr < 0 && hr != unchecked((int)0x800705B4) /* ERROR_TIMEOUT: what SubmitIoRing returns */ && hr != unchecked((int)0x80070102) /* WAIT_TIMEOUT */)
             ThrowIfFailed(hr);
@@ -153,8 +151,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     /// <summary>User mode, no syscall.</summary>
     public override bool TryPop(out RingCompletion completion)
     {
-        IORING_CQE local;
-        if (PopIoRingCompletion(_handle, &local) != S_OK)
+        if (PopIoRingCompletion(_handle, out IORING_CQE local) != S_OK)
         {
             completion = default;
             return false;
@@ -188,8 +185,7 @@ internal sealed unsafe class IoRingEngine : RingEngine
     public override void Sleep(int batch, bool brief = false)
     {
         KernelCalls++;
-        nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
-        WaitForMultipleObjects(2, handles, 0, brief ? BriefMilliseconds : INFINITE); // brief: rounded up to the system's timer tick
+        WaitForEither(_completionEvent, _wakeEvent, brief ? BriefMilliseconds : INFINITE); // brief: rounded up to the system's timer tick
     }
 
     public override void Wake()
@@ -202,11 +198,12 @@ internal sealed unsafe class IoRingEngine : RingEngine
 
     private bool TryRegisterBuffers()
     {
-        _bufferInfo = (IORING_BUFFER_INFO*)NativeMemory.Alloc((nuint)BufferCount, (nuint)sizeof(IORING_BUFFER_INFO));
-        for (int i = 0; i < BufferCount; i++)
+        _bufferInfo = RawMemory.Alloc<IORING_BUFFER_INFO>(BufferCount);
+        Span<IORING_BUFFER_INFO> buffers = RawMemory.Span<IORING_BUFFER_INFO>(_bufferInfo, BufferCount);
+        for (int i = 0; i < buffers.Length; i++)
         {
-            _bufferInfo[i].Address = Buffer(i);
-            _bufferInfo[i].Length = (uint)BufferSize;
+            buffers[i].Address = Buffer(i);
+            buffers[i].Length = (uint)BufferSize;
         }
 
         if (BuildIoRingRegisterBuffers(_handle, (uint)BufferCount, _bufferInfo, ControlUserData) < 0)
@@ -260,8 +257,8 @@ internal sealed unsafe class IoRingEngine : RingEngine
         if (idle)
         {
             FreeSlab();
-            NativeMemory.Free(_bufferInfo);
-            _bufferInfo = null;
+            RawMemory.Free(_bufferInfo);
+            _bufferInfo = 0;
         }
     }
 }

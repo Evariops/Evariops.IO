@@ -60,7 +60,7 @@ internal struct RingCompletionCore
     /// <summary>Resume awaiters on the thread pool rather than inline on the ring thread.</summary>
     public bool RunAsynchronously;
 
-    public readonly bool IsCompleted => ReferenceEquals(Volatile.Read(ref Unsafe.AsRef(in _continuation)), s_completed);
+    public readonly bool IsCompleted => ReferenceEquals(Volatile.Read(in _continuation), s_completed);
 
     private int _dispatches;
 

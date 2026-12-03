@@ -464,7 +464,7 @@ internal static partial class Quick
     {
         RingPool pool = NewPool(options);
         RingFile file = RingFile.Open(s_data, pool: pool);
-        if (skipSetEvent && DiskRing.Interop.Native.SetFileCompletionNotificationModes(file.Handle, DiskRing.Interop.Native.FILE_SKIP_SET_EVENT_ON_HANDLE) == 0)
+        if (skipSetEvent && BenchNative.SetFileCompletionNotificationModes(file.Handle, BenchNative.FILE_SKIP_SET_EVENT_ON_HANDLE) == 0)
             throw new IOException("SetFileCompletionNotificationModes failed");
         return new Setup(() =>
         {

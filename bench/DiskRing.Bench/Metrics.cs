@@ -35,14 +35,13 @@ internal static unsafe class Cpu
     private static double MeasureCycleRate()
     {
         nint thread = Native.GetCurrentThread();
-        ulong c0, c1;
-        Native.QueryThreadCycleTime(thread, &c0);
+        Native.QueryThreadCycleTime(thread, out ulong c0);
         long t0 = Stopwatch.GetTimestamp();
         while (Stopwatch.GetElapsedTime(t0).TotalMilliseconds < 150)
         {
         }
 
-        Native.QueryThreadCycleTime(thread, &c1);
+        Native.QueryThreadCycleTime(thread, out ulong c1);
         return (c1 - c0) / Stopwatch.GetElapsedTime(t0).TotalSeconds;
     }
 
@@ -55,7 +54,7 @@ internal static unsafe class Cpu
     private static ulong WindowsProcessCycles()
     {
         ulong cycles;
-        Native.QueryProcessCycleTime(Native.GetCurrentProcess(), &cycles);
+        BenchNative.QueryProcessCycleTime(Native.GetCurrentProcess(), &cycles);
         return cycles;
     }
 
@@ -67,7 +66,7 @@ internal static unsafe class Cpu
         int n = Environment.ProcessorCount;
         var info = stackalloc SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[n];
         uint returned;
-        if (Native.NtQuerySystemInformation(8, info, (uint)(n * sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION)), &returned) != 0)
+        if (BenchNative.NtQuerySystemInformation(8, info, (uint)(n * sizeof(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION)), &returned) != 0)
             return 0;
         long total = 0;
         for (int i = 0; i < n; i++)
@@ -80,7 +79,7 @@ internal static unsafe class Cpu
         if (OperatingSystem.IsLinux())
             return ProcStat.Read().Busy;
         long idle, kernel, user;
-        return Native.GetSystemTimes(&idle, &kernel, &user) != 0 ? (kernel + user - idle) / 1e7 : 0;
+        return BenchNative.GetSystemTimes(&idle, &kernel, &user) != 0 ? (kernel + user - idle) / 1e7 : 0;
     }
 
     public static double IdleCores(TimeSpan window)
@@ -360,7 +359,7 @@ internal static unsafe class Fingerprint
         byte* output = stackalloc byte[352];
         new Span<byte>(output, 352).Clear();
         uint returned;
-        if (Native.DeviceIoControl(handle, Native.FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
+        if (BenchNative.DeviceIoControl(handle, Native.FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
             return $"query failed ({Marshal.GetLastPInvokeError()})";
         int status = *(int*)(output + 24);
         if (status == 0)
@@ -382,9 +381,9 @@ internal static unsafe class Fingerprint
         while (true)
         {
             uint returned;
-            int ok = Native.DeviceIoControl(handle, Native.FSCTL_GET_RETRIEVAL_POINTERS, &startVcn, 8, output, 64 * 1024, &returned, 0);
+            int ok = BenchNative.DeviceIoControl(handle, BenchNative.FSCTL_GET_RETRIEVAL_POINTERS, &startVcn, 8, output, 64 * 1024, &returned, 0);
             int error = ok != 0 ? 0 : Marshal.GetLastPInvokeError();
-            if (ok == 0 && error != Native.ERROR_MORE_DATA)
+            if (ok == 0 && error != BenchNative.ERROR_MORE_DATA)
                 return total;
             int count = *(int*)output;
             total += count;

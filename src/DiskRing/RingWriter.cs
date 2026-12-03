@@ -62,7 +62,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private long _position;
     private bool _completed;
 
-    internal unsafe RingWriter(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize)
+    internal RingWriter(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(parallelism, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(bufferCount, 2);
@@ -92,12 +92,12 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             _extendAhead = true;
         }
 
-        _memory = (nint)LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
+        _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
         _managers = new NativeMemoryManager[bufferCount];
         _freeBits = new long[(bufferCount + 63) / 64];
         for (int i = 0; i < bufferCount; i++)
         {
-            _managers[i] = new NativeMemoryManager((byte*)Buffer(i), bufferSize);
+            _managers[i] = new NativeMemoryManager(Buffer(i), bufferSize);
             _freeBits[i >> 6] |= 1L << (i & 63);
         }
     }
@@ -210,7 +210,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     /// Linux, before a write that ends at <paramref name="end"/> beyond what was extended: extends the file
     /// (fallocate, size included) by a step that grows with what has been written, from 64 MiB to 1 GiB.
     /// </summary>
-    private unsafe void ExtendAhead(long end)
+    private void ExtendAhead(long end)
     {
         long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep);
         long target = (end + step + (1L << 20) - 1) & ~((1L << 20) - 1);
@@ -263,11 +263,11 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
     }
 
-    private unsafe void FreeIfIdle()
+    private void FreeIfIdle()
     {
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
-        NativeMemory.AlignedFree((void*)_memory);
+        RawMemory.AlignedFree(_memory);
     }
 
     // =============================================================================================
@@ -349,7 +349,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
     }
 
-    private unsafe void Issue(int buffer, long offset, int length)
+    private void Issue(int buffer, long offset, int length)
     {
         if (_extendAhead && offset + length > _extendedTo)
             ExtendAhead(offset + length);
@@ -361,7 +361,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         op.File = _file;
         op.Offset = offset;
         op.Length = length;
-        op.Address = (byte*)Buffer(buffer);
+        op.Address = Buffer(buffer);
         op.Target = this;
         op.Tag = buffer;
         Interlocked.Increment(ref _inFlight);

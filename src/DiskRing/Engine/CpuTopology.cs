@@ -1,9 +1,10 @@
+using System.Buffers.Binary;
 using DiskRing.Interop;
 
 namespace DiskRing;
 
 /// <summary>Physical cores of processor group 0 (Windows) or of CPUs 0-63 (Linux), as affinity masks (one bit per logical processor).</summary>
-internal static unsafe class CpuTopology
+internal static class CpuTopology
 {
     private static ulong[]? s_cores;
 
@@ -23,23 +24,27 @@ internal static unsafe class CpuTopology
     {
         const int RelationProcessorCore = 0;
         uint length = 0;
-        Native.GetLogicalProcessorInformationEx(RelationProcessorCore, null, &length);
+        Native.GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref length);
         if (length == 0)
             return [];
 
-        byte* buffer = stackalloc byte[(int)length];
-        if (Native.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, &length) == 0)
+        byte[] buffer = new byte[length];
+        if (Native.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref length) == 0)
             return [];
 
+        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: their size at 4; for a core, the affinity mask of its
+        // first group at 32 and that group's number at 40
         var cores = new List<ulong>();
-        for (uint offset = 0; offset < length;)
+        ReadOnlySpan<byte> entries = buffer.AsSpan(0, (int)Math.Min(length, (uint)buffer.Length));
+        for (int offset = 0; offset < entries.Length;)
         {
-            byte* entry = buffer + offset;
-            uint size = *(uint*)(entry + 4);
-            ushort group = *(ushort*)(entry + 40);
-            if (group == 0)
-                cores.Add(*(ulong*)(entry + 32));
-            offset += size;
+            ReadOnlySpan<byte> entry = entries[offset..];
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(entry[4..]);
+            if (BinaryPrimitives.ReadUInt16LittleEndian(entry[40..]) == 0)
+                cores.Add(BinaryPrimitives.ReadUInt64LittleEndian(entry[32..]));
+            if (size == 0)
+                break;
+            offset += (int)size;
         }
 
         return cores.ToArray();

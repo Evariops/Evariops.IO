@@ -1,9 +1,12 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace DiskRing.Interop;
 
 // Bindings for Linux io_uring (raw syscalls, no liburing) and the few libc calls the executor needs.
 // Layouts follow include/uapi/linux/io_uring.h for 64-bit processes (x86-64 and arm64 share them).
+// As in Native: memory travels as an address (nint); structures go by ref, in or out on the calls made once per ring
+// or file, and the calls of the I/O path take their locals' addresses in inlined wrappers (no marshalling stub).
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct io_sqring_offsets
@@ -20,10 +23,10 @@ internal struct io_cqring_offsets
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal unsafe struct io_uring_params
+internal struct io_uring_params
 {
     public uint sq_entries, cq_entries, flags, sq_thread_cpu, sq_thread_idle, features, wq_fd;
-    public fixed uint resv[3];
+    public uint resv0, resv1, resv2;
     public io_sqring_offsets sq_off;
     public io_cqring_offsets cq_off;
 }
@@ -68,10 +71,26 @@ internal struct kernel_timespec
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal unsafe struct IoVec
+internal struct IoVec
 {
-    public void* iov_base;
+    public nint iov_base;
     public nuint iov_len;
+}
+
+/// <summary>struct rusage, 144 bytes on 64-bit Linux: only ru_nivcsw (involuntary context switches) is read.</summary>
+[StructLayout(LayoutKind.Explicit, Size = 144)]
+internal struct RUsage
+{
+    [FieldOffset(136)] public long ru_nivcsw;
+}
+
+/// <summary>struct statx, 256 bytes: only the fields the library reads.</summary>
+[StructLayout(LayoutKind.Explicit, Size = 256)]
+internal struct statx_t
+{
+    [FieldOffset(0)] public uint stx_mask;
+    [FieldOffset(152)] public uint stx_dio_mem_align;
+    [FieldOffset(156)] public uint stx_dio_offset_align;
 }
 
 /// <summary>struct io_uring_rsrc_update (IORING_REGISTER_RING_FDS).</summary>
@@ -90,7 +109,7 @@ internal struct RLimit
     public ulong rlim_max;
 }
 
-internal static unsafe class Linux
+internal static class Linux
 {
     private const string Libc = "libc";
 
@@ -149,13 +168,28 @@ internal static unsafe class Linux
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
 
-    public static int io_uring_setup(uint entries, io_uring_params* p) => (int)syscall(SYS_io_uring_setup, entries, (long)p, 0, 0, 0, 0);
+    public static int io_uring_setup(uint entries, ref io_uring_params p)
+    {
+        unsafe
+        {
+            fixed (io_uring_params* parameters = &p)
+                return (int)syscall(SYS_io_uring_setup, entries, (long)parameters, 0, 0, 0, 0);
+        }
+    }
 
-    public static int io_uring_enter(int fd, uint toSubmit, uint minComplete, uint flags, void* arg, nuint argSize) =>
-        (int)syscall(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, (long)arg, (long)argSize);
+    /// <summary><paramref name="arg"/>: the address of an io_uring_getevents_arg (IORING_ENTER_EXT_ARG), or 0.</summary>
+    public static int io_uring_enter(int fd, uint toSubmit, uint minComplete, uint flags, nint arg, nuint argSize) =>
+        (int)syscall(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, arg, (long)argSize);
 
-    public static int io_uring_register(int fd, uint opcode, void* arg, uint count) =>
-        (int)syscall(SYS_io_uring_register, fd, opcode, (long)arg, count, 0, 0);
+    /// <summary>An io_uring_register call whose argument is an array of <paramref name="args"/>.Length entries (none: a null argument).</summary>
+    public static int io_uring_register<T>(int fd, uint opcode, Span<T> args) where T : unmanaged
+    {
+        unsafe
+        {
+            fixed (T* arg = args)
+                return (int)syscall(SYS_io_uring_register, fd, opcode, (long)arg, args.Length, 0, 0);
+        }
+    }
 
     // syscall(2) is variadic; on x86-64 and arm64 Linux, integer arguments travel in the same registers either way.
     [DllImport(Libc, SetLastError = true)]
@@ -167,7 +201,15 @@ internal static unsafe class Linux
     private static extern long SyscallIgnoringErrno(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
     [DllImport(Libc, EntryPoint = "write")]
-    public static extern nint WriteIgnoringErrno(int fd, void* buffer, nuint count);
+    private static extern nint WriteIgnoringErrno(int fd, nint buffer, nuint count);
+
+    /// <summary>Adds 1 to an eventfd's counter (a wake-up); errno is not read.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void SignalEventFd(int fd)
+    {
+        ulong one = 1;
+        unsafe { WriteIgnoringErrno(fd, (nint)(&one), sizeof(ulong)); }
+    }
 
     // ---- errno ----------------------------------------------------------------------------------
 
@@ -226,16 +268,19 @@ internal static unsafe class Linux
     public static extern int close(int fd);
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern nint read(int fd, void* buffer, nuint count);
+    public static extern nint pread(int fd, nint buffer, nuint count, long offset);
 
+    /// <summary><paramref name="iov"/>: the address of <paramref name="count"/> <see cref="IoVec"/>.</summary>
     [DllImport(Libc, SetLastError = true)]
-    public static extern nint write(int fd, void* buffer, nuint count);
+    public static extern nint pwritev2(int fd, nint iov, int count, long offset, int flags);
 
-    [DllImport(Libc, SetLastError = true)]
-    public static extern nint pread(int fd, void* buffer, nuint count, long offset);
-
-    [DllImport(Libc, SetLastError = true)]
-    public static extern nint pwritev2(int fd, IoVec* iov, int count, long offset, int flags);
+    /// <summary>pwritev2 of one buffer (RWF_DSYNC in <paramref name="flags"/>: the Linux FUA write).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nint PWriteOne(int fd, nint buffer, nuint length, long offset, int flags)
+    {
+        IoVec vector = new() { iov_base = buffer, iov_len = length };
+        unsafe { return pwritev2(fd, (nint)(&vector), 1, offset, flags); }
+    }
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int fallocate(int fd, int mode, long offset, long length);
@@ -249,11 +294,9 @@ internal static unsafe class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int sync_file_range(int fd, long offset, long nbytes, uint flags);
 
+    /// <summary><paramref name="iov"/>: the address of <paramref name="count"/> <see cref="IoVec"/>.</summary>
     [DllImport(Libc, SetLastError = true)]
-    public static extern nint preadv(int fd, IoVec* iov, int count, long offset);
-
-    [DllImport(Libc, SetLastError = true)]
-    public static extern int ftruncate(int fd, long length);
+    public static extern nint preadv(int fd, nint iov, int count, long offset);
 
     [DllImport(Libc)]
     public static extern int posix_fadvise(int fd, long offset, long length, int advice); // returns the error, no errno
@@ -261,9 +304,8 @@ internal static unsafe class Linux
     public const int AT_EMPTY_PATH = 0x1000;
     public const uint STATX_DIOALIGN = 0x2000;
 
-    /// <summary>struct statx is 256 bytes; stx_mask at 0, stx_dio_mem_align at 152, stx_dio_offset_align at 156.</summary>
     [DllImport(Libc, SetLastError = true)]
-    public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, byte* buffer);
+    public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
 
     // ---- eventfd, mmap ----------------------------------------------------------------------------
 
@@ -277,21 +319,24 @@ internal static unsafe class Linux
     public const int MAP_SHARED = 1;
     public const int MAP_POPULATE = 0x8000;
 
+    /// <summary>The mapped address, or <see cref="MAP_FAILED"/>.</summary>
     [DllImport(Libc, SetLastError = true)]
-    public static extern void* mmap(void* address, nuint length, int prot, int flags, int fd, long offset);
+    public static extern nint mmap(nint address, nuint length, int prot, int flags, int fd, long offset);
+
+    public const nint MAP_FAILED = -1;
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int munmap(void* address, nuint length);
+    public static extern int munmap(nint address, nuint length);
 
     public const int MADV_HUGEPAGE = 14;
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int madvise(void* address, nuint length, int advice);
+    public static extern int madvise(nint address, nuint length, int advice);
 
     public const int RLIMIT_MEMLOCK = 8;
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int getrlimit(int resource, RLimit* limit);
+    public static extern int getrlimit(int resource, out RLimit limit);
 
     // ---- threads ----------------------------------------------------------------------------------
 
@@ -299,20 +344,15 @@ internal static unsafe class Linux
     public static extern int gettid();
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int sched_setaffinity(int pid, nuint size, ulong* mask);
+    public static extern int sched_setaffinity(int pid, nuint size, in ulong mask);
 
     public const int RUSAGE_THREAD = 1;
 
-    /// <summary>struct rusage is 144 bytes on 64-bit Linux; ru_nivcsw (involuntary context switches) is at 136.</summary>
     [DllImport(Libc)]
-    public static extern int getrusage(int who, byte* usage);
+    public static extern int getrusage(int who, out RUsage usage);
 
     /// <summary>Times the calling thread was preempted (involuntary context switches), or -1.</summary>
-    public static long InvoluntarySwitches()
-    {
-        byte* usage = stackalloc byte[144];
-        return getrusage(RUSAGE_THREAD, usage) == 0 ? *(long*)(usage + 136) : -1;
-    }
+    public static long InvoluntarySwitches() => getrusage(RUSAGE_THREAD, out RUsage usage) == 0 ? usage.ru_nivcsw : -1;
 
     public const int PRIO_PROCESS = 0;
 
@@ -326,28 +366,25 @@ internal static unsafe class Linux
     private const int FUTEX_WAIT_PRIVATE = 128 | 0;
     private const int FUTEX_WAKE_PRIVATE = 128 | 1;
 
-    /// <summary>Sleeps while <c>*address == expected</c> (or until the timeout, in nanoseconds; negative = none).</summary>
-    public static void FutexWait(int* address, int expected, long timeoutNanoseconds = -1)
+    /// <summary>Sleeps while the int at <paramref name="address"/> equals <paramref name="expected"/> (or until the timeout, in nanoseconds; negative = none).</summary>
+    public static void FutexWait(nint address, int expected, long timeoutNanoseconds = -1)
     {
         kernel_timespec timeout = new() { tv_sec = timeoutNanoseconds / 1_000_000_000, tv_nsec = timeoutNanoseconds % 1_000_000_000 };
-        SyscallIgnoringErrno(SYS_futex, (long)address, FUTEX_WAIT_PRIVATE, expected, timeoutNanoseconds < 0 ? 0 : (long)&timeout, 0, 0);
+        unsafe { SyscallIgnoringErrno(SYS_futex, address, FUTEX_WAIT_PRIVATE, expected, timeoutNanoseconds < 0 ? 0 : (long)&timeout, 0, 0); }
     }
 
-    public static void FutexWake(int* address, int count) => SyscallIgnoringErrno(SYS_futex, (long)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
+    public static void FutexWake(nint address, int count) => SyscallIgnoringErrno(SYS_futex, address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
 
     [DllImport(Libc)]
-    public static extern int clock_gettime(int clock, kernel_timespec* time);
+    public static extern int clock_gettime(int clock, out kernel_timespec time);
 
     public const int CLOCK_PROCESS_CPUTIME_ID = 2;
 
     /// <summary>The CPU-time clock of any thread of this process (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)).</summary>
     public static int ThreadCpuClock(int tid) => (~tid << 3) | 4 | 2;
 
-    public static long ClockNanoseconds(int clock)
-    {
-        kernel_timespec t;
-        return clock_gettime(clock, &t) == 0 ? t.tv_sec * 1_000_000_000 + t.tv_nsec : 0;
-    }
+    public static long ClockNanoseconds(int clock) =>
+        clock_gettime(clock, out kernel_timespec t) == 0 ? t.tv_sec * 1_000_000_000 + t.tv_nsec : 0;
 
     public static string ErrorMessage(int errno) => $"{Marshal.GetPInvokeErrorMessage(errno)} (errno {errno})";
 }

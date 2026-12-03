@@ -1,8 +1,10 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using DiskRing.Interop;
 using Microsoft.Win32.SafeHandles;
 using static DiskRing.Interop.Native;
@@ -50,7 +52,7 @@ public enum FlushMode
 /// any other thread, it is handed to a ring and resumes on the thread pool.
 /// </summary>
 /// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
-public sealed unsafe class RingFile : IDisposable
+public sealed class RingFile : IDisposable
 {
     internal readonly IORING_HANDLE_REF Ref;
     internal readonly long AlignmentMask;
@@ -365,8 +367,7 @@ public sealed unsafe class RingFile : IDisposable
             return;
         }
 
-        long allocation = bytes;
-        if (SetFileInformationByHandle(Handle, FileAllocationInfo, &allocation, sizeof(long)) == 0)
+        if (SetFileInformationByHandle(Handle, FileAllocationInfo, in bytes, sizeof(long)) == 0)
             ThrowLastError("Preallocate");
     }
 
@@ -410,13 +411,12 @@ public sealed unsafe class RingFile : IDisposable
         if (zfd < 0)
             return false;
         const int Chunk = 1 << 20;
-        byte* zeros = (byte*)NativeMemory.AllocZeroed(Chunk);
+        nint zeros = RawMemory.AllocZeroed(Chunk);
         try
         {
             for (long offset = start; offset < length;)
             {
-                IoVec vector = new() { iov_base = zeros, iov_len = (nuint)Math.Min(Chunk, length - offset) };
-                nint written = Linux.pwritev2(zfd, &vector, 1, offset, 0);
+                nint written = Linux.PWriteOne(zfd, zeros, (nuint)Math.Min(Chunk, length - offset), offset, 0);
                 if (written <= 0)
                 {
                     if (written < 0 && Marshal.GetLastPInvokeError() == Linux.EINTR)
@@ -434,7 +434,7 @@ public sealed unsafe class RingFile : IDisposable
         }
         finally
         {
-            NativeMemory.Free(zeros);
+            RawMemory.Free(zeros);
             Linux.close(zfd);
         }
     }
@@ -451,41 +451,41 @@ public sealed unsafe class RingFile : IDisposable
             return false;
         }
 
-        byte* input = stackalloc byte[24];
-        new Span<byte>(input, 24).Clear();
-        *(int*)input = 1; // FS_BPIO_OP_ENABLE
-        byte* output = stackalloc byte[352];
-        new Span<byte>(output, 352).Clear();
-        uint returned;
-        if (DeviceIoControl(Handle, FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
+        // FS_BPIO_INPUT (24 bytes) and FS_BPIO_OUTPUT (352 bytes): the status at 24, then the name of the driver that
+        // refuses BypassIO (its length in bytes at 28, 32 characters at 30) and its reason (length at 94, 128 characters at 96)
+        Span<byte> input = stackalloc byte[24];
+        input.Clear();
+        BinaryPrimitives.WriteInt32LittleEndian(input, 1); // FS_BPIO_OP_ENABLE
+        Span<byte> output = stackalloc byte[352];
+        output.Clear();
+        if (DeviceIoControl(Handle, FSCTL_MANAGE_BYPASS_IO, ref input[0], (uint)input.Length, ref output[0], (uint)output.Length, out _, 0) == 0)
         {
             blockedBy = Marshal.GetPInvokeErrorMessage(Marshal.GetLastPInvokeError());
             return false;
         }
 
-        if (*(int*)(output + 24) == 0)
+        if (BinaryPrimitives.ReadInt32LittleEndian(output[24..]) == 0)
         {
             blockedBy = null;
             return true;
         }
 
-        string driver = new((char*)(output + 30), 0, Math.Min(*(ushort*)(output + 28) / 2, 32));
-        string reason = new((char*)(output + 96), 0, Math.Min(*(ushort*)(output + 94) / 2, 128));
+        string driver = Encoding.Unicode.GetString(output.Slice(30, Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(output[28..]) / 2, 32) * 2));
+        string reason = Encoding.Unicode.GetString(output.Slice(96, Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(output[94..]) / 2, 128) * 2));
         blockedBy = $"{driver}: {reason}";
         return false;
     }
 
     private static bool TryEnablePrivilege(string name)
     {
-        nint token;
-        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token) == 0)
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out nint token) == 0)
             return false;
         try
         {
             TOKEN_PRIVILEGES privileges = new() { PrivilegeCount = 1, Attributes = SE_PRIVILEGE_ENABLED };
-            if (LookupPrivilegeValueW(null, name, &privileges.Luid) == 0)
+            if (LookupPrivilegeValueW(null, name, out privileges.Luid) == 0)
                 return false;
-            return AdjustTokenPrivileges(token, 0, &privileges, 0, 0, 0) != 0
+            return AdjustTokenPrivileges(token, 0, in privileges, 0, 0, 0) != 0
                 && Marshal.GetLastPInvokeError() != ERROR_NOT_ALL_ASSIGNED;
         }
         finally
@@ -529,7 +529,7 @@ public sealed unsafe class RingFile : IDisposable
     {
         RingThread ring = Admit();
         MemoryHandle pin = destination.Pin();
-        if (!IsAligned(offset, destination.Length, pin.Pointer))
+        if (!IsAligned(offset, destination.Length, RawMemory.Address(ref pin)))
         {
             pin.Dispose();
             ThrowMisaligned(offset, destination.Length);
@@ -537,7 +537,7 @@ public sealed unsafe class RingFile : IDisposable
 
         IoOp op = Prepare(ring, OpKind.Read, offset, destination.Length, cancellationToken, out bool onRing);
         op.Pin = pin;
-        op.Address = (byte*)pin.Pointer;
+        op.Address = RawMemory.Address(ref pin); // read again rather than kept in a register across the calls above
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 #pragma warning restore RS0026
@@ -551,7 +551,7 @@ public sealed unsafe class RingFile : IDisposable
     {
         RingThread ring = Admit();
         MemoryHandle pin = source.Pin();
-        if (!IsAligned(offset, source.Length, pin.Pointer))
+        if (!IsAligned(offset, source.Length, RawMemory.Address(ref pin)))
         {
             pin.Dispose();
             ThrowMisaligned(offset, source.Length);
@@ -559,7 +559,7 @@ public sealed unsafe class RingFile : IDisposable
 
         IoOp op = Prepare(ring, OpKind.Write, offset, source.Length, cancellationToken, out bool onRing);
         op.Pin = pin;
-        op.Address = (byte*)pin.Pointer;
+        op.Address = RawMemory.Address(ref pin);
         op.WriteThrough = writeThrough;
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
@@ -759,7 +759,7 @@ public sealed unsafe class RingFile : IDisposable
         throw new ArgumentOutOfRangeException(nameof(length), length, $"A leased read cannot exceed the pool buffer size ({bufferSize}); read into your own memory instead.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool IsAligned(long offset, int length, void* address) =>
+    internal bool IsAligned(long offset, int length, nint address) =>
         offset >= 0 && ((offset | (long)length | (long)address) & AlignmentMask) == 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -779,8 +779,7 @@ public sealed unsafe class RingFile : IDisposable
 
     private static int QuerySectorSize(SafeFileHandle handle)
     {
-        FILE_STORAGE_INFO info;
-        if (GetFileInformationByHandleEx(handle, FileStorageInfo, &info, (uint)sizeof(FILE_STORAGE_INFO)) != 0
+        if (GetFileInformationByHandleEx(handle, FileStorageInfo, out FILE_STORAGE_INFO info, (uint)Unsafe.SizeOf<FILE_STORAGE_INFO>()) != 0
             && info.LogicalBytesPerSector is > 0 and <= 4096
             && System.Numerics.BitOperations.IsPow2(info.LogicalBytesPerSector))
         {
@@ -793,12 +792,11 @@ public sealed unsafe class RingFile : IDisposable
     /// <summary>Linux: what O_DIRECT requires of offsets, lengths and memory (statx STATX_DIOALIGN, Linux 6.1), 4096 when unknown.</summary>
     private static int QueryDirectIoAlignment(SafeFileHandle handle)
     {
-        byte* statx = stackalloc byte[256];
-        new Span<byte>(statx, 256).Clear();
-        if (Linux.statx((int)handle.DangerousGetHandle(), "", Linux.AT_EMPTY_PATH, Linux.STATX_DIOALIGN, statx) == 0
-            && (*(uint*)statx & Linux.STATX_DIOALIGN) != 0)
+        statx_t statx = default;
+        if (Linux.statx((int)handle.DangerousGetHandle(), "", Linux.AT_EMPTY_PATH, Linux.STATX_DIOALIGN, ref statx) == 0
+            && (statx.stx_mask & Linux.STATX_DIOALIGN) != 0)
         {
-            uint alignment = Math.Max(*(uint*)(statx + 152), *(uint*)(statx + 156)); // memory, offset
+            uint alignment = Math.Max(statx.stx_dio_mem_align, statx.stx_dio_offset_align); // memory, offset
             if (alignment is > 0 and <= 4096 && System.Numerics.BitOperations.IsPow2(alignment))
                 return (int)alignment;
         }

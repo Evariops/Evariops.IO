@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using DiskRing.Interop;
 
 namespace DiskRing;
@@ -16,9 +15,9 @@ internal readonly record struct RingCompletion(nuint UserData, int Status, int B
 /// No policy (when to submit, when to sleep): that belongs to <see cref="RingThread"/>.
 /// Not thread-safe: owned by whoever holds the ring's turn.
 /// </summary>
-internal abstract unsafe class RingEngine : IDisposable
+internal abstract class RingEngine : IDisposable
 {
-    private byte* _slab;
+    private nint _slab;
     private readonly int _bufferCount;
     private readonly int _bufferSize;
     protected int _unsubmitted;
@@ -34,7 +33,7 @@ internal abstract unsafe class RingEngine : IDisposable
         _bufferCount = bufferCount;
         _bufferSize = bufferSize;
         if (bufferCount > 0)
-            _slab = (byte*)NativeMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
+            _slab = RawMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
     }
 
     /// <summary>
@@ -73,11 +72,12 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>Operations built (submitted or not) and not yet popped.</summary>
     public int InFlight => _inFlight;
 
+    /// <summary>The address of slab buffer <paramref name="index"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte* Buffer(int index) => _slab + (nint)index * _bufferSize;
+    public nint Buffer(int index) => _slab + (nint)index * _bufferSize;
 
     /// <summary>The slab, for registration with the kernel.</summary>
-    protected byte* Slab => _slab;
+    protected nint Slab => _slab;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     protected void Built()
@@ -88,16 +88,17 @@ internal abstract unsafe class RingEngine : IDisposable
 
     // ---- Building: each returns a negative HRESULT when the operation could not be built ------------
 
-    /// <summary>Reads into slab buffer <paramref name="buffer"/>, or into <paramref name="raw"/> when buffer is -1.</summary>
-    public abstract int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData);
+    /// <summary>Reads into slab buffer <paramref name="buffer"/>, or at the address <paramref name="raw"/> when buffer is -1.</summary>
+    public abstract int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData);
 
-    public abstract int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData);
+    public abstract int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData);
 
     /// <summary>
-    /// One operation over <paramref name="count"/> segments laid out by <see cref="IoOp.SetPages"/>: 4 KiB page
-    /// addresses on Windows, iovecs (contiguous pages merged) on Linux; <paramref name="gather"/> = write.
+    /// One operation over <paramref name="count"/> segments laid out by <see cref="IoOp.SetPages"/> at the address
+    /// <paramref name="pages"/>: 4 KiB page addresses on Windows, iovecs (contiguous pages merged) on Linux;
+    /// <paramref name="gather"/> = write.
     /// </summary>
-    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData);
+    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData);
 
     public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData);
 
@@ -181,8 +182,8 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>Frees the slab: only once the kernel can no longer write into it.</summary>
     protected void FreeSlab()
     {
-        NativeMemory.AlignedFree(_slab);
-        _slab = null;
+        RawMemory.AlignedFree(_slab);
+        _slab = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -11,7 +11,7 @@ namespace DiskRing;
 /// shared by every ring. Everything above the engine (adaptive resumption, admission, scans, writers) is unchanged;
 /// only the kernel path differs, so throughput is bounded by the workers as it is for .NET's own file I/O.
 /// </summary>
-internal sealed unsafe class ThreadEngine : RingEngine
+internal sealed class ThreadEngine : RingEngine
 {
     private readonly Work[] _work;                      // indexed by user data (in-flight id)
     private readonly List<Work> _built = [];
@@ -19,7 +19,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
     private Work? _doneHead;                            // finished work: a stack that workers push onto, the ring takes whole
     private Work? _done;                                // ring thread: what is left of the stack taken last
     private readonly Queue<RingCompletion> _cancels = new(); // ring thread: completions of cancellations
-    private readonly int* _signal;                      // futex word: 1 when completions or a wake-up are pending
+    private readonly nint _signal;                      // futex word: 1 when completions or a wake-up are pending (native: its address never moves)
     private int _signalRefs = 1;                        // the engine's reference and those of the threads signaling right now: the last one frees the word
     private int _closing;
     private readonly string _reason;
@@ -31,11 +31,14 @@ internal sealed unsafe class ThreadEngine : RingEngine
         _work = new Work[submissionQueueSize];
         for (int i = 0; i < _work.Length; i++)
             _work[i] = new Work(this);
-        _signal = (int*)NativeMemory.AlignedAlloc(64, 64);
-        *_signal = 0;
+        _signal = RawMemory.AlignedAlloc(64, 64);
+        SignalWord = 0;
         _submissions = new Submissions((int)BitOperations.RoundUpToPowerOf2((uint)submissionQueueSize));
         Workers.Register(_submissions);
     }
+
+    /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="ReleaseSignal"/>).</summary>
+    private unsafe ref int SignalWord => ref *(int*)_signal;
 
     public override string Description => $"threads (io_uring unavailable: {_reason})";
 
@@ -49,7 +52,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
 
     // ---- Building -------------------------------------------------------------------------------
 
-    private int Build(nuint userData, Kind kind, in IORING_HANDLE_REF file, long offset, byte* address, int length, bool dsync)
+    private int Build(nuint userData, Kind kind, in IORING_HANDLE_REF file, long offset, nint address, int length, bool dsync)
     {
         if (userData >= (nuint)_work.Length)
             return StatusFromErrno(EINVAL);
@@ -66,17 +69,17 @@ internal sealed unsafe class ThreadEngine : RingEngine
         return 0;
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, nuint userData) =>
+    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData) =>
         Build(userData, Kind.Read, file, offset, buffer >= 0 ? Buffer(buffer) : raw, length, false);
 
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, byte* raw, int length, bool writeThrough, nuint userData) =>
+    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData) =>
         Build(userData, Kind.Write, file, offset, buffer >= 0 ? Buffer(buffer) : raw, length, writeThrough);
 
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, ulong* pages, int count, int bytes, bool gather, bool writeThrough, nuint userData) =>
-        Build(userData, gather ? Kind.WriteV : Kind.ReadV, file, offset, (byte*)pages, count, gather && writeThrough);
+    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData) =>
+        Build(userData, gather ? Kind.WriteV : Kind.ReadV, file, offset, pages, count, gather && writeThrough);
 
     public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData) =>
-        Build(userData, (FlushMode)mode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, file, 0, null, 0, false);
+        Build(userData, (FlushMode)mode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, file, 0, 0, 0, false);
 
     /// <summary>A blocking call cannot be cancelled: the cancellation completes at once, the operation completes normally.</summary>
     public override int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData)
@@ -131,20 +134,20 @@ internal sealed unsafe class ThreadEngine : RingEngine
 
     private void WaitSignal(long timeoutNanoseconds, bool expected = false)
     {
-        if (Interlocked.Exchange(ref *_signal, 0) != 0 || HasCompletions)
+        if (Interlocked.Exchange(ref SignalWord, 0) != 0 || HasCompletions)
             return;
         KernelCalls++;
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         FutexWait(_signal, 0, timeoutNanoseconds);
         // a futex wait also ends early on a signal (the runtime uses some): only a full wait is a timeout
-        if (!expected && timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref *_signal) == 0
+        if (!expected && timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref SignalWord) == 0
             && System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks * 100 >= timeoutNanoseconds)
             WaitTimeouts++;
     }
 
     private void Signal()
     {
-        if (Interlocked.Exchange(ref *_signal, 1) == 0)
+        if (Interlocked.Exchange(ref SignalWord, 1) == 0)
             FutexWake(_signal, 1);
     }
 
@@ -198,7 +201,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
     private void ReleaseSignal()
     {
         if (Interlocked.Decrement(ref _signalRefs) == 0)
-            NativeMemory.AlignedFree(_signal); // the last one out: nobody signals any more
+            RawMemory.AlignedFree(_signal); // the last one out: nobody signals any more
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -230,7 +233,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
         public Kind Kind;
         public int Fd;
         public long Offset;
-        public byte* Address;
+        public nint Address;              // the data, or the iovecs of ReadV and WriteV
         public int Length;
         public bool DSync;
         public nuint UserData;
@@ -246,9 +249,9 @@ internal sealed unsafe class ThreadEngine : RingEngine
                 r = Kind switch
                 {
                     Kind.Read => pread(Fd, Address, (nuint)Length, Offset),
-                    Kind.Write => WriteOne(),
-                    Kind.ReadV => preadv(Fd, (IoVec*)Address, Length, Offset),
-                    Kind.WriteV => pwritev2(Fd, (IoVec*)Address, Length, Offset, DSync ? (int)RWF_DSYNC : 0),
+                    Kind.Write => PWriteOne(Fd, Address, (nuint)Length, Offset, DSync ? (int)RWF_DSYNC : 0),
+                    Kind.ReadV => preadv(Fd, Address, Length, Offset),
+                    Kind.WriteV => pwritev2(Fd, Address, Length, Offset, DSync ? (int)RWF_DSYNC : 0),
                     Kind.FSync => fsync(Fd),
                     Kind.FDataSync => fdatasync(Fd),
                     _ => sync_file_range(Fd, 0, 0, SYNC_FILE_RANGE_WRITE),
@@ -260,12 +263,6 @@ internal sealed unsafe class ThreadEngine : RingEngine
                 engine.Complete(this, StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
             else
                 engine.Complete(this, 0, Kind is Kind.FSync or Kind.FDataSync or Kind.SyncRange ? 0 : (int)r);
-        }
-
-        private nint WriteOne()
-        {
-            IoVec vector = new() { iov_base = Address, iov_len = (nuint)Length };
-            return pwritev2(Fd, &vector, 1, Offset, DSync ? (int)RWF_DSYNC : 0);
         }
     }
 
@@ -322,7 +319,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
         private const int MaxQueues = 4096;
         private static readonly Submissions?[] s_queues = new Submissions?[MaxQueues];
         private static int s_queueCount;                       // slots used so far (the highest + 1)
-        private static readonly int* s_available = Allocate(); // futex word: queued items not claimed yet
+        private static readonly nint s_available = Allocate(); // futex word: queued items not claimed yet (native: never moves, never freed)
         private static int s_waiters;
         private static int s_threads;
         private static readonly int MaxThreads = Math.Clamp(Environment.ProcessorCount * 8, 32, 512);
@@ -371,17 +368,20 @@ internal sealed unsafe class ThreadEngine : RingEngine
             return null;
         }
 
-        private static int* Allocate()
+        private static nint Allocate()
         {
-            int* word = (int*)NativeMemory.AlignedAlloc(64, 64);
-            *word = 0;
+            nint word = RawMemory.AlignedAlloc(64, 64);
+            RawMemory.Clear(word, sizeof(int));
             return word;
         }
+
+        /// <summary>The futex word, for atomic operations.</summary>
+        private static unsafe ref int Available => ref *(int*)s_available;
 
         public static void Enqueue(Submissions queue, Work work)
         {
             queue.Publish(work);
-            Interlocked.Increment(ref *s_available); // after the item is published: a claim always finds one
+            Interlocked.Increment(ref Available); // after the item is published: a claim always finds one
             if (Volatile.Read(ref s_waiters) > 0)
                 FutexWake(s_available, 1);
             else if (Volatile.Read(ref s_threads) < MaxThreads)
@@ -403,17 +403,17 @@ internal sealed unsafe class ThreadEngine : RingEngine
         {
             while (true)
             {
-                int available = Volatile.Read(ref *s_available);
+                int available = Volatile.Read(ref Available);
                 if (available > 0)
                 {
-                    if (Interlocked.CompareExchange(ref *s_available, available - 1, available) != available)
+                    if (Interlocked.CompareExchange(ref Available, available - 1, available) != available)
                         continue;
 
                     // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
                     // there for us. Should the search still miss it, give the claim back and start over.
                     if (TakeAny() is not { } work)
                     {
-                        Interlocked.Increment(ref *s_available);
+                        Interlocked.Increment(ref Available);
                         continue;
                     }
 
@@ -422,7 +422,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
                 }
 
                 Interlocked.Increment(ref s_waiters);
-                if (Volatile.Read(ref *s_available) == 0)
+                if (Volatile.Read(ref Available) == 0)
                     FutexWait(s_available, 0);
                 Interlocked.Decrement(ref s_waiters);
             }

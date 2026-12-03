@@ -25,7 +25,7 @@ public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmiss
     public bool SupportsScatterGather => MaxVersion >= 400;
 }
 
-internal static unsafe class IoRingPlatform
+internal static class IoRingPlatform
 {
     private static IoRingCapabilities? s_capabilities;
     private static string? s_linuxRefusal;
@@ -66,8 +66,7 @@ internal static unsafe class IoRingPlatform
         if (OperatingSystem.IsLinux())
             return new IoRingCapabilities(400, 32768, 65536, LinuxRefusal() is null ? 0 : IORING_FEATURE_UM_EMULATION);
 
-        IORING_CAPABILITIES caps;
-        int hr = QueryIoRingCapabilities(&caps);
+        int hr = QueryIoRingCapabilities(out IORING_CAPABILITIES caps);
         if (hr < 0)
             throw new IoRingException(hr, -1);
         return new IoRingCapabilities(caps.MaxVersion, caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize, caps.FeatureFlags);
@@ -91,7 +90,7 @@ internal static unsafe class IoRingPlatform
         else
         {
             io_uring_params p = default;
-            int fd = Linux.io_uring_setup(1, &p);
+            int fd = Linux.io_uring_setup(1, ref p);
             if (fd >= 0)
             {
                 Linux.close(fd);
