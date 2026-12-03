@@ -131,6 +131,8 @@ internal static unsafe class Linux
     public const byte IORING_OP_READ_FIXED = 4;
     public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
+    public const byte IORING_OP_MSG_RING = 40;
+    public const ulong IORING_MSG_DATA = 0;     // MSG_RING command: post a completion (sqe->off is its user_data, sqe->len its result)
     public const byte IORING_OP_SYNC_FILE_RANGE = 8;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_READ = 22;
@@ -146,6 +148,7 @@ internal static unsafe class Linux
     public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
+    public const uint IORING_REGISTER_SEND_MSG_RING = 31; // 6.13: a MSG_RING without a source ring
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
 

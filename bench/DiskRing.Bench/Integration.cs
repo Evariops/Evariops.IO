@@ -302,6 +302,7 @@ internal static partial class Quick
                     ["ActiveRingChanges"] = current.ActiveRingChanges,
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
+                    ["SharedFlushesPerOp"] = current.Rings.Sum(r => r.SharedFlushes) / ops,
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
                     $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");

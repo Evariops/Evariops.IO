@@ -56,6 +56,7 @@ internal sealed unsafe class RingThread
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
     private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
     private readonly bool _directIo;
+    private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
     private int _soloStreak;
 
@@ -98,6 +99,7 @@ internal sealed unsafe class RingThread
 
     // flushes "after preceding operations" held back until those complete (engines that do not order them, B1)
     private readonly List<IoOp> _heldFlushes = [];
+    private int _parkedFlushes;           // flushes of this ring waiting for a shared flush (TryShareFlush)
 
     // P11: one registration per token and ring, not one per operation (a token shared by many callers would make
     // every operation register on the same source's lock: -30 % at 256 callers)
@@ -137,6 +139,7 @@ internal sealed unsafe class RingThread
     internal long InlineOverruns;
     internal long PoolStalls;
     internal long DirectOps;
+    internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
     internal long CallerSubmits;
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
@@ -144,7 +147,7 @@ internal sealed unsafe class RingThread
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
         $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, by callers {CallerSubmits:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
-        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, inbox {_inbox.Count}, " +
+        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, inbox {_inbox.Count}, " +
         $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
@@ -162,6 +165,7 @@ internal sealed unsafe class RingThread
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _directIo = options.DirectIo && options.SpinBeforeSleep == TimeSpan.Zero; // B3: a ring asked to spin must not block in a direct call
+        _shareFlushes = options.ShareFlushes;
         _queueLimit = options.QueueLimit;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _pinMask = pinMask;
@@ -364,7 +368,7 @@ internal sealed unsafe class RingThread
                     }
                 }
 
-                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _heldFlushes.Count == 0 && _inbox.IsEmpty)
+                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _heldFlushes.Count == 0 && _parkedFlushes == 0 && _inbox.IsEmpty)
                     break;
 
                 Sleep();
@@ -569,7 +573,10 @@ internal sealed unsafe class RingThread
                 int held = _heldFlushes.Count; // flushes held from now on (by the awaiter resumed below) did not count this operation
                 if (op.Watched)
                     Unwatch(op);
-                op.Complete(LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline (and recycle op)
+                int status = LinuxEndOfFile(cqe.Status, cqe.Bytes, op);
+                if (op.FlushLeader)
+                    FlushLeaderDone(op, status);
+                op.Complete(status, cqe.Bytes); // may resume an awaiter inline (and recycle op)
                 if (held > 0)
                     ReleaseHeldFlushes(file, seq, held); // after: a released flush may complete at once (direct call)
             }
@@ -844,6 +851,10 @@ internal sealed unsafe class RingThread
         if (op.Kind == OpKind.Flush && op.AfterPreceding && !op.Released && !_engine.KernelOrdersFlushes && TryHoldFlush(op))
             return true;
 
+        // A flush issued while another flush of its file runs waits for the next one, which serves them all.
+        if (op.Kind == OpKind.Flush && _shareFlushes && !op.FlushLeader && !op.AfterPreceding && !op.CancellationToken.CanBeCanceled && TryShareFlush(op))
+            return true;
+
         // An operation issued while nothing else is in flight, several times in a row, each one after the
         // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
         // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
@@ -884,6 +895,8 @@ internal sealed unsafe class RingThread
         if (hr < 0)
         {
             _freeIds[_freeIdCount++] = id;
+            if (op.FlushLeader)
+                FlushLeaderDone(op, hr);
             op.Complete(hr, 0);
             return true;
         }
@@ -971,6 +984,93 @@ internal sealed unsafe class RingThread
         return true;
     }
 
+    /// <summary>
+    /// Concurrent flushes of a file share one flush. When no flush of the file (and mode) is in flight, this
+    /// one leads: it starts now. Otherwise it waits (returns true) for the next flush, which starts as soon as the
+    /// running one ends and serves every flush that waited for it (<see cref="FlushLeaderDone"/>). A flush that
+    /// started before this one was issued may not cover the writes completed just before it; the next one does.
+    /// </summary>
+    private bool TryShareFlush(IoOp flush)
+    {
+        Debug.Assert(flush.Ring == this);
+        FlushGroup group = flush.File!.FlushGroupFor(flush.FlushMode);
+        lock (group.Lock)
+        {
+            if (!group.Running)
+            {
+                group.Running = true;
+                flush.FlushLeader = true;
+                return false;
+            }
+
+            group.Waiting.Add(flush);
+        }
+
+        _parkedFlushes++;
+        return true;
+    }
+
+    /// <summary>
+    /// A leading flush ended, before it completes (it may be recycled then): the flushes it served complete with its
+    /// result, each on its own ring; the flushes issued while it ran elect the next leader, which starts on its ring.
+    /// </summary>
+    private void FlushLeaderDone(IoOp leader, int status)
+    {
+        leader.FlushLeader = false;
+        if (leader.FlushFollowers is { } followers)
+        {
+            leader.FlushFollowers = null;
+            foreach (IoOp follower in followers)
+                follower.Ring.Post(new SharedFlushDone(follower, status));
+        }
+
+        FlushGroup group = leader.File!.FlushGroupFor(leader.FlushMode);
+        List<IoOp> next;
+        lock (group.Lock)
+        {
+            if (group.Waiting.Count == 0)
+            {
+                group.Running = false;
+                return;
+            }
+
+            next = group.Waiting; // the group stays running: the next leader starts now
+            group.Waiting = [];
+        }
+
+        IoOp nextLeader = next[0];
+        next.RemoveAt(0);
+        nextLeader.FlushLeader = true;
+        nextLeader.FlushFollowers = next.Count > 0 ? next : null;
+        SharedFlushes += next.Count;
+        nextLeader.Ring.Post(new SharedFlushStart(nextLeader));
+    }
+
+    /// <summary>Ring thread of <paramref name="flush"/>: the flush no longer waits for a shared flush.</summary>
+    private void Unpark(IoOp flush)
+    {
+        Debug.Assert(flush.Ring == this && IsCurrent);
+        _parkedFlushes--;
+    }
+
+    private sealed class SharedFlushStart(IoOp flush) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            flush.Ring.Unpark(flush);
+            flush.Ring.Issue(flush);
+        }
+    }
+
+    private sealed class SharedFlushDone(IoOp flush, int status) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            flush.Ring.Unpark(flush);
+            flush.Complete(status, 0);
+        }
+    }
+
     /// <summary>An operation on <paramref name="file"/> completed: the first <paramref name="held"/> held flushes counted it if they followed it.</summary>
     private void ReleaseHeldFlushes(RingFile file, long seq, int held)
     {
@@ -1021,6 +1121,8 @@ internal sealed unsafe class RingThread
         DirectOps++;
         op.Direct = true;
         Interlocked.Increment(ref _shared.UnconsumedDirect);
+        if (op.FlushLeader)
+            FlushLeaderDone(op, hr);
         op.Complete(hr, transferred);
         return true;
     }

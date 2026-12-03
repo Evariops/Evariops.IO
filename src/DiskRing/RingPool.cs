@@ -247,6 +247,15 @@ public sealed record RingPoolOptions
     /// <summary>P7 (Linux): the ring's descriptor is registered with its thread (IORING_ENTER_REGISTERED_RING).</summary>
     internal bool LinuxRegisterRing { get; init; } = true;
 
+    /// <summary>
+    /// Flushes of a file issued while one is in flight share the next one (one flush for all of them,
+    /// started when the running one ends). Flushes after preceding operations or with a cancellable token are not shared.
+    /// </summary>
+    internal bool ShareFlushes { get; init; } = true;
+
+    /// <summary>Linux: wake a sleeping ring with a MSG_RING completion instead of its eventfd.</summary>
+    internal bool LinuxMsgRingWake { get; init; }
+
     internal RingPoolOptions Validated()
     {
         if (Depth < 1 || Depth > 32768)

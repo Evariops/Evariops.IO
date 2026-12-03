@@ -30,6 +30,7 @@ internal sealed unsafe class UringEngine : RingEngine
 {
     private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id
     private const ulong EngineCancelUserData = 0xFFFF_FFFC; // cancels the wake-up request when the ring closes
+    private const ulong MsgWakeUserData = 0xFFFF_FFFB;     // a wake-up sent with MSG_RING (LinuxMsgRingWake)
     private const long WaitTimeoutSeconds = 1;              // a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs at most this
 
     private int _fd = -1;
@@ -47,6 +48,7 @@ internal sealed unsafe class UringEngine : RingEngine
     private readonly bool _waitTimeout;
     private readonly bool _registerRing;
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
+    private bool _msgRingWake;            // Wake with IORING_REGISTER_SEND_MSG_RING (6.13) instead of the eventfd
     private bool _attached;
 
     private void* _rings;
@@ -108,6 +110,7 @@ internal sealed unsafe class UringEngine : RingEngine
         _sleepSubmits = options.LinuxSleepSubmits;
         _waitTimeout = options.LinuxWaitTimeout;
         _multishotWake = options.LinuxMultishotWake;
+        _msgRingWake = options.LinuxMsgRingWake;
         _registerRing = options.LinuxRegisterRing;
         try
         {
@@ -434,7 +437,7 @@ internal sealed unsafe class UringEngine : RingEngine
             int res = cqe->res;
             uint flags = cqe->flags;
             head++;
-            if (userData >= EngineCancelUserData && userData <= WakeUserData)
+            if (userData >= MsgWakeUserData && userData <= WakeUserData)
             {
                 if (userData == WakeUserData)
                     OnWakeCompletion(res, flags);
@@ -487,6 +490,8 @@ internal sealed unsafe class UringEngine : RingEngine
         {
             if (Volatile.Read(ref _closing) == 0)
             {
+                if (_msgRingWake && Volatile.Read(ref _attached) && TryWakeWithMessage())
+                    return;
                 ulong one = 1;
                 write(_eventFd, &one, 8);
                 Interlocked.Increment(ref WakesSent);
@@ -496,6 +501,28 @@ internal sealed unsafe class UringEngine : RingEngine
         {
             Interlocked.Decrement(ref _wakers);
         }
+    }
+
+    /// <summary>
+    /// Posts a completion (MsgWakeUserData) straight into this ring, from a thread that has no ring
+    /// (IORING_REGISTER_SEND_MSG_RING, 6.13): no eventfd and no poll on the way. False, and never tried again,
+    /// if the kernel refuses it: the eventfd then serves.
+    /// </summary>
+    private bool TryWakeWithMessage()
+    {
+        io_uring_sqe sqe = default;
+        sqe.opcode = IORING_OP_MSG_RING;
+        sqe.fd = _fd;
+        sqe.off = MsgWakeUserData; // user_data of the completion posted into this ring
+        sqe.addr = IORING_MSG_DATA;
+        if (io_uring_register(-1, IORING_REGISTER_SEND_MSG_RING, &sqe, 1) < 0)
+        {
+            _msgRingWake = false;
+            return false;
+        }
+
+        Interlocked.Increment(ref WakesSent);
+        return true;
     }
 
     // ---- Registration ---------------------------------------------------------------------------

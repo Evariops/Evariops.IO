@@ -52,6 +52,11 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public int Waits;                 // a held flush: operations on its file, started before it, not completed yet
     public bool Released;             // a held flush whose preceding operations have completed
 
+    // Concurrent flushes of a file share one flush (RingThread.TryShareFlush): the flush in flight is the leader; the
+    // flushes issued meanwhile wait for the next one, whose leader serves them as its followers
+    public bool FlushLeader;
+    public List<IoOp>? FlushFollowers;
+
     // scatter/gather: segment list (pinned array, reused) and the pins that keep the pages in place
     private ulong[]? _segments;
     private MemoryHandle[]? _pagePins;
@@ -237,6 +242,8 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         AfterPreceding = false;
         Waits = 0;
         Released = false;
+        FlushLeader = false;
+        FlushFollowers = null;
         Segments = 0;
         Done = false;
         Result = 0;
@@ -340,4 +347,16 @@ internal static class OpCache
         ops[t_count++] = op;
         return true;
     }
+}
+
+/// <summary>
+/// The flushes of one file and one mode, across the rings: at most one in flight. Flushes issued while it runs wait
+/// for the next one, started as soon as it ends: one flush serves them all, and each of them is still started after
+/// it was issued, so it covers every write completed before it (RingThread.TryShareFlush).
+/// </summary>
+internal sealed class FlushGroup
+{
+    public readonly object Lock = new();
+    public bool Running;
+    public List<IoOp> Waiting = [];
 }

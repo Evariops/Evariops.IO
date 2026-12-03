@@ -349,6 +349,77 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.True(completed > 0);
     }
 
+    // ---- Concurrent flushes of a file share one flush ---------------------------------------
+
+    [Fact]
+    public async Task Concurrent_flushes_of_a_file_share_one_and_all_complete()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
+        file.SetLength(4 << 20);
+        int[] commits = new int[4];
+
+        // 4 committers per ring, each a write then a flush, on every ring at once
+        await pool.ForEachRing(async ring =>
+        {
+            var committers = new Task[4];
+            for (int c = 0; c < committers.Length; c++)
+            {
+                long region = (ring * 4 + c) * (256L << 10);
+                committers[c] = Commit(region);
+            }
+
+            await Task.WhenAll(committers);
+
+            async Task Commit(long region)
+            {
+                using RingMemory memory = RingMemory.Allocate(4096);
+                for (int i = 0; i < 50; i++)
+                {
+                    memory.GetSpan().Fill((byte)i);
+                    await file.WriteAsync(region + i % 64 * 4096L, memory.Memory);
+                    await file.FlushAsync(FlushMode.Data);
+                    Interlocked.Increment(ref commits[ring]);
+                }
+            }
+        }).WaitAsync(TimeSpan.FromSeconds(60));
+
+        Assert.All(commits, n => Assert.Equal(4 * 50, n));
+        long shared = pool.Rings.Sum(r => r.SharedFlushes);
+        Assert.True(shared > 0, "16 committers on 4 rings never shared a flush");
+    }
+
+    [Fact]
+    public async Task A_pool_with_flushes_waiting_for_a_shared_one_disposes_cleanly()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
+        Task flushes = pool.ForEachRing(async ring =>
+        {
+            for (int i = 0; i < 200; i++)
+                await file.FlushAsync();
+        });
+        await flushes.WaitAsync(TimeSpan.FromSeconds(60));
+        await pool.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    [Fact]
+    public async Task Flushes_are_not_shared_when_switched_off_or_cancellable()
+    {
+        foreach (bool cancellable in new[] { false, true })
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096, ShareFlushes = cancellable });
+            using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
+            using var cts = new CancellationTokenSource();
+            await pool.ForEachRing(async ring =>
+            {
+                for (int i = 0; i < 100; i++)
+                    await file.FlushAsync(cancellationToken: cancellable ? cts.Token : default);
+            }).WaitAsync(TimeSpan.FromSeconds(60));
+            Assert.Equal(0, pool.Rings.Sum(r => r.SharedFlushes));
+        }
+    }
+
     // ---- statistics ------------------------------------------------------------------------------------
 
     [Fact]

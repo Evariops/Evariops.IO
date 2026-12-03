@@ -163,3 +163,12 @@ DiskRing.RingPoolStatistics.ActiveRings.get -> int
 DiskRing.RingPoolStatistics.KernelCalls.get -> long
 DiskRing.RingPoolStatistics.WaitTimeouts.get -> long
 DiskRing.RingPoolStatistics.Wakeups.get -> long
+DiskRing.RingFile.CreateLog(long start, long length, int maxBatchSize = 65536, int maxWritesInFlight = 16) -> DiskRing.RingLog!
+DiskRing.RingLog
+DiskRing.RingLog.AppendAsync(System.ReadOnlySpan<byte> record) -> System.Threading.Tasks.ValueTask<long>
+DiskRing.RingLog.DisposeAsync() -> System.Threading.Tasks.ValueTask
+DiskRing.RingLog.Length.get -> long
+DiskRing.RingLog.Position.get -> long
+DiskRing.RingLog.Records.get -> long
+DiskRing.RingLog.Start.get -> long
+DiskRing.RingLog.Writes.get -> long

@@ -213,14 +213,22 @@ internal static partial class Quick
 
     private static readonly CancellationTokenSource s_sharedToken = new();
 
-    private enum Commit { Flush, Drain, WriteThrough, WriteThroughUnwritten }
+    private enum Commit { Flush, Drain, WriteThrough, WriteThroughUnwritten, Net, Group }
 
-    /// <summary>Committers, each on a ring (RingPool.Run), each one 4 KiB durable write after the other in its own region.</summary>
-    private static Setup Commits(int writers, Commit kind)
+    /// <summary>
+    /// Committers, each one 4 KiB durable record after the other. DiskRing kinds: each committer on a ring
+    /// (RingPool.Run), in its own region of the file. <see cref="Commit.Net"/>: the best .NET code, one thread per
+    /// committer writing synchronously on a NoBuffering + WriteThrough handle (O_DIRECT | O_DSYNC on Linux).
+    /// <see cref="Commit.Group"/>: group commit, every committer appending to one <see cref="RingLog"/> (batches of at most
+    /// <paramref name="maxBatch"/> bytes, <paramref name="batchesInFlight"/> writes in flight); a log half full is replaced by a
+    /// new one over the same range.
+    /// </summary>
+    private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16)
     {
-        const long Region = 16L << 20;
+        const long Region = 1L << 20; // 256 records per committer, rewritten in turn: preparing 256 committers stays quick
         string path = Path.Combine(Path.GetDirectoryName(s_data)!, "commit-quick.bin");
-        RingPool pool = NewPool(new RingPoolOptions());
+        RingPoolOptions options = tweak is null ? new RingPoolOptions() : tweak(new RingPoolOptions());
+        RingPool pool = NewPool(options);
         RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: pool);
         long size = Region * writers;
         if (kind == Commit.WriteThroughUnwritten)
@@ -228,13 +236,65 @@ internal static partial class Quick
             file.SetLength(size);
             file.Preallocate(size); // unwritten extents under the end of file
         }
-        else if (!file.TrySetValidLength(size))
+        else
         {
-            throw new InvalidOperationException("TrySetValidLength failed");
+            MakeWritten(pool, file, size);
         }
 
         var load = new Workload(writers);
-        Task all = Task.WhenAll(Enumerable.Range(0, writers).Select(w => pool.Run(() => Committer(w))));
+        RingLog? log = null;
+        long logSize = Math.Max(size, 256L << 20), logRecords = 0, logWrites = 0;
+        object rotation = new();
+        var retired = new List<RingLog>();
+        Task all;
+        if (kind == Commit.Net)
+        {
+            var threads = new List<Task>();
+            for (int w = 0; w < writers; w++)
+            {
+                int writer = w;
+                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                new Thread(() =>
+                {
+                    NetCommitter(writer);
+                    finished.SetResult();
+                })
+                { IsBackground = true, Name = $"committer {w}" }.Start();
+                threads.Add(finished.Task);
+            }
+
+            all = Task.WhenAll(threads);
+        }
+        else
+        {
+            if (kind == Commit.Group)
+            {
+                if (logSize > size)
+                    MakeWritten(pool, file, logSize);
+                log = file.CreateLog(0, logSize, maxBatch, batchesInFlight);
+            }
+            all = Task.WhenAll(Enumerable.Range(0, writers).Select(w => pool.Run(() => Committer(w))));
+        }
+
+        void NetCommitter(int w)
+        {
+            // Its own handle: Windows serializes the I/O of a synchronous handle shared between threads
+            using SafeFileHandle own = Handles.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, Handles.NoBuffering | FileOptions.WriteThrough);
+            using RingMemory memory = RingMemory.Allocate(Small);
+            memory.GetSpan().Fill((byte)(w + 1));
+            Histogram? latency = load.LatencyFor(w);
+            long start = w * Region, offset = start;
+            long[] counts = load.Counts;
+            while (!load.Stop)
+            {
+                long t0 = latency is null ? 0 : Stopwatch.GetTimestamp();
+                RandomAccess.Write(own, memory.Memory.Span, offset);
+                offset = offset + Small == start + Region ? start : offset + Small;
+                if (latency is not null && load.Measuring)
+                    latency.Record(Stopwatch.GetTimestamp() - t0);
+                counts[w * 8]++;
+            }
+        }
 
         async ValueTask<bool> Committer(int w)
         {
@@ -261,6 +321,14 @@ internal static partial class Quick
                         break;
                     }
 
+                    case Commit.Group:
+                    {
+                        RingLog current = Volatile.Read(ref log)!;
+                        if (current.Position > current.Length / 2)
+                            Rotate(current);
+                        await current.AppendAsync(memory.GetSpan());
+                        break;
+                    }
                     default:
                         await file.WriteAsync(offset, memory.Memory, writeThrough: true);
                         break;
@@ -280,10 +348,27 @@ internal static partial class Quick
         {
             load.Stop = true;
             await all;
+            if (log is not null)
+                await log.DisposeAsync();
+            foreach (RingLog old in retired)
+                await old.DisposeAsync();
             file.Dispose();
             await pool.DisposeAsync();
             File.Delete(path);
-        });
+        }, note: log is null ? null : () => $", group commit: {(double)(logRecords + log.Records) / Math.Max(1, logWrites + log.Writes):F1} records per write");
+
+        void Rotate(RingLog full)
+        {
+            lock (rotation)
+            {
+                if (log != full)
+                    return;
+                log = file.CreateLog(0, logSize, maxBatch, batchesInFlight);
+                logRecords += full.Records;
+                logWrites += full.Writes;
+                retired.Add(full); // committers may still be appending to it: disposed with the last one
+            }
+        }
     }
 
     /// <summary>A writer creating 512 MiB files one after the other (two names, overwritten in turn).</summary>
@@ -318,6 +403,92 @@ internal static partial class Quick
             for (int n = 0; n < 2; n++)
                 File.Delete(Path.Combine(dir, $"newfile-quick-{n}.bin"));
         }, unit: Large);
+    }
+
+    /// <summary>
+    /// [0, size) of the file becomes written data: TrySetValidLength, or one pass of zeros (Windows without
+    /// SeManageVolumePrivilege), so that what follows rewrites written extents. Not on a ring thread.
+    /// </summary>
+    private static void MakeWritten(RingPool pool, RingFile file, long size)
+    {
+        if (file.TrySetValidLength(size))
+            return;
+        if (file.Length < size)
+            file.SetLength(size);
+        Harness.WaitFor(pool.Run(async () =>
+        {
+            using RingMemory zeros = RingMemory.Allocate(Large);
+            zeros.GetSpan().Clear();
+            for (long position = 0; position < size; position += Large)
+                await file.WriteAsync(position, zeros.Memory);
+            await file.FlushAsync();
+        }));
+    }
+
+    internal enum Append { Grow, Preallocated, Valid }
+
+    /// <summary>
+    /// One appender writing a log with WriteAsync at increasing offsets, each write awaited. Grow: the file
+    /// is extended by every write. Preallocated: SetLength + Preallocate (unwritten extents under the end of file).
+    /// Valid: TrySetValidLength (written extents). 2 GiB, then the log starts over (truncated again when it grows,
+    /// preallocated again when it is preallocated).
+    /// </summary>
+    private static Setup Appends(Append mode, int block, bool writeThrough)
+    {
+        const long Size = 2L << 30;
+        string path = Path.Combine(Path.GetDirectoryName(s_data)!, "append-quick.bin");
+        RingPool pool = NewPool(new RingPoolOptions());
+        RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: pool);
+        void Prepare()
+        {
+            file.SetLength(0);
+            if (mode == Append.Preallocated)
+            {
+                file.SetLength(Size);
+                file.Preallocate(Size);
+            }
+            else if (mode == Append.Valid)
+            {
+                MakeWritten(pool, file, Size); // only before the run: the log then wraps around without preparing again
+            }
+        }
+
+        Prepare();
+        var load = new Workload(1);
+        Task appender = pool.Run(async () =>
+        {
+            using RingMemory memory = RingMemory.Allocate(block);
+            memory.GetSpan().Fill(0x5A);
+            Histogram? latency = load.LatencyFor(0);
+            long[] counts = load.Counts;
+            long offset = 0;
+            while (!load.Stop)
+            {
+                if (offset + block > Size)
+                {
+                    offset = 0;
+                    if (mode != Append.Valid)
+                        Prepare();
+                }
+
+                long t0 = Stopwatch.GetTimestamp();
+                await file.WriteAsync(offset, memory.Memory, writeThrough);
+                if (latency is not null && load.Measuring)
+                    latency.Record(Stopwatch.GetTimestamp() - t0);
+                offset += block;
+                counts[0]++;
+            }
+        });
+
+        Thread.Sleep(300);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await appender;
+            file.Dispose();
+            await pool.DisposeAsync();
+            File.Delete(path);
+        });
     }
 
     /// <summary>Cases that exercise the Windows I/O ring itself (PoC pull API, IOCP, Windows-only knobs). F0 runs on Linux over /dev/null.</summary>

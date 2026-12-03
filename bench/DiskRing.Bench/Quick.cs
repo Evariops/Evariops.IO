@@ -40,11 +40,12 @@ internal static partial class Quick
             Console.WriteLine($"{c.Id,-24} {c.Name}");
     }
 
-    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u."];
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u.", "p12."];
 
+    /// <summary>The cases whose id starts with one of the comma-separated prefixes of <paramref name="filter"/>.</summary>
     private static QuickCase[] Select(string? filter) => Cases().Where(c => (filter is null
         ? !s_optIn.Any(p => c.Id.StartsWith(p))
-        : c.Id.StartsWith(filter, StringComparison.OrdinalIgnoreCase)) && (OperatingSystem.IsWindows() || !IsWindowsOnly(c.Id))).ToArray();
+        : filter.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(p => c.Id.StartsWith(p, StringComparison.OrdinalIgnoreCase))) && (OperatingSystem.IsWindows() || !IsWindowsOnly(c.Id))).ToArray();
 
     /// <returns>Process exit code: 2 when no case matches the filter.</returns>
     public static int Run(string dir, int reps, double seconds, string? filter, string? output)
@@ -62,17 +63,18 @@ internal static partial class Quick
         TestData.Ensure(s_data, (long)Sizes.DataGiB << 30);
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
         s_write = Path.Combine(dir, "write-uncached.bin");
-        if (filter is null || filter.StartsWith('r') || filter.StartsWith("x.k15") || filter.StartsWith("x.def") || filter.StartsWith("i.") || filter.StartsWith("u."))
+        bool Wants(params string[] prefixes) => filter is not null && filter.Split(',').Any(f => prefixes.Any(p => f.StartsWith(p)));
+        if (filter is null || Wants("r", "x.k15", "x.def", "i.", "u.", "p12."))
         {
             TestData.Ensure(s_write, (long)Sizes.WriteGiB << 30);
             s_writeOffsets = TestData.RandomBlockOffsets((long)Sizes.WriteGiB << 30, 2 << 20, seed: 12);
         }
 
         s_stream = Path.Combine(dir, "stream.bin");
-        if (filter is not null && (filter.StartsWith('t') || filter.StartsWith("i.") || filter.StartsWith("x.def")))
+        if (Wants("t", "i.", "x.def"))
             TestData.Ensure(s_stream, StreamBytes);
 
-        if (filter is not null && filter.StartsWith("c3"))
+        if (Wants("c3"))
         {
             for (int i = 0; i < 8; i++)
                 TestData.Ensure(C3File(i), 2L << 30);
@@ -338,6 +340,8 @@ internal static partial class Quick
         foreach (QuickCase c in DefaultsCases())
             yield return c;
         foreach (QuickCase c in LinuxCases())
+            yield return c;
+        foreach (QuickCase c in Phase12Cases())
             yield return c;
     }
 
