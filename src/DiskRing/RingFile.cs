@@ -160,6 +160,8 @@ public sealed unsafe class RingFile : IDisposable
     {
         if (OperatingSystem.IsLinux())
             return RefFor(ring).Handle; // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
+        if (_readOnly)
+            RefFor(ring); // a direct call counts too towards the ring's own handle: opened at a known point, not at the first operation that is not direct, whenever that is
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
         nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;

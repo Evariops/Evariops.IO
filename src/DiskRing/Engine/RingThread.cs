@@ -74,11 +74,12 @@ internal sealed unsafe class RingThread
     // Fields that other threads write (or read often), kept off the cache lines of the ring's own state
     private Shared _shared;
 
+    // (Grouping these by writer, 128 bytes apart, was measured in phase 13: no difference at 16 or 256 callers.)
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Shared
     {
         [FieldOffset(64)] public long PostedOps;       // by the threads that post
-        [FieldOffset(72)] public long ShedRun;         // handed-over continuations started by the thread pool
+        [FieldOffset(72)] public long ShedRun;         // handed-over continuations started (by the thread pool, or a drainer)
         [FieldOffset(80)] public long Refused;         // operations refused by QueueLimit
         [FieldOffset(88)] public int Sleeping;         // 1 while the ring thread sleeps (or is about to)
         [FieldOffset(92)] public int UnconsumedDirect; // direct results not read yet: an operation issued now is not a dependent one

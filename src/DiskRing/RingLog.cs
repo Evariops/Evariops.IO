@@ -49,17 +49,28 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     private readonly IndexRegistry<LogRecord> _recordRegistry = new();
     private IndexStack _freeRecords;
 
-    // The open batch: (generation << 32) | index. The generation makes an installation unique (ABA).
-    private long _current;
-    private int _inFlight;       // write slots taken
-    private int _live;           // batches that hold records and are not retired yet (open, sealed, ready or in flight)
     private LogError? _error;    // the first failed write: every record from then on fails
     private int _disposed;
-    private int _appending;      // writers inside AppendAsync
     private int _drained;
     private readonly Drain _drain;
-    private long _writes;
-    private long _records;
+    private Hot _hot;
+
+    // The words many threads write, 128 bytes apart: the count every append changes twice does not share a cache
+    // line with the words every append reads.
+    [StructLayout(LayoutKind.Explicit, Size = 448)]
+    private struct Hot
+    {
+        [FieldOffset(64)] public int Appending;   // writers inside AppendAsync
+
+        // Read by every append, written once per batch
+        [FieldOffset(192)] public long Current;   // the open batch: (generation << 32) | index; the generation makes an installation unique (ABA)
+        [FieldOffset(200)] public int InFlight;   // write slots taken
+        [FieldOffset(204)] public int Live;       // batches that hold records and are not retired yet (open, sealed, ready or in flight)
+
+        // Written by the completions
+        [FieldOffset(320)] public long Writes;
+        [FieldOffset(328)] public long Records;
+    }
 
     internal RingLog(RingFile file, long start, long length, int maxBatchSize, int maxWritesInFlight)
     {
@@ -72,7 +83,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         Batch first = RentBatch();
         first.Offset = start;
         first.State = 1;
-        _current = (1L << 32) | (uint)first.Index;
+        _hot.Current = (1L << 32) | (uint)first.Index;
     }
 
     /// <summary>The file offset where the log starts.</summary>
@@ -82,13 +93,13 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     public long Length => _length;
 
     /// <summary>Bytes of the range taken so far by closed batches (records and padding), written or being written.</summary>
-    public long Position => Volatile.Read(ref _batches[(int)Volatile.Read(ref _current)].Offset) - _start;
+    public long Position => Volatile.Read(ref _batches[(int)Volatile.Read(ref _hot.Current)].Offset) - _start;
 
     /// <summary>Batches written so far: with <see cref="Records"/>, how much the records shared their writes.</summary>
-    public long Writes => Volatile.Read(ref _writes);
+    public long Writes => Volatile.Read(ref _hot.Writes);
 
     /// <summary>Records written so far.</summary>
-    public long Records => Volatile.Read(ref _records);
+    public long Records => Volatile.Read(ref _hot.Records);
 
     /// <summary>
     /// Copies <paramref name="record"/> into the next batch and completes when it is durable, with its file offset.
@@ -102,7 +113,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             throw new ArgumentOutOfRangeException(nameof(record), record.Length, $"A record holds 1 to {_maxBatch} bytes.");
 
         // Against DisposeAsync: counted in (a full fence) before _disposed is read; DisposeAsync sets _disposed first.
-        Interlocked.Increment(ref _appending);
+        Interlocked.Increment(ref _hot.Appending);
         LogRecord? unused = null;
         try
         {
@@ -132,7 +143,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             if (unused is not null)
                 Return(unused);
             Pump(); // after a failure too: a batch sealed on the way does not wait for the next append
-            if (Interlocked.Decrement(ref _appending) == 0 && Volatile.Read(ref _disposed) != 0)
+            if (Interlocked.Decrement(ref _hot.Appending) == 0 && Volatile.Read(ref _disposed) != 0)
                 CheckDrained();
         }
     }
@@ -148,7 +159,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     {
         while (true)
         {
-            long current = Volatile.Read(ref _current);
+            long current = Volatile.Read(ref _hot.Current);
             Batch batch = _batches[(int)current];
             long state = Volatile.Read(ref batch.State);
             if ((state & GenerationMask) != ((current >> 32) & GenerationMask))
@@ -169,7 +180,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 
             if (Volatile.Read(ref batch.Offset) + Aligned(reserved + length) > _start + _length)
             {
-                if (Volatile.Read(ref _current) != current)
+                if (Volatile.Read(ref _hot.Current) != current)
                     continue; // a stale view
                 throw new InvalidOperationException($"The log is full ({_length:N0} bytes from offset {_start:N0}).");
             }
@@ -179,7 +190,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
                 // The first record of a batch: the batch is live until Retire has completed its records. Counted
                 // before this writer leaves the batch, so before the batch can be written.
                 if (reserved == 0)
-                    Interlocked.Increment(ref _live);
+                    Interlocked.Increment(ref _hot.Live);
                 return (batch, reserved);
             }
         }
@@ -203,14 +214,14 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     /// </summary>
     private void Advance(long current, Batch batch, long sealedState)
     {
-        if (Volatile.Read(ref _current) != current)
+        if (Volatile.Read(ref _hot.Current) != current)
             return;
         Batch next = RentBatch();
         long generation = (current >> 32) + 1;
         next.Offset = Volatile.Read(ref batch.Offset) + Aligned(Reserved(sealedState));
         next.Waiters = null;
         Volatile.Write(ref next.State, generation & GenerationMask);
-        if (Interlocked.CompareExchange(ref _current, (generation << 32) | (uint)next.Index, current) != current)
+        if (Interlocked.CompareExchange(ref _hot.Current, (generation << 32) | (uint)next.Index, current) != current)
             _freeBatches.Push(_batches, next.Index); // another thread installed one
     }
 
@@ -236,10 +247,10 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     {
         while (true)
         {
-            int inFlight = Volatile.Read(ref _inFlight);
+            int inFlight = Volatile.Read(ref _hot.InFlight);
             if (inFlight >= _maxInFlight)
                 return;
-            if (Interlocked.CompareExchange(ref _inFlight, inFlight + 1, inFlight) != inFlight)
+            if (Interlocked.CompareExchange(ref _hot.InFlight, inFlight + 1, inFlight) != inFlight)
                 continue;
 
             if (_ready.TryDequeue(_batches, out int index))
@@ -256,7 +267,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
                 continue;
             }
 
-            Interlocked.Decrement(ref _inFlight);
+            Interlocked.Decrement(ref _hot.InFlight);
             if (_ready.IsEmpty)
                 return; // otherwise a batch became ready meanwhile, maybe while its writer found no slot
         }
@@ -268,7 +279,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         while (true)
         {
             ready = null;
-            long current = Volatile.Read(ref _current);
+            long current = Volatile.Read(ref _hot.Current);
             Batch batch = _batches[(int)current];
             long state = Volatile.Read(ref batch.State);
             if ((state & GenerationMask) != ((current >> 32) & GenerationMask) || state < 0 || Reserved(state) == 0)
@@ -323,7 +334,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 
         if (hr < 0 || shortWrite)
             Interlocked.CompareExchange(ref _error, new LogError(hr < 0 ? hr : unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, offset), null);
-        Interlocked.Increment(ref _writes);
+        Interlocked.Increment(ref _hot.Writes);
         Retire(batch, ring, Volatile.Read(ref _error), pump: true);
     }
 
@@ -335,11 +346,11 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         LogRecord? waiters = Interlocked.Exchange(ref batch.Waiters, null);
 
         // A batch is recycled only once the next one is installed (Advance reads its offset until then)
-        long current = Volatile.Read(ref _current);
+        long current = Volatile.Read(ref _hot.Current);
         if ((int)current == batch.Index && ((current >> 32) & GenerationMask) == (Volatile.Read(ref batch.State) & GenerationMask))
             Advance(current, batch, Volatile.Read(ref batch.State));
         _freeBatches.Push(_batches, batch.Index);
-        Interlocked.Decrement(ref _inFlight);
+        Interlocked.Decrement(ref _hot.InFlight);
         RaceWindow.Hook?.Invoke(RaceWindow.LogSlotFreed);
         if (pump)
             Pump();
@@ -356,7 +367,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             count++;
         }
 
-        Interlocked.Add(ref _records, count);
+        Interlocked.Add(ref _hot.Records, count);
         while (first is not null)
         {
             LogRecord? next = first.Next;
@@ -368,7 +379,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             first = next;
         }
 
-        Interlocked.Decrement(ref _live); // last: DisposeAsync completes after the records of the last batch
+        Interlocked.Decrement(ref _hot.Live); // last: DisposeAsync completes after the records of the last batch
         CheckDrained();
     }
 
@@ -416,7 +427,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     /// </remarks>
     private void CheckDrained()
     {
-        if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _appending) != 0 || Volatile.Read(ref _live) != 0)
+        if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _hot.Appending) != 0 || Volatile.Read(ref _hot.Live) != 0)
             return;
         RaceWindow.Hook?.Invoke(RaceWindow.LogDrainCheck);
         if (Interlocked.Exchange(ref _drained, 1) != 0)
