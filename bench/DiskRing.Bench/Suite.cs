@@ -110,7 +110,7 @@ internal sealed partial class Suite
 
         // ---- sequential 1 MiB reads
         yield return new(SeqRead, "FileStream", "sync · 1 thread", false, () => FileStreamSeqRead());
-        yield return new(SeqRead, "FileStream (useAsync)", "async · 1 thread", false, () => FileStreamSeqReadAsync().GetAwaiter().GetResult());
+        yield return new(SeqRead, "FileStream (useAsync)", "async · 1 thread", false, () => Harness.WaitFor(FileStreamSeqReadAsync()));
         yield return new(SeqRead, "RandomAccess.Read +NoBuffering", "sync · 1 thread", false, () => SyncSeqRead());
         yield return new(SeqRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD8", false, () => AsyncSeqRead(8));
         yield return new(SeqRead, "MemoryMappedFile", "1 thread", false, () => MmfSeqRead());
@@ -473,7 +473,7 @@ internal sealed partial class Suite
         try
         {
             long total = 0;
-            pool.ForEachRing(async ring =>
+            Harness.WaitFor(pool.ForEachRing(async ring =>
             {
                 var readers = new Task<long>[depth];
                 for (int w = 0; w < depth; w++)
@@ -482,13 +482,13 @@ internal sealed partial class Suite
                 foreach (Task<long> reader in readers)
                     sum += await reader;
                 Interlocked.Add(ref total, sum);
-            }).GetAwaiter().GetResult();
+            }));
             return new(total, total * Small);
         }
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
 
         async Task<long> Reader(int worker, int workers)
@@ -602,7 +602,7 @@ internal sealed partial class Suite
         RingFile file = RingFile.Open(_dataUncached, pool: pool);
         try
         {
-            return pool.Run(async () =>
+            return Harness.WaitFor(pool.Run(async () =>
             {
                 long bytes = 0, ops = 0;
                 await foreach (IoBlock chunk in file.ScanAsync(0, _seqReadBytes))
@@ -613,12 +613,12 @@ internal sealed partial class Suite
                 }
 
                 return new Counters(bytes / Large, bytes); // per MiB, whatever the chunk size the scan chose
-            }).GetAwaiter().GetResult();
+            }));
         }
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
     }
 
@@ -721,7 +721,7 @@ internal sealed partial class Suite
         try
         {
             long total = 0;
-            pool.ForEachRing(async ring =>
+            Harness.WaitFor(pool.ForEachRing(async ring =>
             {
                 var writers = new Task<long>[depth];
                 for (int w = 0; w < depth; w++)
@@ -730,14 +730,14 @@ internal sealed partial class Suite
                 foreach (Task<long> writer in writers)
                     sum += await writer;
                 Interlocked.Add(ref total, sum);
-            }).GetAwaiter().GetResult();
-            file.FlushAsync().AsTask().GetAwaiter().GetResult();
+            }));
+            Harness.WaitFor(file.FlushAsync().AsTask());
             return new(total, total * Small);
         }
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
 
         async Task<long> Writer(int worker, int workers)
@@ -844,7 +844,7 @@ internal sealed partial class Suite
         try
         {
             prepare?.Invoke(file);
-            return pool.Run(async () =>
+            return Harness.WaitFor(pool.Run(async () =>
             {
                 RingWriter writer = file.CreateWriter(0, parallelism, bufferCount: 8 * parallelism, bufferSize: Large);
                 for (long position = 0; position < bytes; position += Large)
@@ -857,12 +857,12 @@ internal sealed partial class Suite
                 await writer.CompleteAsync(flushToDisk: true);
                 await writer.DisposeAsync();
                 return new Counters(bytes / Large, bytes);
-            }).GetAwaiter().GetResult();
+            }));
         }
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
     }
 
@@ -983,7 +983,7 @@ internal sealed partial class Suite
         {
             long region = _walSize / writers / Small * Small;
             long total = 0;
-            pool.ForEachRing(async ring =>
+            Harness.WaitFor(pool.ForEachRing(async ring =>
             {
                 var tasks = new Task<long>[perRing];
                 for (int w = 0; w < perRing; w++)
@@ -992,7 +992,7 @@ internal sealed partial class Suite
                 foreach (Task<long> t in tasks)
                     sum += await t;
                 Interlocked.Add(ref total, sum);
-            }).GetAwaiter().GetResult();
+            }));
             foreach (Histogram h in histograms)
                 _latency.Merge(h);
             return new(total, total * Small);
@@ -1018,7 +1018,7 @@ internal sealed partial class Suite
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
     }
 }

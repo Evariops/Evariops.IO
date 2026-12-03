@@ -284,6 +284,25 @@ internal static partial class Quick
                 RingPoolStatistics s = current.GetStatistics();
                 double ops = Math.Max(1, s.Operations);
                 long preemptions = current.Rings.Sum(r => r.Preemptions);
+                double continuations = Math.Max(1, s.InlineContinuations + s.HandedOverContinuations);
+                RecordCounters(new()
+                {
+                    ["KernelCallsPerOp"] = s.KernelCalls / ops,
+                    ["SleepsPerOp"] = s.Sleeps / ops,
+                    ["WakeupsPerOp"] = s.Wakeups / ops,
+                    ["DirectShare"] = s.DirectOperations / ops,
+                    ["CallerSubmissionShare"] = s.CallerSubmissions / ops,
+                    ["SubmissionsPerOp"] = s.Submissions / ops,
+                    ["InlineShare"] = s.InlineContinuations / continuations,
+                    ["HandedOverShare"] = s.HandedOverContinuations / continuations,
+                    ["InlineOverruns"] = s.InlineOverruns,
+                    ["ThreadPoolStalls"] = s.ThreadPoolStalls,
+                    ["ActiveRings"] = s.ActiveRings,
+                    ["Rings"] = current.RingCount,
+                    ["ActiveRingChanges"] = current.ActiveRingChanges,
+                    ["WaitTimeouts"] = s.WaitTimeouts,
+                    ["PreemptionsPerOp"] = preemptions / ops,
+                });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
                     $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
             }

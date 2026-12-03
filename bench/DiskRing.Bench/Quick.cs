@@ -87,6 +87,7 @@ internal static partial class Quick
         Console.WriteLine($"noise gate: idle machine load {idle:F2} cores{(idle > 0.5 ? "  ** NOISY: results less reliable **" : "")}{(busy.Count > 0 ? $" ({noise})" : "")}\n");
 
         var samples = cases.ToDictionary(c => c.Id, _ => new List<Sample>());
+        var counters = cases.ToDictionary(c => c.Id, _ => new List<Dictionary<string, double>>());
         var latencies = cases.ToDictionary(c => c.Id, _ => new Histogram());
 
         for (int rep = 0; rep < reps; rep++)
@@ -108,7 +109,10 @@ internal static partial class Quick
                 Sample sample = Meter.Measure(setup.Body);
                 s_phase = "cleanup";
                 s_phaseStart = Stopwatch.GetTimestamp();
-                setup.Cleanup().AsTask().GetAwaiter().GetResult();
+                Harness.WaitFor(setup.Cleanup().AsTask());
+                if (s_counters is { } recorded)
+                    counters[c.Id].Add(recorded);
+                s_counters = null;
                 s_phase = "idle";
                 samples[c.Id].Add(sample);
                 if (setup.Latency is { } h)
@@ -146,6 +150,7 @@ internal static partial class Quick
                 TotalUsPerOpSd = totalSd,
                 P50Us = h.Count > 0 ? h.PercentileMicroseconds(50) : 0,
                 P99Us = h.Count > 0 ? h.PercentileMicroseconds(99) : 0,
+                Counters = counters[c.Id].Count == 0 ? null : counters[c.Id].SelectMany(d => d).GroupBy(kv => kv.Key).ToDictionary(g => g.Key, g => g.Average(kv => kv.Value)),
                 Samples = s,
             });
         }
@@ -174,6 +179,10 @@ internal static partial class Quick
     private static volatile string s_phase = "idle";
     private static long s_phaseStart;
     private static volatile RingPool? s_currentPool;
+    private static Dictionary<string, double>? s_counters;
+
+    /// <summary>Pool counters of the run that just ended (per operation or shares), saved with the case in the JSON.</summary>
+    private static void RecordCounters(Dictionary<string, double> counters) => s_counters = counters;
 
     private static void Log(string message) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] {message}");
 
@@ -389,7 +398,7 @@ internal static partial class Quick
         RingFile nul = RingFile.Open(OperatingSystem.IsLinux() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
         return new Setup(() =>
         {
-            long n = pool.Run(async () =>
+            long n = Harness.WaitFor(pool.Run(async () =>
             {
                 var tasks = new Task<long>[Depth];
                 for (int w = 0; w < Depth; w++)
@@ -398,7 +407,7 @@ internal static partial class Quick
                 foreach (Task<long> t in tasks)
                     total += await t;
                 return total;
-            }).GetAwaiter().GetResult();
+            }));
             return (n, n * Small);
 
             async Task<long> Writer()
@@ -452,8 +461,8 @@ internal static partial class Quick
         return new Setup(() =>
         {
             long n = external
-                ? Task.WhenAll(Enumerable.Range(0, Depth).Select(w => Task.Run(() => Reader(w)))).GetAwaiter().GetResult().Sum()
-                : pool.Run(async () =>
+                ? Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, Depth).Select(w => Task.Run(() => Reader(w))))).Sum()
+                : Harness.WaitFor(pool.Run(async () =>
                 {
                     var tasks = new Task<long>[Depth];
                     for (int w = 0; w < Depth; w++)
@@ -462,7 +471,7 @@ internal static partial class Quick
                     foreach (Task<long> t in tasks)
                         total += await t;
                     return total;
-                }).GetAwaiter().GetResult();
+                }));
             return (n, n * Small);
 
             async Task<long> Reader(int w)
@@ -499,7 +508,7 @@ internal static partial class Quick
         RingFile file = RingFile.Open(s_data, pool: pool);
         return new Setup(() =>
         {
-            long n = onRing ? pool.Run(Consume).GetAwaiter().GetResult() : Consume().AsTask().GetAwaiter().GetResult();
+            long n = onRing ? Harness.WaitFor(pool.Run(Consume)) : Harness.WaitFor(Consume().AsTask());
             return (n, n * Small);
 
             async ValueTask<long> Consume()
@@ -534,7 +543,7 @@ internal static partial class Quick
         return new Setup(() =>
         {
             long total = 0;
-            pool.ForEachRing(async ring =>
+            Harness.WaitFor(pool.ForEachRing(async ring =>
             {
                 RingFile file = files[filePerRing ? ring : 0];
                 var tasks = new Task<long>[depth];
@@ -544,7 +553,7 @@ internal static partial class Quick
                 foreach (Task<long> t in tasks)
                     sum += await t;
                 Interlocked.Add(ref total, sum);
-            }).GetAwaiter().GetResult();
+            }));
             return (total, total * Small);
 
             async Task<long> Reader(RingFile file, int w, int count)
@@ -596,8 +605,8 @@ internal static partial class Quick
         return new Setup(() =>
         {
             long bytes = mode == StreamMode.RingCopyOnRing
-                ? pool!.Run(Consume).GetAwaiter().GetResult()
-                : Consume().AsTask().GetAwaiter().GetResult();
+                ? Harness.WaitFor(pool!.Run(Consume))
+                : Harness.WaitFor(Consume().AsTask());
             if (bytes != StreamBytes)
                 throw new InvalidDataException($"read {bytes} bytes, expected {StreamBytes}");
             return (bytes / Large, bytes);
@@ -640,7 +649,7 @@ internal static partial class Quick
         long regions = new FileInfo(s_data).Length / (Pages * Small);
         return new Setup(() =>
         {
-            long n = pool.Run(async () =>
+            long n = Harness.WaitFor(pool.Run(async () =>
             {
                 var tasks = new Task<long>[Workers];
                 for (int w = 0; w < Workers; w++)
@@ -649,7 +658,7 @@ internal static partial class Quick
                 foreach (Task<long> t in tasks)
                     total += await t;
                 return total;
-            }).GetAwaiter().GetResult();
+            }));
             return (n, n * Small);
 
             async Task<long> Worker(int w)
@@ -710,7 +719,7 @@ internal static partial class Quick
         return new Setup(() =>
         {
             long total = 0;
-            pool.ForEachRing(async ring =>
+            Harness.WaitFor(pool.ForEachRing(async ring =>
             {
                 RingFile file = files[handlePerRing ? ring : 0];
                 var tasks = new Task<long>[depth];
@@ -720,7 +729,7 @@ internal static partial class Quick
                 foreach (Task<long> t in tasks)
                     sum += await t;
                 Interlocked.Add(ref total, sum);
-            }).GetAwaiter().GetResult();
+            }));
             return (total, total * Small);
 
             async Task<long> Writer(RingFile file, int w)
@@ -798,7 +807,7 @@ internal static partial class Quick
         RingFile file = RingFile.Open(s_data, pool: pool);
         return new Setup(() =>
         {
-            long n = Task.WhenAll(Enumerable.Range(0, tasks).Select(w => Task.Run(() => Reader(w)))).GetAwaiter().GetResult().Sum();
+            long n = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, tasks).Select(w => Task.Run(() => Reader(w))))).Sum();
             return (n, n * Small);
 
             async Task<long> Reader(int w)
@@ -831,7 +840,7 @@ internal static partial class Quick
         SafeFileHandle handle = Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
         return new Setup(() =>
         {
-            long n = Task.WhenAll(Enumerable.Range(0, depth).Select(Reader)).GetAwaiter().GetResult().Sum();
+            long n = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, depth).Select(Reader))).Sum();
             return (n, n * Small);
 
             async Task<long> Reader(int w)
@@ -894,7 +903,7 @@ internal static partial class Quick
         RingFile file = RingFile.Open(s_data, pool: pool);
         return new Setup(() =>
         {
-            var result = onRing ? pool.Run(Consume).GetAwaiter().GetResult() : Consume().AsTask().GetAwaiter().GetResult();
+            var result = onRing ? Harness.WaitFor(pool.Run(Consume)) : Harness.WaitFor(Consume().AsTask());
             return result;
 
             async ValueTask<(long, long)> Consume()
@@ -947,7 +956,7 @@ internal static partial class Quick
         var histogram = new Histogram();
         return new Setup(() =>
         {
-            long n = pool.Run(async () =>
+            long n = Harness.WaitFor(pool.Run(async () =>
             {
                 long count = 0;
                 long[] offsets = s_offsets;
@@ -962,7 +971,7 @@ internal static partial class Quick
                 }
 
                 return count;
-            }).GetAwaiter().GetResult();
+            }));
             return (n, n * Small);
         }, async () =>
         {
@@ -978,7 +987,7 @@ internal static partial class Quick
         var histogram = new Histogram();
         return new Setup(() =>
         {
-            long n = Task.Run(async () =>
+            long n = Harness.WaitFor(Task.Run(async () =>
             {
                 long count = 0;
                 long[] offsets = s_offsets;
@@ -993,7 +1002,7 @@ internal static partial class Quick
                 }
 
                 return count;
-            }).GetAwaiter().GetResult();
+            }));
             return (n, n * Small);
         }, () => Done(handle, memory), histogram);
     }
@@ -1001,6 +1010,83 @@ internal static partial class Quick
     // =============================================================================================
     // compare a.json b.json
     // =============================================================================================
+
+    /// <summary>
+    /// A/B of two builds run in alternation (tools/ab.ps1, tools/linux/ab.sh): every JSON of each side is pooled,
+    /// case by case and sample by sample. A difference counts only if it exceeds twice the combined standard
+    /// deviation of the samples, on throughput and on CPU per operation separately. Prints a Markdown table.
+    /// </summary>
+    public static int Ab(string a, string b, string? output)
+    {
+        static Dictionary<string, (string Name, List<double> Throughput, List<double> Cpu, List<double> P50, List<double> P99)> Load(string dir)
+        {
+            var cases = new Dictionary<string, (string, List<double>, List<double>, List<double>, List<double>)>();
+            foreach (string file in Directory.GetFiles(dir, "*.json").Order())
+            {
+                foreach (JsonElement c in JsonDocument.Parse(File.ReadAllText(file)).RootElement.GetProperty("Cases").EnumerateArray())
+                {
+                    string id = c.GetProperty("Id").GetString()!;
+                    if (!cases.TryGetValue(id, out var entry))
+                        cases[id] = entry = (c.GetProperty("Name").GetString()!, [], [], [], []);
+                    foreach (JsonElement s in c.GetProperty("Samples").EnumerateArray())
+                    {
+                        entry.Item2.Add(s.GetProperty(IsBandwidth(id) ? "GBps" : "Iops").GetDouble());
+                        entry.Item3.Add(s.GetProperty("TotalUsPerOp").GetDouble());
+                    }
+
+                    if (c.GetProperty("P50Us").GetDouble() > 0)
+                    {
+                        entry.Item4.Add(c.GetProperty("P50Us").GetDouble());
+                        entry.Item5.Add(c.GetProperty("P99Us").GetDouble());
+                    }
+                }
+            }
+
+            return cases;
+        }
+
+        var left = Load(a);
+        var right = Load(b);
+        if (left.Count == 0 || right.Count == 0)
+        {
+            Console.Error.WriteLine($"no results in {(left.Count == 0 ? a : b)}");
+            return 1;
+        }
+
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine(CultureInfo.InvariantCulture, $"A = `{a}` ({left.Values.First().Throughput.Count} samples per case), B = `{b}` ({right.Values.First().Throughput.Count}). Verdict: the difference exceeds twice the combined standard deviation.");
+        sb.AppendLine();
+        sb.AppendLine("| Case | A | B | B/A | Throughput | A µs/op | B µs/op | B/A | CPU per op | p50 A / B µs |");
+        sb.AppendLine("|---|---:|---:|---:|---|---:|---:|---:|---|---:|");
+        int better = 0, worse = 0;
+        foreach ((string id, var x) in left)
+        {
+            if (!right.TryGetValue(id, out var y))
+                continue;
+            (double ta, double tsa) = MeanSd(x.Throughput);
+            (double tb, double tsb) = MeanSd(y.Throughput);
+            (double ca, double csa) = MeanSd(x.Cpu);
+            (double cb, double csb) = MeanSd(y.Cpu);
+            bool throughput = Math.Abs(tb - ta) > 2 * Math.Sqrt(tsa * tsa + tsb * tsb);
+            bool cpu = Math.Abs(cb - ca) > 2 * Math.Sqrt(csa * csa + csb * csb);
+            string tVerdict = !throughput ? "noise" : tb > ta ? "**B faster**" : "**B slower**";
+            string cVerdict = !cpu ? "noise" : cb < ca ? "**B cheaper**" : "**B costlier**";
+            better += (throughput && tb > ta ? 1 : 0) + (cpu && cb < ca ? 1 : 0);
+            worse += (throughput && tb < ta ? 1 : 0) + (cpu && cb > ca ? 1 : 0);
+            string Format(double v, double sd) => IsBandwidth(id) ? $"{v:F2} ±{sd:F2} GB/s" : $"{v / 1000:#,0.#}K ±{sd / 1000:#,0.#}K";
+            string p50 = x.P50.Count > 0 && y.P50.Count > 0 ? $"{x.P50.Average():F0} / {y.P50.Average():F0}" : "";
+            sb.AppendLine(CultureInfo.InvariantCulture,
+                $"| `{id}` {x.Name} | {Format(ta, tsa)} | {Format(tb, tsb)} | {tb / ta:F2}x | {tVerdict} | {ca:F1} ±{csa:F1} | {cb:F1} ±{csb:F1} | {cb / ca:F2}x | {cVerdict} | {p50} |");
+        }
+
+        sb.AppendLine();
+        sb.AppendLine(CultureInfo.InvariantCulture, $"{better} significant gain(s), {worse} significant loss(es).");
+        string text = sb.ToString();
+        Console.Write(text);
+        if (output is not null)
+            File.WriteAllText(output, text);
+        return 0;
+    }
 
     public static void Compare(string a, string b)
     {

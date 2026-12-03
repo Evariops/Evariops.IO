@@ -36,7 +36,7 @@ internal sealed partial class Suite
 
     private Counters FileStreamRandomReadAsync(int tasks)
     {
-        long ops = Task.WhenAll(Enumerable.Range(0, tasks).Select(t => Task.Run(async () =>
+        long ops = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, tasks).Select(t => Task.Run(async () =>
         {
             await using var stream = new FileStream(_dataCached, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.Asynchronous | FileOptions.RandomAccess);
             byte[] block = new byte[Small];
@@ -51,7 +51,7 @@ internal sealed partial class Suite
                 if ((++n & 7) == 0 && Expired)
                     return n;
             }
-        }))).GetAwaiter().GetResult().Sum();
+        })))).Sum();
         return new(ops, ops * Small);
     }
 
@@ -94,13 +94,13 @@ internal sealed partial class Suite
         finally
         {
             file.Dispose();
-            pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Harness.WaitFor(pool.DisposeAsync().AsTask());
         }
     }
 
     private Counters PoolRandomRead(int callers) => WithDefaultPool(_dataUncached, FileMode.Open, FileAccess.Read, file =>
     {
-        long total = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(async () =>
+        long total = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(async () =>
         {
             ArraySegment<long> segment = Segment(_readOffsets, w, callers);
             long n = 0;
@@ -112,13 +112,13 @@ internal sealed partial class Suite
                 if ((++n & 15) == 0 && Expired)
                     return n;
             }
-        }))).GetAwaiter().GetResult().Sum();
+        })))).Sum();
         return new Counters(total, total * Small);
     });
 
     private Counters PoolRandomWrite(int callers) => WithDefaultPool(_writeUncached, FileMode.Open, FileAccess.Write, file =>
     {
-        long total = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(async () =>
+        long total = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(async () =>
         {
             using RingMemory memory = RingMemory.Allocate(Small);
             ArraySegment<long> segment = Segment(_writeOffsets, w, callers);
@@ -131,12 +131,12 @@ internal sealed partial class Suite
                 if ((++n & 15) == 0 && Expired)
                     return n;
             }
-        }))).GetAwaiter().GetResult().Sum();
-        file.FlushAsync().AsTask().GetAwaiter().GetResult();
+        })))).Sum();
+        Harness.WaitFor(file.FlushAsync().AsTask());
         return new Counters(total, total * Small);
     });
 
-    private Counters PoolScan() => WithDefaultPool(_dataUncached, FileMode.Open, FileAccess.Read, file => Task.Run(async () =>
+    private Counters PoolScan() => WithDefaultPool(_dataUncached, FileMode.Open, FileAccess.Read, file => Harness.WaitFor(Task.Run(async () =>
     {
         long bytes = 0, ops = 0;
         await foreach (IoBlock chunk in file.ScanAsync(0, _seqReadBytes))
@@ -147,9 +147,9 @@ internal sealed partial class Suite
         }
 
         return new Counters(bytes / Large, bytes); // per MiB, whatever the chunk size the scan chose
-    }).GetAwaiter().GetResult());
+    })));
 
-    private Counters PoolStreamRead() => WithDefaultPool(_dataUncached, FileMode.Open, FileAccess.Read, file => Task.Run(async () =>
+    private Counters PoolStreamRead() => WithDefaultPool(_dataUncached, FileMode.Open, FileAccess.Read, file => Harness.WaitFor(Task.Run(async () =>
     {
         await using RingStream stream = file.CreateReadStream();
         byte[] buffer = GC.AllocateUninitializedArray<byte>(Large);
@@ -164,9 +164,9 @@ internal sealed partial class Suite
         }
 
         return new Counters(bytes / Large, bytes);
-    }).GetAwaiter().GetResult());
+    })));
 
-    private Counters PoolSeqWrite(string path, FileMode mode, long bytes, bool stream) => WithDefaultPool(path, mode, FileAccess.ReadWrite, file => Task.Run(async () =>
+    private Counters PoolSeqWrite(string path, FileMode mode, long bytes, bool stream) => WithDefaultPool(path, mode, FileAccess.ReadWrite, file => Harness.WaitFor(Task.Run(async () =>
     {
         if (stream)
         {
@@ -197,13 +197,13 @@ internal sealed partial class Suite
         }
 
         return new Counters(bytes / Large, bytes);
-    }).GetAwaiter().GetResult());
+    })));
 
     private Counters PoolWal(int writers) => WithDefaultPool(_walUncached, FileMode.Open, FileAccess.Write, file =>
     {
         Histogram[] histograms = Enumerable.Range(0, writers).Select(_ => new Histogram()).ToArray();
         long region = _walSize / writers / Small * Small;
-        long total = Task.WhenAll(Enumerable.Range(0, writers).Select(w => Task.Run(async () =>
+        long total = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, writers).Select(w => Task.Run(async () =>
         {
             using RingMemory memory = RingMemory.Allocate(Small);
             Histogram histogram = histograms[w];
@@ -218,7 +218,7 @@ internal sealed partial class Suite
             }
 
             return count;
-        }))).GetAwaiter().GetResult().Sum();
+        })))).Sum();
         foreach (Histogram h in histograms)
             _latency.Merge(h);
         return new Counters(total, total * Small);

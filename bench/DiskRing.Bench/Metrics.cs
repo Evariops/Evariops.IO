@@ -153,6 +153,19 @@ internal readonly record struct Sample(long Ops, long Bytes, double Seconds, dou
     public double ProcessCores => ProcessSeconds / Seconds;
 }
 
+/// <summary>
+/// The one place where the benchmark waits for its measured code. The harness runs on the main thread and
+/// waits there for a run, a flush or a dispose to end: what the entry point of an <c>async Main</c> does for it.
+/// It does not await: its continuation would then run on a ring or a thread-pool thread, and the scenarios
+/// starve and saturate the thread pool on purpose. The measured code itself never blocks on an operation.
+/// </summary>
+internal static class Harness
+{
+    public static T WaitFor<T>(Task<T> run) => run.GetAwaiter().GetResult();
+
+    public static void WaitFor(Task run) => run.GetAwaiter().GetResult();
+}
+
 internal static class Meter
 {
     public static Sample Measure(Func<(long Ops, long Bytes)> body, double idleCores = 0)

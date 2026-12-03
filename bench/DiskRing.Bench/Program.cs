@@ -6,6 +6,7 @@ using DiskRing.Bench;
 //   cases                                                                       list the quick case ids
 //   matrix   --campaign a.json,b.json --quick x.json,y.json --out file.md        the complete comparison, runtimes side by side
 //   compare  a.json b.json                                                      significant differences only
+//   ab       dirA dirB [--out ab.md]                                            A/B of two builds, every JSON of each side pooled (tools/ab.ps1)
 //   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
 //   probe | diag                                                                platform assumptions, NTFS trap
 // common: --dir <bench dir> (Linux: /mnt/diskring/bench)
@@ -36,6 +37,8 @@ switch (command)
     case "compare":
         Quick.Compare(args[1], args[2]);
         break;
+    case "ab":
+        return Quick.Ab(args[1], args[2], Arg("--out"));
     case "bench":
         new Suite(
             dir,

@@ -133,7 +133,7 @@ internal static partial class Quick
             File.Delete(path);
         RingPool pool = NewPool(new RingPoolOptions());
         RingFile file = RingFile.Open(path, create ? FileMode.CreateNew : FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
-        return new Setup(() => Task.Run(async () =>
+        return new Setup(() => Harness.WaitFor(Task.Run(async () =>
         {
             RingWriter writer = file.CreateWriter(0, parallelism, bufferCount: buffersPerRing * parallelism, bufferSize: bufferSize);
             for (long position = 0; position < bytes; position += bufferSize)
@@ -146,7 +146,7 @@ internal static partial class Quick
             await writer.CompleteAsync(flushToDisk: true);
             await writer.DisposeAsync();
             return (bytes / Large, bytes);
-        }).GetAwaiter().GetResult(), async () =>
+        })), async () =>
         {
             file.Dispose();
             await pool.DisposeAsync();

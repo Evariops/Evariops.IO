@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\DiskRing\DiskRing.csproj" />
+    <!-- DR0001/DR0002: the benchmark never blocks on an operation either -->
+    <ProjectReference Include="..\..\src\DiskRing.Analyzers\DiskRing.Analyzers.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(OS)' != 'Windows_NT'">
