@@ -382,14 +382,40 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (hr < 0 || shortWrite)
             Interlocked.CompareExchange(ref _error, new WriteError(hr < 0 ? hr : unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, offset), null);
         ReturnBuffer(buffer);
-        int inFlight = Interlocked.Decrement(ref _inFlight);
-
-        // Both writes above are full fences before the wait is read: the producer publishes its wait before it looks
-        // at the buffers and at _inFlight again. Whoever turns _waiting back to 0 wakes the producer.
-        int waiting = Volatile.Read(ref _waiting);
-        if ((waiting == WaitBuffer || (waiting == WaitDrain && inFlight == 0)) && Interlocked.CompareExchange(ref _waiting, 0, waiting) == waiting)
-            _core.SetResult(_carrier);
+        Interlocked.Decrement(ref _inFlight);
+        WakeProducer();
     }
+
+    /// <summary>
+    /// A ring thread, after it gave a buffer back (both writes above are full fences before the wait is read; the
+    /// producer publishes its wait before it looks at the buffers and at _inFlight again). The wake-up is decided
+    /// once it is owned: whoever turns _waiting back to 0 holds the producer parked, so what it reads then is exact.
+    /// A view taken before is not: the producer may have taken the buffer this completion gave back, and be waiting
+    /// for the next one (replayed by LockFreeRaceTests).
+    /// </summary>
+    private void WakeProducer()
+    {
+        while (true)
+        {
+            int waiting = Volatile.Read(ref _waiting);
+            if (waiting == 0 || !Ready(waiting))
+                return;
+            RaceWindow.Hook?.Invoke(RaceWindow.WriterWake);
+            if (Interlocked.CompareExchange(ref _waiting, 0, waiting) != waiting)
+                return; // the producer took its own wake-up, or another completion owns it (and looks after this one's buffer)
+            if (Ready(waiting))
+            {
+                _core.SetResult(_carrier);
+                RaceWindow.Hook?.Invoke(RaceWindow.WriterWoken);
+                return;
+            }
+
+            // Taken for nothing: given back (a full fence), then looked at again, for what came back meanwhile
+            Interlocked.Exchange(ref _waiting, waiting);
+        }
+    }
+
+    private bool Ready(int waiting) => waiting == WaitBuffer ? HasFreeBuffer : Volatile.Read(ref _inFlight) == 0;
 
     private ValueTask DrainAsync() => Volatile.Read(ref _inFlight) == 0 ? default : Wait(WaitDrain);
 
@@ -399,8 +425,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         Arm();
         short version = _core.Version;
         Interlocked.Exchange(ref _waiting, reason);
-        bool ready = reason == WaitBuffer ? HasFreeBuffer : Volatile.Read(ref _inFlight) == 0;
-        if (ready && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
+        RaceWindow.Hook?.Invoke(RaceWindow.WriterWaitPublished);
+        if (Ready(reason) && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
             return default; // nobody will signal: the core stays unused
         return new ValueTask(this, version);
     }

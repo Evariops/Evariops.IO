@@ -52,6 +52,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     // The open batch: (generation << 32) | index. The generation makes an installation unique (ABA).
     private long _current;
     private int _inFlight;       // write slots taken
+    private int _live;           // batches that hold records and are not retired yet (open, sealed, ready or in flight)
     private LogError? _error;    // the first failed write: every record from then on fails
     private int _disposed;
     private int _appending;      // writers inside AppendAsync
@@ -102,15 +103,19 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 
         // Against DisposeAsync: counted in (a full fence) before _disposed is read; DisposeAsync sets _disposed first.
         Interlocked.Increment(ref _appending);
+        LogRecord? unused = null;
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (Volatile.Read(ref _error) is { } error)
                 throw error.ToException();
 
-            (Batch batch, int place) = Reserve(record.Length);
+            // The record first: nothing may fail between the reservation and the moment the writer leaves the batch.
+            // A writer that never left would hold the batch, and the records of the others in it, for ever.
+            LogRecord waiter = unused = RentRecord();
+            (Batch batch, int place) = Reserve(record.Length); // throws when the log is full
+            unused = null;
             record.CopyTo(new Span<byte>(batch.Memory + place, record.Length));
-            LogRecord waiter = RentRecord();
             waiter.Arm(_file.Pool);
             waiter.InBatch = place;
             short version = waiter.Core.Version;
@@ -120,11 +125,13 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             long state = Interlocked.Add(ref batch.State, -WriterUnit);
             if (state < 0 && Writers(state) == 0)
                 _ready.Enqueue(_batches, batch.Index);
-            Pump();
             return new ValueTask<long>(waiter, version);
         }
         finally
         {
+            if (unused is not null)
+                Return(unused);
+            Pump(); // after a failure too: a batch sealed on the way does not wait for the next append
             if (Interlocked.Decrement(ref _appending) == 0 && Volatile.Read(ref _disposed) != 0)
                 CheckDrained();
         }
@@ -168,7 +175,13 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             }
 
             if (Interlocked.CompareExchange(ref batch.State, state + ((long)length << ReservedShift) + WriterUnit, state) == state)
+            {
+                // The first record of a batch: the batch is live until Retire has completed its records. Counted
+                // before this writer leaves the batch, so before the batch can be written.
+                if (reserved == 0)
+                    Interlocked.Increment(ref _live);
                 return (batch, reserved);
+            }
         }
     }
 
@@ -231,12 +244,14 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 
             if (_ready.TryDequeue(_batches, out int index))
             {
+                RaceWindow.Hook?.Invoke(RaceWindow.LogBatchTaken);
                 Issue(_batches[index]);
                 continue;
             }
 
             if (TrySealOpen(out Batch? open))
             {
+                RaceWindow.Hook?.Invoke(RaceWindow.LogBatchTaken);
                 Issue(open);
                 continue;
             }
@@ -315,6 +330,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     /// <summary>A batch is done (written, or failed): it is recycled, its slot refilled, its records completed.</summary>
     private void Retire(Batch batch, RingThread? ring, LogError? error, bool pump)
     {
+        RaceWindow.Hook?.Invoke(RaceWindow.LogRetiring);
         long offset = batch.Offset;
         LogRecord? waiters = Interlocked.Exchange(ref batch.Waiters, null);
 
@@ -324,6 +340,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             Advance(current, batch, Volatile.Read(ref batch.State));
         _freeBatches.Push(_batches, batch.Index);
         Interlocked.Decrement(ref _inFlight);
+        RaceWindow.Hook?.Invoke(RaceWindow.LogSlotFreed);
         if (pump)
             Pump();
 
@@ -351,6 +368,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             first = next;
         }
 
+        Interlocked.Decrement(ref _live); // last: DisposeAsync completes after the records of the last batch
         CheckDrained();
     }
 
@@ -380,20 +398,28 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return default;
         Pump(); // the open batch, if a slot is free
+        RaceWindow.Hook?.Invoke(RaceWindow.LogDisposing);
         CheckDrained();
         return new ValueTask(_drain, _drain.Core.Version);
     }
 
     /// <summary>
-    /// Disposed, nobody appending, nothing in flight, ready or open: the memory is freed and DisposeAsync completes.
+    /// Disposed, nobody appending, no batch with records left: the memory is freed and DisposeAsync completes.
     /// Called after everything that may be the last step (an append, a completion, the dispose itself).
     /// </summary>
+    /// <remarks>
+    /// Read in this order, the three make a final answer: once the log is disposed and nobody is inside AppendAsync,
+    /// no batch gets a first record any more, so the count of live batches only goes down. Where a batch is (open,
+    /// ready, in flight) is not looked at: read one after the other, those places lie. A completion frees its write
+    /// slot, then takes it again for the next batch: a check that read "no write in flight" in between and "no batch
+    /// waiting" after freed the memory of a batch about to be written (replayed by LockFreeRaceTests).
+    /// </remarks>
     private void CheckDrained()
     {
-        if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _appending) != 0 || Volatile.Read(ref _inFlight) != 0 || !_ready.IsEmpty)
+        if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _appending) != 0 || Volatile.Read(ref _live) != 0)
             return;
-        long current = Volatile.Read(ref _current);
-        if (Reserved(Volatile.Read(ref _batches[(int)current].State)) != 0 || Interlocked.Exchange(ref _drained, 1) != 0)
+        RaceWindow.Hook?.Invoke(RaceWindow.LogDrainCheck);
+        if (Interlocked.Exchange(ref _drained, 1) != 0)
             return;
         for (int i = 0; i < _batches.Count; i++)
             NativeMemory.AlignedFree(_batches[i].Memory);

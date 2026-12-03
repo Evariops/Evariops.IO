@@ -335,29 +335,46 @@ internal static class OpCache
     private const int Capacity = 8;
 
     [ThreadStatic]
-    private static IoOp?[]? t_ops;
-
-    [ThreadStatic]
-    private static int t_count;
+    private static Cache? t_cache;
 
     public static IoOp? TryTake()
     {
-        IoOp?[]? ops = t_ops;
-        if (ops is null || t_count == 0)
+        Cache? cache = t_cache;
+        if (cache is null || cache.Count == 0)
             return null;
-        int i = --t_count;
-        IoOp op = ops[i]!;
-        ops[i] = null;
+        int i = --cache.Count;
+        IoOp op = cache.Ops[i]!;
+        cache.Ops[i] = null;
         return op;
     }
 
     public static bool TryAdd(IoOp op)
     {
-        IoOp?[] ops = t_ops ??= new IoOp?[Capacity];
-        if (t_count == ops.Length)
+        Cache cache = t_cache ??= new Cache();
+        if (cache.Count == Capacity)
             return false;
-        ops[t_count++] = op;
+        cache.Ops[cache.Count++] = op;
         return true;
+    }
+
+    /// <summary>
+    /// The cache of one thread. A ring keeps every operation it created (its registry gives them the index that links
+    /// them in its lock-free stack): an operation dropped with the cache of a thread that ended would never be used
+    /// again and never be collected. When the thread ends, they go back to their rings.
+    /// </summary>
+    private sealed class Cache
+    {
+        public readonly IoOp?[] Ops = new IoOp?[Capacity];
+        public int Count;
+
+        ~Cache()
+        {
+            for (int i = 0; i < Count; i++)
+            {
+                if (Ops[i] is { } op)
+                    op.Home.ReturnShared(op);
+            }
+        }
     }
 }
 

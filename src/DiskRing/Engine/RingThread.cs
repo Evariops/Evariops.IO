@@ -795,8 +795,15 @@ internal sealed unsafe class RingThread
         IoOp? op = OpCache.TryTake();
         if (op is not null)
         {
-            op.Ring = this;
-            return op;
+            if (op.Home.Pool == Pool)
+            {
+                op.Ring = this;
+                return op;
+            }
+
+            // An operation of another pool, used by this thread before: it goes home. Used here, it would keep that
+            // pool's ring (and everything the ring holds) alive for as long as it circulates in this pool.
+            op.Home.ReturnShared(op);
         }
 
         if (_sharedOps.TryPop(OpRegistry, out int index))
@@ -809,8 +816,8 @@ internal sealed unsafe class RingThread
         return new IoOp(this);
     }
 
-    /// <summary>Any thread: an idle operation of this home goes back to its shared stack.</summary>
-    private void ReturnShared(IoOp op)
+    /// <summary>Any thread (the finalizer thread too): an idle operation of this home goes back to its shared stack.</summary>
+    internal void ReturnShared(IoOp op)
     {
         Debug.Assert(op.Home == this);
         op.Ring = this;

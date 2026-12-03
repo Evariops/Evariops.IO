@@ -10,6 +10,19 @@ namespace DiskRing;
 // fails on any lock, blocking wait or concurrent collection.
 
 /// <summary>
+/// Test hook: called with a site number inside the windows where two threads race, so that a test can hold one of
+/// them there while the other acts (LockFreeRaceTests). Null outside those tests: one static read per site.
+/// </summary>
+internal static class RaceWindow
+{
+    public const int WriterWaitPublished = 1, WriterWake = 2, WriterWoken = 3;
+    public const int PumpWaitPublished = 4, PumpWake = 5, PumpWoken = 6;
+    public const int LogRetiring = 7, LogDisposing = 8, LogSlotFreed = 9, LogDrainCheck = 10, LogBatchTaken = 11;
+
+    public static Action<int>? Hook;
+}
+
+/// <summary>
 /// Gives each registered item a stable index, so that lock-free stacks can link items by index and tag their head
 /// against ABA (<see cref="IndexStack"/>). Chunks double in size (64, 128, 256... items): memory follows the number of
 /// items, and an index never moves. Items are never removed: register only pooled objects.

@@ -88,6 +88,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private int _pumpQueued;           // the PumpItem is posted and has not started yet
     private int _consumerWaits;        // written by the consumer: times it found no block (the ring grows a scan's read-ahead)
     private int _waitsSeen;            // ring
+    private volatile bool _grown;      // ring: a scan's read-ahead is at its limits, the consumer's waits no longer matter
+    private int _disposeQueued;        // the DisposeItem is posted: a work item is in one inbox at a time
     private int _consumerWaiting;      // 1 while the consumer waits; whoever turns it back to 0 owns the wake-up
     private bool _started;             // consumer
     private bool _consumerDisposing;
@@ -178,7 +180,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private ValueTask DirectDispose()
     {
         if (!_ring.IsCurrent)
-            return new ValueTask(this, HopVersion(_disposeItem));
+            return Interlocked.Exchange(ref _disposeQueued, 1) != 0 ? default : new ValueTask(this, HopVersion(_disposeItem));
         if (TryDispose())
             return default;
         _core.Reset();
@@ -262,9 +264,15 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (TryConsume(out bool hasBlock))
             return new ValueTask<bool>(hasBlock);
 
-        // Nothing ready: the ring grows a scan's read-ahead (the consumer keeps up with the device) and refills
-        Volatile.Write(ref _consumerWaits, _consumerWaits + 1);
-        SchedulePump();
+        // Nothing ready. A scan that can still grow tells the ring: the consumer keeps up with the device, more
+        // read-ahead would help. Otherwise nothing is posted (it would wake a ring that sleeps on the device for
+        // nothing): the window is refilled when blocks are released.
+        if (_scan && !_grown)
+        {
+            Volatile.Write(ref _consumerWaits, _consumerWaits + 1);
+            SchedulePump();
+        }
+
         _core.Reset();
         _core.RunAsynchronously = true; // never resume the consumer inline on the ring
         short version = _core.Version;
@@ -274,6 +282,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         while (true)
         {
             Interlocked.Exchange(ref _consumerWaiting, 1);
+            RaceWindow.Hook?.Invoke(RaceWindow.PumpWaitPublished);
             if (!Available || Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
                 return new ValueTask<bool>(this, version); // the ring wakes us (or already took the wake-up)
             if (TryConsume(out hasBlock))
@@ -415,13 +424,30 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     /// </summary>
     private void WakeConsumer()
     {
-        if (Available && Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) == 1)
+        if (!Available)
+            return;
+        RaceWindow.Hook?.Invoke(RaceWindow.PumpWake);
+        if (Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
+            return; // not waiting (it looks by itself), or it took its own wake-up
+
+        // The wake-up is owned: the consumer is parked and takes nothing, so this view is exact. The one above is not:
+        // the consumer may have taken that block since, and be waiting for the next one (replayed by LockFreeRaceTests).
+        if (Available)
+        {
             _core.SetResult(_carrier);
+            RaceWindow.Hook?.Invoke(RaceWindow.PumpWoken);
+        }
+        else
+        {
+            Interlocked.Exchange(ref _consumerWaiting, 1); // taken for nothing: given back; only this thread publishes
+        }
     }
 
     private ValueTask PumpDispose()
     {
         _consumerDisposing = true;
+        if (Interlocked.Exchange(ref _disposeQueued, 1) != 0)
+            return default; // disposed already (or being disposed)
         if (_current is { } op)
         {
             _current = null;
@@ -503,6 +529,8 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             _depth++;
         if (_blockLength < _maxBlockLength)
             _blockLength = Math.Min(_blockLength * 2, _maxBlockLength);
+        if (_depth == _window && _blockLength == _maxBlockLength)
+            _grown = true;
     }
 
     private void Refill()

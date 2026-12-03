@@ -85,6 +85,30 @@ public sealed class RingFileTests : IAsyncLifetime
         });
     }
 
+    // A work item is in one inbox at a time (a lock-free intrusive stack): a second DisposeAsync issued before the first
+    // one ran posted the same item twice, which links it to itself. Now the second call does nothing.
+    [Fact]
+    public async Task Disposing_an_off_ring_enumerator_twice_at_once_is_harmless()
+    {
+        string path = NewContentFile(1 << 20);
+        using RingFile file = Open(path);
+        for (int round = 0; round < 20; round++)
+        {
+            await Task.Run(async () =>
+            {
+                IAsyncEnumerator<IoBlock> blocks = (round % 2 == 0 ? file.ScanAsync(chunkSize: 65536) : file.ReadManyAsync(new long[] { 0, 65536, 131072 }, 4096)).GetAsyncEnumerator();
+                Assert.True(await blocks.MoveNextAsync());
+                ValueTask first = blocks.DisposeAsync();
+                ValueTask second = blocks.DisposeAsync();
+                await first;
+                await second;
+            }).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        using IoLease after = await file.ReadAsync(0, 4096); // the ring still serves
+        Assert.Equal(Expected(0), after.Span[0]);
+    }
+
     // ---- single operations ---------------------------------------------------------------------
 
     [Fact]

@@ -7,7 +7,7 @@ namespace DiskRing.Tests;
 /// <summary>The library takes no lock (docs/experiments.md, phase 13), and its lock-free building blocks hold under stress.</summary>
 public class LockFreeTests
 {
-    // Types whose use means a thread may wait for another one to release something (or a collection that locks inside)
+    // Types whose use means a thread may wait for another one to release something (or a type that locks inside)
     private static readonly string[] s_forbiddenTypes =
     [
         "System.Threading.Monitor", "System.Threading.Lock", "System.Threading.SpinLock", "System.Threading.SpinWait",
@@ -15,6 +15,15 @@ public class LockFreeTests
         "System.Threading.EventWaitHandle", "System.Threading.ManualResetEvent", "System.Threading.ManualResetEventSlim",
         "System.Threading.AutoResetEvent", "System.Threading.ReaderWriterLock", "System.Threading.ReaderWriterLockSlim",
         "System.Threading.Barrier", "System.Threading.CountdownEvent", "System.Threading.LazyInitializer", "System.Lazy`1",
+        "System.Threading.ThreadLocal`1", "System.Threading.Timer", "System.Threading.PeriodicTimer", "System.Threading.Tasks.Parallel",
+        "System.Runtime.CompilerServices.ConditionalWeakTable`2", "System.Buffers.ArrayPool`1",
+    ];
+
+    // Native locks a P/Invoke could bring in (the waits on the kernel for work or I/O are not locks: events, futex, io_uring_enter)
+    private static readonly string[] s_forbiddenImports =
+    [
+        "CriticalSection", "SRWLock", "Mutex", "Semaphore", "WaitOnAddress", "ConditionVariable", "LockFile",
+        "pthread_mutex", "pthread_rwlock", "pthread_cond", "pthread_spin", "sem_wait", "flock", "lockf",
     ];
 
     // Members that block or spin on another thread's progress
@@ -28,6 +37,9 @@ public class LockFreeTests
     // A processor pause is allowed only where a ring polls its completion queue (the kernel, not another thread)
     private static readonly string[] s_pollingLoops = ["DiskRing.RingThread.WaitForWork", "DiskRing.PullRing.Wait"];
 
+    // A tripwire, not a proof: it sees every lock taken through an API (lock, Monitor, a synchronized method, a
+    // concurrent collection, a native lock), not one written by hand as a loop on Interlocked, and not a wake-up
+    // decided on a stale view (LockFreeRaceTests replays those).
     [Fact]
     public void The_library_references_no_lock_and_no_blocking_wait()
     {
@@ -40,8 +52,23 @@ public class LockFreeTests
         foreach (TypeReferenceHandle handle in metadata.TypeReferences)
         {
             string name = FullName(metadata, handle);
-            if (s_forbiddenTypes.Contains(name) || name.StartsWith("System.Collections.Concurrent.", StringComparison.Ordinal))
+            if (s_forbiddenTypes.Contains(name) || name.StartsWith("System.Collections.Concurrent.", StringComparison.Ordinal)
+                || name.StartsWith("System.Threading.Channels.", StringComparison.Ordinal))
                 found.Add(name);
+        }
+
+        foreach (MethodDefinitionHandle handle in metadata.MethodDefinitions)
+        {
+            MethodDefinition method = metadata.GetMethodDefinition(handle);
+            if ((method.ImplAttributes & System.Reflection.MethodImplAttributes.Synchronized) != 0)
+                found.Add($"[MethodImpl(Synchronized)] on {metadata.GetString(method.Name)}"); // an implicit Monitor
+            if ((method.Attributes & System.Reflection.MethodAttributes.PinvokeImpl) != 0)
+            {
+                MethodImport import = method.GetImport();
+                string native = import.Name.IsNil ? metadata.GetString(method.Name) : metadata.GetString(import.Name);
+                if (s_forbiddenImports.Any(lockName => native.Contains(lockName, StringComparison.OrdinalIgnoreCase)))
+                    found.Add($"P/Invoke {native}");
+            }
         }
 
         foreach (MemberReferenceHandle handle in metadata.MemberReferences)
@@ -105,6 +132,37 @@ public class LockFreeTests
         blob.ReadSignatureTypeCode(); // class or value type
         EntityHandle generic = blob.ReadTypeHandle();
         return generic.Kind == HandleKind.TypeReference ? FullName(metadata, (TypeReferenceHandle)generic) : null;
+    }
+
+    // A ring keeps every operation it created (the registry behind its lock-free stack): the ones a thread held in
+    // its cache when it ended must come back, or each thread that ends would leak them for good.
+    [Fact]
+    public async Task Operations_cached_by_a_thread_that_ends_go_back_to_their_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 0, BufferSize = 4096 });
+        RingThread ring = pool.Rings[0];
+        int before = ring.IdleOps;
+        CacheOnAThreadThatEnds(ring, 5);
+        for (int attempt = 0; attempt < 50 && ring.IdleOps < before + 5; attempt++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            await Task.Delay(20);
+        }
+
+        Assert.Equal(before + 5, ring.IdleOps);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void CacheOnAThreadThatEnds(RingThread ring, int count)
+    {
+        var thread = new Thread(() =>
+        {
+            for (int i = 0; i < count; i++)
+                Assert.True(OpCache.TryAdd(new IoOp(ring)));
+        });
+        thread.Start();
+        thread.Join();
     }
 
     private sealed class Item(int id)
