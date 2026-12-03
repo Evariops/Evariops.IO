@@ -176,8 +176,10 @@ handed-over continuations are not started for 1 ms keeps them.
   is 5 to 15 % faster at 16 to 64 committers (236K against 218K commits/s at 16). `RingLog` wins on CPU there, and
   on throughput beyond about a hundred committers.
 - **Continuations resumed on the thread pool** (`ExternalContinuations.ThreadPool`, not the default) on Windows:
-  since the library takes no lock (phase 13), a caller no longer submits into a sleeping ring itself; 16 callers
-  read 172K/s instead of 208K. The default mode does not depend on it.
+  since the library takes no lock (phase 13), a caller no longer submits into a sleeping ring itself. That mode
+  lost 12 to 17 % at light load (16 callers: 172K/s instead of 208K) and collapses next to a pool starved by
+  blocking calls (63 reads/s instead of 45K, like .NET 11's own API), while next to a busy pool it went from 32K to
+  495K. The default mode does not depend on it.
 - **Sequential writes**: at the device's ceiling like the best .NET code (0.97x rewriting a file, for 30 % less CPU;
   0.99x creating one).
 - **Code that blocks on an operation** (`.Result`, `.Wait()`): not supported; the analyzer shipped with the package

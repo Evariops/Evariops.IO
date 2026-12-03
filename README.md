@@ -72,7 +72,8 @@ situation allows.
   structures: an inbox that costs one CAS per post, a bitmap for the buffers they give back, a tagged stack of
   pooled operations. `RingLog` writers reserve their place and copy their records in parallel (1.29M durable
   commits/s at 256 committers). No thread ever waits for another one, only for the kernel; a test fails if the
-  assembly references a lock, a blocking wait or a concurrent collection.
+  assembly references a lock, a blocking wait or a concurrent collection, and the races found in the lock-free
+  protocols are replayed by tests that hold one thread inside the window.
 - **Adaptive resumption.** The continuation of thread-pool code runs inline on the ring thread while the ring
   has spent less than 100 µs in such continuations during its turn, and goes to the thread pool's
   high-priority queue otherwise. A continuation that holds a ring for more than 400 µs suspends inlining on
@@ -187,7 +188,7 @@ software path (the library, .NET, the kernel's io_uring and block layers inside 
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 121 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 126 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)
