@@ -40,7 +40,7 @@ internal static partial class Quick
             Console.WriteLine($"{c.Id,-24} {c.Name}");
     }
 
-    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u.", "p12."];
+    private static readonly string[] s_optIn = ["x.", "m.", "r.", "c3.", "e.", "g.", "t.", "i.", "u.", "p12.", "p13."];
 
     /// <summary>The cases whose id starts with one of the comma-separated prefixes of <paramref name="filter"/>.</summary>
     private static QuickCase[] Select(string? filter) => Cases().Where(c => (filter is null
@@ -64,14 +64,14 @@ internal static partial class Quick
         s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
         s_write = Path.Combine(dir, "write-uncached.bin");
         bool Wants(params string[] prefixes) => filter is not null && filter.Split(',').Any(f => prefixes.Any(p => f.StartsWith(p)));
-        if (filter is null || Wants("r", "x.k15", "x.def", "i.", "u.", "p12."))
+        if (filter is null || Wants("r", "x.k15", "x.def", "i.", "u.", "p12.", "p13."))
         {
             TestData.Ensure(s_write, (long)Sizes.WriteGiB << 30);
             s_writeOffsets = TestData.RandomBlockOffsets((long)Sizes.WriteGiB << 30, 2 << 20, seed: 12);
         }
 
         s_stream = Path.Combine(dir, "stream.bin");
-        if (Wants("t", "i.", "x.def"))
+        if (Wants("t", "i.", "x.def", "p13."))
             TestData.Ensure(s_stream, StreamBytes);
 
         if (Wants("c3"))
@@ -342,6 +342,8 @@ internal static partial class Quick
         foreach (QuickCase c in LinuxCases())
             yield return c;
         foreach (QuickCase c in Phase12Cases())
+            yield return c;
+        foreach (QuickCase c in Phase13Cases())
             yield return c;
     }
 

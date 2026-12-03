@@ -223,7 +223,10 @@ internal static partial class Quick
     /// <paramref name="maxBatch"/> bytes, <paramref name="batchesInFlight"/> writes in flight); a log half full is replaced by a
     /// new one over the same range.
     /// </summary>
-    private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16)
+    /// <param name="fromThreadPool">The committers are thread-pool code (the default: they are started on the rings).</param>
+    /// <param name="starved">Every thread-pool worker is then blocked.</param>
+    private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16,
+        bool fromThreadPool = false, bool starved = false)
     {
         const long Region = 1L << 20; // 256 records per committer, rewritten in turn: preparing 256 committers stays quick
         string path = Path.Combine(Path.GetDirectoryName(s_data)!, "commit-quick.bin");
@@ -273,7 +276,9 @@ internal static partial class Quick
                     MakeWritten(pool, file, logSize);
                 log = file.CreateLog(0, logSize, maxBatch, batchesInFlight);
             }
-            all = Task.WhenAll(Enumerable.Range(0, writers).Select(w => pool.Run(() => Committer(w))));
+            all = fromThreadPool
+                ? Task.WhenAll(Enumerable.Range(0, writers).Select(w => Task.Run(async () => await Committer(w))))
+                : Task.WhenAll(Enumerable.Range(0, writers).Select(w => pool.Run(() => Committer(w))));
         }
 
         void NetCommitter(int w)
@@ -344,9 +349,11 @@ internal static partial class Quick
         }
 
         Thread.Sleep(300);
+        ManualResetEventSlim? gate = starved ? StarvePool() : null;
         return Window(load, async () =>
         {
             load.Stop = true;
+            gate?.Set();
             await all;
             if (log is not null)
                 await log.DisposeAsync();

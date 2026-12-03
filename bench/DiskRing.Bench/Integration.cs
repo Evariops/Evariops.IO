@@ -43,6 +43,63 @@ internal static partial class Quick
 
         /// <summary>The thread pool is saturated by CPU-bound work items of 2 ms.</summary>
         Busy,
+
+        /// <summary>A thread allocates garbage at a steady rate: the garbage collector stops every thread many times per second.</summary>
+        Collecting,
+
+        /// <summary>A live heap and a blocking full collection of it ten times per second: every thread stops for milliseconds each time.</summary>
+        Pausing,
+    }
+
+    /// <summary>
+    /// Keeps a graph of small objects alive (built before this returns) and forces a blocking full collection of it
+    /// every 100 ms until the workload stops: every thread is stopped for the time it takes to mark it.
+    /// </summary>
+    private static void PauseTheWorld(Workload load)
+    {
+        var live = new object[2 << 20];
+        for (int i = 0; i < live.Length; i++)
+            live[i] = new byte[32];
+        GC.Collect();
+        new Thread(() =>
+        {
+            long pauses = 0, ticks = 0;
+            while (!load.Stop)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                ticks += Stopwatch.GetTimestamp() - t0;
+                pauses++;
+                Thread.Sleep(100);
+            }
+
+            GC.KeepAlive(live);
+            Console.WriteLine($"           {pauses} forced collections, {ticks * 1000.0 / Stopwatch.Frequency / Math.Max(1, pauses):F1} ms each");
+        }) { IsBackground = true, Name = "pauses" }.Start();
+    }
+
+    /// <summary>Blocks every worker of the thread pool until the returned gate is set (the blockers queued behind them keep it starved).</summary>
+    private static ManualResetEventSlim StarvePool()
+    {
+        var gate = new ManualResetEventSlim(false);
+        for (int k = 0; k < 4096; k++)
+            ThreadPool.UnsafeQueueUserWorkItem(static g => ((ManualResetEventSlim)g!).Wait(), gate);
+        Thread.Sleep(300); // every worker has taken a blocker
+        return gate;
+    }
+
+    /// <summary>Garbage at about 3 GB per second until the workload stops: tens of collections of generation 0 per second.</summary>
+    private static void CollectGarbage(Workload load)
+    {
+        new Thread(() =>
+        {
+            while (!load.Stop)
+            {
+                for (int i = 0; i < 100; i++)
+                    GC.KeepAlive(new byte[32 << 10]);
+                Thread.Sleep(1);
+            }
+        }) { IsBackground = true, Name = "garbage" }.Start();
     }
 
     private static string Id(Api api) => api switch
@@ -296,6 +353,9 @@ internal static partial class Quick
                     ["HandedOverShare"] = s.HandedOverContinuations / continuations,
                     ["InlineOverruns"] = s.InlineOverruns,
                     ["ThreadPoolStalls"] = s.ThreadPoolStalls,
+                    ["InlinePauses"] = current.Rings.Sum(r => r.InlinePauses),
+                    ["Drainers"] = PoolContinuations.Captures,
+                    ["Drained"] = PoolContinuations.Drained,
                     ["ActiveRings"] = s.ActiveRings,
                     ["Rings"] = current.RingCount,
                     ["ActiveRingChanges"] = current.ActiveRingChanges,
@@ -350,10 +410,17 @@ internal static partial class Quick
         ManualResetEventSlim? gate = null;
         if (pressure == Pressure.Starved)
         {
-            gate = new ManualResetEventSlim(false);
-            for (int k = 0; k < 4096; k++)
-                ThreadPool.UnsafeQueueUserWorkItem(static g => ((ManualResetEventSlim)g!).Wait(), gate);
-            Thread.Sleep(300); // every worker has taken a blocker
+            gate = StarvePool();
+        }
+        else if (pressure == Pressure.Collecting)
+        {
+            CollectGarbage(load);
+            Thread.Sleep(300);
+        }
+        else if (pressure == Pressure.Pausing)
+        {
+            PauseTheWorld(load);
+            Thread.Sleep(300);
         }
         else if (pressure == Pressure.Busy)
         {
@@ -546,6 +613,7 @@ internal static partial class Quick
         });
 
         var background = new List<Task>();
+        ManualResetEventSlim? gate = null;
         if (pressure == Pressure.Busy)
         {
             for (int k = 0; k < Environment.ProcessorCount * 2; k++)
@@ -560,11 +628,17 @@ internal static partial class Quick
                 }));
             }
         }
+        else if (pressure == Pressure.Starved)
+        {
+            Thread.Sleep(300); // the reader is running before the pool stops
+            gate = StarvePool();
+        }
 
         Thread.Sleep(300);
         return Window(load, async () =>
         {
             load.Stop = true;
+            gate?.Set();
             await reader;
             await Task.WhenAll(background);
             file?.Dispose();
