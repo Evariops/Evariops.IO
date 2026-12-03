@@ -167,6 +167,7 @@ thread pool, unchanged at saturation.
 | `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `ReadScatterAsync` / `WriteGatherAsync` (a contiguous range to or from separate 4 KiB pages in one request), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `CreateReadStream` / `CreateWriteStream`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
 | `IoLease` / `IoBlock` | A read result in ring memory: owned (dispose it) / borrowed from an enumeration. |
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
+| `RingLog` | A durable append-only log (`RingFile.CreateLog`): `AppendAsync` returns a record's offset once it is durable; concurrent records share write-through writes (group commit). |
 | `RingStream` | A `Stream` for code that takes one: `RingStream.OpenRead`/`OpenWrite`, or `RingFile.CreateReadStream` (seekable, read-ahead) / `CreateWriteStream` (write-behind). Async only, closed with `await using`; `CopyToAsync` hands the chunks to the destination without a copy. |
 | `RingMemory` | 4 KiB-aligned native memory, already pinned. |
 | `RingPoolStatistics` | Counters of a pool: operations, direct operations, inline and handed-over continuations, overruns, thread-pool stalls, submissions (and those made by callers), sleeps, refused operations, kernel calls, wake-ups, wait timeouts; gauges: in flight, waiting, active rings. `RingPool.Backend` names the engine. |
