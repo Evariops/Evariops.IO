@@ -7,7 +7,7 @@ line says otherwise.
 
 - [At a glance](#at-a-glance)
 - [Every .NET file API, on Windows](#every-net-file-api-on-windows) · [Reading](#reading) · [Writing](#writing) · [Durable commits](#durable-commits)
-- [Next to a busy or starved thread pool](#next-to-a-busy-or-starved-thread-pool) · [Many callers, overload](#many-callers-overload)
+- [Next to a busy or starved thread pool](#next-to-a-busy-or-starved-thread-pool) · [Garbage collections](#garbage-collections) · [Many callers, overload](#many-callers-overload)
 - [Linux specifics](#linux-specifics) · [Where DiskRing does not win](#where-diskring-does-not-win)
 - [How it was measured](#how-it-was-measured)
 
@@ -24,9 +24,11 @@ Throughput, then CPU per operation (process + interrupts), .NET 10.
 | 256 callers, 5 µs of CPU per block | 603K/s | **953K/s** | 1.58x |
 | Sequential read | 11.6 GB/s (hand-written QD8), 3.3 GB/s (`FileStream`) | **13.7 GB/s** · 56 µs/MiB | 1.19x (4.2x `FileStream`) |
 | 256 writers, 4 KiB | 373K/s | **486K/s** | 1.30x |
-| Durable 4 KiB commits, 256 committers (`RingLog`) | 545K/s · 51 µs | **1.29M/s** · 11 µs | 2.4x, ⅕ of the CPU |
+| Durable 4 KiB commits, 256 committers (`RingLog`) | 545K/s · 51 µs | **1.36M/s** · 10 µs | 2.5x, ⅕ of the CPU |
 | 64 readers next to a thread pool busy with CPU work | 46K/s · p50 234 µs | **673K/s** · p50 86 µs | 14.6x |
 | 64 readers, thread pool starved by blocking code | 20K/s (0 on .NET 11) | **626K/s** | 31x |
+| Sequential read, thread pool starved by blocking code | 1 MiB/s (`FileStream`) | **11.6 GB/s** | |
+| 256 readers, a blocking full garbage collection every 100 ms | 735K/s | **954K/s** | 1.30x |
 | 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 1.52x |
 
 **Linux**, WSL 2 (16 virtual processors), `null_blk` RAM disk with a 50 µs latency, XFS. .NET has no
@@ -96,12 +98,27 @@ cost no thread hop, long ones keep the whole thread pool.
 |---|---:|---:|
 | `FileStream.ReadAsync`, 1 MiB | 3.3 GB/s | 2.37 GB/s |
 | Best .NET (8 overlapping 1 MiB reads, hand-written) | 11.6 GB/s | |
-| `RingStream.ReadAsync`, 1 MiB | 10.9 GB/s | 14.4 GB/s |
+| `RingStream.ReadAsync`, 1 MiB | 13.3 GB/s | 14.4 GB/s |
 | `ScanAsync` | **13.7 GB/s** · 56 µs of CPU per MiB | **15.6 GB/s** · 84 µs of CPU per MiB (16.1 with 1 MiB chunks) |
 | fio, io_uring, 1 MiB at QD 8 (native) | | 13.3 GB/s |
 
 The read-ahead of a scan follows its consumer: one 128 KiB chunk in flight at first, one more and twice as large
-(up to 4 x 4 MiB) each time the consumer has to wait for the device.
+(up to 4 x 4 MiB) each time the consumer has to wait for the device. (`RingStream.ReadAsync` on Windows: 10.9 GB/s
+in the campaign of 2026-12-02, 13.1 to 13.3 GB/s on 2026-12-03 from the builds before and after the last changes.)
+
+### Many small files
+
+512 files of 64 KiB, each opened, read whole in four reads and closed (files per second, then CPU per file):
+
+| Callers | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+|---:|---:|---:|---:|---:|
+| 1 | 2,620 · 424 µs | **2,747** · 280 µs | 2,683 | **3,144** |
+| 16 | 28.1K · 366 µs | **29.9K** · 288 µs | 40.8K | **48.1K** |
+| 64 | 63.9K · 367 µs | **67.1K** · 373 µs | 44.9K | **170K** |
+
+A file opened for reading costs one open: each ring opens its own handle of it only after 256 operations, and the
+handle for synchronous calls after 32 (before that change the library read these files 13 to 31 % slower than
+.NET on Windows).
 
 ## Writing
 
@@ -127,12 +144,16 @@ is a FUA write); the best .NET code is one synchronous write-through write per c
 | 1 | 26.0K · 27 µs | **27.2K** · 26 µs | 26.6K · 21 µs |
 | 16 | **236K** · 44 µs | 218K · 42 µs | 203K · 36 µs |
 | 64 | **533K** · 52 µs | 473K · 41 µs | 520K · **20 µs** |
-| 256 | 545K · 51 µs | 544K · 37 µs | **1.29M · 11 µs** |
+| 256 | 545K · 51 µs | 544K · 37 µs | **1.36M · 10 µs** |
 
 - `RingLog` (`file.CreateLog(start, length)`) is a durable append-only log whose concurrent appends share
   write-through writes (group commit, up to 16 writes in flight). Its writers reserve their place and copy their
-  records in parallel, without a lock: 2.4 times the best .NET code at 256 committers for a fifth of the CPU, as
-  fast at 64 for 40 % of the CPU.
+  records in parallel, without a lock: 2.5 times the best .NET code at 256 committers for a fifth of the CPU, as
+  fast at 64 for 40 % of the CPU. (The 256-committer cell was measured again, in alternation with the build before,
+  once the words its writers share were moved apart: 1.30M → 1.36M; the other cells did not move.)
+- Committers that are thread-pool code keep committing when the pool is starved: 160K commits/s from 16 of them and
+  about 400K from 64 through a `RingLog` (159K and 497K with a healthy pool), 221K and 481K with a write-through
+  write per commit.
 - Write, then `FlushAsync`, from many writers: on Windows the flushes of a file issued while one runs share the next
   one (64 committers: 279K commits/s instead of 79K).
 - On Linux, a write-through write into written extents (`TrySetValidLength`) is one FUA write: 12.8K commits/s from
@@ -150,6 +171,32 @@ is a FUA write); the best .NET code is one synchronous write-through write per c
 
 The rings run above normal priority and their continuations do not wait for a thread-pool worker; a ring whose
 handed-over continuations are not started for 1 ms keeps them.
+
+Some awaiters always resume through the thread pool: the consumer of a scan or of a stream, a `RingLog` appended
+from thread-pool code, every caller with `ExternalContinuations.ThreadPool`. When the pool starts nothing for
+100 ms, threads of the library (`DiskRing continuations`) run those continuations until it does again. Every
+worker of the pool blocked:
+
+| | Windows: .NET | Windows: DiskRing | Linux: DiskRing |
+|---|---:|---:|---:|
+| Sequential read, `FileStream` / `RingStream.ReadAsync` 1 MiB | 1 MiB/s | **10.3 GB/s** | 17.8 GB/s |
+| Sequential read, `ScanAsync` | | **11.6 GB/s** | 15.9 GB/s |
+| `RingLog`, 64 committers in thread-pool code | | **397K** commits/s | 405K |
+| 64 readers, every continuation on the thread pool | 20K (0 on .NET 11) | **485K** | 547K |
+
+Before these threads existed, the same cases gave on Windows 16 and 32 MiB/s, 128 commits/s and 63 reads/s.
+
+### Garbage collections
+
+A collection stops every thread, the rings too. 256 callers reading 4 KiB blocks (.NET 10, 3 reps):
+
+| | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+|---|---:|---:|---:|---:|
+| A thread allocating 3 GB/s (tens of collections per second) | 846K | **1.06M** | 258K | **991K** |
+| A blocking full collection of 2 million live objects every 100 ms | 735K | **954K** | 269K | **898K** |
+
+A pause is not held against the continuation it interrupted: charged as an overrun, it suspended inline
+resumption on every ring (650K instead of 921K in the second case).
 
 ## Many callers, overload
 
@@ -177,9 +224,12 @@ handed-over continuations are not started for 1 ms keeps them.
   on throughput beyond about a hundred committers.
 - **Continuations resumed on the thread pool** (`ExternalContinuations.ThreadPool`, not the default) on Windows:
   since the library takes no lock (phase 13), a caller no longer submits into a sleeping ring itself. That mode
-  lost 12 to 17 % at light load (16 callers: 172K/s instead of 208K) and collapses next to a pool starved by
-  blocking calls (63 reads/s instead of 45K, like .NET 11's own API), while next to a busy pool it went from 32K to
-  495K. The default mode does not depend on it.
+  lost 12 to 17 % at light load (16 callers: 172K/s instead of 208K), while next to a busy pool it went from 32K to
+  495K and next to a starved one from 45K to 485K. The default mode does not depend on it.
+- **Many small files** on Windows: opening, reading and closing 64 KiB files is level with .NET (2,747 against
+  2,620 files/s from one caller, 67K against 64K from 64), for 20 to 35 % less CPU up to 16 callers: the open and
+  the close are the cost, and they are the same for both. On Linux: 3,144 against 2,683 from one caller, 170K
+  against 45K from 64.
 - **Sequential writes**: at the device's ceiling like the best .NET code (0.97x rewriting a file, for 30 % less CPU;
   0.99x creating one).
 - **Code that blocks on an operation** (`.Result`, `.Wait()`): not supported; the analyzer shipped with the package
@@ -199,11 +249,13 @@ handed-over continuations are not started for 1 ms keeps them.
   sequential reads a hand-written pipeline of 8 overlapping requests.
 - **Dates**: Windows reads, writes and pool pressure, 2026-12-02 (phase 9; re-checked by A/B on 2026-12-03, no
   change beyond the noise); Windows durable commits and `RingLog`, 2026-12-03 after phase 13 (no lock left in the
-  library: default-mode scenarios unchanged, alternated with the build before); Linux, 2026-12-03 after the
+  library: default-mode scenarios unchanged, alternated with the build before); starved consumers, garbage
+  collections and small files, 2026-12-03 on both systems; Linux, 2026-12-03 after the
   performance audit (phase 11), with a probe sampling the host's CPU during the runs (the machine is shared). On
   Linux the .NET baselines at 256 callers and beyond vary by up to a quarter from one run to the next, and
   `FileStream` sequential reads on .NET 11 from 2.2 to 7.9 GB/s; DiskRing stays within 5 %.
 - **Detail**: every API and shape on three runtimes in [comparison.md](comparison.md) (Windows) and
   [comparison-linux.md](comparison-linux.md); every experiment and decision in [experiments.md](experiments.md).
 - **Reproduce**: `bench/DiskRing.Bench` (`quick --filter i.` for these scenarios, `quick --filter p12.commit` for
-  commits, `bench` for the API campaign); `tools/ab.ps1` and `tools/linux/ab.sh` compare two builds in alternation.
+  commits, `quick --filter p13.` for starved consumers, collections and small files, `bench` for the API campaign);
+  `tools/ab.ps1` and `tools/linux/ab.sh` compare two builds in alternation.

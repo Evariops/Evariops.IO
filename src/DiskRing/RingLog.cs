@@ -11,9 +11,9 @@ namespace DiskRing;
 /// <para>Up to <c>maxWritesInFlight</c> write-through writes are in flight. A record that finds a free slot is
 /// written at once, alone if need be: there is no timer, and a writer alone waits for its own write only. A record
 /// appended while every slot is busy joins the next batch, written as soon as a slot frees; a batch holds at most
-/// <c>maxBatchSize</c> bytes. Measured on Windows (NVMe, 4 KiB records): 256 concurrent committers make 886K
-/// commits/s at 9 µs of CPU each, against 511K at 50 µs with one synchronous write-through write per commit
-/// (the best .NET code) and 525K at 37 µs with one <see cref="RingFile.WriteAsync"/> per commit.</para>
+/// <c>maxBatchSize</c> bytes. Measured on Windows (NVMe, 4 KiB records): 256 concurrent committers make 1.36M
+/// commits/s at 10 µs of CPU each, against 545K at 51 µs with one synchronous write-through write per commit
+/// (the best .NET code) and 544K at 37 µs with one <see cref="RingFile.WriteAsync"/> per commit.</para>
 /// <para>A batch starts at an aligned offset and is padded with zeros to the file's alignment: the offset of a
 /// record (the result of <see cref="AppendAsync"/>) is that of its batch plus its place in the batch. Each record
 /// is durable when its task completes; records of different batches may become durable out of order. Records

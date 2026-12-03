@@ -38,9 +38,11 @@ with the .NET file APIs (`RandomAccess` on a NoBuffering handle), .NET 10. Throu
 | Hundreds of callers reading 4 KiB | 931K/s | **1.07M/s** | 251K/s | **1.21M/s** |
 | Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.37 GB/s (`FileStream`) | **15.6 GB/s** |
 | 256 writers, 4 KiB | 373K/s | **486K/s** | 267K/s | **1.17M/s** |
-| Durable commits, 256 committers | 545K/s · 51 µs | **1.29M/s** · 11 µs (`RingLog`) | | |
+| Durable commits, 256 committers | 545K/s · 51 µs | **1.36M/s** · 10 µs (`RingLog`) | | |
 | Readers next to a busy thread pool | 46K/s | **673K/s** | 281K/s | **663K/s** |
 | Readers next to a starved thread pool | 20K/s (0 on .NET 11) | **626K/s** | 226K/s | **714K/s** |
+| Sequential read next to a starved thread pool | 1 MiB/s (`FileStream`) | **11.6 GB/s** | | **15.9 GB/s** |
+| 256 readers, a full garbage collection every 100 ms | 735K/s | **954K/s** | 269K/s | **898K/s** |
 | 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 316K/s | **1.12M/s** |
 
 Windows: Samsung 9100 PRO with BitLocker and an EDR. Linux: WSL 2 with 16 virtual processors on the same machine, a
@@ -70,7 +72,7 @@ situation allows.
   Every operation is a pooled `IValueTaskSource`: a steady stream of awaits allocates nothing (tested).
 - **No lock anywhere.** A ring's state belongs to its thread; other threads reach it through lock-free
   structures: an inbox that costs one CAS per post, a bitmap for the buffers they give back, a tagged stack of
-  pooled operations. `RingLog` writers reserve their place and copy their records in parallel (1.29M durable
+  pooled operations. `RingLog` writers reserve their place and copy their records in parallel (1.36M durable
   commits/s at 256 committers). No thread ever waits for another one, only for the kernel; a test fails if the
   assembly references a lock, a blocking wait or a concurrent collection, and the races found in the lock-free
   protocols are replayed by tests that hold one thread inside the window.
@@ -79,7 +81,12 @@ situation allows.
   high-priority queue otherwise. A continuation that holds a ring for more than 400 µs suspends inlining on
   that ring for 100 times its duration; a ring whose handed-over continuations are not started for 1 ms (a
   starved pool) keeps them. Short continuations cost no hop, CPU-heavy ones keep the whole thread pool, and
-  blocking code cannot hold a ring for more than about 1 % of its time.
+  blocking code cannot hold a ring for more than about 1 % of its time. A garbage collection is not held against
+  the continuation it interrupted.
+- **A starved thread pool stops nobody.** The consumer of a scan or a stream, a log appended from thread-pool
+  code: some awaiters always resume through the pool. When it starts nothing for 100 ms, threads of the library
+  take over what was bound for it, and what it never started, until it works again (a scan next to a pool whose
+  every worker is blocked: 11.6 GB/s, against 32 MiB/s before and 1 MiB/s for `FileStream`).
 - **Direct I/O for solo flows.** A ring with nothing in flight that receives single operations one after the
   other (a commit loop, a chain of dependent lookups) runs them through a synchronous call on its own file
   object: the thread is woken inside the call, as it would be in a blocking write. The I/O ring is used when
@@ -92,7 +99,8 @@ situation allows.
   (up to 4) and chunks twice as large (up to 4 MiB). A fast consumer reaches the device ceiling at 56 µs of
   CPU per MiB; a slow one (a server streaming files to its clients) keeps 256 KiB per scan.
 - **One file object per ring.** Writes through one file object serialize in the kernel: each ring reopens
-  the file for itself, which the default share mode of a file opened for writing allows.
+  the file for itself, which the default share mode of a file opened for writing allows. A file opened for
+  reading does so only after 256 operations: a small file read once costs one open.
 
 ## Using it well
 
@@ -188,7 +196,7 @@ software path (the library, .NET, the kernel's io_uring and block layers inside 
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 126 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 129 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)

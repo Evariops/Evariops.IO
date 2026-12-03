@@ -667,7 +667,7 @@ public sealed unsafe class RingFile : IDisposable
     /// <param name="maxBatchSize">Bytes of records one write carries at most (default 64 KiB; a multiple of 4096).</param>
     /// <param name="maxWritesInFlight">
     /// Writes of the log in flight at once (default 16). Measured with 256 committers of 4 KiB records on an NVMe
-    /// drive: 1 write in flight 218K commits/s, 4 518K, 16 886K.
+    /// drive: 1 write in flight 218K commits/s, 4 518K, 16 886K (when appends still took a lock; 1.36M with 16 since).
     /// </param>
     public RingLog CreateLog(long start, long length, int maxBatchSize = 64 << 10, int maxWritesInFlight = 16)
     {

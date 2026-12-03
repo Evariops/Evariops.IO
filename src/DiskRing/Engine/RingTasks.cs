@@ -367,9 +367,10 @@ internal static class ThreadPoolHighPriority
 /// starts by taking what the rings of the stalled pool handed over lately and the pool never started (each ring
 /// remembers its last ones), and the pool items left behind find nothing when a worker gets to them at last.</para>
 /// <para>A drainer leaves when nothing came for 2 ms (the I/O is idle), or when a probe item queued to the pool
-/// every 200 ms was started within 1 ms (the pool is fine again). More drainers come (one per logical processor at
-/// most) while rings still see their continuations wait: heavy or blocking continuations then run in parallel.
-/// Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like the thread pool.</para>
+/// (every 20 ms once one started late) was started within 1 ms (the pool is fine again). More drainers come (one
+/// per logical processor at most) while rings still see their continuations wait: heavy or blocking continuations
+/// then run in parallel. Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like
+/// the thread pool.</para>
 /// </remarks>
 internal static class PoolContinuations
 {
