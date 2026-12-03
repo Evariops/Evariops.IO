@@ -100,7 +100,6 @@ DiskRing.RingPoolOptions.Rings.init -> void
 DiskRing.RingPoolOptions.SpinBeforeSleep.get -> System.TimeSpan
 DiskRing.RingPoolOptions.SpinBeforeSleep.init -> void
 DiskRing.RingPoolStatistics
-DiskRing.RingPoolStatistics.CallerSubmissions.get -> long
 DiskRing.RingPoolStatistics.DirectOperations.get -> long
 DiskRing.RingPoolStatistics.HandedOverContinuations.get -> long
 DiskRing.RingPoolStatistics.InFlight.get -> int

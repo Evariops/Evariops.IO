@@ -151,12 +151,6 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool DirectIo { get; init; } = true;
 
-    /// <summary>
-    /// A caller outside the rings that finds its ring asleep builds and submits its operation itself, on its
-    /// own thread, instead of posting it to the inbox and waking the ring thread to do it.
-    /// </summary>
-    internal bool CallerSubmits { get; init; } = true;
-
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 
@@ -280,13 +274,12 @@ public sealed record RingPoolOptions
 public readonly struct RingPoolStatistics
 {
     internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps,
-        long byCallers, long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings)
+        long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings)
     {
         KernelCalls = kernelCalls;
         Wakeups = wakeups;
         WaitTimeouts = waitTimeouts;
         ActiveRings = activeRings;
-        CallerSubmissions = byCallers;
         RefusedOperations = refused;
         InFlight = inFlight;
         Waiting = waiting;
@@ -323,9 +316,6 @@ public readonly struct RingPoolStatistics
 
     /// <summary>Times a ring thread went to sleep because it had nothing to do.</summary>
     public long Sleeps { get; }
-
-    /// <summary>Operations that a caller outside the rings built and submitted itself because its ring was asleep.</summary>
-    public long CallerSubmissions { get; }
 
     /// <summary>Operations refused by <see cref="RingPoolOptions.QueueLimit"/>.</summary>
     public long RefusedOperations { get; }
@@ -371,17 +361,29 @@ public sealed class RingPool : IAsyncDisposable
     private readonly bool _adaptiveRings;
     private readonly long _regulationPeriod;
     private long _nextRegulation;
-    private long _lastRegulation;
-    private readonly long[] _lastIdle;
-    private readonly long[] _lastShed;
-    private readonly long[] _lastCompletions;
-    private readonly long[] _lastPreemptions;
-    private long _contendedUntil;
     private int _contended;
-    private double _preemptionRate;
-    private double _load;
-    private int _regulating;
     internal long ActiveRingChanges;
+
+    // The state of the regulation, without a lock and without allocating. The published state is never written. A
+    // ring that regulates computes the next state into a snapshot of its own, publishes it by CAS, and takes the one
+    // it replaced as its own snapshot for next time. Before writing into its snapshot a ring marks it (Seq = -1): a
+    // ring still computing from that state (it read it before the swap, then was preempted) sees the mark and drops
+    // its work. No ring ever waits for another one.
+    private Regulation _regulation;
+    private readonly Regulation[] _regulationSnapshots; // one per ring, owned by that ring
+
+    private sealed class Regulation(int rings)
+    {
+        public long Seq;
+        public long Time;
+        public readonly long[] Idle = new long[rings];
+        public readonly long[] Shed = new long[rings];
+        public readonly long[] Completions = new long[rings];
+        public readonly long[] Preemptions = new long[rings];
+        public long ContendedUntil;
+        public double PreemptionRate;
+        public double Load;
+    }
 
     [ThreadStatic]
     private static RingPool? t_lastPool;
@@ -398,13 +400,12 @@ public sealed class RingPool : IAsyncDisposable
         _rings = new RingThread[Options.Rings];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
-        _lastIdle = new long[_rings.Length];
-        _lastShed = new long[_rings.Length];
-        _lastCompletions = new long[_rings.Length];
-        _lastPreemptions = new long[_rings.Length];
         _regulationPeriod = Stopwatch.Frequency / 50;
-        _lastRegulation = Stopwatch.GetTimestamp();
-        _nextRegulation = _lastRegulation + _regulationPeriod;
+        _regulation = new Regulation(_rings.Length) { Time = Stopwatch.GetTimestamp() };
+        _regulationSnapshots = new Regulation[_rings.Length];
+        for (int i = 0; i < _rings.Length; i++)
+            _regulationSnapshots[i] = new Regulation(_rings.Length);
+        _nextRegulation = _regulation.Time + _regulationPeriod;
         try
         {
             for (int i = 0; i < _rings.Length; i++)
@@ -541,20 +542,16 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
     internal bool Contended => Volatile.Read(ref _contended) != 0;
 
-    /// <summary>Ring thread, often: adjusts the number of active rings once per period (P1).</summary>
-    internal void MaybeRegulate(long now)
+    /// <summary>Ring thread <paramref name="ring"/>, often: adjusts the number of active rings once per period (P1).</summary>
+    internal void MaybeRegulate(long now, int ring)
     {
-        if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation) || Interlocked.Exchange(ref _regulating, 1) != 0)
+        if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation))
             return;
-        try
-        {
-            if (now >= _nextRegulation)
-                Regulate(now);
-        }
-        finally
-        {
-            Volatile.Write(ref _regulating, 0);
-        }
+        Regulation previous = Volatile.Read(ref _regulation);
+        long seq = Volatile.Read(ref previous.Seq);
+        if (seq < 0 || now - previous.Time < _regulationPeriod)
+            return;
+        Regulate(previous, seq, now, ring);
     }
 
     /// <summary>
@@ -565,38 +562,41 @@ public sealed class RingPool : IAsyncDisposable
     /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
     /// more than one ring fewer per period.
     /// </summary>
-    private void Regulate(long now)
+    private void Regulate(Regulation previous, long seq, long now, int ring)
     {
-        long window = now - _lastRegulation;
+        long window = now - previous.Time;
         if (window <= 0)
             return;
-        int active = _active;
+        Regulation state = _regulationSnapshots[ring];
+        Interlocked.Exchange(ref state.Seq, -1); // a ring still computing from it (it was published) drops its work
+        state.Time = now;
+        int active = Volatile.Read(ref _active);
         double busy = 0;
         long load = 0, shed = 0, completions = 0, preempted = 0;
         for (int i = 0; i < _rings.Length; i++)
         {
-            RingThread ring = _rings[i];
-            long idle = ring.IdleTicksAt(now);
-            long preemptions = ring.Preemptions;
+            RingThread r = _rings[i];
+            long idle = r.IdleTicksAt(now);
+            long preemptions = r.Preemptions;
             if (i < active)
             {
-                busy += Math.Clamp(1 - (double)(idle - _lastIdle[i]) / window, 0, 1);
-                preempted += preemptions - _lastPreemptions[i];
+                busy += Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
+                preempted += preemptions - previous.Preemptions[i];
             }
 
-            _lastIdle[i] = idle;
-            _lastPreemptions[i] = preemptions;
-            load += ring.InFlight + ring.Waiting;
-            long s = Volatile.Read(ref ring.Shed), c = Volatile.Read(ref ring.Completions);
-            shed += s - _lastShed[i];
-            completions += c - _lastCompletions[i];
-            _lastShed[i] = s;
-            _lastCompletions[i] = c;
+            state.Idle[i] = idle;
+            state.Preemptions[i] = preemptions;
+            load += r.InFlight + r.Waiting;
+            long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
+            shed += s - previous.Shed[i];
+            completions += c - previous.Completions[i];
+            state.Shed[i] = s;
+            state.Completions[i] = c;
         }
 
         busy /= active;
-        _load = (_load * 3 + load) / 4;
-        int next = Math.Clamp((int)Math.Ceiling(_load / Options.RingFlows), 1, _rings.Length);
+        state.Load = (previous.Load * 3 + load) / 4;
+        int next = Math.Clamp((int)Math.Ceiling(state.Load / Options.RingFlows), 1, _rings.Length);
         if (busy > Options.RingGrowBusy || (completions >= 64 && shed * 8 > completions))
             next = Math.Max(next, Math.Min(_rings.Length, active * 2));
 
@@ -605,11 +605,9 @@ public sealed class RingPool : IAsyncDisposable
         // Measured per ring and 20 ms: 4.6 next to a busy thread pool, 31 with 64 blocking threads; 0.4 to 1.1 with
         // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
         // workers (write completions) on a few rings is not contention.
-        _preemptionRate = (_preemptionRate * 3 + (double)preempted / active) / 4;
-        if (_preemptionRate >= 2)
-            _contendedUntil = now + Stopwatch.Frequency;
-        bool contended = now < _contendedUntil;
-        Volatile.Write(ref _contended, contended ? 1 : 0);
+        state.PreemptionRate = (previous.PreemptionRate * 3 + (double)preempted / active) / 4;
+        state.ContendedUntil = state.PreemptionRate >= 2 ? now + Stopwatch.Frequency : previous.ContendedUntil;
+        bool contended = now < state.ContendedUntil;
         if (contended)
             next = _rings.Length;
         if (next < active)
@@ -619,25 +617,37 @@ public sealed class RingPool : IAsyncDisposable
             next = busy * active / (active - 1) < Options.RingGrowBusy * 0.8 ? active - 1 : active;
         }
 
-        _lastRegulation = now;
+        // Dropped if the previous state was rewritten while we read it (its new owner marked it), or if another ring
+        // published first. Otherwise published, and the previous state is this ring's snapshot from now on.
+        Interlocked.MemoryBarrier();
+        if (Volatile.Read(ref previous.Seq) != seq)
+            return;
+        Volatile.Write(ref state.Seq, seq + 1);
+        if (Interlocked.CompareExchange(ref _regulation, state, previous) != previous)
+            return;
+        _regulationSnapshots[ring] = previous;
+        Volatile.Write(ref _contended, contended ? 1 : 0);
         Volatile.Write(ref _nextRegulation, now + _regulationPeriod);
         if (next != active)
         {
             Volatile.Write(ref _active, next);
-            ActiveRingChanges++;
+            Interlocked.Increment(ref ActiveRingChanges);
         }
     }
 
-    // Windows of the default shape are kept for the next scan: their pages are already faulted in.
-    private readonly System.Collections.Concurrent.ConcurrentQueue<ScanWindow> _scanWindows = new();
-    private int _scanWindowCount;
-    private const int CachedScanWindows = 2; // their chunks stay allocated: up to 20 MiB each after a fast scan
+    // Windows of the default shape are kept for the next scan: their pages are already faulted in. Two slots, each
+    // taken and filled by an atomic exchange. Their chunks stay allocated: up to 20 MiB each after a fast scan.
+    private readonly ScanWindow?[] _scanWindows = new ScanWindow?[2];
 
     internal ScanWindow RentScanWindow(int chunks)
     {
-        if (_scanWindows.TryDequeue(out ScanWindow? cached))
+        for (int i = 0; i < _scanWindows.Length; i++)
         {
-            Interlocked.Decrement(ref _scanWindowCount);
+            if (Volatile.Read(ref _scanWindows[i]) is null)
+                continue;
+            ScanWindow? cached = Interlocked.Exchange(ref _scanWindows[i], null);
+            if (cached is null)
+                continue;
             if (cached.Count >= chunks)
                 return cached;
             cached.Free();
@@ -648,16 +658,18 @@ public sealed class RingPool : IAsyncDisposable
 
     internal void ReturnScanWindow(ScanWindow window)
     {
-        bool cacheable = Volatile.Read(ref _disposed) == 0;
-        if (cacheable)
+        if (Volatile.Read(ref _disposed) == 0)
         {
-            if (Interlocked.Increment(ref _scanWindowCount) <= CachedScanWindows)
+            for (int i = 0; i < _scanWindows.Length; i++)
             {
-                _scanWindows.Enqueue(window);
+                if (Interlocked.CompareExchange(ref _scanWindows[i], window, null) is not null)
+                    continue;
+                // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed
+                // is read again; DisposeAsync sets _disposed before it empties them.
+                if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref _scanWindows[i], null, window) == window)
+                    window.Free();
                 return;
             }
-
-            Interlocked.Decrement(ref _scanWindowCount);
         }
 
         window.Free();
@@ -693,7 +705,7 @@ public sealed class RingPool : IAsyncDisposable
     /// </summary>
     public RingPoolStatistics GetStatistics()
     {
-        long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, byCallers = 0, refused = 0;
+        long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, refused = 0;
         long kernelCalls = 0, wakeups = 0, timeouts = 0;
         int inFlight = 0, waiting = 0;
         foreach (RingThread ring in _rings)
@@ -706,7 +718,6 @@ public sealed class RingPool : IAsyncDisposable
             stalls += Volatile.Read(ref ring.PoolStalls);
             submissions += Volatile.Read(ref ring.Submits);
             sleeps += Volatile.Read(ref ring.Sleeps);
-            byCallers += Volatile.Read(ref ring.CallerSubmits);
             refused += ring.Refused;
             kernelCalls += ring.KernelCalls;
             wakeups += ring.WakesSent;
@@ -715,7 +726,7 @@ public sealed class RingPool : IAsyncDisposable
             waiting += ring.Waiting;
         }
 
-        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, byCallers, refused, inFlight, waiting,
+        return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, refused, inFlight, waiting,
             kernelCalls, wakeups, timeouts, Volatile.Read(ref _active));
     }
 
@@ -740,8 +751,8 @@ public sealed class RingPool : IAsyncDisposable
             ring.Stop();
         foreach (RingThread ring in _rings)
             await ring.Exited.ConfigureAwait(false);
-        while (_scanWindows.TryDequeue(out ScanWindow? window))
-            window.Free();
+        for (int i = 0; i < _scanWindows.Length; i++)
+            Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
         if (s_shared == this)
             Interlocked.CompareExchange(ref s_shared, null, this);
     }

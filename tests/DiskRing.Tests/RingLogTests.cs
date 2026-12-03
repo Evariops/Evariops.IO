@@ -70,6 +70,25 @@ public sealed class RingLogTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Steady_state_appends_on_a_ring_allocate_nothing()
+    {
+        using RingFile file = RingFile.Open(Path.Combine(_dir, "alloc.bin"), FileMode.Create, FileAccess.ReadWrite, pool: _pool);
+        file.SetLength(64 << 20);
+        await using RingLog log = file.CreateLog(0, 64 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 4);
+        byte[] record = Record(1, 1, 512);
+        long allocated = await _pool.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++) // warm-up: pools, registries, tiering
+                await log.AppendAsync(record);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 2000; i++)
+                await log.AppendAsync(record);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        });
+        Assert.Equal(0, allocated);
+    }
+
+    [Fact]
     public async Task A_record_that_does_not_fit_is_refused()
     {
         using RingFile file = RingFile.Open(Path.Combine(_dir, "small.bin"), FileMode.Create, FileAccess.ReadWrite, pool: _pool);

@@ -23,6 +23,11 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 {
     /// <summary>The ring the operation runs on. Set again when an idle operation is rented for another ring (<see cref="OpCache"/>).</summary>
     public RingThread Ring;
+
+    /// <summary>The ring that created it: its index in that ring's registry links it in that ring's shared stack.</summary>
+    public readonly RingThread Home;
+    public readonly int PoolIndex;
+
     public RingCompletionCore Core;
 
     public OpKind Kind;
@@ -53,9 +58,10 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public bool Released;             // a held flush whose preceding operations have completed
 
     // Concurrent flushes of a file share one flush (RingThread.TryShareFlush): the flush in flight is the leader; the
-    // flushes issued meanwhile wait for the next one, whose leader serves them as its followers
+    // flushes issued meanwhile wait for the next one, whose leader serves them as its followers (linked by FlushNext)
     public bool FlushLeader;
-    public List<IoOp>? FlushFollowers;
+    public IoOp? FlushFollowers;
+    public IoOp? FlushNext;
 
     // scatter/gather: segment list (pinned array, reused) and the pins that keep the pages in place
     private ulong[]? _segments;
@@ -65,7 +71,12 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     /// <summary>Entries in the segment list: one per page on Windows, one per run of contiguous pages on Linux.</summary>
     public int Segments;
 
-    public IoOp(RingThread ring) => Ring = ring;
+    public IoOp(RingThread ring)
+    {
+        Ring = ring;
+        Home = ring;
+        PoolIndex = ring.OpRegistry.Register(this);
+    }
 
     public bool Succeeded => Result >= 0;
 
@@ -244,6 +255,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Released = false;
         FlushLeader = false;
         FlushFollowers = null;
+        FlushNext = null;
         Segments = 0;
         Done = false;
         Result = 0;
@@ -315,8 +327,8 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
 
 /// <summary>
 /// A few idle operations kept by each thread outside the rings (P6). An operation recycled off-ring (its awaiter
-/// resumed on the thread pool) is rented again by that thread's next operation, for whatever ring, without the
-/// ring's shared lock.
+/// resumed on the thread pool) is rented again by that thread's next operation, for whatever ring, without
+/// touching the ring's shared stack.
 /// </summary>
 internal static class OpCache
 {
@@ -354,9 +366,14 @@ internal static class OpCache
 /// for the next one, started as soon as it ends: one flush serves them all, and each of them is still started after
 /// it was issued, so it covers every write completed before it (RingThread.TryShareFlush).
 /// </summary>
+/// <remarks>
+/// One word, changed by CAS: null when no flush runs, <see cref="Running"/> when one runs and none waits, otherwise
+/// the latest flush that waits, on a stack linked by <see cref="IoOp.FlushNext"/>. Flushes push themselves; the leader
+/// that ends takes the whole stack (no ABA: nothing else pops).
+/// </remarks>
 internal sealed class FlushGroup
 {
-    public readonly object Lock = new();
-    public bool Running;
-    public List<IoOp> Waiting = [];
+    public static readonly object Running = new();
+
+    public object? State;
 }

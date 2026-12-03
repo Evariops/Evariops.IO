@@ -304,7 +304,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Thread_pool_callers_find_an_idle_ring_and_submit_themselves()
+    public async Task Thread_pool_callers_wake_a_sleeping_ring_through_its_inbox()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ResumeCallersOnRing = false });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
@@ -312,16 +312,14 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         for (int i = 0; i < 50; i++)
         {
-            // each read starts on this (non-ring) thread while the ring sleeps
+            // each read starts on a thread-pool thread while the ring sleeps: posted (one CAS), the ring woken
             Assert.Equal(4096, await Task.Run(async () => await file.ReadAsync(i * 4096L, memory.Memory)));
             await Task.Delay(1);
         }
 
         RingPoolStatistics statistics = pool.GetStatistics();
-        if (pool.Backend.StartsWith("io_uring", StringComparison.Ordinal))
-            Assert.Equal(0, statistics.CallerSubmissions); // io_uring ties a request to its submitting thread: only rings submit
-        else
-            Assert.True(statistics.CallerSubmissions >= 25, $"only {statistics.CallerSubmissions} of 50 operations were submitted by their caller");
+        Assert.Equal(50, statistics.Operations);
+        Assert.True(statistics.Wakeups >= 25, $"only {statistics.Wakeups} wake-ups for 50 reads posted to a sleeping ring");
     }
 
     [Fact]

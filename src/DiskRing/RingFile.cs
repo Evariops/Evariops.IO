@@ -148,31 +148,30 @@ public sealed unsafe class RingFile : IDisposable
     {
         if (_access == 0 || ring.Pool != Pool)
             return -1;
-        lock (Handle)
-        {
-            _directHandles ??= new nint[ring.Pool.RingCount * 2];
-            _directSafeHandles ??= new SafeFileHandle?[ring.Pool.RingCount * 2];
-        }
+        // Each ring fills its own slots; the tables are created once, by whichever ring comes first (CAS).
+        // The safe handles first: whoever sees the raw table sees them.
+        int count = ring.Pool.RingCount * 2;
+        SafeFileHandle?[] safeHandles = Volatile.Read(ref _directSafeHandles) ?? Interlocked.CompareExchange(ref _directSafeHandles, new SafeFileHandle?[count], null) ?? _directSafeHandles!;
+        nint[] handles = Volatile.Read(ref _directHandles) ?? Interlocked.CompareExchange(ref _directHandles, new nint[count], null) ?? _directHandles!;
 
         uint flags = (_flags & 0xFFFF0000 & ~FILE_FLAG_OVERLAPPED) | (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0);
         SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, flags);
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
-            return _directHandles[slot] = -1; // the share mode does not allow another file object
+            return handles[slot] = -1; // the share mode does not allow another file object
         }
 
-        _directSafeHandles[slot] = reopened;
-        return _directHandles[slot] = reopened.DangerousGetHandle();
+        safeHandles[slot] = reopened;
+        return handles[slot] = reopened.DangerousGetHandle();
     }
 
     private IORING_HANDLE_REF[] InitRingRefs(int count)
     {
-        lock (Handle)
-        {
-            _ringHandles ??= new SafeFileHandle?[count];
-            return _ringRefs ??= new IORING_HANDLE_REF[count];
-        }
+        // Created once, by whichever ring comes first (CAS); the handles first: whoever sees the refs sees them.
+        if (Volatile.Read(ref _ringHandles) is null)
+            Interlocked.CompareExchange(ref _ringHandles, new SafeFileHandle?[count], null);
+        return Volatile.Read(ref _ringRefs) ?? Interlocked.CompareExchange(ref _ringRefs, new IORING_HANDLE_REF[count], null) ?? _ringRefs!;
     }
 
     public SafeFileHandle Handle { get; }
@@ -705,7 +704,7 @@ public sealed unsafe class RingFile : IDisposable
             throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
         if (onRing)
             ring.Issue(op);
-        else if (!ring.TryIssueFromCaller(op))
+        else
             ring.PostOperation(op);
         return version;
     }

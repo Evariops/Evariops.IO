@@ -171,9 +171,9 @@ internal sealed unsafe class IoRingEngine : RingEngine
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>
-    /// K-15: a manual-reset completion event stays signaled while the ring is busy (completions then skip its
-    /// lock). Clear it, then the caller looks at the queue once more: a completion published after that check
-    /// signals it again. Done even with nothing in flight: a caller may submit an operation while the ring sleeps.
+    /// K-15: a manual-reset completion event stays signaled while the ring is busy (completions then skip the
+    /// kernel's event lock). Clear it, then the caller looks at the queue once more: a completion published after
+    /// that check signals it again.
     /// </summary>
     public override bool PrepareSleep()
     {

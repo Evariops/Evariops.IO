@@ -140,9 +140,6 @@ internal abstract unsafe class RingEngine : IDisposable
     {
     }
 
-    /// <summary>Whether a thread other than the ring thread may build and submit (while holding the ring's turn).</summary>
-    public virtual bool AcceptsOtherSubmitters => true;
-
     /// <summary>Whether <see cref="Sleep"/> submits what was built (one system call for both) instead of needing <see cref="Submit"/> first.</summary>
     public virtual bool SleepSubmits => false;
 

@@ -291,7 +291,6 @@ internal static partial class Quick
                     ["SleepsPerOp"] = s.Sleeps / ops,
                     ["WakeupsPerOp"] = s.Wakeups / ops,
                     ["DirectShare"] = s.DirectOperations / ops,
-                    ["CallerSubmissionShare"] = s.CallerSubmissions / ops,
                     ["SubmissionsPerOp"] = s.Submissions / ops,
                     ["InlineShare"] = s.InlineContinuations / continuations,
                     ["HandedOverShare"] = s.HandedOverContinuations / continuations,

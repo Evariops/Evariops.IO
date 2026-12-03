@@ -67,7 +67,7 @@ internal sealed unsafe class UringEngine : RingEngine
     private ulong* _wakeValue;            // what a wake-up read writes into (read mode only)
     private bool _wakeArmed;
     private int _closing;
-    private int _wakers;                  // threads inside Wake: the eventfd is not closed under them
+    private int _eventFdRefs = 1;         // the engine's reference and those of the threads inside Wake: the last one closes the eventfd
 
     private const uint IORING_SQ_CQ_OVERFLOW = 1u << 1;
 
@@ -210,13 +210,6 @@ internal sealed unsafe class UringEngine : RingEngine
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
     public override bool RegisteredBuffers => _registered;
-
-    /// <summary>
-    /// Never: the completion work of an io_uring request runs on the thread that submitted it, and the kernel
-    /// cancels a thread's requests when that thread exits. A thread-pool thread that submitted an operation (or
-    /// the wake-up request) and then retires would cancel it. Only the ring thread submits.
-    /// </summary>
-    public override bool AcceptsOtherSubmitters => false;
 
     /// <summary>io_uring's drain would also wait for the wake-up poll, which never completes on its own (B1).</summary>
     public override bool KernelOrdersFlushes => false;
@@ -482,20 +475,31 @@ internal sealed unsafe class UringEngine : RingEngine
 
     public override void Wake()
     {
-        Interlocked.Increment(ref _wakers);
-        try
+        if (Volatile.Read(ref _closing) != 0)
+            return;
+
+        // A reference on the eventfd (unless the count already reached 0: closed), so that it is not closed under us
+        int refs = Volatile.Read(ref _eventFdRefs);
+        while (true)
         {
-            if (Volatile.Read(ref _closing) == 0)
-            {
-                ulong one = 1;
-                write(_eventFd, &one, 8);
-                Interlocked.Increment(ref WakesSent);
-            }
+            if (refs <= 0)
+                return;
+            int seen = Interlocked.CompareExchange(ref _eventFdRefs, refs + 1, refs);
+            if (seen == refs)
+                break;
+            refs = seen;
         }
-        finally
-        {
-            Interlocked.Decrement(ref _wakers);
-        }
+
+        ulong one = 1;
+        write(_eventFd, &one, 8);
+        Interlocked.Increment(ref WakesSent);
+        ReleaseEventFd();
+    }
+
+    private void ReleaseEventFd()
+    {
+        if (Interlocked.Decrement(ref _eventFdRefs) == 0 && _eventFd >= 0)
+            close(_eventFd); // the last one out
     }
 
     // ---- Registration ---------------------------------------------------------------------------
@@ -529,8 +533,6 @@ internal sealed unsafe class UringEngine : RingEngine
             return;
 
         Interlocked.Exchange(ref _closing, 1);
-        while (Volatile.Read(ref _wakers) != 0)
-            Thread.SpinWait(1);
 
         bool idle;
         try
@@ -569,8 +571,7 @@ internal sealed unsafe class UringEngine : RingEngine
         _rings = null;
         close(_fd);
         _fd = -1;
-        if (_eventFd >= 0)
-            close(_eventFd);
+        ReleaseEventFd(); // the engine's reference: closed now, or by the last thread still inside Wake
         if (idle)
         {
             FreeSlab();

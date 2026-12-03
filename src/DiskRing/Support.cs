@@ -39,13 +39,16 @@ public sealed class IoRingException : IOException
     }
 }
 
-/// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
 /// <summary>
 /// Read-ahead memory of one sequential scan: a few sector-aligned chunks, owned by the scan while it runs.
 /// Scans do not use the ring's lease buffers, so a pool tuned for small random reads still scans in large
 /// requests. Each chunk is allocated when first used, at the size the scan asks for then: a scan whose
 /// consumer is slower than the device stays at one small chunk in flight, a fast one grows to a few large ones.
 /// </summary>
+/// <remarks>
+/// One owner at a time: the ring thread of the scan that rented it (its consumer hands every chunk back to that
+/// thread), then the pool's cache, whose atomic exchanges order the hand-over. Nothing here is shared.
+/// </remarks>
 internal sealed unsafe class ScanWindow
 {
     /// <summary>First chunk of a scan that chooses its own chunk size.</summary>
@@ -62,7 +65,7 @@ internal sealed unsafe class ScanWindow
     private readonly NativeMemoryManager?[] _managers;
     private readonly int[] _free;
     private int _freeCount;
-    private bool _freed;
+    private int _freed;
 
     public ScanWindow(int count)
     {
@@ -101,48 +104,37 @@ internal sealed unsafe class ScanWindow
     /// <summary>A free chunk of at least <paramref name="size"/> bytes, if any: chunks the consumer still holds are not free yet.</summary>
     public bool TryTake(int size, out int slot)
     {
-        lock (_free)
+        if (_freeCount == 0)
         {
-            if (_freeCount == 0)
-            {
-                slot = -1;
-                return false;
-            }
-
-            slot = _free[--_freeCount];
-            if (_capacity[slot] < size)
-            {
-                if (_memory[slot] != 0)
-                    NativeMemory.AlignedFree((void*)_memory[slot]);
-                _memory[slot] = (nint)LargeBuffers.Allocate((nuint)size);
-                _capacity[slot] = size;
-                _managers[slot] = null;
-            }
-
-            return true;
+            slot = -1;
+            return false;
         }
+
+        slot = _free[--_freeCount];
+        if (_capacity[slot] < size)
+        {
+            if (_memory[slot] != 0)
+                NativeMemory.AlignedFree((void*)_memory[slot]);
+            _memory[slot] = (nint)LargeBuffers.Allocate((nuint)size);
+            _capacity[slot] = size;
+            _managers[slot] = null;
+        }
+
+        return true;
     }
 
-    public void Return(int slot)
-    {
-        lock (_free)
-            _free[_freeCount++] = slot;
-    }
+    public void Return(int slot) => _free[_freeCount++] = slot;
 
     public void Free()
     {
-        lock (_free)
+        if (Interlocked.Exchange(ref _freed, 1) != 0)
+            return;
+        for (int i = 0; i < _memory.Length; i++)
         {
-            if (_freed)
-                return;
-            _freed = true;
-            for (int i = 0; i < _memory.Length; i++)
-            {
-                if (_memory[i] != 0)
-                    NativeMemory.AlignedFree((void*)_memory[i]);
-                _memory[i] = 0;
-                _capacity[i] = 0;
-            }
+            if (_memory[i] != 0)
+                NativeMemory.AlignedFree((void*)_memory[i]);
+            _memory[i] = 0;
+            _capacity[i] = 0;
         }
 
         GC.SuppressFinalize(this);
@@ -167,6 +159,7 @@ internal static unsafe class LargeBuffers
     }
 }
 
+/// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
 internal sealed unsafe class NativeMemoryManager(byte* pointer, int length) : MemoryManager<byte>
 {
     public override Span<byte> GetSpan() => new(pointer, length);

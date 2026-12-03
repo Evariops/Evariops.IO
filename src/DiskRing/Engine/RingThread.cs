@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DiskRing.Interop;
@@ -16,6 +16,8 @@ namespace DiskRing;
 /// One turn of the loop: drain the inbox, reap completions (which resumes awaiters inline, and they
 /// issue new operations), submit everything built during the turn in one syscall, then sleep on
 /// "completion OR inbox" when there is nothing left to do (on Linux the sleep is the submission).
+/// The ring's state belongs to its thread alone; other threads reach it only through lock-free structures
+/// (the inbox, the bitmap of returned buffers, the shared stack of operations).
 /// </remarks>
 internal sealed unsafe class RingThread
 {
@@ -60,21 +62,15 @@ internal sealed unsafe class RingThread
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
     private int _soloStreak;
 
-    // The ring's state belongs to whoever holds _turn: the ring thread whenever it is awake, and, while it
-    // sleeps, a caller that submits its own operation (TryIssueFromCaller; not on io_uring).
-    private readonly object _turn = new();
-
     // Admission
     private readonly int _queueLimit;
     private long _takenOps;    // by the ring thread
-    private readonly bool _callerSubmits;
-    private bool _callerInside;
     private long _directOffUntil;
 
     // Fields that other threads write (or read often), kept off the cache lines of the ring's own state
     private Shared _shared;
 
-    [StructLayout(LayoutKind.Explicit, Size = 192)]
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Shared
     {
         [FieldOffset(64)] public long PostedOps;       // by the threads that post
@@ -86,6 +82,10 @@ internal sealed unsafe class RingThread
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
         [FieldOffset(120)] public long Preemptions;    // times the ring thread was preempted (Linux, sampled every 10 ms)
+
+        // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
+        // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
+        [FieldOffset(128)] public RingWorkItem? InboxHead;
     }
 
     private long _nextContentionSample;
@@ -120,11 +120,12 @@ internal sealed unsafe class RingThread
     // pools
     private readonly Stack<IoOp> _ops = new();
     private readonly int _opsCap;                    // beyond this, operations recycled on the ring go to the shared stack (B2)
-    private readonly Stack<IoOp> _sharedOps = new(); // guarded by itself (rented and returned off-ring)
+    internal readonly IndexRegistry<IoOp> OpRegistry = new(); // operations created for this ring (their home)
+    private IndexStack _sharedOps;                   // idle operations of this home, rented and returned from any thread
 
     // cross-thread
-    private readonly ConcurrentQueue<RingWorkItem> _inbox = new();
-    private readonly ConcurrentQueue<int> _returnedBuffers = new();
+    private RingWorkItem? _inboxBatch;               // ring thread: what is left of the inbox taken last (FIFO)
+    private readonly long[] _returnedBuffers;        // one bit per slab buffer given back by another thread
     private volatile bool _stopping;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -140,15 +141,14 @@ internal sealed unsafe class RingThread
     internal long PoolStalls;
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
-    internal long CallerSubmits;
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, by callers {CallerSubmits:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
-        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, inbox {_inbox.Count}, " +
-        $"returned buffers {_returnedBuffers.Count}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
+        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
+        $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
     public RingThread(RingPool pool, int index, RingPoolOptions options, nint pinMask)
@@ -173,7 +173,7 @@ internal sealed unsafe class RingThread
         _opsCap = 4 * _depth + 64;
 
         _engine = RingEngine.Create(_depth + CancelReserve, options);
-        _callerSubmits = options.CallerSubmits && !_batchedWaits && _engine.AcceptsOtherSubmitters;
+        _returnedBuffers = new long[(options.Buffers + 63) / 64];
         _inflight = new IoOp?[_depth];
         _freeIds = new int[_depth];
         for (int i = _depth - 1; i >= 0; i--)
@@ -210,15 +210,8 @@ internal sealed unsafe class RingThread
 
     internal long Refused => Volatile.Read(ref _shared.Refused);
 
-    /// <summary>Idle operations kept by this ring (its own stack and the shared one): bounded (tests, B2).</summary>
-    internal int IdleOps
-    {
-        get
-        {
-            lock (_sharedOps)
-                return _ops.Count + _sharedOps.Count; // _ops: racy read, good enough for a bound
-        }
-    }
+    /// <summary>Idle operations kept by this ring (its own stack and the shared one): bounded (tests, B2). Racy reads, good enough for a bound.</summary>
+    internal int IdleOps => _ops.Count + _sharedOps.CountApproximately(OpRegistry);
 
     internal long KernelCalls => Volatile.Read(ref _engine.KernelCalls);
 
@@ -295,7 +288,7 @@ internal sealed unsafe class RingThread
             SampleContention();
         }
 
-        Pool.MaybeRegulate(now);
+        Pool.MaybeRegulate(now, Index);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -332,7 +325,6 @@ internal sealed unsafe class RingThread
         else
             AttachWindowsThread();
 
-        Monitor.Enter(_turn);
         try
         {
             _engine.Attach();
@@ -368,7 +360,7 @@ internal sealed unsafe class RingThread
                     }
                 }
 
-                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _heldFlushes.Count == 0 && _parkedFlushes == 0 && _inbox.IsEmpty)
+                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _heldFlushes.Count == 0 && _parkedFlushes == 0 && InboxEmpty)
                     break;
 
                 Sleep();
@@ -376,7 +368,6 @@ internal sealed unsafe class RingThread
         }
         finally
         {
-            // _turn is never released again: callers go back to the inbox, which nobody drains any more
             _engine.Dispose();
             if (_threadHandle != 0)
                 CloseHandle(_threadHandle);
@@ -520,8 +511,18 @@ internal sealed unsafe class RingThread
     {
         int budget = 1024;
         bool any = false;
-        while (budget-- > 0 && _inbox.TryDequeue(out RingWorkItem? item))
+        while (budget-- > 0)
         {
+            RingWorkItem? item = _inboxBatch;
+            if (item is null)
+            {
+                if (Volatile.Read(ref _shared.InboxHead) is null)
+                    break;
+                item = TakeInbox();
+            }
+
+            _inboxBatch = item.NextInInbox;
+            item.NextInInbox = null; // before it runs: it may be posted again
             any = true;
             item.Execute();
         }
@@ -529,13 +530,54 @@ internal sealed unsafe class RingThread
         return any;
     }
 
+    /// <summary>Takes every item posted so far, in the order they were posted.</summary>
+    private RingWorkItem TakeInbox()
+    {
+        RingWorkItem? lifo = Interlocked.Exchange(ref _shared.InboxHead, null);
+        RingWorkItem? fifo = null;
+        while (lifo is not null)
+        {
+            RingWorkItem? next = lifo.NextInInbox;
+            lifo.NextInInbox = fifo;
+            fifo = lifo;
+            lifo = next;
+        }
+
+        return fifo!;
+    }
+
+    /// <summary>Nothing posted waits for the ring (exact on the ring thread, a hint elsewhere).</summary>
+    private bool InboxEmpty => _inboxBatch is null && Volatile.Read(ref _shared.InboxHead) is null;
+
+    private bool ReturnedBuffersEmpty
+    {
+        get
+        {
+            foreach (ref long word in _returnedBuffers.AsSpan())
+            {
+                if (Volatile.Read(ref word) != 0)
+                    return false;
+            }
+
+            return true;
+        }
+    }
+
     private bool DrainReturnedBuffers()
     {
         bool any = false;
-        while (_returnedBuffers.TryDequeue(out int buffer))
+        long[] returned = _returnedBuffers;
+        for (int w = 0; w < returned.Length; w++)
         {
-            any = true;
-            FreeBuffer(buffer);
+            if (Volatile.Read(ref returned[w]) == 0)
+                continue;
+            long bits = Interlocked.Exchange(ref returned[w], 0);
+            while (bits != 0)
+            {
+                FreeBuffer(w * 64 + BitOperations.TrailingZeroCount(bits));
+                bits &= bits - 1;
+                any = true;
+            }
         }
 
         return any;
@@ -619,7 +661,7 @@ internal sealed unsafe class RingThread
             long now;
             do
             {
-                if (!_inbox.IsEmpty || !_returnedBuffers.IsEmpty || _engine.HasCompletions || Reap() > 0)
+                if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions || Reap() > 0)
                 {
                     NoteWait(Stopwatch.GetTimestamp() - t0);
                     return;
@@ -642,9 +684,11 @@ internal sealed unsafe class RingThread
             return;
         }
 
+        // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
+        // reads the inbox behind a full fence. One of the two sees the other.
         Volatile.Write(ref _shared.Sleeping, 1);
         Interlocked.MemoryBarrier();
-        if (!_inbox.IsEmpty || !_returnedBuffers.IsEmpty)
+        if (!InboxEmpty || !ReturnedBuffersEmpty)
         {
             Volatile.Write(ref _shared.Sleeping, 0);
             return;
@@ -652,19 +696,7 @@ internal sealed unsafe class RingThread
 
         // P9: under load, with nothing posted, the engine may wait for a batch of completions (min_wait).
         int batch = _minWait && _engine.InFlight >= 8 ? Math.Min(_engine.InFlight / 4, 16) : 1;
-
-        // Asleep, the ring is free for a caller to submit its own operation into it (engines that allow it):
-        // wait on completions too, whatever is in flight now.
-        if (_callerSubmits)
-        {
-            Monitor.Exit(_turn);
-            _engine.Sleep(batch);
-            Monitor.Enter(_turn);
-        }
-        else
-        {
-            _engine.Sleep(batch);
-        }
+        _engine.Sleep(batch);
 
         Volatile.Write(ref _shared.Sleeping, 0);
         if (_engine.InFlight > 0)
@@ -699,49 +731,27 @@ internal sealed unsafe class RingThread
         _waitEstimate += (sample - _waitEstimate) / 8;
     }
 
-    /// <summary>
-    /// Any thread: the ring thread sleeps and nothing waits before this operation, so the caller builds and
-    /// submits it itself. That saves a wake-up of the ring thread (and the syscall that asks for it), and the
-    /// kernel's submission work runs on the caller's processor, as it would with a plain ReadFile. Returns
-    /// false when the ring is awake or busy: the inbox is then the cheap path (the ring batches).
-    /// </summary>
-    public bool TryIssueFromCaller(IoOp op)
-    {
-        if (!_callerSubmits || Volatile.Read(ref _shared.Sleeping) != 1 || op.Target is not null || !Monitor.TryEnter(_turn))
-            return false;
-        try
-        {
-            if (_stopping || _pendingCount != 0 || !_inbox.IsEmpty)
-                return false; // first in, first out: the ring thread takes them in order
-            _callerInside = true;
-            if (op.WantsBuffer && _freeBufferCount == 0)
-                DrainReturnedBuffers();
-            if (!TryStart(op))
-                return false; // no slot or no buffer: the ring thread queues it
-            CallerSubmits++;
-            if (_engine.Unsubmitted > 0)
-            {
-                Submit();
-                if (_engine.Unsubmitted > 0)
-                    Wake(); // the kernel took only part of the queue: the ring thread finishes
-            }
-
-            return true;
-        }
-        finally
-        {
-            _callerInside = false;
-            Monitor.Exit(_turn);
-        }
-    }
-
     // =============================================================================================
     // Cross-thread entry points
     // =============================================================================================
 
+    /// <summary>
+    /// Any thread: hands work to the ring thread (one CAS) and wakes it if it sleeps. An item is in one inbox at a
+    /// time: an item that is reused must not be posted again before it has started running.
+    /// </summary>
     public void Post(RingWorkItem item)
     {
-        _inbox.Enqueue(item);
+        Debug.Assert(item.NextInInbox is null && Volatile.Read(ref _shared.InboxHead) != item, "A work item was posted twice.");
+        RingWorkItem? head = Volatile.Read(ref _shared.InboxHead);
+        while (true)
+        {
+            item.NextInInbox = head;
+            RingWorkItem? seen = Interlocked.CompareExchange(ref _shared.InboxHead, item, head);
+            if (seen == head)
+                break;
+            head = seen;
+        }
+
         Wake();
     }
 
@@ -779,7 +789,7 @@ internal sealed unsafe class RingThread
         return RentSharedOp();
     }
 
-    /// <summary>Rents an operation from any thread: the thread's own cache first (no lock), then the ring's shared stack.</summary>
+    /// <summary>Rents an operation from any thread: the thread's own cache first, then the ring's shared stack (lock-free).</summary>
     public IoOp RentSharedOp()
     {
         IoOp? op = OpCache.TryTake();
@@ -789,13 +799,22 @@ internal sealed unsafe class RingThread
             return op;
         }
 
-        lock (_sharedOps)
+        if (_sharedOps.TryPop(OpRegistry, out int index))
         {
-            if (_sharedOps.TryPop(out op))
-                return op;
+            op = OpRegistry[index];
+            op.Ring = this;
+            return op;
         }
 
         return new IoOp(this);
+    }
+
+    /// <summary>Any thread: an idle operation of this home goes back to its shared stack.</summary>
+    private void ReturnShared(IoOp op)
+    {
+        Debug.Assert(op.Home == this);
+        op.Ring = this;
+        _sharedOps.Push(OpRegistry, op.PoolIndex);
     }
 
     /// <summary>Returns an operation to a pool, from any thread.</summary>
@@ -823,15 +842,13 @@ internal sealed unsafe class RingThread
             return;
         }
 
-        op.Ring = this;
-        lock (_sharedOps)
-            _sharedOps.Push(op);
+        op.Home.ReturnShared(op);
     }
 
     /// <summary>Ring thread: starts the operation, or queues it until a slot or a buffer frees up.</summary>
     public void Issue(IoOp op)
     {
-        Debug.Assert(IsCurrent || _callerInside);
+        Debug.Assert(IsCurrent);
         if (_pendingCount == 0 && TryStart(op))
             return;
         EnqueuePending(op);
@@ -994,16 +1011,29 @@ internal sealed unsafe class RingThread
     {
         Debug.Assert(flush.Ring == this);
         FlushGroup group = flush.File!.FlushGroupFor(flush.FlushMode);
-        lock (group.Lock)
+        object? state = Volatile.Read(ref group.State);
+        while (true)
         {
-            if (!group.Running)
+            if (state is null)
             {
-                group.Running = true;
-                flush.FlushLeader = true;
-                return false;
+                // no flush of the file runs: this one leads
+                object? seen = Interlocked.CompareExchange(ref group.State, FlushGroup.Running, null);
+                if (seen is null)
+                {
+                    flush.FlushLeader = true;
+                    return false;
+                }
+
+                state = seen;
+                continue;
             }
 
-            group.Waiting.Add(flush);
+            // one runs: wait for the next one, on the stack of waiting flushes
+            flush.FlushNext = state as IoOp; // null under the Running sentinel
+            object? previous = Interlocked.CompareExchange(ref group.State, flush, state);
+            if (previous == state)
+                break;
+            state = previous;
         }
 
         _parkedFlushes++;
@@ -1017,32 +1047,51 @@ internal sealed unsafe class RingThread
     private void FlushLeaderDone(IoOp leader, int status)
     {
         leader.FlushLeader = false;
-        if (leader.FlushFollowers is { } followers)
+        for (IoOp? follower = leader.FlushFollowers; follower is not null;)
         {
-            leader.FlushFollowers = null;
-            foreach (IoOp follower in followers)
-                follower.Ring.Post(new SharedFlushDone(follower, status));
+            IoOp? next = follower.FlushNext; // read before it may complete and be recycled
+            follower.FlushNext = null;
+            follower.Ring.Post(new SharedFlushDone(follower, status));
+            follower = next;
         }
 
+        leader.FlushFollowers = null;
         FlushGroup group = leader.File!.FlushGroupFor(leader.FlushMode);
-        List<IoOp> next;
-        lock (group.Lock)
+        object? state = Volatile.Read(ref group.State);
+        while (true)
         {
-            if (group.Waiting.Count == 0)
+            if (state == FlushGroup.Running)
             {
-                group.Running = false;
-                return;
+                object? seen = Interlocked.CompareExchange(ref group.State, null, FlushGroup.Running);
+                if (seen == FlushGroup.Running)
+                    return; // nobody waited: the group is idle
+                state = seen;
+                continue;
             }
 
-            next = group.Waiting; // the group stays running: the next leader starts now
-            group.Waiting = [];
+            // take every waiting flush; the group stays running: the next leader starts now
+            object? previous = Interlocked.CompareExchange(ref group.State, FlushGroup.Running, state);
+            if (previous == state)
+                break;
+            state = previous;
         }
 
-        IoOp nextLeader = next[0];
-        next.RemoveAt(0);
+        IoOp? waiting = (IoOp)state!, first = null; // the stack, latest first: reversed into issue order
+        int count = 0;
+        while (waiting is not null)
+        {
+            IoOp? next = waiting.FlushNext;
+            waiting.FlushNext = first;
+            first = waiting;
+            waiting = next;
+            count++;
+        }
+
+        IoOp nextLeader = first!;
         nextLeader.FlushLeader = true;
-        nextLeader.FlushFollowers = next.Count > 0 ? next : null;
-        SharedFlushes += next.Count;
+        nextLeader.FlushFollowers = nextLeader.FlushNext;
+        nextLeader.FlushNext = null;
+        SharedFlushes += count - 1;
         nextLeader.Ring.Post(new SharedFlushStart(nextLeader));
     }
 
@@ -1091,8 +1140,8 @@ internal sealed unsafe class RingThread
     private bool TryDirect(IoOp op)
     {
         bool linux = OperatingSystem.IsLinux();
-        if (_callerInside || op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (linux && op.Kind == OpKind.Flush))
-            || Volatile.Read(ref _shared.UnconsumedDirect) != 0 || !_inbox.IsEmpty)
+        if (op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (linux && op.Kind == OpKind.Flush))
+            || Volatile.Read(ref _shared.UnconsumedDirect) != 0 || !InboxEmpty)
             return false;
         if (_directOffUntil != 0 && Stopwatch.GetTimestamp() < _directOffUntil)
             return false;
@@ -1257,8 +1306,11 @@ internal sealed unsafe class RingThread
         else
         {
             // The ring picks returned buffers up at its next turn. Waking it is only worth a syscall (and a
-            // context switch) when operations are waiting for a buffer.
-            _returnedBuffers.Enqueue(buffer);
+            // context switch) when operations are waiting for a buffer. The bit is set with a full fence before
+            // BuffersWanted is read; the ring sets BuffersWanted before it looks at the bits behind a fence.
+            long bit = 1L << (buffer & 63);
+            if ((Interlocked.Or(ref _returnedBuffers[buffer >> 6], bit) & bit) != 0)
+                throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
             if (Volatile.Read(ref _shared.BuffersWanted) != 0)
                 Wake();
         }

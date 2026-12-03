@@ -34,6 +34,57 @@ public sealed class RingFileTests : IAsyncLifetime
     private RingFile Open(string path, FileAccess access = FileAccess.Read, RingFileOptions options = RingFileOptions.Unbuffered) =>
         RingFile.Open(path, FileMode.Open, access, FileShare.ReadWrite, options, _pool);
 
+    // ---- consumers off the rings (pump mode: lock-free hand-over between the ring and the consumer) ----
+
+    [Fact]
+    public async Task Off_ring_consumers_of_scans_and_multi_reads_get_every_block_and_may_stop_early()
+    {
+        const int size = 8 << 20;
+        string path = NewContentFile(size);
+        using RingFile file = Open(path);
+        long[] offsets = Enumerable.Range(0, size / 65536).Select(i => (long)i * 65536).OrderBy(_ => Random.Shared.Next()).ToArray();
+
+        await Parallel.ForAsync(0, 48, new ParallelOptions { MaxDegreeOfParallelism = 16 }, async (task, _) =>
+        {
+            var random = new Random(task);
+            int stopAfter = task % 3 == 0 ? random.Next(1, 20) : int.MaxValue; // a third stop early: the window is disposed mid-flight
+            int seen = 0;
+            if (task % 2 == 0)
+            {
+                long expected = 0;
+                await foreach (IoBlock block in file.ScanAsync())
+                {
+                    Assert.Equal(expected, block.Offset); // file order
+                    Assert.Equal(Expected(block.Offset + block.Length - 1), block.Span[^1]);
+                    expected += block.Length;
+                    if (random.Next(4) == 0)
+                        await Task.Yield(); // a consumer of varying pace
+                    if (++seen == stopAfter)
+                        break;
+                }
+
+                if (stopAfter == int.MaxValue)
+                    Assert.Equal(size, expected);
+            }
+            else
+            {
+                var done = new HashSet<long>();
+                await foreach (IoBlock block in file.ReadManyAsync(offsets, 65536))
+                {
+                    Assert.True(done.Add(block.Offset));
+                    Assert.Equal(Expected(block.Offset + 4097), block.Span[4097]);
+                    if (random.Next(4) == 0)
+                        await Task.Delay(random.Next(2));
+                    if (++seen == stopAfter)
+                        break;
+                }
+
+                if (stopAfter == int.MaxValue)
+                    Assert.Equal(offsets.Length, done.Count);
+            }
+        });
+    }
+
     // ---- single operations ---------------------------------------------------------------------
 
     [Fact]

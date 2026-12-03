@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Threading.Tasks.Sources;
 
 namespace DiskRing;
@@ -39,10 +38,11 @@ public readonly struct BlockSequence : IAsyncEnumerable<IoBlock>
 /// <list type="bullet">
 /// <item><b>direct</b> (consumer on the ring thread): no lock, no queue; a ready block is returned
 /// synchronously, otherwise the consumer resumes inline when it completes;</item>
-/// <item><b>pump</b> (consumer on any other thread): the ring keeps the window full by itself, the consumer
-/// takes ready blocks under a lock and hands buffers back through a concurrent queue. It only waits (and pays
-/// a thread hop) when no block is ready.</item>
+/// <item><b>pump</b> (consumer on any other thread): the ring keeps the window full by itself and publishes ready
+/// blocks in a ring buffer that the consumer reads (one producer, one consumer, no lock); the consumer hands its
+/// blocks back through a lock-free stack. It only waits (and pays a thread hop) when no block is ready.</item>
 /// </list>
+/// The window itself (issue, completion, retirement, the scan's memory) belongs to the ring thread in both modes.
 /// </remarks>
 public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSource<bool>, IValueTaskSource, IOpTarget
 {
@@ -77,15 +77,23 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private Waiting _waiting;
     private bool _disposed;
 
-    // pump mode
-    private readonly object _gate = new();
-    private readonly ConcurrentQueue<IoOp> _released = new();
+    // pump mode: the ring publishes, the consumer takes
+    private readonly IoOp?[] _ready;   // ready blocks, ring → consumer (never more than the window: they are outstanding)
+    private long _readyTail;           // written by the ring
+    private long _readyHead;           // written by the consumer
+    private long _takenSeen;           // ring: _readyHead when it last looked
+    private volatile bool _finished;   // ring: every block of the sequence is in _ready
+    private Exception? _pumpError;     // ring → consumer: the window could not be refilled
+    private IoOp? _releasedHead;       // consumer → ring: blocks it is done with (a stack linked by NextInInbox)
+    private int _pumpQueued;           // the PumpItem is posted and has not started yet
+    private int _consumerWaits;        // written by the consumer: times it found no block (the ring grows a scan's read-ahead)
+    private int _waitsSeen;            // ring
+    private int _consumerWaiting;      // 1 while the consumer waits; whoever turns it back to 0 owns the wake-up
+    private bool _started;             // consumer
+    private bool _consumerDisposing;
     private readonly PumpItem _pump;
     private readonly QueuedContinuation _carrier;
     private readonly DisposeItem _disposeItem;
-    private bool _consumerWaiting;
-    private bool _consumerDisposing;
-    private Exception? _pumpError;
 
     internal BlockEnumerator(RingFile file, ReadOnlyMemory<long> offsets, int length, long start, long end, bool scan, CancellationToken cancellationToken)
     {
@@ -119,6 +127,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         }
 
         _queue = new IoOp[_window];
+        _ready = new IoOp?[_window];
         _cancellationToken = cancellationToken;
         _pump = new PumpItem(this);
         _carrier = new QueuedContinuation(this);
@@ -232,7 +241,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     }
 
     // =============================================================================================
-    // Pump mode: the ring refills on its own, the consumer takes ready blocks under _gate
+    // Pump mode: the ring refills on its own and publishes ready blocks; the consumer takes them
     // =============================================================================================
 
     private ValueTask<bool> PumpMoveNext()
@@ -241,35 +250,91 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (_current is { } op)
         {
             _current = null;
-            _released.Enqueue(op);
-            _ring.Post(_pump); // recycle it and refill the window, without waiting for that
+            Release(op); // the ring recycles it and refills the window, without waiting for that
         }
-        else if (_issued == 0)
+        else if (!_started)
         {
-            _ring.Post(_pump); // first call: start the window
+            _started = true;
+            SchedulePump(); // first call: start the window
         }
 
         _cancellationToken.ThrowIfCancellationRequested();
-        lock (_gate)
+        if (TryConsume(out bool hasBlock))
+            return new ValueTask<bool>(hasBlock);
+
+        // Nothing ready: the ring grows a scan's read-ahead (the consumer keeps up with the device) and refills
+        Volatile.Write(ref _consumerWaits, _consumerWaits + 1);
+        SchedulePump();
+        _core.Reset();
+        _core.RunAsynchronously = true; // never resume the consumer inline on the ring
+        short version = _core.Version;
+
+        // Publish the wait (a full fence), then look again: a block published before the ring could see the wait
+        // would otherwise never wake us. Whoever turns the flag back to 0 owns the wake-up.
+        while (true)
         {
-            if (_pumpError is { } error)
+            Interlocked.Exchange(ref _consumerWaiting, 1);
+            if (!Available || Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
+                return new ValueTask<bool>(this, version); // the ring wakes us (or already took the wake-up)
+            if (TryConsume(out hasBlock))
+                return new ValueTask<bool>(hasBlock);
+        }
+    }
+
+    /// <summary>A block, the end of the sequence or a failure is waiting for the consumer (exact on the consumer, a hint on the ring).</summary>
+    private bool Available => Volatile.Read(ref _readyTail) != Volatile.Read(ref _readyHead) || _finished || Volatile.Read(ref _pumpError) is not null;
+
+    /// <summary>
+    /// Consumer: takes the next ready block (true, <paramref name="hasBlock"/>), or sees the end (true, no block), or
+    /// finds nothing yet (false). Throws the failure of the window or of the block.
+    /// </summary>
+    private bool TryConsume(out bool hasBlock)
+    {
+        if (Volatile.Read(ref _pumpError) is not null && Interlocked.Exchange(ref _pumpError, null) is { } error)
+            throw error;
+        bool finished = _finished; // first: the ring publishes the last block before it sets _finished
+        long head = _readyHead;
+        if (head != Volatile.Read(ref _readyTail))
+        {
+            IoOp op = _ready[head % _ready.Length]!;
+            Volatile.Write(ref _readyHead, head + 1);
+            if (!op.Succeeded)
             {
-                _pumpError = null;
-                throw error;
+                Exception failure = op.ToException();
+                Release(op);
+                throw failure;
             }
 
-            if (TryTake(out bool hasBlock))
-                return new ValueTask<bool>(hasBlock);
-
-            int depth = _depth, chunk = _blockLength;
-            Grow();
-            if (depth != _depth || chunk != _blockLength)
-                _ring.Post(_pump); // refill with the larger window
-            _core.Reset();
-            _core.RunAsynchronously = true; // never resume the consumer inside the ring's lock
-            _consumerWaiting = true;
-            return new ValueTask<bool>(this, _core.Version);
+            _current = op;
+            hasBlock = true;
+            return true;
         }
+
+        hasBlock = false;
+        return finished;
+    }
+
+    /// <summary>Consumer: hands a block back to the ring (a lock-free stack), which retires it at its next pump.</summary>
+    private void Release(IoOp op)
+    {
+        IoOp? head = Volatile.Read(ref _releasedHead);
+        while (true)
+        {
+            op.NextInInbox = head; // the operation is in no inbox: it was issued on the ring, never posted
+            IoOp? seen = Interlocked.CompareExchange(ref _releasedHead, op, head);
+            if (seen == head)
+                break;
+            head = seen;
+        }
+
+        SchedulePump();
+    }
+
+    /// <summary>Posts the pump unless it is posted already: once it starts, a new request posts it again.</summary>
+    private void SchedulePump()
+    {
+        if (Interlocked.Exchange(ref _pumpQueued, 1) == 0)
+            _ring.Post(_pump);
     }
 
     private sealed class PumpItem(BlockEnumerator owner) : RingWorkItem
@@ -279,55 +344,78 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
 
     private void PumpOnRing()
     {
-        while (_released.TryDequeue(out IoOp? op))
-            Retire(op);
+        Interlocked.Exchange(ref _pumpQueued, 0); // first (a full fence): what the consumer does from now on posts again
+        RetireReleased();
         if (_disposed)
             return;
+        SyncTaken();
+        for (int waits = Volatile.Read(ref _consumerWaits); _waitsSeen < waits; _waitsSeen++)
+            Grow();
 
         try
         {
-            lock (_gate)
-                Refill();
+            Refill();
+            PublishReady();
         }
         catch (Exception e)
         {
-            SignalPump(error: e);
+            Volatile.Write(ref _pumpError, e);
+        }
+
+        WakeConsumer();
+    }
+
+    /// <summary>Ring: the blocks the consumer took no longer count against the window.</summary>
+    private void SyncTaken()
+    {
+        long taken = Volatile.Read(ref _readyHead);
+        _outstanding -= (int)(taken - _takenSeen);
+        _takenSeen = taken;
+    }
+
+    private void RetireReleased()
+    {
+        for (IoOp? op = Interlocked.Exchange(ref _releasedHead, null); op is not null;)
+        {
+            IoOp? next = (IoOp?)op.NextInInbox;
+            op.NextInInbox = null;
+            Retire(op);
+            op = next;
         }
     }
 
-    // Ring thread, under _gate or not: wakes the consumer if a block (or the end) is now available.
-    private void SignalPump(Exception? error = null)
+    /// <summary>
+    /// Ring: moves the blocks the consumer may take into <see cref="_ready"/>: a scan's in file order (the head of the
+    /// issue order, while it is done), the others as they complete (<see cref="IOpTarget.OnOpCompleted"/>).
+    /// </summary>
+    private void PublishReady()
     {
-        bool signal = false;
-        Exception? failure = error;
-        lock (_gate)
+        while (_count > 0 && _queue[_head].Done)
         {
-            if (!_consumerWaiting)
-            {
-                if (error is not null)
-                    _pumpError = error;
-                return;
-            }
-
-            if (failure is null)
-            {
-                try
-                {
-                    signal = TryTake(out _result);
-                }
-                catch (Exception e)
-                {
-                    failure = e;
-                }
-            }
-
-            if (signal || failure is not null)
-                _consumerWaiting = false;
+            PushReady(_queue[_head]);
+            _queue[_head] = null!;
+            _head = (_head + 1) % _queue.Length;
+            _count--;
         }
 
-        if (failure is not null)
-            _core.SetException(failure, _carrier);
-        else if (signal)
+        if (!HasMoreRequests && _readyTail == _issued)
+            _finished = true; // after the last block: the consumer reads _finished first
+    }
+
+    private void PushReady(IoOp op)
+    {
+        long tail = _readyTail;
+        _ready[tail % _ready.Length] = op;
+        Volatile.Write(ref _readyTail, tail + 1);
+    }
+
+    /// <summary>
+    /// Ring: wakes the consumer if it waits, after a block, the end or a failure was published. The CAS is a full
+    /// fence after those writes; the consumer publishes its wait before it looks at them.
+    /// </summary>
+    private void WakeConsumer()
+    {
+        if (Available && Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) == 1)
             _core.SetResult(_carrier);
     }
 
@@ -337,7 +425,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (_current is { } op)
         {
             _current = null;
-            _released.Enqueue(op);
+            Release(op);
         }
 
         _core.Reset();
@@ -351,12 +439,21 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     {
         public override void Execute()
         {
-            while (owner._released.TryDequeue(out IoOp? op))
-                owner.Retire(op);
-            bool done;
-            lock (owner._gate)
-                done = owner.TryDispose();
-            if (done)
+            if (owner._mode == Mode.Pump)
+            {
+                // the consumer is gone: the blocks it did not take are retired here
+                owner.RetireReleased();
+                owner.SyncTaken();
+                for (long i = owner._readyHead; i < owner._readyTail; i++)
+                {
+                    owner.Retire(owner._ready[i % owner._ready.Length]!);
+                    owner._outstanding--;
+                }
+
+                owner._readyHead = owner._takenSeen = owner._readyTail;
+            }
+
+            if (owner.TryDispose())
                 owner._core.SetResult(owner._carrier);
             else
                 owner._waiting = Waiting.Dispose;
@@ -364,7 +461,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     }
 
     // =============================================================================================
-    // Window (ring thread; under _gate in pump mode)
+    // Window (ring thread)
     // =============================================================================================
 
     private void Retire(IoOp op)
@@ -396,7 +493,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     /// <summary>
     /// Scan: the consumer has to wait for the device, so more read-ahead would help: one more operation in
     /// flight and chunks twice as large, up to the limits. A consumer slower than the device never comes here
-    /// after the first read and keeps its small window. (Ring thread; under _gate in pump mode.)
+    /// after the first read and keeps its small window. (Ring thread.)
     /// </summary>
     private void Grow()
     {
@@ -499,12 +596,9 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (_mode == Mode.Pump)
         {
             if (!_scan)
-            {
-                lock (_gate)
-                    Push(op); // completion order
-            }
-
-            SignalPump();
+                PushReady(op); // completion order
+            PublishReady();    // a scan's blocks done at the head of the issue order; the end of the sequence
+            WakeConsumer();
             return;
         }
 
@@ -575,7 +669,13 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     {
         _core.Validate(token);
         _core.ThrowIfFailed();
-        return _result;
+        if (_mode != Mode.Pump)
+            return _result;
+
+        // Pump mode: the ring only woke us; the block (or the end, or the failure) is taken here, by the consumer.
+        if (!TryConsume(out bool hasBlock))
+            throw new InvalidOperationException("The consumer of a block sequence was woken with nothing to take.");
+        return hasBlock;
     }
 
     void IValueTaskSource.GetResult(short token)

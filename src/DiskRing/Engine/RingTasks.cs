@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 
@@ -7,6 +8,9 @@ namespace DiskRing;
 /// <summary>Work handed to a ring thread through its inbox.</summary>
 internal abstract class RingWorkItem
 {
+    /// <summary>The link of the inbox (RingThread.Post): an item is in one inbox at a time.</summary>
+    internal RingWorkItem? NextInInbox;
+
     public abstract void Execute();
 }
 
@@ -27,12 +31,14 @@ internal struct RingCompletionCore
 {
     private static readonly Action<object?> s_completed = static _ => Debug.Fail("sentinel");
 
+    // null: pending, no awaiter; an awaiter's continuation: pending, awaited; s_completed: completed. The signal swaps
+    // the sentinel in with one atomic exchange, which both takes the awaiter and publishes the completion: neither
+    // side ever waits for the other.
     private Action<object?>? _continuation;
     private object? _state;
     private ExecutionContext? _executionContext;
     private object? _scheduler;
     private Exception? _error;
-    private volatile bool _completed;
     private bool _pinned;                    // the awaiter runs under the signaling ring's context: always inline
     private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier
     private object? _queuedState;
@@ -42,7 +48,7 @@ internal struct RingCompletionCore
     /// <summary>Resume awaiters on the thread pool rather than inline on the ring thread.</summary>
     public bool RunAsynchronously;
 
-    public readonly bool IsCompleted => _completed;
+    public readonly bool IsCompleted => ReferenceEquals(Volatile.Read(ref Unsafe.AsRef(in _continuation)), s_completed);
 
     private int _dispatches;
 
@@ -50,7 +56,6 @@ internal struct RingCompletionCore
     {
         Version++;
         _dispatches = 0;
-        _completed = false;
         _continuation = null;
         _state = null;
         _executionContext = null;
@@ -73,14 +78,14 @@ internal struct RingCompletionCore
     {
         if (token != Version)
             ThrowMisuse();
-        if (!_completed)
+        if (!IsCompleted)
             throw new InvalidOperationException($"GetResult was called on a pending operation (version {Version}).");
     }
 
     public readonly ValueTaskSourceStatus GetStatus(short token)
     {
         Validate(token);
-        if (!_completed)
+        if (!IsCompleted)
             return ValueTaskSourceStatus.Pending;
         if (_error is null)
             return ValueTaskSourceStatus.Succeeded;
@@ -90,7 +95,7 @@ internal struct RingCompletionCore
     /// <summary>Throws the stored failure, or if the operation is not complete yet (GetResult misuse).</summary>
     public readonly void ThrowIfFailed()
     {
-        if (!_completed)
+        if (!IsCompleted)
             ThrowMisuse();
         if (_error is not null)
             ExceptionDispatchInfo.Throw(_error);
@@ -130,11 +135,9 @@ internal struct RingCompletionCore
         Action<object?>? previous = Interlocked.CompareExchange(ref _continuation, continuation, null);
         if (previous is not null)
         {
-            // Completed in the meantime (cross-thread race). The signaler claims the slot just before it
-            // publishes completion: wait for that publication so GetResult sees a completed operation.
-            SpinWait spin = default;
-            while (!_completed)
-                spin.SpinOnce();
+            // Completed in the meantime (cross-thread race): the sentinel is there, the result is published.
+            if (!ReferenceEquals(previous, s_completed))
+                ThrowMisuse(); // a second awaiter
 
             // Never run inline here, that would recurse into the awaiter's MoveNext while it is still on
             // the stack. An awaiter that asked to resume on the ring still goes to the ring, so the behavior
@@ -186,29 +189,37 @@ internal struct RingCompletionCore
         continuation(state); // may recycle this core: nothing is touched afterwards
     }
 
-    // Order matters. Claim the continuation slot first, then publish completion: once an awaiter can observe
-    // _completed it may consume the result and recycle this core for the next operation, so the signaling
-    // thread must not write to it any more. (Publishing first let a late CompareExchange plant the
-    // "completed" sentinel into the next use of a recycled operation: double resumption, found by the
-    // multi-ring stress in bench quick, see docs/experiments.md.)
+    // One atomic exchange claims the continuation slot and publishes completion. Once an awaiter can observe the
+    // sentinel it may consume the result and recycle this core for the next operation, so the signaling thread
+    // reads nothing from it when no awaiter was registered. (Publishing completion and claiming the slot in two
+    // steps let a late CompareExchange plant the sentinel into the next use of a recycled operation: double
+    // resumption, found by the multi-ring stress in bench quick, see docs/experiments.md.)
     private void Signal(RingThread? ring, IThreadPoolWorkItem? carrier)
     {
         Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);
-        object? state = _state;
-        bool runAsynchronously = RunAsynchronously;
         SignalWindowHook?.Invoke();
-        _completed = true;
         if (continuation is null)
             return; // no awaiter yet: it may consume the result from now on, the core is no longer ours
 
         // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
-        if (ring is null || runAsynchronously || _scheduler is not null || _executionContext is not null)
+        object? state = _state;
+        bool runAsynchronously = RunAsynchronously;
+        if (ring is null || runAsynchronously || _executionContext is not null)
         {
             Dispatch(continuation, state, runAsynchronously, carrier);
             return;
         }
 
-        ExternalContinuations mode = _pinned ? ExternalContinuations.Inline : ring.ExternalMode;
+        // An awaiter that lives on a ring and is completed on that very ring (a log record, a writer over several
+        // rings: whoever completes it was not known when it was awaited) runs here, as posting it there would.
+        bool ownRing = _scheduler is RingSynchronizationContext context && context.Ring == ring;
+        if (_scheduler is not null && !ownRing)
+        {
+            Dispatch(continuation, state, runAsynchronously, carrier);
+            return;
+        }
+
+        ExternalContinuations mode = _pinned || ownRing ? ExternalContinuations.Inline : ring.ExternalMode;
         if (mode == ExternalContinuations.Inline)
         {
             continuation(state);
@@ -231,7 +242,7 @@ internal struct RingCompletionCore
 
     private static readonly bool s_checkDispatches = IoOp.TraceResets;
 
-    /// <summary>Test hook: runs between the two steps of a completion signal, to widen that race window.</summary>
+    /// <summary>Test hook: runs right after a completion is published, to widen the window where a fast awaiter recycles the core.</summary>
     internal static Action? SignalWindowHook;
 
     private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IThreadPoolWorkItem? carrier = null)

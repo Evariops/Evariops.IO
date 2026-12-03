@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
@@ -29,7 +30,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private readonly int _bufferSize;
     private readonly NativeMemoryManager[] _managers;
     private readonly nint _memory;
-    private bool _freed;
+    private int _freed;
     private int _nextRing;
 
     // P4 (Linux): the file is extended ahead of the writes
@@ -39,17 +40,21 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private bool _extendAhead;
     private bool _extended;
 
-    // shared with ring threads, guarded by _gate
-    private readonly object _gate = new();
-    private readonly int[] _free;
-    private int _freeCount;
+    // Shared with the ring threads that complete the writes (several with parallelism), without a lock: the producer
+    // takes free buffers (it alone clears bits), completions give them back (they only set bits).
+    private const int WaitBuffer = 1, WaitDrain = 2;
+    private readonly long[] _freeBits;   // one bit per free buffer
     private int _inFlight;
-    private int _errorHr;
-    private long _errorOffset;
-    private bool _waitingForBuffer;
-    private bool _waitingForDrain;
+    private WriteError? _error;          // the first failure not reported yet
+    private int _waiting;                // 0, WaitBuffer or WaitDrain: published by the producer, taken back by whoever wakes it
     private RingCompletionCore _core;
     private readonly QueuedContinuation _carrier;
+
+    private sealed class WriteError(int hr, long offset)
+    {
+        public readonly int Hr = hr;
+        public readonly long Offset = offset;
+    }
 
     // consumer side
     private int _current = -1;
@@ -89,11 +94,11 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
         _memory = (nint)LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
         _managers = new NativeMemoryManager[bufferCount];
-        _free = new int[bufferCount];
-        for (int i = bufferCount - 1; i >= 0; i--)
+        _freeBits = new long[(bufferCount + 63) / 64];
+        for (int i = 0; i < bufferCount; i++)
         {
             _managers[i] = new NativeMemoryManager((byte*)Buffer(i), bufferSize);
-            _free[_freeCount++] = i;
+            _freeBits[i >> 6] |= 1L << (i & 63);
         }
     }
 
@@ -145,16 +150,10 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     public ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        lock (_gate)
-        {
-            ThrowIfFailed();
-            if (_freeCount > 0)
-                return default;
-            Arm();
-            _waitingForBuffer = true;
-        }
-
-        return new ValueTask(this, _core.Version);
+        ThrowIfFailed();
+        if (HasFreeBuffer)
+            return default;
+        return Wait(WaitBuffer);
     }
 
     /// <summary>Copies <paramref name="data"/> into the stream, waiting for buffers as needed.</summary>
@@ -191,8 +190,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         try
         {
             await DrainAsync();
-            lock (_gate)
-                ThrowIfFailed();
+            ThrowIfFailed();
         }
         finally
         {
@@ -245,8 +243,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             }
             else
             {
-                lock (_gate)
-                    _free[_freeCount++] = buffer;
+                ReturnBuffer(buffer);
             }
         }
 
@@ -267,13 +264,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
     private unsafe void FreeIfIdle()
     {
-        lock (_gate)
-        {
-            if (_inFlight != 0 || _freed)
-                return;
-            _freed = true;
-        }
-
+        if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
+            return;
         NativeMemory.AlignedFree((void*)_memory);
     }
 
@@ -311,8 +303,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
         else
         {
-            lock (_gate)
-                _free[_freeCount++] = buffer;
+            ReturnBuffer(buffer);
         }
 
         _position += aligned;
@@ -320,14 +311,40 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         _filled = tail;
     }
 
+    /// <summary>Producer: takes a free buffer. Completions only set bits, so a failed exchange means one more is free.</summary>
     private int TakeFree()
     {
-        lock (_gate)
+        ThrowIfFailed();
+        long[] words = _freeBits;
+        for (int w = 0; w < words.Length; w++)
         {
-            ThrowIfFailed();
-            if (_freeCount == 0)
-                throw new InvalidOperationException("Every writer buffer is in flight: await FlushAsync() before asking for more memory.");
-            return _free[--_freeCount];
+            long bits = Volatile.Read(ref words[w]);
+            while (bits != 0)
+            {
+                long taken = bits & (bits - 1); // the lowest free buffer
+                long seen = Interlocked.CompareExchange(ref words[w], taken, bits);
+                if (seen == bits)
+                    return w * 64 + BitOperations.TrailingZeroCount(bits);
+                bits = seen;
+            }
+        }
+
+        throw new InvalidOperationException("Every writer buffer is in flight: await FlushAsync() before asking for more memory.");
+    }
+
+    private void ReturnBuffer(int buffer) => Interlocked.Or(ref _freeBits[buffer >> 6], 1L << (buffer & 63));
+
+    private bool HasFreeBuffer
+    {
+        get
+        {
+            foreach (ref long word in _freeBits.AsSpan())
+            {
+                if (Volatile.Read(ref word) != 0)
+                    return true;
+            }
+
+            return false;
         }
     }
 
@@ -346,14 +363,14 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         op.Address = (byte*)Buffer(buffer);
         op.Target = this;
         op.Tag = buffer;
-        lock (_gate)
-            _inFlight++;
+        Interlocked.Increment(ref _inFlight);
         if (onRing)
             ring.Issue(op);
         else
             ring.PostOperation(op);
     }
 
+    /// <summary>A ring thread (any of the writer's rings): a write completed.</summary>
     void IOpTarget.OnOpCompleted(IoOp op)
     {
         int buffer = op.Tag;
@@ -362,40 +379,30 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         long offset = op.Offset;
         op.Ring.Recycle(op);
 
-        bool signal = false;
-        lock (_gate)
-        {
-            _free[_freeCount++] = buffer;
-            _inFlight--;
-            if ((hr < 0 || shortWrite) && _errorHr == 0)
-            {
-                _errorHr = hr < 0 ? hr : unchecked((int)0x8007001D); // ERROR_WRITE_FAULT
-                _errorOffset = offset;
-            }
+        if (hr < 0 || shortWrite)
+            Interlocked.CompareExchange(ref _error, new WriteError(hr < 0 ? hr : unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, offset), null);
+        ReturnBuffer(buffer);
+        int inFlight = Interlocked.Decrement(ref _inFlight);
 
-            if (_waitingForBuffer || (_waitingForDrain && _inFlight == 0))
-            {
-                _waitingForBuffer = false;
-                _waitingForDrain = false;
-                signal = true;
-            }
-        }
-
-        if (signal)
+        // Both writes above are full fences before the wait is read: the producer publishes its wait before it looks
+        // at the buffers and at _inFlight again. Whoever turns _waiting back to 0 wakes the producer.
+        int waiting = Volatile.Read(ref _waiting);
+        if ((waiting == WaitBuffer || (waiting == WaitDrain && inFlight == 0)) && Interlocked.CompareExchange(ref _waiting, 0, waiting) == waiting)
             _core.SetResult(_carrier);
     }
 
-    private ValueTask DrainAsync()
-    {
-        lock (_gate)
-        {
-            if (_inFlight == 0)
-                return default;
-            Arm();
-            _waitingForDrain = true;
-        }
+    private ValueTask DrainAsync() => Volatile.Read(ref _inFlight) == 0 ? default : Wait(WaitDrain);
 
-        return new ValueTask(this, _core.Version);
+    /// <summary>Producer: waits for a free buffer or for every write, unless it came while the wait was being published.</summary>
+    private ValueTask Wait(int reason)
+    {
+        Arm();
+        short version = _core.Version;
+        Interlocked.Exchange(ref _waiting, reason);
+        bool ready = reason == WaitBuffer ? HasFreeBuffer : Volatile.Read(ref _inFlight) == 0;
+        if (ready && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
+            return default; // nobody will signal: the core stays unused
+        return new ValueTask(this, version);
     }
 
     /// <summary>Carries the caller's continuation to the thread pool when the ring hands it over.</summary>
@@ -412,14 +419,11 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             && _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
     }
 
+    /// <summary>Reports a failed write once (the next failure, if any, is reported by a later call).</summary>
     private void ThrowIfFailed()
     {
-        if (_errorHr != 0)
-        {
-            int hr = _errorHr;
-            _errorHr = 0;
-            throw new IoRingException(hr, _errorOffset);
-        }
+        if (Volatile.Read(ref _error) is not null && Interlocked.Exchange(ref _error, null) is { } error)
+            throw new IoRingException(error.Hr, error.Offset);
     }
 
     // A single-ring writer resumes awaiters of that ring inline; with several rings the completion can

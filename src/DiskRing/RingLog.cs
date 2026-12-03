@@ -21,28 +21,44 @@ namespace DiskRing;
 /// <para>For a write-through write to be a single FUA write, the range of the log should be written extents:
 /// <see cref="RingFile.TrySetValidLength"/>, or one pass of writes. An append beyond the range throws
 /// <see cref="InvalidOperationException"/>: the log does not grow, a new one follows it.</para>
+/// <para>Lock-free: a writer reserves its place in the open batch with one CAS and copies its record in parallel
+/// with the others; the batch is closed by CAS when it is full or when a write slot is free, and any thread may
+/// install the batch that follows it.</para>
 /// </remarks>
 public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
 {
+    // The state of a batch, one word changed by CAS: generation (bits 0-21: the installation the word belongs to, so
+    // that a thread holding a batch recycled meanwhile fails its CAS), reserved bytes (22-46), writers still copying
+    // (47-62), sealed (63: the word is negative).
+    private const long GenerationMask = (1L << 22) - 1;
+    private const int ReservedShift = 22;
+    private const long ReservedMask = (1L << 25) - 1;
+    private const int WritersShift = 47;
+    private const long WriterUnit = 1L << WritersShift;
+    private const long WritersMask = (1L << 16) - 1;
+    private const long Sealed = long.MinValue;
+
     private readonly RingFile _file;
     private readonly long _start;
     private readonly long _length;
     private readonly int _maxBatch;
     private readonly int _maxInFlight;
-    private readonly object _gate = new();
-    private readonly List<Batch> _batches = [];   // by id (IoOp.Tag)
-    private readonly Stack<Batch> _free = new();
-    private readonly Queue<Batch> _sealed = new();
-    private readonly Stack<LogRecord> _records = new();
-    private readonly Stack<List<LogRecord>> _lists = new();
-    private Batch _open;
-    private long _position;      // bytes of the range taken by the batches issued so far
-    private long _queued;        // aligned bytes of the sealed batches, not issued yet
-    private int _inFlight;
-    private int _errorHr;
-    private long _errorOffset;
-    private bool _disposed;
-    private TaskCompletionSource? _drained;
+    private readonly IndexRegistry<Batch> _batches = new();          // by IoOp.Tag; a batch is free, open, ready or in flight
+    private IndexStack _freeBatches;
+    private IndexQueue _ready;                                       // sealed, every writer done, waiting for a slot
+    private readonly IndexRegistry<LogRecord> _recordRegistry = new();
+    private IndexStack _freeRecords;
+
+    // The open batch: (generation << 32) | index. The generation makes an installation unique (ABA).
+    private long _current;
+    private int _inFlight;       // write slots taken
+    private LogError? _error;    // the first failed write: every record from then on fails
+    private int _disposed;
+    private int _appending;      // writers inside AppendAsync
+    private int _drained;
+    private readonly Drain _drain;
+    private long _writes;
+    private long _records;
 
     internal RingLog(RingFile file, long start, long length, int maxBatchSize, int maxWritesInFlight)
     {
@@ -51,7 +67,11 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         _length = length;
         _maxBatch = maxBatchSize;
         _maxInFlight = maxWritesInFlight;
-        _open = NewBatch();
+        _drain = new Drain();
+        Batch first = RentBatch();
+        first.Offset = start;
+        first.State = 1;
+        _current = (1L << 32) | (uint)first.Index;
     }
 
     /// <summary>The file offset where the log starts.</summary>
@@ -60,21 +80,14 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     /// <summary>Bytes of the range the log may fill.</summary>
     public long Length => _length;
 
-    /// <summary>Bytes of the range taken so far by written batches (records and padding).</summary>
-    public long Position
-    {
-        get
-        {
-            lock (_gate)
-                return _position;
-        }
-    }
+    /// <summary>Bytes of the range taken so far by closed batches (records and padding), written or being written.</summary>
+    public long Position => Volatile.Read(ref _batches[(int)Volatile.Read(ref _current)].Offset) - _start;
 
     /// <summary>Batches written so far: with <see cref="Records"/>, how much the records shared their writes.</summary>
-    public long Writes { get; private set; }
+    public long Writes => Volatile.Read(ref _writes);
 
     /// <summary>Records written so far.</summary>
-    public long Records { get; private set; }
+    public long Records => Volatile.Read(ref _records);
 
     /// <summary>
     /// Copies <paramref name="record"/> into the next batch and completes when it is durable, with its file offset.
@@ -86,98 +99,204 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     {
         if (record.Length == 0 || record.Length > _maxBatch)
             throw new ArgumentOutOfRangeException(nameof(record), record.Length, $"A record holds 1 to {_maxBatch} bytes.");
-        LogRecord waiter;
-        Batch? issue = null;
-        lock (_gate)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_errorHr != 0)
-                throw new IoRingException(_errorHr, _errorOffset);
-            if (_open.Fill + record.Length > _maxBatch)
-                Seal();
-            if (_position + _queued + Aligned(_open.Fill + record.Length) > _length)
-                throw new InvalidOperationException($"The log is full ({_length:N0} bytes from offset {_start:N0}).");
 
-            record.CopyTo(new Span<byte>(_open.Memory + _open.Fill, record.Length));
-            waiter = _records.TryPop(out LogRecord? recycled) ? recycled : new LogRecord(this);
+        // Against DisposeAsync: counted in (a full fence) before _disposed is read; DisposeAsync sets _disposed first.
+        Interlocked.Increment(ref _appending);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (Volatile.Read(ref _error) is { } error)
+                throw error.ToException();
+
+            (Batch batch, int place) = Reserve(record.Length);
+            record.CopyTo(new Span<byte>(batch.Memory + place, record.Length));
+            LogRecord waiter = RentRecord();
             waiter.Arm(_file.Pool);
-            waiter.InBatch = _open.Fill;
-            _open.Fill += record.Length;
-            _open.Waiters.Add(waiter);
-            if (_inFlight < _maxInFlight)
-                issue = TakeNext();
+            waiter.InBatch = place;
+            short version = waiter.Core.Version;
+            PushWaiter(batch, waiter);
+
+            // The writer leaves the batch; the last one out of a sealed batch makes it ready.
+            long state = Interlocked.Add(ref batch.State, -WriterUnit);
+            if (state < 0 && Writers(state) == 0)
+                _ready.Enqueue(_batches, batch.Index);
+            Pump();
+            return new ValueTask<long>(waiter, version);
         }
-
-        if (issue is not null)
-            Issue(issue);
-        return new ValueTask<long>(waiter, waiter.Core.Version);
-    }
-
-    private int Aligned(int bytes) => (int)((bytes + (long)_file.AlignmentMask) & ~(long)_file.AlignmentMask);
-
-    private Batch NewBatch()
-    {
-        Batch batch = _free.TryPop(out Batch? recycled) ? recycled : new Batch(_batches.Count, _maxBatch);
-        if (batch.Id == _batches.Count)
-            _batches.Add(batch);
-        return batch;
-    }
-
-    /// <summary>Under the gate: the open batch is full; it waits for a slot, a new one opens.</summary>
-    private void Seal()
-    {
-        _queued += Aligned(_open.Fill);
-        _sealed.Enqueue(_open);
-        _open = NewBatch();
-    }
-
-    /// <summary>Under the gate, with a free slot: the oldest batch with records takes it, and its place in the range.</summary>
-    private Batch? TakeNext()
-    {
-        Batch batch;
-        if (_sealed.Count > 0)
+        finally
         {
-            batch = _sealed.Dequeue();
-            _queued -= Aligned(batch.Fill);
+            if (Interlocked.Decrement(ref _appending) == 0 && Volatile.Read(ref _disposed) != 0)
+                CheckDrained();
         }
-        else if (_open.Fill > 0)
-        {
-            batch = _open;
-            _open = NewBatch();
-        }
-        else
-        {
-            return null;
-        }
-
-        batch.Offset = _start + _position;
-        batch.Length = Aligned(batch.Fill);
-        _position += batch.Length;
-        _inFlight++;
-        return batch;
     }
 
+    private int Aligned(long bytes) => (int)((bytes + _file.AlignmentMask) & ~(long)_file.AlignmentMask);
+
+    private static int Reserved(long state) => (int)((state >> ReservedShift) & ReservedMask);
+
+    private static int Writers(long state) => (int)((state >> WritersShift) & WritersMask);
+
+    /// <summary>A place of <paramref name="length"/> bytes in the open batch, the writer counted in (one CAS when nobody competes).</summary>
+    private (Batch Batch, int Place) Reserve(int length)
+    {
+        while (true)
+        {
+            long current = Volatile.Read(ref _current);
+            Batch batch = _batches[(int)current];
+            long state = Volatile.Read(ref batch.State);
+            if ((state & GenerationMask) != ((current >> 32) & GenerationMask))
+                continue; // a batch recycled meanwhile: look again
+            if (state < 0)
+            {
+                Advance(current, batch, state); // sealed: help install the next one
+                continue;
+            }
+
+            int reserved = Reserved(state);
+            if (reserved + length > _maxBatch)
+            {
+                if (TrySeal(current, batch, state, out bool ready) && ready)
+                    _ready.Enqueue(_batches, batch.Index); // full: written as soon as a slot frees
+                continue;
+            }
+
+            if (Volatile.Read(ref batch.Offset) + Aligned(reserved + length) > _start + _length)
+            {
+                if (Volatile.Read(ref _current) != current)
+                    continue; // a stale view
+                throw new InvalidOperationException($"The log is full ({_length:N0} bytes from offset {_start:N0}).");
+            }
+
+            if (Interlocked.CompareExchange(ref batch.State, state + ((long)length << ReservedShift) + WriterUnit, state) == state)
+                return (batch, reserved);
+        }
+    }
+
+    /// <summary>Seals the open batch (whoever wins the CAS) and installs the next one. Ready: nobody is copying into it.</summary>
+    private bool TrySeal(long current, Batch batch, long state, out bool ready)
+    {
+        ready = false;
+        if (Interlocked.CompareExchange(ref batch.State, state | Sealed, state) != state)
+            return false;
+        ready = Writers(state) == 0;
+        Advance(current, batch, state | Sealed);
+        return true;
+    }
+
+    /// <summary>
+    /// Installs the batch that follows a sealed one, right after its last byte. Any thread may do it; one CAS wins.
+    /// A batch is never recycled while it is the open one (<see cref="Retire"/>), so its offset holds here, unless the
+    /// next one is installed already, in which case the CAS fails.
+    /// </summary>
+    private void Advance(long current, Batch batch, long sealedState)
+    {
+        if (Volatile.Read(ref _current) != current)
+            return;
+        Batch next = RentBatch();
+        long generation = (current >> 32) + 1;
+        next.Offset = Volatile.Read(ref batch.Offset) + Aligned(Reserved(sealedState));
+        next.Waiters = null;
+        Volatile.Write(ref next.State, generation & GenerationMask);
+        if (Interlocked.CompareExchange(ref _current, (generation << 32) | (uint)next.Index, current) != current)
+            _freeBatches.Push(_batches, next.Index); // another thread installed one
+    }
+
+    private static void PushWaiter(Batch batch, LogRecord waiter)
+    {
+        LogRecord? head = Volatile.Read(ref batch.Waiters);
+        while (true)
+        {
+            waiter.Next = head;
+            LogRecord? seen = Interlocked.CompareExchange(ref batch.Waiters, waiter, head);
+            if (seen == head)
+                return;
+            head = seen;
+        }
+    }
+
+    /// <summary>
+    /// Fills the free write slots: ready batches first, then the open batch if it holds records (group commit without
+    /// a timer). Called after every append, completion and seal. Against a lost slot: a writer reserves (a CAS) before
+    /// it looks at the slots; a completion gives its slot back (a CAS) before it looks at the batches.
+    /// </summary>
+    private void Pump()
+    {
+        while (true)
+        {
+            int inFlight = Volatile.Read(ref _inFlight);
+            if (inFlight >= _maxInFlight)
+                return;
+            if (Interlocked.CompareExchange(ref _inFlight, inFlight + 1, inFlight) != inFlight)
+                continue;
+
+            if (_ready.TryDequeue(_batches, out int index))
+            {
+                Issue(_batches[index]);
+                continue;
+            }
+
+            if (TrySealOpen(out Batch? open))
+            {
+                Issue(open);
+                continue;
+            }
+
+            Interlocked.Decrement(ref _inFlight);
+            if (_ready.IsEmpty)
+                return; // otherwise a batch became ready meanwhile, maybe while its writer found no slot
+        }
+    }
+
+    /// <summary>With a slot: seals the open batch if it holds records; true if it can be written now (nobody is copying).</summary>
+    private bool TrySealOpen([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Batch? ready)
+    {
+        while (true)
+        {
+            ready = null;
+            long current = Volatile.Read(ref _current);
+            Batch batch = _batches[(int)current];
+            long state = Volatile.Read(ref batch.State);
+            if ((state & GenerationMask) != ((current >> 32) & GenerationMask) || state < 0 || Reserved(state) == 0)
+                return false; // nothing to write (or a batch is being installed: its writers pump after)
+            if (!TrySeal(current, batch, state, out bool now))
+                continue; // a writer reserved meanwhile: try again
+            if (now)
+                ready = batch;
+            return now; // otherwise its last writer makes it ready
+        }
+    }
+
+    /// <summary>With a slot: writes a sealed batch, every writer done.</summary>
     private void Issue(Batch batch)
     {
-        new Span<byte>(batch.Memory + batch.Fill, batch.Length - batch.Fill).Clear(); // padding
-        RingThread ring = RingThread.Current is { } current && current.Pool == _file.Pool ? current : _file.Pool.RingForCaller();
+        RingThread? current = RingThread.Current is { } thread && thread.Pool == _file.Pool ? thread : null;
+        if (Volatile.Read(ref _error) is { } error)
+        {
+            Retire(batch, current, error, pump: false); // the log failed: its records will not be written (Pump goes on)
+            return;
+        }
+
+        int fill = Reserved(Volatile.Read(ref batch.State));
+        int length = Aligned(fill);
+        new Span<byte>(batch.Memory + fill, length - fill).Clear(); // padding
+        RingThread ring = current ?? _file.Pool.RingForCaller();
         bool onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
         op.Kind = OpKind.Write;
         op.File = _file;
         op.Offset = batch.Offset;
-        op.Length = batch.Length;
+        op.Length = length;
         op.Address = batch.Memory;
         op.WriteThrough = true;
         op.Target = this;
-        op.Tag = batch.Id;
+        op.Tag = batch.Index;
         if (onRing)
             ring.Issue(op);
-        else if (!ring.TryIssueFromCaller(op))
+        else
             ring.PostOperation(op);
     }
 
-    /// <summary>Ring thread: a batch is written. The next batch takes the slot first, then its records complete.</summary>
+    /// <summary>Ring thread: a batch is written. Its slot goes to the next batch first, then its records complete.</summary>
     void IOpTarget.OnOpCompleted(IoOp op)
     {
         RingThread ring = op.Ring;
@@ -187,127 +306,142 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         Batch batch = _batches[op.Tag];
         ring.Recycle(op);
 
-        List<LogRecord> waiters;
-        Batch? next = null;
-        TaskCompletionSource? drained = null;
-        List<LogRecord>? orphans = null;
-        lock (_gate)
-        {
-            _inFlight--;
-            Writes++;
-            // The batch goes back to the pool at once and may complete again while its records resume below:
-            // it takes a fresh list
-            waiters = batch.Waiters;
-            batch.Waiters = _lists.TryPop(out List<LogRecord>? list) ? list : [];
-            Records += waiters.Count;
-            batch.Fill = 0;
-            _free.Push(batch);
-            if ((hr < 0 || shortWrite) && _errorHr == 0)
-            {
-                _errorHr = hr < 0 ? hr : unchecked((int)0x8007001D); // ERROR_WRITE_FAULT
-                _errorOffset = offset;
-
-                // The records that wait for a slot will never be written: they fail now
-                orphans = [];
-                while (_sealed.TryDequeue(out Batch? queued))
-                {
-                    orphans.AddRange(queued.Waiters);
-                    queued.Waiters.Clear();
-                    queued.Fill = 0;
-                    _free.Push(queued);
-                }
-
-                orphans.AddRange(_open.Waiters);
-                _open.Waiters.Clear();
-                _open.Fill = 0;
-                _queued = 0;
-            }
-
-            if (_errorHr == 0)
-                next = TakeNext();
-            if (_inFlight == 0 && _drained is not null && (_errorHr != 0 || (_sealed.Count == 0 && _open.Fill == 0)))
-                drained = _drained;
-        }
-
-        if (next is not null)
-            Issue(next);
-        foreach (LogRecord waiter in waiters)
-        {
-            if (_errorHr == 0)
-                waiter.Complete(ring, offset + waiter.InBatch);
-            else
-                waiter.Fail(ring, new IoRingException(_errorHr, _errorOffset));
-        }
-
-        waiters.Clear();
-        lock (_gate)
-            _lists.Push(waiters);
-        if (orphans is not null)
-        {
-            foreach (LogRecord orphan in orphans)
-                orphan.Fail(ring, new IoRingException(_errorHr, _errorOffset));
-        }
-
-        drained?.TrySetResult();
+        if (hr < 0 || shortWrite)
+            Interlocked.CompareExchange(ref _error, new LogError(hr < 0 ? hr : unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, offset), null);
+        Interlocked.Increment(ref _writes);
+        Retire(batch, ring, Volatile.Read(ref _error), pump: true);
     }
 
-    private void Return(LogRecord record)
+    /// <summary>A batch is done (written, or failed): it is recycled, its slot refilled, its records completed.</summary>
+    private void Retire(Batch batch, RingThread? ring, LogError? error, bool pump)
     {
-        lock (_gate)
-            _records.Push(record);
+        long offset = batch.Offset;
+        LogRecord? waiters = Interlocked.Exchange(ref batch.Waiters, null);
+
+        // A batch is recycled only once the next one is installed (Advance reads its offset until then)
+        long current = Volatile.Read(ref _current);
+        if ((int)current == batch.Index && ((current >> 32) & GenerationMask) == (Volatile.Read(ref batch.State) & GenerationMask))
+            Advance(current, batch, Volatile.Read(ref batch.State));
+        _freeBatches.Push(_batches, batch.Index);
+        Interlocked.Decrement(ref _inFlight);
+        if (pump)
+            Pump();
+
+        // The records, in append order, counted before any of them resumes
+        LogRecord? first = null;
+        int count = 0;
+        while (waiters is not null)
+        {
+            LogRecord? next = waiters.Next;
+            waiters.Next = first;
+            first = waiters;
+            waiters = next;
+            count++;
+        }
+
+        Interlocked.Add(ref _records, count);
+        while (first is not null)
+        {
+            LogRecord? next = first.Next;
+            first.Next = null;
+            if (error is null)
+                first.Complete(ring, offset + first.InBatch);
+            else
+                first.Fail(ring, error.ToException());
+            first = next;
+        }
+
+        CheckDrained();
     }
+
+    private Batch RentBatch()
+    {
+        if (_freeBatches.TryPop(_batches, out int index))
+            return _batches[index];
+        var batch = new Batch(_maxBatch);
+        batch.Index = _batches.Register(batch);
+        return batch;
+    }
+
+    private LogRecord RentRecord()
+    {
+        if (_freeRecords.TryPop(_recordRegistry, out int index))
+            return _recordRegistry[index];
+        var record = new LogRecord(this);
+        record.Index = _recordRegistry.Register(record);
+        return record;
+    }
+
+    private void Return(LogRecord record) => _freeRecords.Push(_recordRegistry, record.Index);
 
     /// <summary>Waits for the records appended so far to be written, then frees the log's memory. The file stays open.</summary>
     public ValueTask DisposeAsync()
     {
-        Task? wait = null;
-        lock (_gate)
-        {
-            if (_disposed)
-                return default;
-            _disposed = true;
-            if (_inFlight > 0)
-            {
-                _drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                wait = _drained.Task;
-            }
-        }
-
-        if (wait is null)
-        {
-            FreeMemory();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return default;
-        }
-
-        return new ValueTask(wait.ContinueWith(static (_, log) => ((RingLog)log!).FreeMemory(), this,
-            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default));
+        Pump(); // the open batch, if a slot is free
+        CheckDrained();
+        return new ValueTask(_drain, _drain.Core.Version);
     }
 
-    private void FreeMemory()
+    /// <summary>
+    /// Disposed, nobody appending, nothing in flight, ready or open: the memory is freed and DisposeAsync completes.
+    /// Called after everything that may be the last step (an append, a completion, the dispose itself).
+    /// </summary>
+    private void CheckDrained()
     {
-        lock (_gate)
-        {
-            foreach (Batch batch in _batches)
-                NativeMemory.AlignedFree(batch.Memory);
-            _batches.Clear();
-        }
+        if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _appending) != 0 || Volatile.Read(ref _inFlight) != 0 || !_ready.IsEmpty)
+            return;
+        long current = Volatile.Read(ref _current);
+        if (Reserved(Volatile.Read(ref _batches[(int)current].State)) != 0 || Interlocked.Exchange(ref _drained, 1) != 0)
+            return;
+        for (int i = 0; i < _batches.Count; i++)
+            NativeMemory.AlignedFree(_batches[i].Memory);
+        _drain.Core.SetResult(_drain);
     }
 
-    private sealed class Batch(int id, int size)
+    private sealed class Batch(int size)
     {
-        public readonly int Id = id;
+        public int Index;
         public readonly byte* Memory = (byte*)NativeMemory.AlignedAlloc((nuint)size, 4096);
-        public int Fill;
-        public int Length;
+        public long State;
         public long Offset;
-        public List<LogRecord> Waiters = [];
+        public LogRecord? Waiters; // a stack: writers push, the completion takes it whole
+    }
+
+    private sealed class LogError(int hr, long offset)
+    {
+        public Exception ToException() => new IoRingException(hr, offset);
+    }
+
+    /// <summary>The awaitable of <see cref="DisposeAsync"/>: resumes on the thread pool.</summary>
+    private sealed class Drain : IValueTaskSource, IThreadPoolWorkItem
+    {
+        public RingCompletionCore Core;
+
+        public Drain() => Core.RunAsynchronously = true;
+
+        void IThreadPoolWorkItem.Execute() => Core.RunQueued();
+
+        public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            Core.OnCompleted(null, continuation, state, token, flags);
+
+        public void GetResult(short token)
+        {
+            Core.ValidateCompleted(token);
+            Core.ThrowIfFailed();
+        }
     }
 
     /// <summary>The awaitable of one record: resumes its writer with the ring's usual policy (inline when it can).</summary>
     private sealed class LogRecord(RingLog log) : IValueTaskSource<long>, IThreadPoolWorkItem
     {
         public RingCompletionCore Core;
+        public int Index;
         public int InBatch;
+        public LogRecord? Next;
         private long _offset;
 
         public void Arm(RingPool pool)
@@ -317,13 +451,22 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
             Core.RunAsynchronously = (current is null || current.Pool != pool) && pool.Options.ExternalContinuations != ExternalContinuations.Inline;
         }
 
-        public void Complete(RingThread ring, long offset)
+        public void Complete(RingThread? ring, long offset)
         {
             _offset = offset;
-            Core.SetResult(ring, this);
+            if (ring is not null)
+                Core.SetResult(ring, this);
+            else
+                Core.SetResult(this);
         }
 
-        public void Fail(RingThread ring, Exception error) => Core.SetException(error, ring, this);
+        public void Fail(RingThread? ring, Exception error)
+        {
+            if (ring is not null)
+                Core.SetException(error, ring, this);
+            else
+                Core.SetException(error, this);
+        }
 
         void IThreadPoolWorkItem.Execute() => Core.RunQueued();
 

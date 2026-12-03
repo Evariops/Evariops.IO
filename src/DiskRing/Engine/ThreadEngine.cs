@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using DiskRing.Interop;
 using static DiskRing.Interop.Linux;
@@ -15,9 +15,12 @@ internal sealed unsafe class ThreadEngine : RingEngine
 {
     private readonly Work[] _work;                      // indexed by user data (in-flight id)
     private readonly List<Work> _built = [];
-    private readonly ConcurrentQueue<RingCompletion> _completions = new();
+    private readonly Submissions _submissions;          // submitted work, taken by the workers
+    private Work? _doneHead;                            // finished work: a stack that workers push onto, the ring takes whole
+    private Work? _done;                                // ring thread: what is left of the stack taken last
+    private readonly Queue<RingCompletion> _cancels = new(); // ring thread: completions of cancellations
     private readonly int* _signal;                      // futex word: 1 when completions or a wake-up are pending
-    private int _users;                                 // threads signaling right now: the word is not freed under them
+    private int _signalRefs = 1;                        // the engine's reference and those of the threads signaling right now: the last one frees the word
     private int _closing;
     private readonly string _reason;
 
@@ -30,22 +33,18 @@ internal sealed unsafe class ThreadEngine : RingEngine
             _work[i] = new Work(this);
         _signal = (int*)NativeMemory.AlignedAlloc(64, 64);
         *_signal = 0;
+        _submissions = new Submissions((int)BitOperations.RoundUpToPowerOf2((uint)submissionQueueSize));
+        Workers.Register(_submissions);
     }
 
     public override string Description => $"threads (io_uring unavailable: {_reason})";
 
     public override bool RegisteredBuffers => false;
 
-    /// <summary>The engine holds no kernel state per thread: any thread holding the ring's turn may submit.</summary>
-    public override bool AcceptsOtherSubmitters => true;
-
     /// <summary>A flush after preceding operations is held back by RingThread until they complete.</summary>
     public override bool KernelOrdersFlushes => false;
 
-    /// <summary>
-    /// No: a caller may build into the engine while the ring thread sleeps (it holds the ring's turn then), so the
-    /// list of built work is only touched under that turn; submitting costs no system call here anyway.
-    /// </summary>
+    /// <summary>No: submitting hands the work to the workers and costs no system call; the sleep only waits.</summary>
     public override bool SleepSubmits => false;
 
     // ---- Building -------------------------------------------------------------------------------
@@ -84,7 +83,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
     {
         Built();
         _unsubmitted--;
-        _completions.Enqueue(new RingCompletion(userData, StatusFromErrno(EALREADY), 0));
+        _cancels.Enqueue(new RingCompletion(userData, StatusFromErrno(EALREADY), 0));
         return 0;
     }
 
@@ -93,7 +92,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
     public override void Submit()
     {
         foreach (Work w in _built)
-            Workers.Enqueue(w);
+            Workers.Enqueue(_submissions, w);
         _built.Clear();
         _unsubmitted = 0;
     }
@@ -106,24 +105,33 @@ internal sealed unsafe class ThreadEngine : RingEngine
 
     public override bool TryPop(out RingCompletion completion)
     {
-        if (!_completions.TryDequeue(out completion))
+        if (_cancels.TryDequeue(out completion))
+        {
+            _inFlight--;
+            return true;
+        }
+
+        Work? work = _done ?? Interlocked.Exchange(ref _doneHead, null);
+        if (work is null)
             return false;
+        _done = work.NextDone;
+        work.NextDone = null;
+        completion = new RingCompletion(work.UserData, work.Status, work.Bytes);
         _inFlight--;
         return true;
     }
 
-    public override bool HasCompletions => !_completions.IsEmpty;
+    public override bool HasCompletions => _cancels.Count > 0 || _done is not null || Volatile.Read(ref _doneHead) is not null;
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
     public override bool PrepareSleep() => false;
 
-    /// <summary>Called without the ring's turn when callers may submit: touches nothing but the completion signal.</summary>
     public override void Sleep(int batch) => WaitSignal(1_000_000_000);
 
     private void WaitSignal(long timeoutNanoseconds)
     {
-        if (Interlocked.Exchange(ref *_signal, 0) != 0 || !_completions.IsEmpty)
+        if (Interlocked.Exchange(ref *_signal, 0) != 0 || HasCompletions)
             return;
         KernelCalls++;
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -142,28 +150,55 @@ internal sealed unsafe class ThreadEngine : RingEngine
 
     public override void Wake()
     {
-        Interlocked.Increment(ref _users);
-        try
+        if (Volatile.Read(ref _closing) != 0 || !TryReferenceSignal())
+            return;
+        Interlocked.Increment(ref WakesSent);
+        Signal();
+        ReleaseSignal();
+    }
+
+    /// <summary>Worker thread: an operation finished (a lock-free push, then the futex).</summary>
+    private void Complete(Work work, int status, int bytes)
+    {
+        work.Status = status;
+        work.Bytes = bytes;
+        bool referenced = TryReferenceSignal(); // always, in practice: the engine waits for its work before it closes
+        Work? head = Volatile.Read(ref _doneHead);
+        while (true)
         {
-            if (Volatile.Read(ref _closing) == 0)
-            {
-                Interlocked.Increment(ref WakesSent);
-                Signal();
-            }
+            work.NextDone = head;
+            Work? seen = Interlocked.CompareExchange(ref _doneHead, work, head);
+            if (seen == head)
+                break;
+            head = seen;
         }
-        finally
+
+        if (referenced)
         {
-            Interlocked.Decrement(ref _users);
+            Signal();
+            ReleaseSignal();
         }
     }
 
-    /// <summary>Worker thread: an operation finished.</summary>
-    private void Complete(nuint userData, int status, int bytes)
+    /// <summary>Takes a reference on the futex word, unless it is freed already (the count reached 0).</summary>
+    private bool TryReferenceSignal()
     {
-        Interlocked.Increment(ref _users);
-        _completions.Enqueue(new RingCompletion(userData, status, bytes));
-        Signal();
-        Interlocked.Decrement(ref _users);
+        int refs = Volatile.Read(ref _signalRefs);
+        while (refs > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _signalRefs, refs + 1, refs);
+            if (seen == refs)
+                return true;
+            refs = seen;
+        }
+
+        return false;
+    }
+
+    private void ReleaseSignal()
+    {
+        if (Interlocked.Decrement(ref _signalRefs) == 0)
+            NativeMemory.AlignedFree(_signal); // the last one out: nobody signals any more
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -175,16 +210,15 @@ internal sealed unsafe class ThreadEngine : RingEngine
         Submit();
         while (_inFlight > 0)
         {
-            WaitSignal(1_000_000_000);
+            WaitSignal(1_000_000_000); // waits for the kernel calls in flight, not for a lock
             while (TryPop(out _))
             {
             }
         }
 
-        while (Volatile.Read(ref _users) != 0)
-            Thread.SpinWait(1);
-        NativeMemory.AlignedFree(_signal);
+        Workers.Unregister(_submissions); // nothing of ours is queued any more
         FreeSlab();
+        ReleaseSignal(); // the engine's reference: the word goes when the last thread signaling lets it go
     }
 
     // ---- Work and workers -----------------------------------------------------------------------
@@ -200,6 +234,9 @@ internal sealed unsafe class ThreadEngine : RingEngine
         public int Length;
         public bool DSync;
         public nuint UserData;
+        public int Status;
+        public int Bytes;
+        public Work? NextDone;
 
         public void Run()
         {
@@ -220,9 +257,9 @@ internal sealed unsafe class ThreadEngine : RingEngine
             while (r < 0 && Marshal.GetLastPInvokeError() == EINTR);
 
             if (r < 0)
-                engine.Complete(UserData, StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
+                engine.Complete(this, StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
             else
-                engine.Complete(UserData, 0, Kind is Kind.FSync or Kind.FDataSync or Kind.SyncRange ? 0 : (int)r);
+                engine.Complete(this, 0, Kind is Kind.FSync or Kind.FDataSync or Kind.SyncRange ? 0 : (int)r);
         }
 
         private nint WriteOne()
@@ -233,16 +270,106 @@ internal sealed unsafe class ThreadEngine : RingEngine
     }
 
     /// <summary>
+    /// The work a ring submitted, in order: one producer (the ring thread), any number of consumers (the workers), in a
+    /// ring buffer that holds every work item of the ring at once, so the producer never waits for room. A consumer
+    /// reads the head, then takes it by CAS; the producer only fills a slot that every consumer has moved past.
+    /// </summary>
+    [StructLayout(LayoutKind.Explicit)]
+    private sealed class Submissions
+    {
+        [FieldOffset(0)] private readonly Work?[] _slots;
+        [FieldOffset(8)] public int Slot;      // place in Workers' table
+        [FieldOffset(12)] private readonly int _mask;
+        [FieldOffset(64)] private long _head;  // consumers
+        [FieldOffset(128)] private long _tail; // the producer
+
+        public Submissions(int capacity)
+        {
+            _slots = new Work?[capacity];
+            _mask = capacity - 1;
+        }
+
+        public void Publish(Work work)
+        {
+            long tail = _tail;
+            Volatile.Write(ref _slots[tail & _mask], work);
+            Volatile.Write(ref _tail, tail + 1);
+        }
+
+        public Work? TryTake()
+        {
+            long head = Volatile.Read(ref _head);
+            while (head < Volatile.Read(ref _tail))
+            {
+                Work? work = Volatile.Read(ref _slots[head & _mask]);
+                long seen = Interlocked.CompareExchange(ref _head, head + 1, head);
+                if (seen == head)
+                    return work;
+                head = seen;
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Worker threads shared by every fallback ring of the process. A thread is added whenever work is queued and
-    /// none is idle, up to <see cref="MaxThreads"/>: blocking calls in flight at once = threads.
+    /// none is idle, up to <see cref="MaxThreads"/>: blocking calls in flight at once = threads. A worker claims a unit
+    /// of the futex count, then takes work from the rings' queues, starting where it stopped last time.
     /// </summary>
     private static class Workers
     {
-        private static readonly ConcurrentQueue<Work> s_queue = new();
+        private const int MaxQueues = 4096;
+        private static readonly Submissions?[] s_queues = new Submissions?[MaxQueues];
+        private static int s_queueCount;                       // slots used so far (the highest + 1)
         private static readonly int* s_available = Allocate(); // futex word: queued items not claimed yet
         private static int s_waiters;
         private static int s_threads;
         private static readonly int MaxThreads = Math.Clamp(Environment.ProcessorCount * 8, 32, 512);
+
+        [ThreadStatic]
+        private static int t_cursor;
+
+        public static void Register(Submissions queue)
+        {
+            for (int i = 0; i < MaxQueues; i++)
+            {
+                if (Volatile.Read(ref s_queues[i]) is not null || Interlocked.CompareExchange(ref s_queues[i], queue, null) is not null)
+                    continue;
+                queue.Slot = i;
+                int count = Volatile.Read(ref s_queueCount);
+                while (count <= i)
+                {
+                    int seen = Interlocked.CompareExchange(ref s_queueCount, i + 1, count);
+                    if (seen == count)
+                        break;
+                    count = seen;
+                }
+
+                return;
+            }
+
+            throw new InvalidOperationException($"More than {MaxQueues} rings without io_uring in this process.");
+        }
+
+        public static void Unregister(Submissions queue) => Volatile.Write(ref s_queues[queue.Slot], null);
+
+        private static Work? TakeAny()
+        {
+            int count = Volatile.Read(ref s_queueCount);
+            int start = t_cursor;
+            for (int k = 0; k < count; k++)
+            {
+                int i = (int)((uint)(start + k) % (uint)count);
+                if (Volatile.Read(ref s_queues[i])?.TryTake() is { } work)
+                {
+                    t_cursor = i + 1; // the next search starts after this queue: every ring gets its turn
+                    return work;
+                }
+            }
+
+            return null;
+        }
 
         private static int* Allocate()
         {
@@ -251,10 +378,10 @@ internal sealed unsafe class ThreadEngine : RingEngine
             return word;
         }
 
-        public static void Enqueue(Work work)
+        public static void Enqueue(Submissions queue, Work work)
         {
-            s_queue.Enqueue(work);
-            Interlocked.Increment(ref *s_available);
+            queue.Publish(work);
+            Interlocked.Increment(ref *s_available); // after the item is published: a claim always finds one
             if (Volatile.Read(ref s_waiters) > 0)
                 FutexWake(s_available, 1);
             else if (Volatile.Read(ref s_threads) < MaxThreads)
@@ -281,10 +408,15 @@ internal sealed unsafe class ThreadEngine : RingEngine
                 {
                     if (Interlocked.CompareExchange(ref *s_available, available - 1, available) != available)
                         continue;
-                    Work? work;
-                    SpinWait spin = default;
-                    while (!s_queue.TryDequeue(out work))
-                        spin.SpinOnce(); // claimed: it was enqueued before the count went up
+
+                    // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
+                    // there for us. Should the search still miss it, give the claim back and start over.
+                    if (TakeAny() is not { } work)
+                    {
+                        Interlocked.Increment(ref *s_available);
+                        continue;
+                    }
+
                     work.Run();
                     continue;
                 }
