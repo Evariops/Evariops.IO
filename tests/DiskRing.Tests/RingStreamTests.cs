@@ -50,6 +50,45 @@ public sealed class RingStreamTests : IAsyncLifetime
         Assert.Equal(content.Length, stream.Position);
     }
 
+    /// <summary>A consumer whose pace varies: the read-ahead grows and shrinks its chunks around odd file lengths.</summary>
+    private sealed class JitteryStream(int seed) : MemoryStream
+    {
+        private readonly Random _random = new(seed);
+
+        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            switch (_random.Next(6))
+            {
+                case 0: await Task.Yield(); break;
+                case 1: await Task.Delay(1, cancellationToken); break;
+                case 2: Thread.SpinWait(_random.Next(20_000)); break;
+            }
+
+            await base.WriteAsync(buffer, cancellationToken);
+        }
+
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    [Theory]
+    [InlineData(RingFileOptions.Unbuffered)]
+    [InlineData(RingFileOptions.None)]
+    public async Task CopyToAsync_copies_every_byte_to_a_consumer_of_varying_pace(RingFileOptions options)
+    {
+        for (int round = 0; round < 20; round++)
+        {
+            byte[] content = Content(1_000_003 + round * 4099);
+            using RingFile file = Open(NewContentFile(content), options);
+            await using RingStream stream = file.CreateReadStream();
+            var copy = new JitteryStream(round);
+            await stream.CopyToAsync(copy);
+            byte[] got = copy.ToArray();
+            Assert.True(got.Length == content.Length, $"round {round}: {got.Length} bytes instead of {content.Length}");
+            Assert.True(got.AsSpan().SequenceEqual(content), $"round {round}: first difference at byte {got.AsSpan().CommonPrefixLength(content)}");
+        }
+    }
+
     [Fact]
     public async Task Small_odd_reads_return_every_byte_then_zero()
     {

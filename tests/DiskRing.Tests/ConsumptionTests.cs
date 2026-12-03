@@ -48,7 +48,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         });
 
         RingPoolStatistics statistics = pool.GetStatistics();
-        Assert.True(onRing > 100, $"only {onRing} of 200 continuations ran on a ring thread");
+        // On a loaded machine a preempted ring thread can overrun its inline budget: the ring then stops inlining for a
+        // while, by design. Only an overrun excuses fewer continuations on the ring.
+        Assert.True(onRing > 100 || statistics.InlineOverruns > 0, $"only {onRing} of 200 continuations ran on a ring thread, and no overrun explains it");
         Assert.True(statistics.InlineContinuations >= 1); // then the flow lives on the ring: its next reads may not even suspend
         Assert.True(statistics.Operations >= 200);
     }

@@ -354,7 +354,7 @@ public sealed class EngineTests : IAsyncLifetime
     [Fact]
     public async Task Concurrent_flushes_of_a_file_share_one_and_all_complete()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096, ShareFlushes = true });
         using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
         file.SetLength(4 << 20);
         int[] commits = new int[4];
@@ -392,7 +392,7 @@ public sealed class EngineTests : IAsyncLifetime
     [Fact]
     public async Task A_pool_with_flushes_waiting_for_a_shared_one_disposes_cleanly()
     {
-        var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 4, BufferSize = 4096, ShareFlushes = true });
         using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
         Task flushes = pool.ForEachRing(async ring =>
         {

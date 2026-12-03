@@ -48,6 +48,7 @@ internal static partial class Quick
             yield return new($"p12.commit.net.w{writers}", $"commits · {writers} committer(s), synchronous write-through (.NET)", () => Commits(writers, Commit.Net));
             yield return new($"p12.commit.dsync.w{writers}", $"commits · {writers} committer(s), write-through write per commit", () => Commits(writers, Commit.WriteThrough));
             yield return new($"p12.commit.flush.w{writers}", $"commits · {writers} committer(s), write + FlushAsync", () => Commits(writers, Commit.Flush));
+            yield return new($"p12.commit.flushshared.w{writers}", $"commits · {writers} committer(s), write + FlushAsync, flushes shared", () => Commits(writers, Commit.Flush, o => o with { ShareFlushes = true }));
             yield return new($"p12.commit.flushsolo.w{writers}", $"commits · {writers} committer(s), write + FlushAsync, flushes not shared", () => Commits(writers, Commit.Flush, o => o with { ShareFlushes = false }));
             yield return new($"p12.commit.group.w{writers}", $"commits · {writers} committer(s), group commit (RingLog: 64 KiB batches, 16 in flight)", () => Commits(writers, Commit.Group));
         }
@@ -64,16 +65,6 @@ internal static partial class Quick
         {
             yield return new($"p12.append.{id}.4k", $"appends · {id}, 4 KiB write-through records", () => Appends(mode, 4096, writeThrough: true));
             yield return new($"p12.append.{id}.64k", $"appends · {id}, 64 KiB writes", () => Appends(mode, 64 << 10, writeThrough: false));
-        }
-
-        // Linux: how a sleeping ring is woken: its eventfd (multishot poll) or a MSG_RING completion
-        foreach ((bool message, string id) in new[] { (false, "eventfd"), (true, "msgring") })
-        {
-            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { LinuxMsgRingWake = message };
-            foreach (int n in new[] { 1, 4, 16 })
-                yield return new($"p12.wake.{id}.c{n}", $"wake-up by {id} · {n} caller{(n == 1 ? "" : "s")}", () => Callers(Api.RingMem, n, tweak: tweak));
-            yield return new($"p12.wake.{id}.tp16", $"wake-up by {id} · 16 callers, pool continuations", () => Callers(Api.RingTp, 16, tweak: tweak));
-            yield return new($"p12.wake.{id}.busy", $"wake-up by {id} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
 
         // Commits with the adaptive rings and spin (on Windows)

@@ -250,11 +250,10 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Flushes of a file issued while one is in flight share the next one (one flush for all of them,
     /// started when the running one ends). Flushes after preceding operations or with a cancellable token are not shared.
+    /// Windows only by default: NTFS serializes concurrent flushes (64 committers, write + flush: 79K -> 279K/s);
+    /// XFS already merges concurrent fsyncs into one log write, and sharing serialized them (64 committers: 294K -> 164K/s).
     /// </summary>
-    internal bool ShareFlushes { get; init; } = true;
-
-    /// <summary>Linux: wake a sleeping ring with a MSG_RING completion instead of its eventfd.</summary>
-    internal bool LinuxMsgRingWake { get; init; }
+    internal bool ShareFlushes { get; init; } = !OperatingSystem.IsLinux();
 
     internal RingPoolOptions Validated()
     {
