@@ -356,7 +356,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: defaults);
         RingFile other = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: onThePool);
         RingLog log = file.CreateLog(4 << 20, 4 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
-        using var gate = new ManualResetEventSlim();
+        const int Blockers = 2048;
+        var gate = new ManualResetEventSlim();
+        var blockersDone = new CountdownEvent(Blockers);
         using var done = new CountdownEvent(3);
         Exception? failure = null;
         long scanned = 0, appended = 0, read = 0;
@@ -417,8 +419,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         try
         {
-            for (int k = 0; k < 2048; k++)
-                ThreadPool.UnsafeQueueUserWorkItem(static g => ((ManualResetEventSlim)g!).Wait(), gate);
+            for (int k = 0; k < Blockers; k++)
+                ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: gate, Done: blockersDone), preferLocal: false);
             Thread.Sleep(400); // every worker has taken a blocker
 
             // Started on a thread of their own: from their first await on, they go on wherever the library resumes them
@@ -435,6 +437,13 @@ public sealed class ConsumptionTests : IAsyncLifetime
         finally
         {
             gate.Set();
+
+            // Not disposed before every blocker has run. The library resumes this method on its own threads, not through
+            // the pool's queue: it could reach its end while blockers still waited in that queue, and the first one to
+            // start then threw on a disposed gate, which killed the test host (the rest of the class went unreported).
+            Assert.True(blockersDone.Wait(TimeSpan.FromSeconds(30)), $"{blockersDone.CurrentCount} blockers never ran: the thread pool did not recover");
+            gate.Dispose();
+            blockersDone.Dispose();
         }
 
         Assert.Null(failure);
