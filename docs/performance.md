@@ -24,7 +24,7 @@ Throughput, then CPU per operation (process + interrupts), .NET 10.
 | 256 callers, 5 µs of CPU per block | 603K/s | **953K/s** | 1.58x |
 | Sequential read | 11.6 GB/s (hand-written QD8), 3.3 GB/s (`FileStream`) | **13.7 GB/s** · 56 µs/MiB | 1.19x (4.2x `FileStream`) |
 | 256 writers, 4 KiB | 373K/s | **486K/s** | 1.30x |
-| Durable 4 KiB commits, 256 committers (`RingLog`) | 511K/s · 50 µs | **886K/s** · 9 µs | 1.73x, ⅕ of the CPU |
+| Durable 4 KiB commits, 256 committers (`RingLog`) | 545K/s · 51 µs | **1.29M/s** · 11 µs | 2.4x, ⅕ of the CPU |
 | 64 readers next to a thread pool busy with CPU work | 46K/s · p50 234 µs | **673K/s** · p50 86 µs | 14.6x |
 | 64 readers, thread pool starved by blocking code | 20K/s (0 on .NET 11) | **626K/s** | 31x |
 | 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 1.52x |
@@ -124,14 +124,15 @@ is a FUA write); the best .NET code is one synchronous write-through write per c
 
 | Committers | Best .NET | DiskRing, `WriteAsync(..., writeThrough: true)` | DiskRing, `RingLog` |
 |---:|---:|---:|---:|
-| 1 | **24.1K** · 29 µs | 21.5K · 32 µs | |
-| 16 | **225K** · 46 µs | 218K · 48 µs | 213K · 48 µs |
-| 64 | **502K** · 51 µs | 447K · 46 µs | 482K · **22 µs** |
-| 256 | 511K · 50 µs | 525K · 37 µs | **886K · 9 µs** |
+| 1 | 26.0K · 27 µs | **27.2K** · 26 µs | 26.6K · 21 µs |
+| 16 | **236K** · 44 µs | 218K · 42 µs | 203K · 36 µs |
+| 64 | **533K** · 52 µs | 473K · 41 µs | 520K · **20 µs** |
+| 256 | 545K · 51 µs | 544K · 37 µs | **1.29M · 11 µs** |
 
 - `RingLog` (`file.CreateLog(start, length)`) is a durable append-only log whose concurrent appends share
-  write-through writes (group commit, up to 16 writes in flight). It saves half to four fifths of the CPU per commit
-  and beats one write per commit beyond about a hundred committers.
+  write-through writes (group commit, up to 16 writes in flight). Its writers reserve their place and copy their
+  records in parallel, without a lock: 2.4 times the best .NET code at 256 committers for a fifth of the CPU, as
+  fast at 64 for 40 % of the CPU.
 - Write, then `FlushAsync`, from many writers: on Windows the flushes of a file issued while one runs share the next
   one (64 committers: 279K commits/s instead of 79K).
 - On Linux, a write-through write into written extents (`TrySetValidLength`) is one FUA write: 12.8K commits/s from
@@ -171,9 +172,12 @@ handed-over continuations are not started for 1 ms keeps them.
 
 ## Where DiskRing does not win
 
-- **One or a few durable committers**: one synchronous write-through write per commit from the committing thread
-  (.NET) is as fast or slightly faster (Windows: 24.1K against 21.5K commits/s for one committer). `RingLog` wins
-  only with many committers, or when CPU matters.
+- **Tens of durable committers**: one synchronous write-through write per commit from the committing thread (.NET)
+  is 5 to 15 % faster at 16 to 64 committers (236K against 218K commits/s at 16). `RingLog` wins on CPU there, and
+  on throughput beyond about a hundred committers.
+- **Continuations resumed on the thread pool** (`ExternalContinuations.ThreadPool`, not the default) on Windows:
+  since the library takes no lock (phase 13), a caller no longer submits into a sleeping ring itself; 16 callers
+  read 172K/s instead of 208K. The default mode does not depend on it.
 - **Sequential writes**: at the device's ceiling like the best .NET code (0.97x rewriting a file, for 30 % less CPU;
   0.99x creating one).
 - **Code that blocks on an operation** (`.Result`, `.Wait()`): not supported; the analyzer shipped with the package
@@ -192,7 +196,8 @@ handed-over continuations are not started for 1 ms keeps them.
 - **Best .NET**: `RandomAccess` on a NoBuffering handle (`(FileOptions)0x20000000`, O_DIRECT on Linux), and for
   sequential reads a hand-written pipeline of 8 overlapping requests.
 - **Dates**: Windows reads, writes and pool pressure, 2026-12-02 (phase 9; re-checked by A/B on 2026-12-03, no
-  change beyond the noise); Windows durable commits and `RingLog`, 2026-12-03; Linux, 2026-12-03 after the
+  change beyond the noise); Windows durable commits and `RingLog`, 2026-12-03 after phase 13 (no lock left in the
+  library: default-mode scenarios unchanged, alternated with the build before); Linux, 2026-12-03 after the
   performance audit (phase 11), with a probe sampling the host's CPU during the runs (the machine is shared). On
   Linux the .NET baselines at 256 callers and beyond vary by up to a quarter from one run to the next, and
   `FileStream` sequential reads on .NET 11 from 2.2 to 7.9 GB/s; DiskRing stays within 5 %.

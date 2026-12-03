@@ -38,7 +38,7 @@ with the .NET file APIs (`RandomAccess` on a NoBuffering handle), .NET 10. Throu
 | Hundreds of callers reading 4 KiB | 931K/s | **1.07M/s** | 251K/s | **1.21M/s** |
 | Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.37 GB/s (`FileStream`) | **15.6 GB/s** |
 | 256 writers, 4 KiB | 373K/s | **486K/s** | 267K/s | **1.17M/s** |
-| Durable commits, 256 committers | 511K/s · 50 µs | **886K/s** · 9 µs (`RingLog`) | | |
+| Durable commits, 256 committers | 545K/s · 51 µs | **1.29M/s** · 11 µs (`RingLog`) | | |
 | Readers next to a busy thread pool | 46K/s | **673K/s** | 281K/s | **663K/s** |
 | Readers next to a starved thread pool | 20K/s (0 on .NET 11) | **626K/s** | 226K/s | **714K/s** |
 | 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 316K/s | **1.12M/s** |
@@ -68,10 +68,11 @@ situation allows.
   I/O ring (IoRing on Windows, io_uring on Linux) and an inbox for work posted from other threads. One turn of a ring: take the inbox, reap
   completions, submit everything built during the turn in one syscall, sleep when there is nothing to do.
   Every operation is a pooled `IValueTaskSource`: a steady stream of awaits allocates nothing (tested).
-- **A caller that finds its ring asleep submits its own operation.** The kernel's submission work then runs
-  on the caller's processor, as with a plain `ReadFile`, and the ring thread only wakes for the completion.
-  Code whose continuations run on the thread pool costs what `RandomAccess.ReadAsync` costs (211K reads/s at
-  16 callers, against 176K through the inbox).
+- **No lock anywhere.** A ring's state belongs to its thread; other threads reach it through lock-free
+  structures: an inbox that costs one CAS per post, a bitmap for the buffers they give back, a tagged stack of
+  pooled operations. `RingLog` writers reserve their place and copy their records in parallel (1.29M durable
+  commits/s at 256 committers). No thread ever waits for another one, only for the kernel; a test fails if the
+  assembly references a lock, a blocking wait or a concurrent collection.
 - **Adaptive resumption.** The continuation of thread-pool code runs inline on the ring thread while the ring
   has spent less than 100 µs in such continuations during its turn, and goes to the thread pool's
   high-priority queue otherwise. A continuation that holds a ring for more than 400 µs suspends inlining on
@@ -122,8 +123,8 @@ situation allows.
   operations beyond a backlog per ring with `RingOverloadedException` (p50 3.6 ms); a server that looks at
   `pool.Waiting` before it starts a request sheds for free (275K/s served, p50 2 ms, p99 5 ms).
 - `pool.GetStatistics()` tells how your code meets the rings: continuations run inline or handed to the
-  thread pool, overruns (CPU-heavy or blocking code after an await), thread-pool stalls, operations submitted
-  by their caller, refused, in flight and waiting.
+  thread pool, overruns (CPU-heavy or blocking code after an await), thread-pool stalls, operations refused,
+  in flight and waiting.
 
 ## API
 
@@ -186,7 +187,7 @@ software path (the library, .NET, the kernel's io_uring and block layers inside 
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 115 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 121 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)
