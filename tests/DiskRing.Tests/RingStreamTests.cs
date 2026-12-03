@@ -137,10 +137,12 @@ public sealed class RingStreamTests : IAsyncLifetime
     {
         using RingFile file = Open(NewContentFile(Content(10_000)));
         await using RingStream stream = file.CreateReadStream();
+#pragma warning disable DR0002 // the refusal itself is what this test is about
         Assert.Throws<NotSupportedException>(() => stream.Read(new byte[10], 0, 10));
         Assert.Throws<NotSupportedException>(() => stream.ReadByte());
         Assert.Throws<NotSupportedException>(() => stream.Write(new byte[10]));
         Assert.Throws<NotSupportedException>(() => stream.CopyTo(new MemoryStream()));
+#pragma warning restore DR0002
         Assert.False(stream.CanWrite);
     }
 
@@ -160,12 +162,22 @@ public sealed class RingStreamTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Synchronous_dispose_works_off_the_rings()
+    public async Task Synchronous_dispose_is_refused_and_leaves_the_stream_open()
     {
         string path = NewPath();
-        using (RingStream stream = RingStream.OpenWrite(path, pool: _pool))
-            await stream.WriteAsync(Content(70_000));
-        Assert.Equal(Content(70_000), File.ReadAllBytes(path));
+        RingStream stream = RingStream.OpenWrite(path, pool: _pool);
+        await stream.WriteAsync(Content(70_000));
+#pragma warning disable DR0002 // the refusal itself is what this test is about
+        Assert.Throws<NotSupportedException>(stream.Dispose);
+        Assert.Throws<NotSupportedException>(stream.Close);
+#pragma warning restore DR0002
+
+        await stream.WriteAsync(Content(70_000));   // still open
+        await stream.DisposeAsync();
+#pragma warning disable DR0002
+        stream.Dispose();                           // closed: nothing left to do
+#pragma warning restore DR0002
+        Assert.Equal([.. Content(70_000), .. Content(70_000)], File.ReadAllBytes(path));
     }
 
     private static async Task<byte[]> ReadAll(Stream stream)

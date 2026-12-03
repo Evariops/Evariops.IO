@@ -28,7 +28,7 @@ internal static class Matrix
     // Integration modes, longest suffix first
     private static readonly (string Suffix, string Title)[] s_modes =
     [
-        ("net.sync", "Synchronous API"), ("ring.resume", "DiskRing, resume on ring"), ("ring.stream", "RingStream"),
+        ("ring.resume", "DiskRing, resume on ring"), ("ring.stream", "RingStream"),
         ("ring.scan1m", "ScanAsync, tuned pool"), ("ring.scan", "ScanAsync"), ("ring.mem", "DiskRing, caller memory"),
         ("ring.tp", "DiskRing, pool continuations"), ("ring.on", "DiskRing, callers on rings"), ("ring", "DiskRing (default)"),
         ("net", ".NET (best)"), ("fs", "FileStream"),
@@ -176,7 +176,7 @@ internal static class Matrix
             sb.AppendLine();
             sb.AppendLine($"## {++section}. Consuming the library: integration scenarios");
             sb.AppendLine();
-            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess` on a NoBuffering handle, or `FileStream` for sequential reads) and against DiskRing with the default pool and every option at its default: from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, writers, one sequential reader, blocking code, and requests arriving faster than they can be served. Operations per second (GB/s for sequential reads), CPU per operation, p50 latency.");
+            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess` on a NoBuffering handle, or `FileStream` for sequential reads) and against DiskRing with the default pool and every option at its default: from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, writers, one sequential reader, and requests arriving faster than they can be served. Operations per second (GB/s for sequential reads), CPU per operation, p50 latency.");
             foreach (string runtime in runtimes)
             {
                 var mine = scenarios.Where(s => s.Runtime == runtime).ToList();
@@ -233,7 +233,7 @@ internal static class Matrix
         return 0;
     }
 
-    private static readonly string[] s_modeOrder = ["net.sync", "fs", "net", "ring", "ring.mem", "ring.stream", "ring.scan", "ring.scan1m", "ring.tp", "ring.resume", "ring.on", "free", "limit", "shed"];
+    private static readonly string[] s_modeOrder = ["fs", "net", "ring", "ring.mem", "ring.stream", "ring.scan", "ring.scan1m", "ring.tp", "ring.resume", "ring.on", "free", "limit", "shed"];
 
     // One table per kind of consumer: only the modes that exist for it
     private static readonly (string Title, string[] Families)[] s_tables =
@@ -241,7 +241,6 @@ internal static class Matrix
         ("Callers reading 4 KiB blocks", ["load", "work", "starved", "busy", "over"]),
         ("Callers writing 4 KiB blocks", ["write"]),
         ("One sequential reader", ["scan"]),
-        ("Blocking callers", ["sync"]),
         ("Requests arriving faster than they are served (open loop, pool of 4 rings): served per second, p50 and p99 latency", ["flood"]),
     ];
 

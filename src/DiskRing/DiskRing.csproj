@@ -34,6 +34,12 @@
     <None Include="..\..\README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
+  <!-- The analyzer (DR0001, DR0002: never block on an operation) checks the library itself and ships in the package -->
+  <ItemGroup>
+    <ProjectReference Include="..\DiskRing.Analyzers\DiskRing.Analyzers.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="all" />
+    <None Include="..\DiskRing.Analyzers\bin\$(Configuration)\netstandard2.0\DiskRing.Analyzers.dll" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="DiskRing.Bench" />
     <InternalsVisibleTo Include="DiskRing.Tests" />

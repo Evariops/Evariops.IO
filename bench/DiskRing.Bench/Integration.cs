@@ -150,17 +150,6 @@ internal static partial class Quick
             yield return new($"x.rings.r{rings}.w50", $"{rings} rings · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
             yield return new($"x.rings.r{rings}.busy", $"{rings} rings · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
-
-        // I-7: synchronous code that blocks on asynchronous reads, on its own threads and on the thread pool
-        foreach (bool onPool in new[] { false, true })
-        {
-            string where = onPool ? "pool" : "threads";
-            string label = onPool ? "64 blocking loops on the thread pool" : "64 blocking threads";
-            yield return new($"i.sync.{where}.net.sync", $"I-7 {label} · RandomAccess.Read (synchronous API)", () => Blocking(Api.Net, 64, onPool, syncApi: true));
-            yield return new($"i.sync.{where}.net", $"I-7 {label} · RandomAccess.ReadAsync + .Result", () => Blocking(Api.Net, 64, onPool));
-            yield return new($"i.sync.{where}.ring", $"I-7 {label} · DiskRing ReadAsync + .Result", () => Blocking(Api.RingMem, 64, onPool));
-            yield return new($"i.sync.{where}.ring.resume", $"I-7 {label} · DiskRing ResumeCallersOnRing + .Result", () => Blocking(Api.RingResume, 64, onPool));
-        }
     }
 
     // =============================================================================================
@@ -212,13 +201,13 @@ internal static partial class Quick
 
         public SafeFileHandle? Handle => handle;
 
-        public static Client Open(Api api, bool syncHandle = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null, bool write = false, FileShare? share = null)
+        public static Client Open(Api api, Func<RingPoolOptions, RingPoolOptions>? tweak = null, bool write = false, FileShare? share = null)
         {
             string path = write ? s_write : s_data;
             FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
             if (api == Api.Net)
             {
-                FileOptions fileOptions = (syncHandle ? FileOptions.None : FileOptions.Asynchronous) | NoBuffering;
+                FileOptions fileOptions = FileOptions.Asynchronous | NoBuffering;
                 return new Client(null, null, Handles.Open(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
             }
 
@@ -592,75 +581,6 @@ internal static partial class Quick
                 if (load.Stop)
                     break;
             }
-        }
-    }
-
-    // =============================================================================================
-    // Synchronous code blocking on asynchronous reads
-    // =============================================================================================
-
-    private static Setup Blocking(Api api, int loops, bool onPool, bool syncApi = false, Func<RingPoolOptions, RingPoolOptions>? tweak = null)
-    {
-        Client client = Client.Open(api, syncHandle: syncApi, tweak: tweak);
-        var load = new Workload(loops);
-        var done = new List<Task>();
-        for (int w = 0; w < loops; w++)
-        {
-            int worker = w;
-            if (onPool)
-            {
-                done.Add(Task.Run(() => BlockingLoop(load, client, worker, loops, syncApi)));
-            }
-            else
-            {
-                var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                new Thread(() =>
-                {
-                    BlockingLoop(load, client, worker, loops, syncApi);
-                    finished.SetResult();
-                })
-                { IsBackground = true, Name = $"blocking caller {w}" }.Start();
-                done.Add(finished.Task);
-            }
-        }
-
-        Thread.Sleep(500);
-        return Window(load, async () =>
-        {
-            load.Stop = true;
-            await Task.WhenAll(done);
-            await client.DisposeAsync();
-        });
-    }
-
-    private static void BlockingLoop(Workload load, Client client, int w, int loops, bool syncApi)
-    {
-        Histogram? latency = load.LatencyFor(w);
-        // Synchronous code opens its own handle: a synchronous handle shared between threads serializes them.
-        using SafeFileHandle? own = syncApi ? Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, NoBuffering) : null;
-        using RingMemory memory = RingMemory.Allocate(Small);
-        Memory<byte> block = memory.Memory;
-        RingFile? file = client.File;
-        long[] offsets = s_offsets;
-        int stride = offsets.Length / loops;
-        int start = w * stride, i = 0;
-        long[] counts = load.Counts;
-        int slot = w * 8;
-        while (!load.Stop)
-        {
-            long offset = offsets[start + i];
-            i = i + 1 == stride ? 0 : i + 1;
-            long t0 = Stopwatch.GetTimestamp();
-            if (syncApi)
-                RandomAccess.Read(own!, block.Span, offset);
-            else if (file is null)
-                RandomAccess.ReadAsync(client.Handle!, block, offset).AsTask().GetAwaiter().GetResult();
-            else
-                file.ReadAsync(offset, block).AsTask().GetAwaiter().GetResult();
-            Verify(block.Span, offset);
-            if (latency is not null && load.Measuring)
-                latency.Record(Stopwatch.GetTimestamp() - t0);
-            counts[slot]++;
         }
     }
 }

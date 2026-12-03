@@ -106,9 +106,7 @@ median of 3. Throughput, then CPU per operation in µs (benchmark process + DPC 
 - **Sequential writes: at the device ceiling**, like the best .NET code: 0.97x rewriting a file, for 30 % less
   CPU, and 0.99x creating one. The two trade places from one run to the next.
 - **Where it does not win:** durable commits (0.90x for one writer, 0.92x for sixteen: the best .NET code
-  there is a synchronous write on a NoBuffering + WriteThrough handle), and blocking callers, for whom the
-  synchronous .NET API stays the fastest (662K reads/s from 64 threads, vs 461K blocking on DiskRing and 468K
-  blocking on `RandomAccess.ReadAsync`).
+  there is a synchronous write on a NoBuffering + WriteThrough handle).
 - "Best .NET" needs the undocumented `(FileOptions)0x20000000` (NoBuffering) and, for sequential reads, a
   hand-written pipeline of 8 overlapping requests.
 - **.NET 10, .NET 11 and .NET 11 with runtime async give the same numbers** within 5 % on every I/O-bound
@@ -125,12 +123,17 @@ caller 6 times less CPU per read, 256 writers 872K vs 314K, a sequential read 11
 io_uring) on the same files: 1.07M random reads/s, 943K writes, 13.3 GB/s. After the performance audit of the
 Linux backend (phase 11 in the lab notebook): 16 callers 1.27x at 0.62x the CPU per read, sequential reads
 14.8 to 15.8 GB/s (above fio), durable commits and new files 1.6x, 1.1 to 1.5x next to a busy or starved
-thread pool or with blocking callers, unchanged at saturation.
+thread pool, unchanged at saturation.
 
 ## Using it well
 
 [docs/consuming.md](docs/consuming.md) is the guide. The essentials:
 
+- **Never block on an operation.** DiskRing is asynchronous only: `.Result`, `.Wait()` and
+  `.GetAwaiter().GetResult()` on one of its operations are not supported, and a `RingStream` is closed with
+  `await using` (`Dispose` throws on an open stream). The package ships an analyzer that reports both at
+  compile time, as errors (`DR0001`, `DR0002`). Code that cannot be asynchronous should use .NET's
+  synchronous file API for that path.
 - **Never block a ring thread on purpose.** In the default mode a blocking continuation is contained (the
   ring stops inlining for 100 times its duration); in code started with `pool.Run`/`ForEachRing`, or with
   `ResumeCallersOnRing`, it stalls the ring, and waiting synchronously there for an operation of that same
@@ -164,7 +167,7 @@ thread pool or with blocking callers, unchanged at saturation.
 | `RingFile` | `Open`, `ReadAsync` (lease or caller memory), `WriteAsync` (optional write-through), `ReadScatterAsync` / `WriteGatherAsync` (a contiguous range to or from separate 4 KiB pages in one request), `FlushAsync`, `ReadManyAsync`, `ScanAsync`, `CreateWriter`, `CreateReadStream` / `CreateWriteStream`, `Preallocate`, `TrySetValidLength`, `TryEnableBypassIo`. |
 | `IoLease` / `IoBlock` | A read result in ring memory: owned (dispose it) / borrowed from an enumeration. |
 | `RingWriter` | Sequential write-behind: `GetSpan`/`Advance`, `FlushAsync` (back-pressure), `WriteAsync`, `CompleteAsync`. `parallelism` spreads its writes over several rings. |
-| `RingStream` | A `Stream` for code that takes one: `RingStream.OpenRead`/`OpenWrite`, or `RingFile.CreateReadStream` (seekable, read-ahead) / `CreateWriteStream` (write-behind). Async only; `CopyToAsync` hands the chunks to the destination without a copy. |
+| `RingStream` | A `Stream` for code that takes one: `RingStream.OpenRead`/`OpenWrite`, or `RingFile.CreateReadStream` (seekable, read-ahead) / `CreateWriteStream` (write-behind). Async only, closed with `await using`; `CopyToAsync` hands the chunks to the destination without a copy. |
 | `RingMemory` | 4 KiB-aligned native memory, already pinned. |
 | `RingPoolStatistics` | Counters of a pool: operations, direct operations, inline and handed-over continuations, overruns, thread-pool stalls, submissions (and those made by callers), sleeps, refused operations, kernel calls, wake-ups, wait timeouts; gauges: in flight, waiting, active rings. `RingPool.Backend` names the engine. |
 | `RingOverloadedException` | An operation refused because its ring's backlog reached `QueueLimit`. |
@@ -211,7 +214,7 @@ software path (the library, .NET, the kernel's io_uring and block layers inside 
 ## Build, test, measure
 
 ```powershell
-dotnet test tests/DiskRing.Tests -c Release                                  # 68 tests on net8.0, net10.0, net11.0
+dotnet test tests/DiskRing.Tests -c Release                                  # 107 tests on net8.0, net10.0, net11.0
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick              # inner loop: CPU per op (~2 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --filter i.  # integration scenarios (~10 min)
 dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- bench              # campaign vs every .NET API (~10 min)

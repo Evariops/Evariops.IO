@@ -156,13 +156,6 @@ internal static partial class Quick
             yield return new($"u.diag.{id}.wr256", $"former defaults, {id} · 256 writers", () => Callers(Api.RingMem, 256, tweak: former, write: true));
         }
 
-        // Blocking callers (64 threads waiting on each read) under the P1/P2 variants
-        foreach ((string id, string name, Func<RingPoolOptions, RingPoolOptions> tweak) in variants)
-        {
-            yield return new($"u.sync.{id}.ring", $"{name} · 64 blocking threads", () => Blocking(Api.RingMem, 64, onPool: false, tweak: tweak));
-            yield return new($"u.sync.{id}.resume", $"{name} · 64 blocking threads, ResumeCallersOnRing", () => Blocking(Api.RingResume, 64, onPool: false, tweak: tweak));
-        }
-
         // B4: one descriptor per ring against one shared by every ring, every ring active (most sharing)
         foreach (bool perRing in new[] { true, false })
         {

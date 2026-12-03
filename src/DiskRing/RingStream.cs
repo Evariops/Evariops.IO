@@ -13,8 +13,12 @@ namespace DiskRing;
 /// <para>Its awaits keep the caller's context on purpose: on a ring thread the stream then stays on the ring
 /// (a continuation without a context that completes on a ring thread is sent to the thread pool by the runtime).</para>
 /// <para>A write stream writes each buffer once it is full and the last, partial one when it is disposed:
-/// <see cref="FlushAsync(CancellationToken)"/> only waits for buffer space (back-pressure). Dispose it with
-/// <c>await using</c>; a synchronous <c>Dispose</c> blocks the calling thread and is refused on a ring thread.</para>
+/// <see cref="FlushAsync(CancellationToken)"/> only waits for buffer space (back-pressure).</para>
+/// <para>Close it with <c>await using</c> (<see cref="DisposeAsync"/>). Closing waits for operations in flight,
+/// and this library never blocks a thread on them: <c>Dispose</c> and <c>Close</c> throw
+/// <see cref="NotSupportedException"/> on a stream that is still open. A wrapper that closes its stream
+/// synchronously (<see cref="StreamReader"/>, <see cref="BinaryWriter"/>...) must be created with
+/// <c>leaveOpen: true</c>.</para>
 /// </remarks>
 #pragma warning disable RS0027 // overloads are dictated by Stream
 public sealed class RingStream : Stream
@@ -305,15 +309,14 @@ public sealed class RingStream : Stream
         }
     }
 
+    /// <summary>
+    /// Not supported on an open stream: closing waits for operations in flight, which is asynchronous work.
+    /// Use <see cref="DisposeAsync"/> (<c>await using</c>). After it, this does nothing.
+    /// </summary>
     protected override void Dispose(bool disposing)
     {
         if (disposing && !_disposed)
-        {
-            if (RingThread.Current is not null)
-                throw new InvalidOperationException("A ring thread cannot block: dispose a RingStream with DisposeAsync there.");
-            DisposeAsync().AsTask().GetAwaiter().GetResult();
-        }
-
+            throw new NotSupportedException("RingStream is asynchronous only: close it with DisposeAsync (await using).");
         base.Dispose(disposing);
     }
 

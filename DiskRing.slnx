@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/DiskRing/DiskRing.csproj" />
+    <Project Path="src/DiskRing.Analyzers/DiskRing.Analyzers.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/DiskRing.Tests/DiskRing.Tests.csproj" />
