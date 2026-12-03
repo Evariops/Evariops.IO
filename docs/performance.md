@@ -34,14 +34,14 @@ asynchronous file I/O on Linux: `RandomAccess.ReadAsync` is a blocking `pread` o
 
 | Scenario | Best .NET | DiskRing | DiskRing / .NET |
 |---|---:|---:|---:|
-| One caller reading 4 KiB block after block | 11K/s · 97.5 µs | **13K/s** · 18.3 µs | 1.2x, ⅕ of the CPU |
-| 16 callers reading 4 KiB | 169K/s · 33.8 µs | **214K/s** · 11.8 µs | 1.27x, ⅓ of the CPU |
-| 256 callers reading 4 KiB | 251K/s · 23.8 µs | **0.99M to 1.3M/s** · 12 to 15 µs | 4 to 5x |
-| Sequential read | 2.94 GB/s (`FileStream`) | **14.8 GB/s** (`ScanAsync`) | 5x (fio: 13.3 GB/s) |
-| 256 writers, 4 KiB | 314K/s · 24.4 µs | **1.01M/s** · 6.1 µs | 3.2x |
-| 64 readers next to a thread pool busy with CPU work | 289K/s | **668K/s** | 2.3x |
-| 64 readers, thread pool starved by blocking code | 161K/s | **528K/s** | 3.3x |
-| 100,000 concurrent callers | 315K/s | **1.07M/s** | 3.4x |
+| One caller reading 4 KiB block after block | 10K/s · 102 µs | **13K/s** · 15.7 µs | 1.23x, ⅙ of the CPU |
+| 16 callers reading 4 KiB | 167K/s · 35.5 µs | **225K/s** · 12.5 µs | 1.35x, ⅓ of the CPU |
+| 256 callers reading 4 KiB | 251K/s · 24.4 µs | **1.21M/s** · 12.0 µs | 4.8x, ½ of the CPU |
+| Sequential read | 2.37 GB/s (`FileStream`) | **15.6 GB/s** (`ScanAsync`) | 6.6x (fio: 13.3 GB/s) |
+| 256 writers, 4 KiB | 267K/s · 25.1 µs | **1.17M/s** · 5.0 µs | 4.4x, ⅕ of the CPU |
+| 64 readers next to a thread pool busy with CPU work | 281K/s | **663K/s** | 2.4x |
+| 64 readers, thread pool starved by blocking code | 226K/s | **714K/s** | 3.2x |
+| 100,000 concurrent callers | 316K/s | **1.12M/s** | 3.5x |
 
 ## Every .NET file API, on Windows
 
@@ -70,17 +70,18 @@ The campaign against every family of .NET file API (Windows, .NET 10; throughput
 
 | Callers | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
 |---:|---:|---:|---:|---:|
-| 1 | 13K · 61 µs | **15K** · 20 µs | 11K · 97.5 µs | **13K** · 18.3 µs |
-| 16 | | | 169K · 33.8 µs | **214K** · 11.8 µs |
-| 256 | | **1.07M** (512 callers) | 251K · 23.8 µs | **0.99M to 1.3M** · 12 to 15 µs |
-| 100,000 | 716K | **1.09M** | 315K | **1.07M** |
+| 1 | 13K · 61 µs | **15K** · 20 µs | 10K · 102 µs | **13K** · 15.7 µs |
+| 16 | | | 167K · 35.5 µs | **225K** · 12.5 µs |
+| 256 | | **1.07M** (512 callers) | 251K · 24.4 µs | **1.21M** · 12.0 µs |
+| 100,000 | 716K | **1.09M** | 316K | **1.12M** |
 
 - A caller alone gets the latency of a synchronous read (the ring runs a dependent flow through a direct call)
   at a third (Windows) to a fifth (Linux) of the CPU of `RandomAccess.ReadAsync`.
 - On Linux, light and moderate load are served by as many rings as the load needs, which poll for completions
   instead of sleeping when the device is fast: 16 callers 1.27x at 0.62x the CPU of the former design.
 - At 256 callers and beyond, the Linux bed saturates on its own RAM disk (63 % of the machine's samples are in a
-  lock of `null_blk`): the 1.0 to 1.3M range is the test device, not the library.
+  lock of `null_blk`): from one run to the next DiskRing moves between 1.0 and 1.3M reads/s, and that is the test
+  device, not the library.
 
 ### CPU work after each read
 
@@ -93,10 +94,10 @@ cost no thread hop, long ones keep the whole thread pool.
 
 | | Windows | Linux |
 |---|---:|---:|
-| `FileStream.ReadAsync`, 1 MiB | 3.3 GB/s | 2.94 GB/s |
+| `FileStream.ReadAsync`, 1 MiB | 3.3 GB/s | 2.37 GB/s |
 | Best .NET (8 overlapping 1 MiB reads, hand-written) | 11.6 GB/s | |
-| `RingStream.ReadAsync`, 1 MiB | 10.9 GB/s | 14.9 GB/s |
-| `ScanAsync` | **13.7 GB/s** · 56 µs of CPU per MiB | **14.8 GB/s** (15.8 with 1 MiB chunks) |
+| `RingStream.ReadAsync`, 1 MiB | 10.9 GB/s | 14.4 GB/s |
+| `ScanAsync` | **13.7 GB/s** · 56 µs of CPU per MiB | **15.6 GB/s** · 84 µs of CPU per MiB (16.1 with 1 MiB chunks) |
 | fio, io_uring, 1 MiB at QD 8 (native) | | 13.3 GB/s |
 
 The read-ahead of a scan follows its consumer: one 128 KiB chunk in flight at first, one more and twice as large
@@ -143,8 +144,8 @@ is a FUA write); the best .NET code is one synchronous write-through write per c
 
 | | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
 |---|---:|---:|---:|---:|
-| Pool busy with 2 ms CPU work items | 46K · p50 234 µs | **673K** · p50 86 µs | 289K | **668K** |
-| Pool starved by blocking calls | 20K (0 on .NET 11) | **626K** | 161K | **528K** |
+| Pool busy with 2 ms CPU work items | 46K · p50 234 µs | **673K** · p50 86 µs | 281K · p50 108 µs | **663K** · p50 83 µs |
+| Pool starved by blocking calls | 20K (0 on .NET 11) | **626K** | 226K · p50 99 µs | **714K** · p50 75 µs |
 
 The rings run above normal priority and their continuations do not wait for a thread-pool worker; a ring whose
 handed-over continuations are not started for 1 ms keeps them.
@@ -152,7 +153,7 @@ handed-over continuations are not started for 1 ms keeps them.
 ## Many callers, overload
 
 - **100,000 concurrent callers**: 1.09M reads/s on Windows, allocating under 10 MB (.NET: 716K and 150 MB), and
-  1.07M on Linux (.NET 315K): an operation waiting for its ring is a small pooled object, not a blocked thread.
+  1.12M on Linux (.NET 316K): an operation waiting for its ring is a small pooled object, not a blocked thread.
 - **Requests arriving faster than they are served** (1M/s on 4 rings, open loop): without a limit the backlog is the
   latency (p50 1 s on Windows); `QueueLimit = 256` per ring refuses the excess (p50 3.6 ms), and a server that looks at
   `pool.Waiting` before starting a request sheds for free (275K/s served, p50 2 ms, p99 5 ms).
@@ -160,7 +161,7 @@ handed-over continuations are not started for 1 ms keeps them.
 ## Linux specifics
 
 - .NET has no asynchronous file I/O on Linux: every `ReadAsync`/`WriteAsync` is a blocking system call on a
-  thread-pool thread. DiskRing runs the same code through io_uring: 4 to 5 times the throughput at 256 callers.
+  thread-pool thread. DiskRing runs the same code through io_uring: about 5 times the throughput at 256 callers.
 - fio (native, io_uring) on the same files: 1.07M random reads/s, 943K writes, 13.3 GB/s sequential. Called from
   thread-pool code, DiskRing matches it on reads and passes it on sequential reads.
 - **Kernel**: from 7.3 on, writes cost 40 % less CPU and 16 writers gain 20 to 24 % (6.18: 175K writes/s at 22 µs,
@@ -191,8 +192,10 @@ handed-over continuations are not started for 1 ms keeps them.
 - **Best .NET**: `RandomAccess` on a NoBuffering handle (`(FileOptions)0x20000000`, O_DIRECT on Linux), and for
   sequential reads a hand-written pipeline of 8 overlapping requests.
 - **Dates**: Windows reads, writes and pool pressure, 2026-12-02 (phase 9; re-checked by A/B on 2026-12-03, no
-  change beyond the noise); Windows durable commits and `RingLog`, 2026-12-03; Linux .NET baselines, 2026-12-02;
-  Linux DiskRing, after the performance audit of 2026-12-03 (phase 11), alternated with the build before it.
+  change beyond the noise); Windows durable commits and `RingLog`, 2026-12-03; Linux, 2026-12-03 after the
+  performance audit (phase 11), with a probe sampling the host's CPU during the runs (the machine is shared). On
+  Linux the .NET baselines at 256 callers and beyond vary by up to a quarter from one run to the next, and
+  `FileStream` sequential reads on .NET 11 from 2.2 to 7.9 GB/s; DiskRing stays within 5 %.
 - **Detail**: every API and shape on three runtimes in [comparison.md](comparison.md) (Windows) and
   [comparison-linux.md](comparison-linux.md); every experiment and decision in [experiments.md](experiments.md).
 - **Reproduce**: `bench/DiskRing.Bench` (`quick --filter i.` for these scenarios, `quick --filter p12.commit` for

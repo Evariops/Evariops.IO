@@ -34,14 +34,14 @@ with the .NET file APIs (`RandomAccess` on a NoBuffering handle), .NET 10. Throu
 
 | Scenario | Windows: best .NET | Windows: DiskRing | Linux: best .NET | Linux: DiskRing |
 |---|---:|---:|---:|---:|
-| One caller reading block after block | 13K/s · 61 µs | **15K/s** · 20 µs | 11K/s · 98 µs | **13K/s** · 18 µs |
-| Hundreds of callers reading 4 KiB | 931K/s | **1.07M/s** | 251K/s | **1.0 to 1.3M/s** |
-| Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.94 GB/s (`FileStream`) | **14.8 GB/s** |
-| 256 writers, 4 KiB | 373K/s | **486K/s** | 314K/s | **1.01M/s** |
+| One caller reading block after block | 13K/s · 61 µs | **15K/s** · 20 µs | 10K/s · 102 µs | **13K/s** · 16 µs |
+| Hundreds of callers reading 4 KiB | 931K/s | **1.07M/s** | 251K/s | **1.21M/s** |
+| Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.37 GB/s (`FileStream`) | **15.6 GB/s** |
+| 256 writers, 4 KiB | 373K/s | **486K/s** | 267K/s | **1.17M/s** |
 | Durable commits, 256 committers | 511K/s · 50 µs | **886K/s** · 9 µs (`RingLog`) | | |
-| Readers next to a busy thread pool | 46K/s | **673K/s** | 289K/s | **668K/s** |
-| Readers next to a starved thread pool | 20K/s (0 on .NET 11) | **626K/s** | 161K/s | **528K/s** |
-| 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 315K/s | **1.07M/s** |
+| Readers next to a busy thread pool | 46K/s | **673K/s** | 281K/s | **663K/s** |
+| Readers next to a starved thread pool | 20K/s (0 on .NET 11) | **626K/s** | 226K/s | **714K/s** |
+| 100,000 concurrent callers | 716K/s, 150 MB allocated | **1.09M/s**, under 10 MB | 316K/s | **1.12M/s** |
 
 Windows: Samsung 9100 PRO with BitLocker and an EDR. Linux: WSL 2 with 16 virtual processors on the same machine, a
 RAM-backed device with a 50 µs latency (the software path, not a drive); .NET has no asynchronous file I/O there.
