@@ -127,9 +127,9 @@ internal sealed unsafe class ThreadEngine : RingEngine
 
     public override bool PrepareSleep() => false;
 
-    public override void Sleep(int batch) => WaitSignal(1_000_000_000);
+    public override void Sleep(int batch, bool brief = false) => WaitSignal(brief ? BriefMilliseconds * 1_000_000L : 1_000_000_000, expected: brief);
 
-    private void WaitSignal(long timeoutNanoseconds)
+    private void WaitSignal(long timeoutNanoseconds, bool expected = false)
     {
         if (Interlocked.Exchange(ref *_signal, 0) != 0 || HasCompletions)
             return;
@@ -137,7 +137,7 @@ internal sealed unsafe class ThreadEngine : RingEngine
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         FutexWait(_signal, 0, timeoutNanoseconds);
         // a futex wait also ends early on a signal (the runtime uses some): only a full wait is a timeout
-        if (timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref *_signal) == 0
+        if (!expected && timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref *_signal) == 0
             && System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks * 100 >= timeoutNanoseconds)
             WaitTimeouts++;
     }

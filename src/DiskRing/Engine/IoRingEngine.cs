@@ -183,11 +183,11 @@ internal sealed unsafe class IoRingEngine : RingEngine
         return true;
     }
 
-    public override void Sleep(int batch)
+    public override void Sleep(int batch, bool brief = false)
     {
         KernelCalls++;
         nint* handles = stackalloc nint[2] { _completionEvent, _wakeEvent };
-        WaitForMultipleObjects(2, handles, 0, INFINITE);
+        WaitForMultipleObjects(2, handles, 0, brief ? BriefMilliseconds : INFINITE); // brief: rounded up to the system's timer tick
     }
 
     public override void Wake()

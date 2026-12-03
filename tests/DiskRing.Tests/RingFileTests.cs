@@ -389,7 +389,7 @@ public sealed class RingFileTests : IAsyncLifetime
         using RingFile file = Open(NewContentFile(1 << 20));
         long allocated = await _pool.Run(async () =>
         {
-            for (int i = 0; i < 200; i++) // warm-up: pools, tiering
+            for (int i = 0; i < 400; i++) // warm-up: pools, tiering, and the ring's own handle of the file (after 256 reads)
             {
                 using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
             }

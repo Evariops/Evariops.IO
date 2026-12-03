@@ -189,8 +189,12 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     }
 
     /// <summary>Carries the consumer's continuation to the thread pool when the ring hands it over.</summary>
-    private sealed class QueuedContinuation(BlockEnumerator owner) : IThreadPoolWorkItem
+    private sealed class QueuedContinuation(BlockEnumerator owner) : IPoolCarrier
     {
+        private IPoolCarrier? _nextCaptive;
+
+        public ref IPoolCarrier? NextCaptive => ref _nextCaptive;
+
         public void Execute() => owner._core.RunQueued();
     }
 
@@ -688,10 +692,10 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
 
     void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _core.OnCompleted(_ring, continuation, state, token, flags);
+        _core.OnCompleted(_ring, _carrier, continuation, state, token, flags);
 
     void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _core.OnCompleted(_ring, continuation, state, token, flags);
+        _core.OnCompleted(_ring, _carrier, continuation, state, token, flags);
 
     bool IValueTaskSource<bool>.GetResult(short token)
     {

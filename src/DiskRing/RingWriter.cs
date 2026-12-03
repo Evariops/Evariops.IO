@@ -432,8 +432,12 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     }
 
     /// <summary>Carries the caller's continuation to the thread pool when the ring hands it over.</summary>
-    private sealed class QueuedContinuation(RingWriter owner) : IThreadPoolWorkItem
+    private sealed class QueuedContinuation(RingWriter owner) : IPoolCarrier
     {
+        private IPoolCarrier? _nextCaptive;
+
+        public ref IPoolCarrier? NextCaptive => ref _nextCaptive;
+
         public void Execute() => owner._core.RunQueued();
     }
 
@@ -459,7 +463,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
 
     void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _core.OnCompleted(CompletionOwner, continuation, state, token, flags);
+        _core.OnCompleted(CompletionOwner, _carrier, continuation, state, token, flags);
 
     void IValueTaskSource.GetResult(short token)
     {

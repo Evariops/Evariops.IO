@@ -34,8 +34,9 @@ public class LockFreeTests
         "System.Threading.Tasks.Task.WaitAny", "System.Threading.Tasks.Task`1.get_Result",
     ];
 
-    // A processor pause is allowed only where a ring polls its completion queue (the kernel, not another thread)
-    private static readonly string[] s_pollingLoops = ["DiskRing.RingThread.WaitForWork", "DiskRing.PullRing.Wait"];
+    // A processor pause is allowed only where a thread waits for work, not for another thread to release something:
+    // a ring polling its completion queue, a drainer waiting for the next continuation while the pool is starved
+    private static readonly string[] s_pollingLoops = ["DiskRing.RingThread.WaitForWork", "DiskRing.PullRing.Wait", "DiskRing.PoolContinuations.Drain"];
 
     // A tripwire, not a proof: it sees every lock taken through an API (lock, Monitor, a synchronized method, a
     // concurrent collection, a native lock), not one written by hand as a loop on Interlocked, and not a wake-up

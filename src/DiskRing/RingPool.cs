@@ -41,7 +41,10 @@ internal enum ExternalRouting
 /// <summary>Where the awaiter of an operation started outside the pool resumes.</summary>
 internal enum ExternalContinuations
 {
-    /// <summary>Always on the thread pool (its high-priority queue, like the I/O completions of .NET).</summary>
+    /// <summary>
+    /// Always on the thread pool (its high-priority queue, like the I/O completions of .NET); on a thread of the
+    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring.
+    /// </summary>
     ThreadPool,
 
     /// <summary>

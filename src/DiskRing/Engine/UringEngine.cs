@@ -453,10 +453,10 @@ internal sealed unsafe class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override void Sleep(int batch)
+    public override void Sleep(int batch, bool brief = false)
     {
-        kernel_timespec timeout = new() { tv_sec = WaitTimeoutSeconds };
-        io_uring_getevents_arg arg = new() { ts = _waitTimeout ? (ulong)&timeout : 0 };
+        kernel_timespec timeout = brief ? new() { tv_nsec = BriefMilliseconds * 1_000_000 } : new() { tv_sec = WaitTimeoutSeconds };
+        io_uring_getevents_arg arg = new() { ts = _waitTimeout || brief ? (ulong)&timeout : 0 };
         uint minimum = 1;
         if (batch > 1 && _minWaitMicroseconds > 0)
         {
@@ -465,10 +465,10 @@ internal sealed unsafe class UringEngine : RingEngine
             arg.min_wait_usec = (uint)_minWaitMicroseconds;
         }
 
-        int r = _waitTimeout || arg.min_wait_usec != 0
+        int r = _waitTimeout || brief || arg.min_wait_usec != 0
             ? Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg, (nuint)sizeof(io_uring_getevents_arg))
             : Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS);
-        if (r == -ETIME && _inFlight > 0)
+        if (r == -ETIME && _inFlight > 0 && !brief)
             WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
         Submitted(r);
     }

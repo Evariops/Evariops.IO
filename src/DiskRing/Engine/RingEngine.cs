@@ -149,8 +149,12 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>
     /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called. <paramref name="batch"/> &gt; 1:
     /// the caller would rather be woken once that many completions are queued (a hint, see RingPoolOptions.MinWait).
+    /// <paramref name="brief"/>: also wake after <see cref="BriefMilliseconds"/> at the latest.
     /// </summary>
-    public abstract void Sleep(int batch);
+    public abstract void Sleep(int batch, bool brief = false);
+
+    /// <summary>A brief sleep ends after about this long at the latest (the caller has something to look at again).</summary>
+    protected const int BriefMilliseconds = 2;
 
     /// <summary>Any thread: ends the current or next <see cref="Sleep"/>.</summary>
     public abstract void Wake();

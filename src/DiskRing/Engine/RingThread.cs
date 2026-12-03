@@ -51,6 +51,10 @@ internal sealed unsafe class RingThread
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
     private long _noInlineUntil;
+    private int _collectionsSeen;          // garbage collections so far, as last read by this ring
+    private int _collectionsObserved;      // the same, when this ring last thought the thread pool had stopped
+    private long _handedOver;              // continuations this thread handed to the thread pool (every kind)
+    private long _captureStamp;            // when this ring last asked for a drainer
     private long _shedRunSeen;
     private long _shedProgressStamp;
     private bool _poolStalled;
@@ -138,6 +142,7 @@ internal sealed unsafe class RingThread
     internal long Inlined;
     internal long Shed;
     internal long InlineOverruns;
+    internal long InlinePauses;           // long inline continuations that sat through a garbage collection: not charged
     internal long PoolStalls;
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
@@ -145,7 +150,7 @@ internal sealed unsafe class RingThread
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
@@ -282,6 +287,7 @@ internal sealed unsafe class RingThread
     /// </summary>
     private void Regulate(long now)
     {
+        _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
         {
             _nextContentionSample = now + Stopwatch.Frequency / 100;
@@ -458,27 +464,83 @@ internal sealed unsafe class RingThread
         return true;
     }
 
-    /// <summary>Once per turn: is the thread pool starting the continuations this ring handed to it?</summary>
+    /// <summary>
+    /// Once per turn, and after a sleep that left continuations with the pool: is the thread pool starting what
+    /// this ring handed to it? Every continuation handed over on this thread counts, whatever carries it (an
+    /// operation, a log record, the consumer of a scan, a writer), and each start is counted back.
+    /// </summary>
     private void ObservePool(long now)
     {
-        long run = Volatile.Read(ref _shared.ShedRun);
-        if (run != _shedRunSeen || run == Shed)
+        long started = Volatile.Read(ref _shared.ShedRun);
+        if (started != _shedRunSeen || started == _handedOver)
         {
-            _shedRunSeen = run;
+            _shedRunSeen = started;
             _shedProgressStamp = now;
             _poolStalled = false;
         }
         else if (now - _shedProgressStamp > _poolStallTicks)
         {
+            // The garbage collector stopped every thread meanwhile: the pool's workers did not have that time either
+            // (taken for a stall, each collection started a drainer: -40 % with a collection every 200 ms)
+            int collections = GC.CollectionCount(0);
+            if (collections != _collectionsObserved)
+            {
+                _collectionsObserved = collections;
+                _shedProgressStamp = now;
+                return;
+            }
+
             if (!_poolStalled)
                 PoolStalls++;
             _poolStalled = true;
+
+            // Nothing started for a hundred times as long: the pool's workers are blocked (starvation). Short of that
+            // they are only late, and that ends by itself: with every ring at full load the ring threads, which run
+            // above normal priority, leave the workers no processor for 10 to 30 ms at a time (traced: 50 items
+            // pending in the pool, none completed, no collection). A drainer started then is one more thread fighting
+            // for a processor: measured, -25 %. From now on continuations are kept for a drainer, a thread no blocking
+            // work item takes away. One for every ring at first; one more each time this ring still sees nothing
+            // start that long after.
+            if (now - _shedProgressStamp > CaptureAfter * _poolStallTicks && now - _captureStamp > CaptureAfter * _poolStallTicks)
+            {
+                _captureStamp = now;
+                PoolContinuations.Capture(Pool, another: PoolContinuations.IsCaptive);
+            }
         }
     }
 
+    private const int CaptureAfter = 100; // stall periods (1 ms) without a start before a drainer is asked for
+
+    /// <summary>
+    /// Ring thread: a continuation goes to the thread pool. The pool is looked at first (once per turn), before
+    /// this one counts: a continuation handed over after a long idle time is not a pool that stopped. The ring
+    /// remembers its last ones: a drainer takes those the pool never started.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void NoteHandedOver(IPoolCarrier carrier)
+    {
+        Debug.Assert(IsCurrent);
+        if (_inlineStamp == 0)
+        {
+            long now = Stopwatch.GetTimestamp();
+            _inlineStamp = now;
+            _inlineTurnStart = now;
+            ObservePool(now);
+        }
+
+        RecentlyHandedOver[(int)_handedOver & (RecentlyHandedOver.Length - 1)] = carrier;
+        _handedOver++;
+    }
+
+    /// <summary>The last continuations this ring handed to the thread pool (read by drainers: racy, and a carrier that was served holds nothing).</summary>
+    internal readonly IPoolCarrier?[] RecentlyHandedOver = new IPoolCarrier?[64];
+
     /// <summary>Thread pool: a continuation handed over by this ring starts running.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void NoteShedRun() => Interlocked.Increment(ref _shared.ShedRun);
+    public void NoteStarted() => Interlocked.Increment(ref _shared.ShedRun);
+
+    /// <summary>Continuations this ring handed to the thread pool that have not started yet (any thread: approximate while the ring works).</summary>
+    internal long HandedOverNotStarted => Volatile.Read(ref _handedOver) - Volatile.Read(ref _shared.ShedRun);
 
     /// <summary>
     /// Ring thread: runs a continuation inline, without the ring's context (what it awaits next does not come
@@ -501,10 +563,44 @@ internal sealed unsafe class RingThread
         long burst = now - _inlineStamp;
         _inlineStamp = now;
         if (burst > _inlineBudget * OverrunFactor)
+            NoteOverrun(now, burst);
+    }
+
+    /// <summary>
+    /// Ring thread: the time just spent is the library's own (opening this ring's handle of a file, the first time an
+    /// operation on that file reaches it), not the caller's continuation that issued the operation. Charged to the
+    /// continuation, one such open (hundreds of µs behind a file-system filter) was an overrun on every ring: each
+    /// file opened suspended inlining on each ring for 100 times as long.
+    /// </summary>
+    internal void ExcludeFromInline()
+    {
+        if (_inlineStamp == 0)
+            return;
+        long now = Stopwatch.GetTimestamp();
+        _inlineStamp = now;
+        _inlineTurnStart = now;
+    }
+
+    /// <summary>
+    /// A continuation held the ring for more than four budgets. If the garbage collector ran since this ring last
+    /// looked (<see cref="Regulate"/>, a few turns ago at most), the time is its pause, during which every thread
+    /// was stopped, not the continuation's. Charged, each collection suspended inlining for 100 times its pause on
+    /// every ring that was running a continuation: with a 16 to 21 ms collection eight times per second, 256 callers
+    /// read 650K blocks per second instead of 921K (p50 266 to 381 µs instead of 168 to 178).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteOverrun(long now, long burst)
+    {
+        int collections = GC.CollectionCount(0);
+        if (collections != _collectionsSeen)
         {
-            InlineOverruns++;
-            _noInlineUntil = now + burst * InlineBackoff;
+            _collectionsSeen = collections;
+            InlinePauses++;
+            return;
         }
+
+        InlineOverruns++;
+        _noInlineUntil = now + burst * InlineBackoff;
     }
 
     private bool DrainInbox()
@@ -646,6 +742,8 @@ internal sealed unsafe class RingThread
         long t1 = Stopwatch.GetTimestamp();
         Volatile.Write(ref _shared.IdleSince, 0);
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        if (_handedOver != _shedRunSeen)
+            ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
         Regulate(t1);
     }
 
@@ -695,8 +793,9 @@ internal sealed unsafe class RingThread
         }
 
         // P9: under load, with nothing posted, the engine may wait for a batch of completions (min_wait).
+        // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
         int batch = _minWait && _engine.InFlight >= 8 ? Math.Min(_engine.InFlight / 4, 16) : 1;
-        _engine.Sleep(batch);
+        _engine.Sleep(batch, brief: _handedOver != _shedRunSeen);
 
         Volatile.Write(ref _shared.Sleeping, 0);
         if (_engine.InFlight > 0)

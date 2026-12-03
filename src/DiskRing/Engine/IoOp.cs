@@ -19,8 +19,12 @@ internal enum OpKind : byte
 /// One pooled I/O operation and its awaitable. Recycled once its result is read (or by its target), so a
 /// steady stream of operations allocates nothing.
 /// </summary>
-internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IThreadPoolWorkItem
+internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<int>, IValueTaskSource<IoLease>, IPoolCarrier
 {
+    private IPoolCarrier? _nextCaptive;
+
+    ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
+
     /// <summary>The ring the operation runs on. Set again when an idle operation is rented for another ring (<see cref="OpCache"/>).</summary>
     public RingThread Ring;
 
@@ -226,11 +230,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     }
 
     /// <summary>Thread pool: the awaiter's continuation, when the ring handed it over instead of running it inline.</summary>
-    void IThreadPoolWorkItem.Execute()
-    {
-        Ring.NoteShedRun();
-        Core.RunQueued();
-    }
+    void IThreadPoolWorkItem.Execute() => Core.RunQueued();
 
     public Exception ToException()
     {
@@ -273,7 +273,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         Note(Ev.OnCompleted);
-        Core.OnCompleted(Ring, continuation, state, token, flags);
+        Core.OnCompleted(Ring, this, continuation, state, token, flags);
     }
 
     void IValueTaskSource.GetResult(short token)

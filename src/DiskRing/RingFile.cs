@@ -57,10 +57,19 @@ public sealed unsafe class RingFile : IDisposable
 
     // One file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
     // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
-    // 8 rings); reads do not care. When the share mode forbids reopening, every ring uses the main handle.
+    // 8 rings). Reads do not serialize, but every ring then counts its references on the same object: worth an
+    // open per ring on a file that stays, not on one that is read once (an open per ring and per file made a
+    // 64 KiB file cost up to 31 % more than with .NET, phase 13). So a file opened for reading keeps one handle
+    // for its first operations, and each ring opens its own after that. When the share mode forbids reopening,
+    // every ring uses the main handle.
     private readonly uint _access;
     private readonly uint _share;
     private readonly uint _flags;
+    private readonly bool _readOnly;
+    private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the rings have their handles
+
+    /// <summary>Operations a file opened for reading sees through its main handle before each ring opens its own.</summary>
+    private const int OwnHandlesAfter = 256;
     private IORING_HANDLE_REF[]? _ringRefs;
     private SafeFileHandle?[]? _ringHandles;
 
@@ -90,6 +99,7 @@ public sealed unsafe class RingFile : IDisposable
         _access = access;
         _share = share;
         _flags = flags;
+        _readOnly = OperatingSystem.IsLinux() ? access == (uint)FileAccess.Read : (access & GENERIC_WRITE) == 0;
     }
 
     /// <summary>The handle a ring uses for this file: its own file object when possible (ring thread only).</summary>
@@ -106,12 +116,26 @@ public sealed unsafe class RingFile : IDisposable
     {
         if (_access == 0 || ring.Pool != Pool)
             return Ref;
+        if (_readOnly && _operationsBeforeOwnHandles < OwnHandlesAfter)
+        {
+            _operationsBeforeOwnHandles++; // a file that is read and closed never pays the opens
+            return Ref;
+        }
+
         IORING_HANDLE_REF[] refs = _ringRefs ?? InitRingRefs(ring.Pool.RingCount);
         if (OperatingSystem.IsLinux() && !ring.Pool.Options.LinuxDescriptorPerRing)
         {
             refs[ring.Index] = Ref;
             return Ref;
         }
+
+        IORING_HANDLE_REF opened = ReopenFor(ring, refs);
+        ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
+        return opened;
+    }
+
+    private IORING_HANDLE_REF ReopenFor(RingThread ring, IORING_HANDLE_REF[] refs)
+    {
 
         // Linux: its own open file description (no reference count shared between rings), opened through
         // /proc/self/fd so that it is the same file even if the path has been renamed, replaced or removed (B4).
@@ -140,9 +164,20 @@ public sealed unsafe class RingFile : IDisposable
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
         nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;
         if (handle == 0)
+        {
+            // A direct call saves about 15 µs per operation; the file object it needs costs an open (hundreds of µs
+            // behind a file-system filter). Not for a file that sees a few operations: until then, the I/O ring.
+            // (A count kept without care for other rings: approximate is enough.)
+            if (++_directWanted < DirectHandleAfter)
+                return 0;
             handle = OpenDirectHandle(ring, slot, writeThrough);
+        }
+
         return handle > 0 ? handle : 0;
     }
+
+    private const int DirectHandleAfter = 32;
+    private int _directWanted; // operations of this file that could have been direct calls, before it has the handle for them
 
     private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough)
     {
@@ -156,6 +191,7 @@ public sealed unsafe class RingFile : IDisposable
 
         uint flags = (_flags & 0xFFFF0000 & ~FILE_FLAG_OVERLAPPED) | (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0);
         SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, flags);
+        ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         if (reopened.IsInvalid)
         {
             reopened.Dispose();

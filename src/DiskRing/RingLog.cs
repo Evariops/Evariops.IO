@@ -441,18 +441,21 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     }
 
     /// <summary>The awaitable of <see cref="DisposeAsync"/>: resumes on the thread pool.</summary>
-    private sealed class Drain : IValueTaskSource, IThreadPoolWorkItem
+    private sealed class Drain : IValueTaskSource, IPoolCarrier
     {
         public RingCompletionCore Core;
+        private IPoolCarrier? _nextCaptive;
 
         public Drain() => Core.RunAsynchronously = true;
+
+        ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
 
         void IThreadPoolWorkItem.Execute() => Core.RunQueued();
 
         public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            Core.OnCompleted(null, continuation, state, token, flags);
+            Core.OnCompleted(null, this, continuation, state, token, flags);
 
         public void GetResult(short token)
         {
@@ -462,13 +465,16 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
     }
 
     /// <summary>The awaitable of one record: resumes its writer with the ring's usual policy (inline when it can).</summary>
-    private sealed class LogRecord(RingLog log) : IValueTaskSource<long>, IThreadPoolWorkItem
+    private sealed class LogRecord(RingLog log) : IValueTaskSource<long>, IPoolCarrier
     {
         public RingCompletionCore Core;
         public int Index;
         public int InBatch;
         public LogRecord? Next;
         private long _offset;
+        private IPoolCarrier? _nextCaptive;
+
+        ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
 
         public void Arm(RingPool pool)
         {
@@ -499,7 +505,7 @@ public sealed unsafe class RingLog : IAsyncDisposable, IOpTarget
         public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-            Core.OnCompleted(null, continuation, state, token, flags); // the batch may be written by any ring
+            Core.OnCompleted(null, this, continuation, state, token, flags); // the batch may be written by any ring
 
         public long GetResult(short token)
         {
