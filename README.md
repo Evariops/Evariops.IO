@@ -97,7 +97,8 @@ situation allows.
 - **Scans read ahead as far as their consumer needs.** `ScanAsync` and `RingStream` start with one 128 KiB
   chunk in flight; each time the consumer has to wait for the device it gets one more operation in flight
   (up to 4) and chunks twice as large (up to 4 MiB). A fast consumer reaches the device ceiling at 56 µs of
-  CPU per MiB; a slow one (a server streaming files to its clients) keeps 256 KiB per scan.
+  CPU per MiB; a slow one (a server streaming files to its clients) keeps 256 KiB per scan. A range of at most
+  1 MiB (a small file) is read in one request.
 - **One file object per ring.** Writes through one file object serialize in the kernel: each ring reopens
   the file for itself, which the default share mode of a file opened for writing allows. A file opened for
   reading does so only after 256 operations: a small file read once costs one open.

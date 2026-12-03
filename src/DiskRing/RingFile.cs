@@ -654,7 +654,8 @@ public sealed unsafe class RingFile : IDisposable
     /// and its read-ahead follows the consumer: one small chunk in flight at first, more and larger ones each
     /// time the consumer has to wait for the device. With <paramref name="chunkSize"/> 0 (default), chunks grow
     /// from 128 KiB to 4 MiB (a fast consumer pays 60 µs of CPU per MiB instead of 150 with 256 KiB chunks; a
-    /// slow one keeps a quarter of a megabyte); a given size is kept (at most 8 MiB).
+    /// slow one keeps a quarter of a megabyte), and a range of at most 1 MiB (a small file) is read in one request;
+    /// a given size is kept (at most 8 MiB).
     /// </summary>
     public BlockSequence ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) =>
         new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);

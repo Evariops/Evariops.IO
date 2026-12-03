@@ -120,6 +120,11 @@ A file opened for reading costs one open: each ring opens its own handle of it o
 handle for synchronous calls after 32 (before that change the library read these files 13 to 31 % slower than
 .NET on Windows).
 
+Files of 1 MiB, each opened, read whole by `ScanAsync` and closed, Windows: 2.6K files/s for 1 caller against 2.8K
+for .NET (`File.OpenHandle` and one `RandomAccess.ReadAsync` of 1 MiB), 14.0K for both with 16 callers (the
+device's ceiling), at 404 against 349 µs of CPU per file. A scan of at most 1 MiB is read in one request, and
+scan windows are cached per ring: before, 2.1K files/s and 593 µs per file. On Linux, 1 caller: 1.7K → 3.8K.
+
 ## Writing
 
 Windows, .NET 10, throughput then CPU per operation:
