@@ -66,6 +66,12 @@ internal sealed unsafe class ScanWindow
     /// <summary>Largest chunk a caller may ask for.</summary>
     public const int MaxChunk = 8 << 20;
 
+    /// <summary>
+    /// A scan whose whole range is at most this long reads it in one request. Started at one chunk of 128 KiB, a file of
+    /// 1 MiB took five requests and three or four round trips to the device, one after the other.
+    /// </summary>
+    public const int WholeRange = 1 << 20;
+
     private readonly nint[] _memory;
     private readonly int[] _capacity;
     private readonly NativeMemoryManager?[] _managers;

@@ -411,6 +411,7 @@ public sealed class RingPool : IAsyncDisposable
         Options = (options ?? new RingPoolOptions()).Validated();
         _nextRing.Value = -1;
         _rings = new RingThread[Options.Rings];
+        _scanWindows = new ScanWindow?[Math.Max(2, Options.Rings)];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
         _regulationPeriod = Stopwatch.Frequency / 50;
@@ -648,19 +649,31 @@ public sealed class RingPool : IAsyncDisposable
         }
     }
 
-    // Windows of the default shape are kept for the next scan: their pages are already faulted in. Two slots, each
-    // taken and filled by an atomic exchange. Their chunks stay allocated: up to 20 MiB each after a fast scan.
-    private readonly ScanWindow?[] _scanWindows = new ScanWindow?[2];
+    // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window
+    // costs a short scan more than its reads. One slot per ring (a scan rents and returns its window on its ring: each
+    // ring looks at its own slot first), each taken and filled by an atomic exchange. Their chunks stay allocated, so
+    // what is kept is bounded in bytes: two windows of a fast scan (20 MiB each), as when there were two slots, or about
+    // thirty of short scans. With two slots, sixteen scans at once allocated a window each, and a file of 1 MiB cost
+    // twice the CPU of .NET.
+    private const long ScanCacheBytes = 40L << 20;
+    private readonly ScanWindow?[] _scanWindows;
+    private long _scanCacheBytes;
+
+    private int ScanSlotHint => RingThread.Current is { } ring && ring.Pool == this ? ring.Index : 0;
 
     internal ScanWindow RentScanWindow(int chunks)
     {
-        for (int i = 0; i < _scanWindows.Length; i++)
+        ScanWindow?[] slots = _scanWindows;
+        int start = ScanSlotHint;
+        for (int k = 0; k < slots.Length; k++)
         {
-            if (Volatile.Read(ref _scanWindows[i]) is null)
+            int i = (start + k) % slots.Length;
+            if (Volatile.Read(ref slots[i]) is null)
                 continue;
-            ScanWindow? cached = Interlocked.Exchange(ref _scanWindows[i], null);
+            ScanWindow? cached = Interlocked.Exchange(ref slots[i], null);
             if (cached is null)
                 continue;
+            Interlocked.Add(ref _scanCacheBytes, -cached.Bytes);
             if (cached.Count >= chunks)
                 return cached;
             cached.Free();
@@ -673,16 +686,25 @@ public sealed class RingPool : IAsyncDisposable
     {
         if (Volatile.Read(ref _disposed) == 0)
         {
-            for (int i = 0; i < _scanWindows.Length; i++)
+            long bytes = window.Bytes;
+            if (Interlocked.Add(ref _scanCacheBytes, bytes) <= ScanCacheBytes)
             {
-                if (Interlocked.CompareExchange(ref _scanWindows[i], window, null) is not null)
-                    continue;
-                // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed
-                // is read again; DisposeAsync sets _disposed before it empties them.
-                if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref _scanWindows[i], null, window) == window)
-                    window.Free();
-                return;
+                ScanWindow?[] slots = _scanWindows;
+                int start = ScanSlotHint;
+                for (int k = 0; k < slots.Length; k++)
+                {
+                    int i = (start + k) % slots.Length;
+                    if (Interlocked.CompareExchange(ref slots[i], window, null) is not null)
+                        continue;
+                    // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed
+                    // is read again; DisposeAsync sets _disposed before it empties them.
+                    if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref slots[i], null, window) == window)
+                        window.Free();
+                    return;
+                }
             }
+
+            Interlocked.Add(ref _scanCacheBytes, -bytes); // over the budget, or every slot taken
         }
 
         window.Free();

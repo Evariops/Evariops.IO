@@ -115,6 +115,9 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
                 throw new ArgumentOutOfRangeException(nameof(length), length, $"A scan chunk is at most {ScanWindow.MaxChunk} bytes.");
             _maxBlockLength = length == 0 ? ScanWindow.MaxAdaptiveChunk : length;
             _blockLength = length == 0 ? Math.Max(ScanWindow.StartChunk, file.Alignment) : length;
+            long range = end - start;
+            if (length == 0 && range > _blockLength && range <= ScanWindow.WholeRange)
+                _blockLength = (int)((range + file.AlignmentMask) & ~file.AlignmentMask); // a short range: one request
             file.CheckAligned(start, _blockLength);
             _window = Math.Min(ScanWindow.DepthFor(_maxBlockLength, file.Pool.Options.ScanReadAhead), _ring.Depth);
             _depth = 1;
