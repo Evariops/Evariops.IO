@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 
 namespace DiskRing;
 
@@ -394,12 +395,21 @@ public sealed class RingPool : IAsyncDisposable
     [ThreadStatic]
     private static RingThread? t_lastRing;
 
-    private int _nextRing = -1;
+    // The round-robin cursor: every operation from outside the rings changes it. Alone on its line: next to it, the
+    // count of active rings and the time of the next regulation, read by the rings, moved between processors with it.
+    private Cursor _nextRing;
+
+    [StructLayout(LayoutKind.Explicit, Size = 128)]
+    private struct Cursor
+    {
+        [FieldOffset(64)] public int Value;
+    }
 
     public RingPool(RingPoolOptions? options = null)
     {
         IoRingPlatform.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
+        _nextRing.Value = -1;
         _rings = new RingThread[Options.Rings];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
@@ -683,7 +693,7 @@ public sealed class RingPool : IAsyncDisposable
     /// measured and dropped: each thread spreads its own operations evenly, but flows started by a few threads land
     /// unevenly on the rings, and the busiest ring sets the pace.
     /// </summary>
-    internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing) % (uint)Volatile.Read(ref _active))];
+    internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing.Value) % (uint)Volatile.Read(ref _active))];
 
     /// <summary>
     /// Operations waiting for a ring right now, beyond what the rings keep in the kernel: 0 when the pool keeps

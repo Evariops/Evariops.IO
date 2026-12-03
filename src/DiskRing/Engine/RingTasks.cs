@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
@@ -91,8 +92,12 @@ internal struct RingCompletionCore
         if (token != Version)
             ThrowMisuse();
         if (!IsCompleted)
-            throw new InvalidOperationException($"GetResult was called on a pending operation (version {Version}).");
+            ThrowPending(Version);
     }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowPending(short version) =>
+        throw new InvalidOperationException($"GetResult was called on a pending operation (version {version}).");
 
     public readonly ValueTaskSourceStatus GetStatus(short token)
     {
@@ -273,7 +278,7 @@ internal struct RingCompletionCore
     private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IPoolCarrier carrier)
     {
         if (s_checkDispatches && Interlocked.Increment(ref _dispatches) > 1)
-            throw new InvalidOperationException($"Continuation dispatched twice for version {Version} (forceAsync {forceAsync}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
+            ThrowDispatchedTwice(Version, forceAsync);
         switch (_scheduler)
         {
             case SynchronizationContext context:
@@ -300,6 +305,11 @@ internal struct RingCompletionCore
             Hand(carrier, continuation, state);
     }
 
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowDispatchedTwice(short version, bool forceAsync) =>
+        throw new InvalidOperationException($"Continuation dispatched twice for version {version} (forceAsync {forceAsync}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowMisuse() =>
         throw new InvalidOperationException("The operation was awaited twice, or its result was read before it completed.");
 
@@ -471,7 +481,9 @@ internal static class PoolContinuations
         long dry = 0; // when it last found nothing (0: it just ran something)
         while (true)
         {
-            IPoolCarrier? batch = Interlocked.Exchange(ref s_head, null);
+            // Looked at before it is taken: an exchange on an empty stack would pull its line away from the rings
+            // that push onto it, on every round of every drainer
+            IPoolCarrier? batch = Volatile.Read(ref s_head) is null ? null : Interlocked.Exchange(ref s_head, null);
             if (batch is not null)
             {
                 if (Run(batch) >= Backlog)

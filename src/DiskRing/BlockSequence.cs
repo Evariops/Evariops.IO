@@ -67,7 +67,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private long _nextOffset;
     private int _issued;
     private int _outstanding;          // issued and not yet taken by the consumer
-    private readonly IoOp[] _queue;    // scan: issue order; read-many: completion order
+    private readonly IoOp[] _queue;    // scan: issue order; read-many: completion order (a power of 2, at least the window)
     private ScanWindow? _scanWindow;   // scan: the chunks being read ahead (rented at the first read)
     private int _head;
     private int _count;
@@ -78,7 +78,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private bool _disposed;
 
     // pump mode: the ring publishes, the consumer takes
-    private readonly IoOp?[] _ready;   // ready blocks, ring → consumer (never more than the window: they are outstanding)
+    private IoOp?[]? _ready;           // ready blocks, ring → consumer (never more than the window: they are outstanding)
     private long _readyTail;           // written by the ring
     private long _readyHead;           // written by the consumer
     private long _takenSeen;           // ring: _readyHead when it last looked
@@ -93,9 +93,10 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private int _consumerWaiting;      // 1 while the consumer waits; whoever turns it back to 0 owns the wake-up
     private bool _started;             // consumer
     private bool _consumerDisposing;
-    private readonly PumpItem _pump;
+    private PumpItem? _pump;           // pump mode only
     private readonly QueuedContinuation _carrier;
-    private readonly DisposeItem _disposeItem;
+    private DisposeItem? _disposeItem; // created by the consumer when it first closes off the ring
+    private HopItem? _hop;             // created by the consumer when a direct flow first moves off the ring
 
     internal BlockEnumerator(RingFile file, ReadOnlyMemory<long> offsets, int length, long start, long end, bool scan, CancellationToken cancellationToken)
     {
@@ -128,12 +129,9 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             _depth = _window;
         }
 
-        _queue = new IoOp[_window];
-        _ready = new IoOp?[_window];
+        _queue = new IoOp[System.Numerics.BitOperations.RoundUpToPowerOf2((uint)_window)];
         _cancellationToken = cancellationToken;
-        _pump = new PumpItem(this);
         _carrier = new QueuedContinuation(this);
-        _disposeItem = new DisposeItem(this);
     }
 
     public IoBlock Current
@@ -153,8 +151,22 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     public ValueTask<bool> MoveNextAsync()
     {
         if (_mode == Mode.Unset)
-            _mode = _ring.IsCurrent ? Mode.Direct : Mode.Pump;
+            ChooseMode();
         return _mode == Mode.Direct ? DirectMoveNext() : PumpMoveNext();
+    }
+
+    private void ChooseMode()
+    {
+        if (_ring.IsCurrent)
+        {
+            _mode = Mode.Direct;
+            return;
+        }
+
+        // Before the mode is published: the ring reads them once the first pump (posted below) reaches it
+        _ready = new IoOp?[_queue.Length];
+        _pump = new PumpItem(this);
+        _mode = Mode.Pump;
     }
 
     public ValueTask DisposeAsync() => _mode == Mode.Pump ? PumpDispose() : DirectDispose();
@@ -166,7 +178,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private ValueTask<bool> DirectMoveNext()
     {
         if (!_ring.IsCurrent)
-            return new ValueTask<bool>(this, HopVersion(new HopItem(this))); // the flow left the ring: hop back
+            return new ValueTask<bool>(this, HopVersion(_hop ??= new HopItem(this))); // the flow left the ring: hop back (the item ran before the last MoveNext completed: it is in no inbox)
 
         if (TryAdvance(out bool hasBlock))
             return new ValueTask<bool>(hasBlock);
@@ -180,7 +192,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private ValueTask DirectDispose()
     {
         if (!_ring.IsCurrent)
-            return Interlocked.Exchange(ref _disposeQueued, 1) != 0 ? default : new ValueTask(this, HopVersion(_disposeItem));
+            return Interlocked.Exchange(ref _disposeQueued, 1) != 0 ? default : new ValueTask(this, HopVersion(_disposeItem ??= new DisposeItem(this)));
         if (TryDispose())
             return default;
         _core.Reset();
@@ -309,7 +321,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         long head = _readyHead;
         if (head != Volatile.Read(ref _readyTail))
         {
-            IoOp op = _ready[head % _ready.Length]!;
+            IoOp op = _ready![(int)head & (_ready.Length - 1)]!;
             Volatile.Write(ref _readyHead, head + 1);
             if (!op.Succeeded)
             {
@@ -347,7 +359,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private void SchedulePump()
     {
         if (Interlocked.Exchange(ref _pumpQueued, 1) == 0)
-            _ring.Post(_pump);
+            _ring.Post(_pump!);
     }
 
     private sealed class PumpItem(BlockEnumerator owner) : RingWorkItem
@@ -407,7 +419,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         {
             PushReady(_queue[_head]);
             _queue[_head] = null!;
-            _head = (_head + 1) % _queue.Length;
+            _head = (_head + 1) & (_queue.Length - 1);
             _count--;
         }
 
@@ -418,7 +430,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
     private void PushReady(IoOp op)
     {
         long tail = _readyTail;
-        _ready[tail % _ready.Length] = op;
+        _ready![(int)tail & (_ready.Length - 1)] = op;
         Volatile.Write(ref _readyTail, tail + 1);
     }
 
@@ -461,7 +473,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         _core.Reset();
         _core.RunAsynchronously = true;
         short version = _core.Version;
-        _ring.Post(_disposeItem);
+        _ring.Post(_disposeItem ??= new DisposeItem(this));
         return new ValueTask(this, version);
     }
 
@@ -474,9 +486,10 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
                 // the consumer is gone: the blocks it did not take are retired here
                 owner.RetireReleased();
                 owner.SyncTaken();
+                IoOp?[] ready = owner._ready!;
                 for (long i = owner._readyHead; i < owner._readyTail; i++)
                 {
-                    owner.Retire(owner._ready[i % owner._ready.Length]!);
+                    owner.Retire(ready[(int)i & (ready.Length - 1)]!);
                     owner._outstanding--;
                 }
 
@@ -587,7 +600,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         if (!op.Done)
             return false; // scan: the next chunk in file order is still in flight
         _queue[_head] = null!;
-        _head = (_head + 1) % _queue.Length;
+        _head = (_head + 1) & (_queue.Length - 1);
         _count--;
         _outstanding--;
         if (!op.Succeeded)
@@ -604,7 +617,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
 
     private void Push(IoOp op)
     {
-        _queue[(_head + _count) % _queue.Length] = op;
+        _queue[(_head + _count) & (_queue.Length - 1)] = op;
         _count++;
     }
 
@@ -669,7 +682,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
             {
                 IoOp op = _queue[_head];
                 _queue[_head] = null!;
-                _head = (_head + 1) % _queue.Length;
+                _head = (_head + 1) & (_queue.Length - 1);
                 if (op.Done)
                 {
                     Retire(op);

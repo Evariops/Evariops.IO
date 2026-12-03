@@ -168,6 +168,8 @@ internal sealed unsafe class IoRingEngine : RingEngine
     /// <summary>The Windows ring has no way to peek: unknown, so false (only used to tune the adaptive spin, which Windows does not use).</summary>
     public override bool HasCompletions => false;
 
+    public override bool PeeksCompletions => false;
+
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>

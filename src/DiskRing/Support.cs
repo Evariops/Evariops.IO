@@ -1,5 +1,11 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+
+// Locals are not cleared on entry: every one is assigned before it is read (C# checks it), and native calls fill the
+// structures passed to them. The hot methods cleared tens to hundreds of bytes of stack per call (a completion popped on
+// Windows: 24 bytes for each one).
+[module: SkipLocalsInit]
 
 namespace DiskRing;
 

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace DiskRing;
 
 /// <summary>
@@ -150,6 +152,8 @@ public sealed class RingStream : Stream
         return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 
+    // Pooled state machines: a read that crosses into a block not ready yet allocated two of them
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ReadBlockAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         if (!await NextBlockAsync(cancellationToken))
@@ -181,6 +185,7 @@ public sealed class RingStream : Stream
     }
 
     /// <summary>Moves to the block that holds <see cref="_position"/>; false at the end of the file.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> NextBlockAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -194,10 +199,11 @@ public sealed class RingStream : Stream
                     await stale.DisposeAsync();
                 }
 
-                if (_position >= _file.Length)
+                long length = _file.Length; // one system call: the scan is given its range rather than asking again
+                if (_position >= length)
                     return false;
                 long start = _position & ~_file.AlignmentMask;
-                _blocks = _file.ScanAsync(start, -1, _chunkSize).GetAsyncEnumerator();
+                _blocks = _file.ScanAsync(start, length - start, _chunkSize).GetAsyncEnumerator();
             }
 
             _block = default;

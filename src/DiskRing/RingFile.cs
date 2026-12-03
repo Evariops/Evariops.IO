@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using DiskRing.Interop;
@@ -515,7 +516,7 @@ public sealed unsafe class RingFile : IDisposable
     {
         RingThread ring = Admit();
         if ((uint)length > (uint)ring.BufferSize)
-            throw new ArgumentOutOfRangeException(nameof(length), length, $"A leased read cannot exceed the pool buffer size ({ring.BufferSize}); read into your own memory instead.");
+            ThrowLeaseTooLong(length, ring.BufferSize);
         CheckAligned(offset, length);
 
         IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
@@ -739,13 +740,22 @@ public sealed unsafe class RingFile : IDisposable
         short version = op.Core.Version;
         op.Note(IoOp.Ev.Post);
         if (op.Ring != ring)
-            throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
+            ThrowWrongRing(op, ring);
         if (onRing)
             ring.Issue(op);
         else
             ring.PostOperation(op);
         return version;
     }
+
+    // Thrown out of line: an interpolated message in a hot method costs a stack frame cleared on every call
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowWrongRing(IoOp op, RingThread ring) =>
+        throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowLeaseTooLong(int length, int bufferSize) =>
+        throw new ArgumentOutOfRangeException(nameof(length), length, $"A leased read cannot exceed the pool buffer size ({bufferSize}); read into your own memory instead.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool IsAligned(long offset, int length, void* address) =>
@@ -762,7 +772,7 @@ public sealed unsafe class RingFile : IDisposable
             ThrowMisaligned(offset, length);
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     internal void ThrowMisaligned(long offset, int length) =>
         throw new ArgumentException($"Offset {offset}, length {length} and memory address must be non-negative multiples of {Alignment} for unbuffered file '{Path}'. Use RingMemory for aligned buffers.");
 

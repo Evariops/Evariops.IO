@@ -133,6 +133,9 @@ internal abstract unsafe class RingEngine : IDisposable
     /// <summary>Whether a completion can be popped right now (a cheap look, no system call).</summary>
     public abstract bool HasCompletions { get; }
 
+    /// <summary>Whether <see cref="HasCompletions"/> really looks; otherwise only popping tells.</summary>
+    public virtual bool PeeksCompletions => true;
+
     // ---- Threads --------------------------------------------------------------------------------------
 
     /// <summary>Called once on the ring thread before its loop starts.</summary>

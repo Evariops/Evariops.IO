@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -67,12 +68,29 @@ internal sealed unsafe class RingThread
     private int _soloStreak;
 
     // Admission
-    private readonly int _queueLimit;
     private long _takenOps;    // by the ring thread
     private long _directOffUntil;
 
     // Fields that other threads write (or read often), kept off the cache lines of the ring's own state
     private Shared _shared;
+
+    // Written once, read by every thread that issues an operation or gives a buffer back: lines of their own. Kept among
+    // the ring's fields, the queue limit shared a line with the count of free ids, and the buffer size (in the engine)
+    // one with its count of operations in flight: every caller then took a line the ring writes with each operation.
+    private CallerView _view;
+
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
+    private struct CallerView
+    {
+        [FieldOffset(64)] public RingPool Pool;
+        [FieldOffset(72)] public IndexRegistry<IoOp> OpRegistry;
+        [FieldOffset(80)] public long[] ReturnedBuffers;
+        [FieldOffset(88)] public NativeMemoryManager?[]? BufferMemory;
+        [FieldOffset(96)] public nint Slab;
+        [FieldOffset(104)] public int BufferSize;
+        [FieldOffset(108)] public int QueueLimit;
+        [FieldOffset(112)] public int Index;
+    }
 
     // (Grouping these by writer, 128 bytes apart, was measured in phase 13: no difference at 16 or 256 callers.)
     [StructLayout(LayoutKind.Explicit, Size = 256)]
@@ -115,22 +133,30 @@ internal sealed unsafe class RingThread
     private readonly int[] _freeBuffers;
     private int _freeBufferCount;
     private readonly byte[] _bufferLent;
-    private NativeMemoryManager?[]? _bufferMemory;
 
-    // operations waiting for an in-flight slot or a buffer (FIFO)
+    // operations waiting for an in-flight slot or a buffer (FIFO; the size is a power of 2)
     private IoOp[] _pending = new IoOp[64];
     private int _pendingHead;
     private int _pendingCount;
 
+    // completions popped in one batch (Reap is never re-entered: continuations it runs do not reap). A buffer of the
+    // ring rather than a stackalloc: a method with a stackalloc in a loop skips tiered compilation (no PGO, the engine
+    // call stays virtual) and cleared 512 bytes of stack on every call.
+    private readonly RingCompletion[] _reaped = new RingCompletion[ReapBatch];
+
     // pools
-    private readonly Stack<IoOp> _ops = new();
+    private readonly IoOp[] _ops;                    // idle operations of the ring thread (a stack)
+    private int _opsCount;
     private readonly int _opsCap;                    // beyond this, operations recycled on the ring go to the shared stack (B2)
-    internal readonly IndexRegistry<IoOp> OpRegistry = new(); // operations created for this ring (their home)
     private IndexStack _sharedOps;                   // idle operations of this home, rented and returned from any thread
+
+    /// <summary>Operations created for this ring (their home).</summary>
+    internal IndexRegistry<IoOp> OpRegistry => _view.OpRegistry;
 
     // cross-thread
     private RingWorkItem? _inboxBatch;               // ring thread: what is left of the inbox taken last (FIFO)
-    private readonly long[] _returnedBuffers;        // one bit per slab buffer given back by another thread
+    private readonly int _returnedWords;             // words of the bitmap of buffers given back by other threads (_view.ReturnedBuffers)
+    private const int ReturnedPad = 8;               // the bitmap starts and ends with 64 bytes that nothing uses: alone on its lines
     private volatile bool _stopping;
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -159,8 +185,10 @@ internal sealed unsafe class RingThread
 
     public RingThread(RingPool pool, int index, RingPoolOptions options, nint pinMask)
     {
-        Pool = pool;
-        Index = index;
+        _view.Pool = pool;
+        _view.Index = index;
+        _view.QueueLimit = options.QueueLimit;
+        _view.OpRegistry = new IndexRegistry<IoOp>();
         _depth = options.Depth;
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
         _fixedSpinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
@@ -172,14 +200,17 @@ internal sealed unsafe class RingThread
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _directIo = options.DirectIo && options.SpinBeforeSleep == TimeSpan.Zero; // B3: a ring asked to spin must not block in a direct call
         _shareFlushes = options.ShareFlushes;
-        _queueLimit = options.QueueLimit;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _pinMask = pinMask;
         _priority = options.Priority;
         _opsCap = 4 * _depth + 64;
+        _ops = new IoOp[_opsCap];
 
         _engine = RingEngine.Create(_depth + CancelReserve, options);
-        _returnedBuffers = new long[(options.Buffers + 63) / 64];
+        _view.Slab = (nint)_engine.Buffer(0);
+        _view.BufferSize = _engine.BufferSize;
+        _returnedWords = (options.Buffers + 63) / 64;
+        _view.ReturnedBuffers = new long[ReturnedPad + _returnedWords + ReturnedPad];
         _inflight = new IoOp?[_depth];
         _freeIds = new int[_depth];
         for (int i = _depth - 1; i >= 0; i--)
@@ -198,9 +229,9 @@ internal sealed unsafe class RingThread
         };
     }
 
-    public RingPool Pool { get; }
+    public RingPool Pool => _view.Pool;
 
-    public int Index { get; }
+    public int Index => _view.Index;
 
     public static RingThread? Current => t_current;
 
@@ -217,7 +248,7 @@ internal sealed unsafe class RingThread
     internal long Refused => Volatile.Read(ref _shared.Refused);
 
     /// <summary>Idle operations kept by this ring (its own stack and the shared one): bounded (tests, B2). Racy reads, good enough for a bound.</summary>
-    internal int IdleOps => _ops.Count + _sharedOps.CountApproximately(OpRegistry);
+    internal int IdleOps => Volatile.Read(ref _opsCount) + _sharedOps.CountApproximately(OpRegistry);
 
     internal long KernelCalls => Volatile.Read(ref _engine.KernelCalls);
 
@@ -229,14 +260,16 @@ internal sealed unsafe class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Admit()
     {
-        if (_queueLimit > 0 && Waiting >= _queueLimit)
+        int limit = _view.QueueLimit;
+        if (limit > 0 && Waiting >= limit)
             Refuse();
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void Refuse()
     {
         Interlocked.Increment(ref _shared.Refused);
-        throw new RingOverloadedException(Waiting, _queueLimit);
+        throw new RingOverloadedException(Waiting, _view.QueueLimit);
     }
 
     /// <summary>Any thread: hands an operation to the ring thread.</summary>
@@ -256,7 +289,7 @@ internal sealed unsafe class RingThread
     /// <summary>Where awaiters that are not bound to this ring resume.</summary>
     public ExternalContinuations ExternalMode { get; }
 
-    public int BufferSize => _engine.BufferSize;
+    public int BufferSize => _view.BufferSize;
 
     public int BufferCount => _engine.BufferCount;
 
@@ -650,7 +683,7 @@ internal sealed unsafe class RingThread
     {
         get
         {
-            foreach (ref long word in _returnedBuffers.AsSpan())
+            foreach (ref long word in _view.ReturnedBuffers.AsSpan(ReturnedPad, _returnedWords))
             {
                 if (Volatile.Read(ref word) != 0)
                     return false;
@@ -663,12 +696,13 @@ internal sealed unsafe class RingThread
     private bool DrainReturnedBuffers()
     {
         bool any = false;
-        long[] returned = _returnedBuffers;
-        for (int w = 0; w < returned.Length; w++)
+        long[] returned = _view.ReturnedBuffers;
+        for (int w = 0; w < _returnedWords; w++)
         {
-            if (Volatile.Read(ref returned[w]) == 0)
+            ref long word = ref returned[ReturnedPad + w];
+            if (Volatile.Read(ref word) == 0)
                 continue;
-            long bits = Interlocked.Exchange(ref returned[w], 0);
+            long bits = Interlocked.Exchange(ref word, 0);
             while (bits != 0)
             {
                 FreeBuffer(w * 64 + BitOperations.TrailingZeroCount(bits));
@@ -684,7 +718,7 @@ internal sealed unsafe class RingThread
     {
         int reaped = 0;
         IoOp?[] inflight = _inflight;
-        Span<RingCompletion> batch = stackalloc RingCompletion[ReapBatch];
+        Span<RingCompletion> batch = _reaped;
         int n;
         while ((n = _engine.TryPopMany(batch)) > 0)
         {
@@ -703,14 +737,14 @@ internal sealed unsafe class RingThread
                 int id = (int)userData;
                 IoOp? op = inflight[id];
                 if (op is null || op.InflightId != id)
-                    throw new InvalidOperationException($"Ring {Index}: completion for id {id} but the slot holds {(op is null ? "nothing" : $"an operation with id {op.InflightId}")}.");
+                    ThrowUnexpectedCompletion(id, op);
                 inflight[id] = null;
                 _freeIds[_freeIdCount++] = id;
                 op.InflightId = -1;
                 RingFile file = op.File!;
                 long seq = op.Seq;
                 int held = _heldFlushes.Count; // flushes held from now on (by the awaiter resumed below) did not count this operation
-                if (op.Watched)
+                if (op.Watch is not null)
                     Unwatch(op);
                 int status = LinuxEndOfFile(cqe.Status, cqe.Bytes, op);
                 if (op.FlushLeader)
@@ -724,6 +758,24 @@ internal sealed unsafe class RingThread
         Completions += reaped;
         return reaped;
     }
+
+    // Failures that cannot happen unless the library is broken, thrown out of line: the interpolated messages kept
+    // in the hot methods cost a stack frame cleared on every call.
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowUnexpectedCompletion(int id, IoOp? op) =>
+        throw new InvalidOperationException($"Ring {Index}: completion for id {id} but the slot holds {(op is null ? "nothing" : $"an operation with id {op.InflightId}")}.");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowNotStartable(IoOp op) =>
+        throw new InvalidOperationException($"Ring {Index}: starting an operation that is in flight ({op.InflightId}), done ({op.Done}) or reset ({op.File is null}).{op.History()}");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowRecycledTwice(IoOp op) =>
+        throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowReleasedTwice() =>
+        throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
 
     /// <summary>
     /// A read that starts at or beyond the end of the file fails with ERROR_HANDLE_EOF on Windows and transfers
@@ -760,9 +812,11 @@ internal sealed unsafe class RingThread
             long now;
             do
             {
-                if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions || Reap() > 0)
+                // An engine that can look at its queue says so; the others are looked at by popping
+                if (!InboxEmpty || !ReturnedBuffersEmpty || (_engine.PeeksCompletions ? _engine.HasCompletions : Reap() > 0))
                 {
-                    NoteWait(Stopwatch.GetTimestamp() - t0);
+                    if (_adaptiveSpinLimit != 0)
+                        NoteWait(Stopwatch.GetTimestamp() - t0);
                     return;
                 }
 
@@ -799,7 +853,7 @@ internal sealed unsafe class RingThread
         _engine.Sleep(batch, brief: _handedOver != _shedRunSeen);
 
         Volatile.Write(ref _shared.Sleeping, 0);
-        if (_engine.InFlight > 0)
+        if (_adaptiveSpinLimit != 0 && _engine.InFlight > 0)
             NoteWait(Stopwatch.GetTimestamp() - t0);
     }
 
@@ -822,11 +876,10 @@ internal sealed unsafe class RingThread
         return estimate <= _adaptiveSpinLimit ? estimate + estimate / 4 : 0;
     }
 
+    /// <summary>Only with an adaptive spin (the caller checks: the timestamp is not free).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void NoteWait(long ticks)
     {
-        if (_adaptiveSpinLimit == 0)
-            return;
         long sample = Math.Min(ticks, _adaptiveSpinLimit * 4); // a timeout or a long idle period must not dominate
         _waitEstimate += (sample - _waitEstimate) / 8;
     }
@@ -858,7 +911,18 @@ internal sealed unsafe class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Wake()
     {
-        if (Volatile.Read(ref _shared.Sleeping) == 1 && Interlocked.Exchange(ref _shared.Sleeping, 0) == 1)
+        if (Volatile.Read(ref _shared.Sleeping) == 1)
+            WakeSleeping();
+    }
+
+    /// <summary>
+    /// Out of line: the system call keeps its GC transition, and inlined into the caller it made every post (asleep or
+    /// not) set up a P/Invoke frame and save eight registers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void WakeSleeping()
+    {
+        if (Interlocked.Exchange(ref _shared.Sleeping, 0) == 1)
             _engine.Wake();
     }
 
@@ -884,8 +948,13 @@ internal sealed unsafe class RingThread
     public IoOp RentOp()
     {
         Debug.Assert(IsCurrent);
-        if (_ops.TryPop(out IoOp? op))
-            return op;
+        int count = _opsCount;
+        if (count > 0)
+        {
+            _opsCount = count - 1;
+            return _ops[count - 1]; // the slot keeps its reference: every operation stays reachable from the registry anyway
+        }
+
         return RentSharedOp();
     }
 
@@ -929,7 +998,7 @@ internal sealed unsafe class RingThread
     {
         op.Note(IoOp.Ev.Recycle);
         if (op.File is null)
-            throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
+            ThrowRecycledTwice(op);
         if (op.Direct)
             Interlocked.Decrement(ref _shared.UnconsumedDirect);
         op.Reset();
@@ -937,10 +1006,12 @@ internal sealed unsafe class RingThread
         {
             // B2: operations rented off-ring whose awaiter resumed here would pile up for ever in the ring's own
             // stack (flows that end after one operation): beyond a working set, they go back to the shared stack.
-            if (_ops.Count < _opsCap)
+            int count = _opsCount;
+            if (count < _opsCap)
             {
                 op.Ring = this;
-                _ops.Push(op);
+                _ops[count] = op;
+                _opsCount = count + 1;
                 return;
             }
         }
@@ -964,7 +1035,7 @@ internal sealed unsafe class RingThread
     private bool TryStart(IoOp op)
     {
         if (op.InflightId >= 0 || op.Done || op.File is null)
-            throw new InvalidOperationException($"Ring {Index}: starting an operation that is in flight ({op.InflightId}), done ({op.Done}) or reset ({op.File is null}).{op.History()}");
+            ThrowNotStartable(op);
         if (op.CancellationToken.IsCancellationRequested)
         {
             op.Complete(HRESULT_OPERATION_ABORTED, 0);
@@ -1037,26 +1108,36 @@ internal sealed unsafe class RingThread
     /// <summary>The ring watches the operation's token: registered with it once for all the ring's operations that carry it.</summary>
     private void Watch(IoOp op)
     {
+        // Operations of one flow (or one request) usually carry the same token: the last one looked up is kept
         CancellationToken token = op.CancellationToken;
-        if (!_watches.TryGetValue(token, out TokenWatch? watch))
+        TokenWatch? watch = _lastWatch;
+        if (watch is null || !watch.Token.Equals(token))
         {
-            watch = _freeWatches.TryPop(out TokenWatch? free) ? free : new TokenWatch();
-            watch.Token = token;
-            _watches[token] = watch;
-            // The callback gets the token itself, not the watch (recycled for other tokens). It may run at once.
-            watch.Registration = token.UnsafeRegister(static (s, t) => { var ring = (RingThread)s!; ring.Post(new WatchedCancel(ring, t)); }, this);
+            if (!_watches.TryGetValue(token, out watch))
+            {
+                watch = _freeWatches.TryPop(out TokenWatch? free) ? free : new TokenWatch();
+                watch.Token = token;
+                _watches[token] = watch;
+                // The callback gets the token itself, not the watch (recycled for other tokens). It may run at once.
+                watch.Registration = token.UnsafeRegister(static (s, t) => { var ring = (RingThread)s!; ring.Post(new WatchedCancel(ring, t)); }, this);
+            }
+
+            _lastWatch = watch;
         }
 
         watch.Count++;
-        op.Watched = true;
+        op.Watch = watch; // completion finds it without looking the token up again
     }
 
     private void Unwatch(IoOp op)
     {
-        op.Watched = false;
-        if (_watches.TryGetValue(op.CancellationToken, out TokenWatch? watch) && --watch.Count == 0)
+        var watch = (TokenWatch)op.Watch!;
+        op.Watch = null;
+        if (--watch.Count == 0)
         {
             _watches.Remove(watch.Token);
+            if (_lastWatch == watch)
+                _lastWatch = null;
             watch.Registration.Unregister();
             watch.Registration = default;
             watch.Token = default;
@@ -1064,12 +1145,14 @@ internal sealed unsafe class RingThread
         }
     }
 
+    private TokenWatch? _lastWatch;
+
     /// <summary>Ring thread: a watched token was cancelled: cancel the ring's operations in flight that carry it.</summary>
     private void CancelWatched(CancellationToken token)
     {
         foreach (IoOp? op in _inflight)
         {
-            if (op is not null && op.Watched && op.CancellationToken.Equals(token))
+            if (op is not null && op.Watch is not null && op.CancellationToken.Equals(token))
                 Cancel(op, op.Core.Version);
         }
     }
@@ -1158,7 +1241,7 @@ internal sealed unsafe class RingThread
         {
             IoOp? next = follower.FlushNext; // read before it may complete and be recycled
             follower.FlushNext = null;
-            follower.Ring.Post(new SharedFlushDone(follower, status));
+            follower.PostShared(IoOp.Posted.SharedFlushDone, status); // a parked flush is in no inbox: it carries itself
             follower = next;
         }
 
@@ -1199,32 +1282,14 @@ internal sealed unsafe class RingThread
         nextLeader.FlushFollowers = nextLeader.FlushNext;
         nextLeader.FlushNext = null;
         SharedFlushes += count - 1;
-        nextLeader.Ring.Post(new SharedFlushStart(nextLeader));
+        nextLeader.PostShared(IoOp.Posted.SharedFlushStart, 0);
     }
 
     /// <summary>Ring thread of <paramref name="flush"/>: the flush no longer waits for a shared flush.</summary>
-    private void Unpark(IoOp flush)
+    internal void Unpark(IoOp flush)
     {
         Debug.Assert(flush.Ring == this && IsCurrent);
         _parkedFlushes--;
-    }
-
-    private sealed class SharedFlushStart(IoOp flush) : RingWorkItem
-    {
-        public override void Execute()
-        {
-            flush.Ring.Unpark(flush);
-            flush.Ring.Issue(flush);
-        }
-    }
-
-    private sealed class SharedFlushDone(IoOp flush, int status) : RingWorkItem
-    {
-        public override void Execute()
-        {
-            flush.Ring.Unpark(flush);
-            flush.Complete(status, 0);
-        }
     }
 
     /// <summary>An operation on <paramref name="file"/> completed: the first <paramref name="held"/> held flushes counted it if they followed it.</summary>
@@ -1334,12 +1399,12 @@ internal sealed unsafe class RingThread
         {
             var bigger = new IoOp[_pending.Length * 2];
             for (int i = 0; i < _pendingCount; i++)
-                bigger[i] = _pending[(_pendingHead + i) % _pending.Length];
+                bigger[i] = _pending[(_pendingHead + i) & (_pending.Length - 1)];
             _pending = bigger;
             _pendingHead = 0;
         }
 
-        _pending[(_pendingHead + _pendingCount) % _pending.Length] = op;
+        _pending[(_pendingHead + _pendingCount) & (_pending.Length - 1)] = op;
         _pendingCount++;
     }
 
@@ -1351,7 +1416,7 @@ internal sealed unsafe class RingThread
             if (!TryStart(op))
                 break;
             _pending[_pendingHead] = null!;
-            _pendingHead = (_pendingHead + 1) % _pending.Length;
+            _pendingHead = (_pendingHead + 1) & (_pending.Length - 1);
             _pendingCount--;
         }
 
@@ -1398,7 +1463,7 @@ internal sealed unsafe class RingThread
     private void FreeBuffer(int buffer)
     {
         if (_bufferLent[buffer] == 0)
-            throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
+            ThrowReleasedTwice();
         _bufferLent[buffer] = 0;
         _freeBuffers[_freeBufferCount++] = buffer;
     }
@@ -1416,25 +1481,26 @@ internal sealed unsafe class RingThread
             // context switch) when operations are waiting for a buffer. The bit is set with a full fence before
             // BuffersWanted is read; the ring sets BuffersWanted before it looks at the bits behind a fence.
             long bit = 1L << (buffer & 63);
-            if ((Interlocked.Or(ref _returnedBuffers[buffer >> 6], bit) & bit) != 0)
-                throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
+            if ((Interlocked.Or(ref _view.ReturnedBuffers[ReturnedPad + (buffer >> 6)], bit) & bit) != 0)
+                ThrowReleasedTwice();
             if (Volatile.Read(ref _shared.BuffersWanted) != 0)
                 Wake();
         }
     }
 
+    /// <summary>Any thread: the memory of a slab buffer (read from the callers' view, not from the engine the ring works on).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public byte* BufferPointer(int buffer) => _engine.Buffer(buffer);
+    public byte* BufferPointer(int buffer) => (byte*)_view.Slab + (nint)buffer * _view.BufferSize;
 
     public Memory<byte> BufferMemory(int buffer)
     {
-        NativeMemoryManager?[] managers = Volatile.Read(ref _bufferMemory) ?? InitBufferMemory();
-        return (managers[buffer] ??= new NativeMemoryManager(_engine.Buffer(buffer), _engine.BufferSize)).Memory;
+        NativeMemoryManager?[] managers = Volatile.Read(ref _view.BufferMemory) ?? InitBufferMemory();
+        return (managers[buffer] ??= new NativeMemoryManager(BufferPointer(buffer), _view.BufferSize)).Memory;
     }
 
     private NativeMemoryManager?[] InitBufferMemory()
     {
-        Interlocked.CompareExchange(ref _bufferMemory, new NativeMemoryManager?[_engine.BufferCount], null);
-        return _bufferMemory!;
+        Interlocked.CompareExchange(ref _view.BufferMemory, new NativeMemoryManager?[_engine.BufferCount], null);
+        return _view.BufferMemory!;
     }
 }

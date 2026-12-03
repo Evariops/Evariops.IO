@@ -491,7 +491,7 @@ internal sealed unsafe class UringEngine : RingEngine
         }
 
         ulong one = 1;
-        write(_eventFd, &one, 8);
+        WriteIgnoringErrno(_eventFd, &one, 8);
         Interlocked.Increment(ref WakesSent);
         ReleaseEventFd();
     }

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
@@ -54,7 +55,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public bool Done;
     public int InflightId = -1;
     public CancellationToken CancellationToken;
-    public bool Watched;              // the ring watches its token (RingThread.Watch): one registration per token and ring
+    public object? Watch;             // the ring's watch of its token (RingThread.Watch): one registration per token and ring
 
     // Ordering of a flush "after preceding operations" when the engine does not order it (RingThread.TryHoldFlush)
     public long Seq;                  // ring sequence number given when the operation started
@@ -66,6 +67,11 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     public bool FlushLeader;
     public IoOp? FlushFollowers;
     public IoOp? FlushNext;
+
+    /// <summary>What the operation does when its ring takes it from the inbox: start (it was posted by its caller), or the end of a wait for a shared flush.</summary>
+    internal enum Posted : byte { Operation, SharedFlushStart, SharedFlushDone }
+
+    private Posted _posted;
 
     // scatter/gather: segment list (pinned array, reused) and the pins that keep the pages in place
     private ulong[]? _segments;
@@ -156,11 +162,49 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     {
         Note(Ev.Execute);
         if (!Ring.IsCurrent)
-            throw new InvalidOperationException($"I/O operation of ring {Ring.Index} executed on ring {RingThread.Current?.Index}.");
+            ThrowWrongRing();
         if (File is null)
-            throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}). Last reset:{Environment.NewLine}{LastReset}");
-        Ring.IssuePosted(this);
+            ThrowReset();
+        if (_posted == Posted.Operation)
+            Ring.IssuePosted(this);
+        else
+            ExecuteShared();
     }
+
+    /// <summary>
+    /// Any thread: a flush parked on its ring waiting for a shared flush (it is in no inbox) is posted there to start
+    /// (it leads the next flush) or to complete with the leader's <paramref name="status"/>. The operation is its own
+    /// work item: nothing is allocated per flush.
+    /// </summary>
+    internal void PostShared(Posted what, int status)
+    {
+        _posted = what;
+        Result = status; // read by the ring after it takes the inbox (the post's CAS publishes it)
+        Ring.Post(this);
+    }
+
+    private void ExecuteShared()
+    {
+        Posted what = _posted;
+        _posted = Posted.Operation;
+        Ring.Unpark(this);
+        if (what == Posted.SharedFlushStart)
+            Ring.Issue(this);
+        else
+            Complete(Result, 0);
+    }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowWrongRing() =>
+        throw new InvalidOperationException($"I/O operation of ring {Ring.Index} executed on ring {RingThread.Current?.Index}.");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowReset() =>
+        throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}). Last reset:{Environment.NewLine}{LastReset}");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowCompletedTwice() =>
+        throw new InvalidOperationException($"I/O operation completed twice (ring {Ring.Index}, offset {Offset}).{History()}");
 
     // Diagnostics for lifetime bugs: DISKRING_TRACE_OPS=1 records where each operation was last reset, and
     // keeps a cheap history of its last 64 events (event, version, thread, in-flight id).
@@ -172,7 +216,20 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     private readonly long[]? _history = TraceResets ? new long[64] : null;
     private int _historyCount;
 
+    /// <summary>
+    /// Records an event when tracing (eight per operation). The test is on a static read-only field, which tiered
+    /// compilation turns into a constant: the call disappears. On an instance field it stayed a call wherever the
+    /// profile did not inline the whole body.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Note(Ev e)
+    {
+        if (TraceResets)
+            NoteTraced(e);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteTraced(Ev e)
     {
         if (_history is null)
             return;
@@ -201,7 +258,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
     {
         Note(Ev.Complete);
         if (Done)
-            throw new InvalidOperationException($"I/O operation completed twice (ring {Ring.Index}, offset {Offset}).{History()}");
+            ThrowCompletedTwice();
         Result = hr;
         Bytes = bytes;
         Done = true;
@@ -216,6 +273,22 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             return;
         }
 
+        if (TraceResets)
+        {
+            SignalTraced(hr);
+            return;
+        }
+
+        if (hr < 0)
+            Core.SetException(ToException(), Ring, this);
+        else
+            Core.SetResult(Ring, this);
+    }
+
+    /// <summary>The signal with the operation's history added to a failure (DISKRING_TRACE_OPS=1): no exception handler on the usual path.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SignalTraced(int hr)
+    {
         try
         {
             if (hr < 0)
@@ -223,7 +296,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
             else
                 Core.SetResult(Ring, this);
         }
-        catch (InvalidOperationException e) when (TraceResets)
+        catch (InvalidOperationException e)
         {
             throw new InvalidOperationException(e.Message + History(), e);
         }
@@ -262,7 +335,7 @@ internal sealed unsafe class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSo
         Bytes = 0;
         Tag = 0;
         CancellationToken = default;
-        Watched = false;
+        Watch = null;
         Core.Reset();
     }
 

@@ -161,6 +161,14 @@ internal static unsafe class Linux
     [DllImport(Libc, SetLastError = true)]
     private static extern long syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
+    // The same entry points for the calls whose errno nobody reads (futex, a wake-up written to an eventfd): without
+    // SetLastError the stub does not clear errno before the call nor save it after.
+    [DllImport(Libc, EntryPoint = "syscall")]
+    private static extern long SyscallIgnoringErrno(long number, long a1, long a2, long a3, long a4, long a5, long a6);
+
+    [DllImport(Libc, EntryPoint = "write")]
+    public static extern nint WriteIgnoringErrno(int fd, void* buffer, nuint count);
+
     // ---- errno ----------------------------------------------------------------------------------
 
     public const int EPERM = 1;
@@ -322,10 +330,10 @@ internal static unsafe class Linux
     public static void FutexWait(int* address, int expected, long timeoutNanoseconds = -1)
     {
         kernel_timespec timeout = new() { tv_sec = timeoutNanoseconds / 1_000_000_000, tv_nsec = timeoutNanoseconds % 1_000_000_000 };
-        syscall(SYS_futex, (long)address, FUTEX_WAIT_PRIVATE, expected, timeoutNanoseconds < 0 ? 0 : (long)&timeout, 0, 0);
+        SyscallIgnoringErrno(SYS_futex, (long)address, FUTEX_WAIT_PRIVATE, expected, timeoutNanoseconds < 0 ? 0 : (long)&timeout, 0, 0);
     }
 
-    public static void FutexWake(int* address, int count) => syscall(SYS_futex, (long)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
+    public static void FutexWake(int* address, int count) => SyscallIgnoringErrno(SYS_futex, (long)address, FUTEX_WAKE_PRIVATE, count, 0, 0, 0);
 
     [DllImport(Libc)]
     public static extern int clock_gettime(int clock, kernel_timespec* time);
