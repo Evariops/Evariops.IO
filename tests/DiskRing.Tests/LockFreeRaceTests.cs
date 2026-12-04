@@ -27,6 +27,43 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         Directory.Delete(_dir, recursive: true);
     }
 
+    /// <summary>
+    /// Installs a hook until the scope is disposed. Disposing removes it, then waits until no thread is inside it any
+    /// more: what the hook uses (the test's events) must outlive every call. A call that read the hook just before its
+    /// removal could otherwise run on a ring thread after the test disposed them, throw there, and kill the test host
+    /// with every test not reported yet. Declared after the events, the scope is disposed before them, also when the
+    /// test fails half-way.
+    /// </summary>
+    private sealed class RaceScope : IDisposable
+    {
+        private int _inside;
+        private int _removed;
+
+        public RaceScope(Action<int> hook) =>
+            RaceWindow.Hook = site =>
+            {
+                Interlocked.Increment(ref _inside); // a full fence before _removed is read; Dispose sets it before reading _inside
+                try
+                {
+                    if (Volatile.Read(ref _removed) == 0)
+                        hook(site);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _inside);
+                }
+            };
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _removed, 1) != 0)
+                return;
+            RaceWindow.Hook = null;
+            if (!SpinWait.SpinUntil(() => Volatile.Read(ref _inside) == 0, TimeSpan.FromSeconds(10))) // a hook holds a thread 4 Hold at most
+                throw new InvalidOperationException("A thread stayed inside the race hook.");
+        }
+    }
+
     private static byte Expected(long position) => (byte)(position * 31 + (position >> 9));
 
     private static byte[] Content(int length) => Enumerable.Range(0, length).Select(i => Expected(i)).ToArray();
@@ -41,7 +78,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         byte[] content = Content(256 << 10);
         int published = 0, stage = 0;
         using var read = new ManualResetEventSlim();
-        RaceWindow.Hook = site =>
+        using var race = new RaceScope(site =>
         {
             switch (site)
             {
@@ -65,7 +102,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
                         Thread.Sleep(Hold / 2); // the ring is held: the producer runs before any other buffer comes back
                     break;
             }
-        };
+        });
 
         using (RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool))
         {
@@ -78,7 +115,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
             }).WaitAsync(TimeSpan.FromSeconds(30));
         }
 
-        RaceWindow.Hook = null;
+        race.Dispose();
         Assert.True(Volatile.Read(ref stage) >= 2, "the race window was not reached");
         Assert.Equal(content, File.ReadAllBytes(path));
     }
@@ -93,7 +130,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         string path = Path.Combine(_dir, "scan.bin");
         File.WriteAllBytes(path, Content(size));
         int published = 0, stage = 0, busy = 0;
-        RaceWindow.Hook = site =>
+        using var race = new RaceScope(site =>
         {
             switch (site)
             {
@@ -114,7 +151,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
                         Thread.Sleep(Hold / 2); // the ring is held: the consumer runs before any other block is ready
                     break;
             }
-        };
+        });
 
         using RingFile file = RingFile.Open(path, pool: _pool);
         long expected = 0;
@@ -136,7 +173,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
             }
         }).WaitAsync(TimeSpan.FromSeconds(30));
 
-        RaceWindow.Hook = null;
+        race.Dispose();
         Assert.True(Volatile.Read(ref stage) >= 2, "the race window was not reached");
         Assert.Equal(size, expected);
     }
@@ -155,7 +192,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         using var batchTaken = new ManualResetEventSlim();
         using var released = new ManualResetEventSlim();
         int retiring = 0;
-        RaceWindow.Hook = site =>
+        using var race = new RaceScope(site =>
         {
             switch (site)
             {
@@ -192,7 +229,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
 
                     break;
             }
-        };
+        });
 
         long offsetA, offsetB;
         using (RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool))
@@ -210,7 +247,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
             finally
             {
                 released.Set();
-                RaceWindow.Hook = null;
+                race.Dispose();
             }
 
             offsetA = await a;
