@@ -36,7 +36,6 @@ DiskRing.RingOverloadedException
 DiskRing.RingPool
 DiskRing.RingPool.Backend.get -> string!
 DiskRing.RingPool.DisposeAsync() -> System.Threading.Tasks.ValueTask
-DiskRing.RingPool.GetStatistics() -> DiskRing.RingPoolStatistics
 DiskRing.RingPool.RingCount.get -> int
 DiskRing.RingPool.RingPool(DiskRing.RingPoolOptions? options = null) -> void
 DiskRing.RingPool.Run(System.Func<System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
@@ -56,23 +55,6 @@ DiskRing.RingPoolOptions.QueueLimit.init -> void
 DiskRing.RingPoolOptions.RingPoolOptions() -> void
 DiskRing.RingPoolOptions.Rings.get -> int
 DiskRing.RingPoolOptions.Rings.init -> void
-DiskRing.RingPoolStatistics
-DiskRing.RingPoolStatistics.ActiveRings.get -> int
-DiskRing.RingPoolStatistics.DirectOperations.get -> long
-DiskRing.RingPoolStatistics.HandedOverContinuations.get -> long
-DiskRing.RingPoolStatistics.InFlight.get -> int
-DiskRing.RingPoolStatistics.InlineContinuations.get -> long
-DiskRing.RingPoolStatistics.InlineOverruns.get -> long
-DiskRing.RingPoolStatistics.KernelCalls.get -> long
-DiskRing.RingPoolStatistics.Operations.get -> long
-DiskRing.RingPoolStatistics.RefusedOperations.get -> long
-DiskRing.RingPoolStatistics.RingPoolStatistics() -> void
-DiskRing.RingPoolStatistics.Sleeps.get -> long
-DiskRing.RingPoolStatistics.Submissions.get -> long
-DiskRing.RingPoolStatistics.ThreadPoolStalls.get -> long
-DiskRing.RingPoolStatistics.WaitTimeouts.get -> long
-DiskRing.RingPoolStatistics.Waiting.get -> int
-DiskRing.RingPoolStatistics.Wakeups.get -> long
 DiskRing.RingStream
 DiskRing.RingWriter
 DiskRing.RingWriter.Advance(int count) -> void

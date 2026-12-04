@@ -209,8 +209,8 @@ public sealed record RingPoolOptions
     }
 }
 
-/// <summary>A snapshot of <see cref="RingPool.GetStatistics"/>.</summary>
-public readonly struct RingPoolStatistics
+/// <summary>A snapshot of <see cref="RingPool.GetStatistics"/>: what the meter publishes (<see cref="RingMetrics"/>), and more.</summary>
+internal readonly struct RingPoolStatistics
 {
     internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps,
         long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings)
@@ -366,7 +366,11 @@ public sealed class RingPool : IAsyncDisposable
 
         foreach (RingThread ring in _rings)
             ring.Start();
+        Id = RingMetrics.Register(this);
     }
+
+    /// <summary>The number of this pool in the process (the <c>diskring.pool</c> tag of its metrics).</summary>
+    internal int Id { get; }
 
     /// <summary>
     /// What drives the rings: <c>IoRing</c> on Windows; on Linux <c>io_uring (...)</c> with its setup, or
@@ -656,11 +660,10 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>
-    /// Counters since the pool started, summed over its rings. Reading them costs nothing to the rings: use
-    /// them to see how an application's code meets the rings (how many continuations ran on ring threads,
-    /// how many went to the thread pool, whether some held a ring too long).
+    /// Counters since the pool started, summed over its rings. Reading them costs nothing to the rings. Applications
+    /// read them through the meter (<see cref="RingMetrics"/>); the tests and the benchmark read them all here.
     /// </summary>
-    public RingPoolStatistics GetStatistics()
+    internal RingPoolStatistics GetStatistics()
     {
         long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, refused = 0;
         long kernelCalls = 0, wakeups = 0, timeouts = 0;
@@ -704,6 +707,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        RingMetrics.Unregister(this);
         foreach (RingThread ring in _rings)
             ring.Stop();
         foreach (RingThread ring in _rings)
