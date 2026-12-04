@@ -405,13 +405,13 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             int waiting = Volatile.Read(ref _waiting);
             if (waiting == 0 || !Ready(waiting))
                 return;
-            RaceWindow.Hook?.Invoke(RaceWindow.WriterWake);
+            RaceWindow.At(RaceWindow.WriterWake);
             if (Interlocked.CompareExchange(ref _waiting, 0, waiting) != waiting)
                 return; // the producer took its own wake-up, or another completion owns it (and looks after this one's buffer)
             if (Ready(waiting))
             {
                 _core.SetResult(_carrier);
-                RaceWindow.Hook?.Invoke(RaceWindow.WriterWoken);
+                RaceWindow.At(RaceWindow.WriterWoken);
                 return;
             }
 
@@ -430,7 +430,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         Arm();
         short version = _core.Version;
         Interlocked.Exchange(ref _waiting, reason);
-        RaceWindow.Hook?.Invoke(RaceWindow.WriterWaitPublished);
+        RaceWindow.At(RaceWindow.WriterWaitPublished);
         if (Ready(reason) && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
             return default; // nobody will signal: the core stays unused
         return new ValueTask(_carrier, version);

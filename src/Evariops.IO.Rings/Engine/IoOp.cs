@@ -193,16 +193,15 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private void ThrowReset() =>
-        throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}). Last reset:{Environment.NewLine}{LastReset}");
+        throw new InvalidOperationException($"A reset I/O operation was executed on ring {Ring.Index} (version {Core.Version}).{History()}");
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private void ThrowCompletedTwice() =>
         throw new InvalidOperationException($"I/O operation completed twice (ring {Ring.Index}, offset {Offset}).{History()}");
 
-    // Diagnostics for lifetime bugs: EVARIOPS_IO_RINGS_TRACE_OPS=1 records where each operation was last reset, and
-    // keeps a cheap history of its last 64 events (event, version, thread, in-flight id).
+    // Diagnostics for lifetime bugs: EVARIOPS_IO_RINGS_TRACE_OPS=1 keeps a cheap history of the last 64 events of each
+    // operation (event, version, thread, in-flight id).
     internal static readonly bool TraceResets = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_TRACE_OPS") == "1";
-    internal string? LastReset;
 
     internal enum Ev : byte { Rent = 1, Post, Execute, Start, Complete, OnCompleted, GetResult, Recycle, Pending }
 

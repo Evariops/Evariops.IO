@@ -10,19 +10,6 @@ namespace Evariops.IO.Rings;
 // fails on any lock, blocking wait or concurrent collection.
 
 /// <summary>
-/// Test hook: called with a site number inside the windows where two threads race, so that a test can hold one of
-/// them there while the other acts (LockFreeRaceTests). Null outside those tests: one static read per site.
-/// </summary>
-internal static class RaceWindow
-{
-    public const int WriterWaitPublished = 1, WriterWake = 2, WriterWoken = 3;
-    public const int PumpWaitPublished = 4, PumpWake = 5, PumpWoken = 6;
-    public const int LogRetiring = 7, LogDisposing = 8, LogSlotFreed = 9, LogDrainCheck = 10, LogBatchTaken = 11;
-
-    public static Action<int>? Hook;
-}
-
-/// <summary>
 /// Gives each registered item a stable index, so that lock-free stacks can link items by index and tag their head
 /// against ABA (<see cref="IndexStack"/>). Chunks double in size (64, 128, 256... items): memory follows the number of
 /// items, and an index never moves. Items are never removed: register only pooled objects.
@@ -30,7 +17,7 @@ internal static class RaceWindow
 internal sealed class IndexRegistry<T> where T : class
 {
     private const int FirstShift = 6; // the first chunk holds 64 items
-    private const int Chunks = 26;    // 2^32 - 64 items in all
+    private const int Chunks = 25;    // 2^31 - 64 items in all: every index is a positive int
 
     private readonly T?[]?[] _items = new T?[Chunks][];
     private readonly int[]?[] _next = new int[Chunks][];

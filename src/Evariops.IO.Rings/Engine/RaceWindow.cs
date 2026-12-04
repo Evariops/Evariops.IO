@@ -1,0 +1,41 @@
+using System.Runtime.CompilerServices;
+
+namespace Evariops.IO.Rings;
+
+/// <summary>
+/// Test hooks: called inside the windows where two threads race, so that a test can hold one of them there while the
+/// other acts (LockFreeRaceTests), or widen a window (a completion published, its continuation not run yet).
+/// </summary>
+/// <remarks>
+/// The hooks exist only in a process that sets the AppContext switch <c>Evariops.IO.Rings.RaceWindows</c> (the test
+/// project does). The switch is read once into a static read-only field, which tiered compilation turns into a
+/// constant: in any other process every site compiles to nothing.
+/// </remarks>
+internal static class RaceWindow
+{
+    public const int WriterWaitPublished = 1, WriterWake = 2, WriterWoken = 3;
+    public const int PumpWaitPublished = 4, PumpWake = 5, PumpWoken = 6;
+    public const int LogRetiring = 7, LogDisposing = 8, LogSlotFreed = 9, LogDrainCheck = 10, LogBatchTaken = 11;
+
+    public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
+
+    /// <summary>Called with the site number of a protocol window (the constants above).</summary>
+    public static Action<int>? Hook;
+
+    /// <summary>Called right after a completion is published, before its continuation runs (RingCompletionCore.Signal).</summary>
+    public static Action? SignalHook;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void At(int site)
+    {
+        if (Enabled)
+            Hook?.Invoke(site);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtSignal()
+    {
+        if (Enabled)
+            SignalHook?.Invoke();
+    }
+}

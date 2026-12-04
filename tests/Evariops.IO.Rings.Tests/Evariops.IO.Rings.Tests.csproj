@@ -31,4 +31,9 @@
     <Using Include="Xunit" />
   </ItemGroup>
 
+  <!-- The race-window hooks of the library (RaceWindow) exist only in a process that sets this switch -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Evariops.IO.Rings.RaceWindows" Value="true" />
+  </ItemGroup>
+
 </Project>

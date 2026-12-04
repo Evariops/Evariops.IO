@@ -312,7 +312,7 @@ public sealed class RingFileTests : IAsyncLifetime
     public async Task Fast_completions_stay_correct_when_the_ring_pauses_inside_a_signal()
     {
         int signals = 0;
-        RingCompletionCore.SignalWindowHook = () =>
+        RaceWindow.SignalHook = () =>
         {
             if ((Interlocked.Increment(ref signals) & 31) == 0)
                 Thread.SpinWait(20_000);
@@ -339,7 +339,7 @@ public sealed class RingFileTests : IAsyncLifetime
         }
         finally
         {
-            RingCompletionCore.SignalWindowHook = null;
+            RaceWindow.SignalHook = null;
         }
     }
 

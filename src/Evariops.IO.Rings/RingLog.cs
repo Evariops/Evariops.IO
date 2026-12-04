@@ -275,14 +275,14 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
 
             if (_ready.TryDequeue(_batches, out int index))
             {
-                RaceWindow.Hook?.Invoke(RaceWindow.LogBatchTaken);
+                RaceWindow.At(RaceWindow.LogBatchTaken);
                 Issue(_batches[index]);
                 continue;
             }
 
             if (TrySealOpen(out Batch? open))
             {
-                RaceWindow.Hook?.Invoke(RaceWindow.LogBatchTaken);
+                RaceWindow.At(RaceWindow.LogBatchTaken);
                 Issue(open);
                 continue;
             }
@@ -361,7 +361,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
     /// <summary>A batch is done (written, or failed): it is recycled, its slot refilled, its records completed.</summary>
     private void Retire(Batch batch, RingThread? ring, LogError? error, bool pump)
     {
-        RaceWindow.Hook?.Invoke(RaceWindow.LogRetiring);
+        RaceWindow.At(RaceWindow.LogRetiring);
         long offset = batch.Offset;
         LogRecord? waiters = Interlocked.Exchange(ref batch.Waiters, null);
 
@@ -371,7 +371,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
             Advance(current, batch, Volatile.Read(ref batch.State));
         _freeBatches.Push(_batches, batch.Index);
         Interlocked.Decrement(ref _hot.InFlight);
-        RaceWindow.Hook?.Invoke(RaceWindow.LogSlotFreed);
+        RaceWindow.At(RaceWindow.LogSlotFreed);
         if (pump)
             Pump();
 
@@ -429,7 +429,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return default;
         Pump(); // the open batch, if a slot is free
-        RaceWindow.Hook?.Invoke(RaceWindow.LogDisposing);
+        RaceWindow.At(RaceWindow.LogDisposing);
         CheckDrained();
         return new ValueTask(_drain, _drain.Core.Version);
     }
@@ -449,7 +449,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
     {
         if (Volatile.Read(ref _disposed) == 0 || Volatile.Read(ref _hot.Appending) != 0 || Volatile.Read(ref _hot.Live) != 0)
             return;
-        RaceWindow.Hook?.Invoke(RaceWindow.LogDrainCheck);
+        RaceWindow.At(RaceWindow.LogDrainCheck);
         if (Interlocked.Exchange(ref _drained, 1) != 0)
             return;
         for (int i = 0; i < _batches.Count; i++)

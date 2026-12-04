@@ -308,7 +308,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
         while (true)
         {
             Interlocked.Exchange(ref _consumerWaiting, 1);
-            RaceWindow.Hook?.Invoke(RaceWindow.PumpWaitPublished);
+            RaceWindow.At(RaceWindow.PumpWaitPublished);
             if (!Available || Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
                 return new ValueTask<bool>(this, version); // the ring wakes us (or already took the wake-up)
             if (TryConsume(out hasBlock))
@@ -452,7 +452,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     {
         if (!Available)
             return;
-        RaceWindow.Hook?.Invoke(RaceWindow.PumpWake);
+        RaceWindow.At(RaceWindow.PumpWake);
         if (Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
             return; // not waiting (it looks by itself), or it took its own wake-up
 
@@ -461,7 +461,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
         if (Available)
         {
             _core.SetResult(_carrier);
-            RaceWindow.Hook?.Invoke(RaceWindow.PumpWoken);
+            RaceWindow.At(RaceWindow.PumpWoken);
         }
         else
         {

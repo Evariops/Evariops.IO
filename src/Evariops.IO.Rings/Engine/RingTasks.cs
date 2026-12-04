@@ -51,8 +51,7 @@ internal struct RingCompletionCore
     private object? _scheduler;
     private Exception? _error;
     private bool _pinned;                    // the awaiter runs under the signaling ring's context: always inline
-    private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier
-    private object? _queuedState;
+    private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier (its state stays in _state)
     private RingThread? _queuedBy;           // the ring that handed it over, and watches whether the pool starts it
 
     public short Version;
@@ -75,7 +74,6 @@ internal struct RingCompletionCore
         _error = null;
         _pinned = false;
         _queued = null;
-        _queuedState = null;
         _queuedBy = null;
         RunAsynchronously = false;
     }
@@ -195,7 +193,7 @@ internal struct RingCompletionCore
     /// </summary>
     private void Hand(IPoolCarrier carrier, Action<object?> continuation, object? state)
     {
-        _queuedState = state;
+        Debug.Assert(ReferenceEquals(state, _state), "a continuation handed over takes its state from the core");
         RingThread? ring = RingThread.Current;
         _queuedBy = ring;
         Volatile.Write(ref _queued, continuation); // last: whoever takes it finds its state
@@ -216,10 +214,10 @@ internal struct RingCompletionCore
         if (continuation is null)
             return;
 
-        // Taken: nothing hands this core over again before the continuation has run
-        object? state = _queuedState;
+        // Taken: nothing hands this core over again, nor registers another awaiter (whose state would replace this
+        // one's), before the continuation has run
+        object? state = _state;
         RingThread? handedBy = _queuedBy;
-        _queuedState = null;
         _queuedBy = null;
         handedBy?.NoteStarted();
         continuation(state); // may recycle this core: nothing is touched afterwards
@@ -233,7 +231,7 @@ internal struct RingCompletionCore
     private void Signal(RingThread? ring, IPoolCarrier carrier)
     {
         Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);
-        SignalWindowHook?.Invoke();
+        RaceWindow.AtSignal();
         if (continuation is null)
             return; // no awaiter yet: it may consume the result from now on, the core is no longer ours
 
@@ -271,9 +269,6 @@ internal struct RingCompletionCore
     }
 
     private static readonly bool s_checkDispatches = IoOp.TraceResets;
-
-    /// <summary>Test hook: runs right after a completion is published, to widen the window where a fast awaiter recycles the core.</summary>
-    internal static Action? SignalWindowHook;
 
     private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IPoolCarrier carrier)
     {
