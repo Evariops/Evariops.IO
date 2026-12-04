@@ -251,8 +251,6 @@ public sealed class EngineTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
-        if (!RingPool.Capabilities.SupportsScatterGather)
-            return;
         using RingMemory a = RingMemory.Allocate(3 * 4096);
         using RingMemory b = RingMemory.Allocate(2 * 4096);
         Memory<byte>[] pages = [a.Memory.Slice(0, 4096), a.Memory.Slice(4096, 4096), b.Memory.Slice(0, 4096), b.Memory.Slice(4096, 4096), a.Memory.Slice(8192, 4096)];
@@ -384,7 +382,7 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.True(s.KernelCalls > 0);
         Assert.Equal(0, s.WaitTimeouts);
         Assert.False(string.IsNullOrEmpty(pool.Backend));
-        if (OperatingSystem.IsLinux() && !RingPool.Capabilities.IsEmulated)
+        if (OperatingSystem.IsLinux() && UringEngine.Refusal() is null)
             Assert.StartsWith("io_uring", pool.Backend);
     }
 

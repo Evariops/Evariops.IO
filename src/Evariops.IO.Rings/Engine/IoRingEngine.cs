@@ -10,6 +10,53 @@ namespace Evariops.IO.Rings;
 /// </summary>
 internal sealed class IoRingEngine : RingEngine
 {
+    /// <summary>Windows 11 24H2 and Windows Server 2025: the first builds with I/O ring version 4 (scatter/gather).</summary>
+    private const int MinWindowsBuild = 26100;
+
+    /// <summary>Version 4 adds scatter/gather to the reads, writes and flushes of version 3: everything the library issues.</summary>
+    private const int RequiredVersion = 400;
+
+    private static IORING_CAPABILITIES? s_capabilities;
+
+    private static IORING_CAPABILITIES Capabilities => s_capabilities ??= QueryCapabilities();
+
+    private static IORING_CAPABILITIES QueryCapabilities()
+    {
+        ThrowIfFailed(QueryIoRingCapabilities(out IORING_CAPABILITIES caps));
+        return caps;
+    }
+
+    /// <summary>Whether this Windows has I/O rings of the version the library needs.</summary>
+    public static bool IsSupported
+    {
+        get
+        {
+            try
+            {
+                return OperatingSystem.IsWindowsVersionAtLeast(10, 0, MinWindowsBuild) && Capabilities.MaxVersion >= RequiredVersion;
+            }
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or IOException)
+            {
+                return false;
+            }
+        }
+    }
+
+    public static void ThrowIfUnsupported()
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, MinWindowsBuild))
+            throw new PlatformNotSupportedException(Requirement);
+        if (Capabilities.MaxVersion < RequiredVersion)
+            throw new PlatformNotSupportedException($"{Requirement} The I/O ring of this system is version {Capabilities.MaxVersion}; Evariops.IO.Rings needs {RequiredVersion}.");
+    }
+
+    /// <summary>What the I/O ring of this machine offers (the benchmark records it).</summary>
+    public static string Describe()
+    {
+        IORING_CAPABILITIES caps = Capabilities;
+        return $"IoRing version {caps.MaxVersion}, queues up to {caps.MaxSubmissionQueueSize}/{caps.MaxCompletionQueueSize}, features 0x{caps.FeatureFlags:X}";
+    }
+
     private nint _handle;
     private readonly nint _wakeEvent;
     private readonly nint _completionEvent;
@@ -17,8 +64,8 @@ internal sealed class IoRingEngine : RingEngine
     public IoRingEngine(int submissionQueueSize, RingPoolOptions options)
         : base(options.Buffers, options.BufferSize)
     {
-        IoRingPlatform.ThrowIfUnsupported();
-        IoRingCapabilities caps = IoRingPlatform.Capabilities;
+        ThrowIfUnsupported();
+        IORING_CAPABILITIES caps = Capabilities;
         if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
             throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
 

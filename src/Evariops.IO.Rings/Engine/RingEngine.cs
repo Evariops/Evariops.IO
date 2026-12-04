@@ -41,6 +41,25 @@ internal abstract class RingEngine : IDisposable
             _slab = RawMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
     }
 
+    // ---- Platform -----------------------------------------------------------------------------------
+
+    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux.";
+
+    /// <summary>Whether this machine can run a pool: a 64-bit process on Linux, or on a Windows with I/O rings of version 4.</summary>
+    public static bool IsSupported => Environment.Is64BitProcess && (OperatingSystem.IsLinux() || IoRingEngine.IsSupported);
+
+    public static void ThrowIfUnsupported()
+    {
+        if (!Environment.Is64BitProcess)
+            throw new PlatformNotSupportedException("Evariops.IO.Rings requires a 64-bit process.");
+        if (!OperatingSystem.IsLinux())
+            IoRingEngine.ThrowIfUnsupported();
+    }
+
+    /// <summary>What this machine offers the rings (the benchmark records it).</summary>
+    public static string PlatformDescription =>
+        OperatingSystem.IsLinux() ? UringEngine.Refusal() is { } refusal ? $"threads (io_uring unavailable: {refusal})" : "io_uring" : IoRingEngine.Describe();
+
     /// <summary>
     /// The engine of one ring. Linux: io_uring, or blocking system calls on worker threads when io_uring is not
     /// available to this process (sysctl, seccomp, old kernel, locked-memory limit) or is switched off.
@@ -51,7 +70,7 @@ internal abstract class RingEngine : IDisposable
             return new IoRingEngine(submissionQueueSize, options);
         if (options.LinuxBackend == LinuxBackend.Threads)
             return new ThreadEngine(submissionQueueSize, options, "threads requested by the options");
-        if (IoRingPlatform.LinuxRefusal() is { } refusal)
+        if (UringEngine.Refusal() is { } refusal)
             return new ThreadEngine(submissionQueueSize, options, refusal);
         try
         {

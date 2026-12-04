@@ -212,8 +212,6 @@ public sealed class RingFileTests : IAsyncLifetime
     public async Task Scatter_reads_contiguous_pages_into_separate_buffers()
     {
         using RingFile file = Open(NewContentFile(1 << 20));
-        if (ScatterGatherUnsupported(file))
-            return;
         using RingMemory memory = RingMemory.Allocate(8 * 4096);
         var pages = Enumerable.Range(0, 8).Select(i => memory.Memory.Slice((7 - i) * 4096, 4096)).ToArray(); // reversed order
 
@@ -231,8 +229,6 @@ public sealed class RingFileTests : IAsyncLifetime
         string path = NewPath();
         File.WriteAllBytes(path, new byte[1 << 20]);
         using RingFile file = Open(path, FileAccess.ReadWrite);
-        if (ScatterGatherUnsupported(file))
-            return;
         using RingMemory memory = RingMemory.Allocate(4 * 4096);
         var pages = Enumerable.Range(0, 4).Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray();
         for (int i = 0; i < 4; i++)
@@ -247,21 +243,9 @@ public sealed class RingFileTests : IAsyncLifetime
     public async Task Scatter_rejects_pages_that_are_not_4K_aligned()
     {
         using RingFile file = Open(NewContentFile(64 * 1024));
-        if (ScatterGatherUnsupported(file))
-            return;
         using RingMemory memory = RingMemory.Allocate(3 * 4096);
         Assert.Throws<ArgumentException>(() => file.ReadScatterAsync(0, new[] { memory.Memory.Slice(512, 4096) }));
         Assert.Equal(4096, await file.ReadScatterAsync(0, new[] { memory.Memory.Slice(4096, 4096) })); // still usable
-    }
-
-    /// <summary>Before I/O ring v4 (Windows 11 24H2), scatter/gather must be refused clearly.</summary>
-    private static bool ScatterGatherUnsupported(RingFile file)
-    {
-        if (RingPool.Capabilities.SupportsScatterGather)
-            return false;
-        using RingMemory page = RingMemory.Allocate(4096);
-        Assert.Throws<PlatformNotSupportedException>(() => file.ReadScatterAsync(0, new[] { page.Memory }));
-        return true;
     }
 
     // ---- threads and continuations -------------------------------------------------------------

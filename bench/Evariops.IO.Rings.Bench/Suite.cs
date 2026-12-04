@@ -173,7 +173,7 @@ internal sealed partial class Suite
     {
         Dictionary<string, string> environment = Fingerprint.Collect(_dataUncached);
         Console.WriteLine($"Evariops.IO.Rings bench | {environment["cpu"]} | {Environment.ProcessorCount} logical CPUs | Windows {Environment.OSVersion.Version} | .NET {Environment.Version}");
-        Console.WriteLine($"IoRing {RingPool.Capabilities} | files in {Path.GetDirectoryName(_dataCached)}: data {_dataSize >> 30} GiB, write target {_writeSize >> 30} GiB (one copy for cached APIs, one for uncached)");
+        Console.WriteLine($"{RingPool.Platform} | files in {Path.GetDirectoryName(_dataCached)}: data {_dataSize >> 30} GiB, write target {_writeSize >> 30} GiB (one copy for cached APIs, one for uncached)");
         Console.WriteLine($"random: {_readSeconds}s reads / {_writeSeconds}s writes per run | sequential: {_seqReadBytes >> 30} GiB read / {_seqWriteBytes >> 30} GiB write | median of {_reps}");
         Console.WriteLine("cold cache before every run, every block read is verified, writes include a durable flush\n");
 

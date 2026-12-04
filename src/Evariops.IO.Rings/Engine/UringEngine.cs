@@ -139,6 +139,68 @@ internal sealed class UringEngine : RingEngine
         }
     }
 
+    private static string? s_refusal;
+
+    /// <summary>
+    /// Null when this process can create an io_uring, otherwise why not (probed once). Switched off by the
+    /// environment variable EVARIOPS_IO_RINGS_DISABLEIOURING=1 or the AppContext switch Evariops.IO.Rings.DisableIoUring.
+    /// </summary>
+    public static string? Refusal()
+    {
+        if (s_refusal is { } known)
+            return known.Length == 0 ? null : known;
+
+        string reason = "";
+        // The variable follows .NET's naming of a switch (DOTNET_SYSTEM_NET_DISABLEIPV6 for System.Net.DisableIPv6)
+        if (Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_DISABLEIOURING") is { } variable
+                && (variable == "1" || variable.Equals("true", StringComparison.OrdinalIgnoreCase))
+            || (AppContext.TryGetSwitch("Evariops.IO.Rings.DisableIoUring", out bool disabled) && disabled))
+        {
+            reason = "switched off by EVARIOPS_IO_RINGS_DISABLEIOURING=1 or the Evariops.IO.Rings.DisableIoUring switch";
+        }
+        else
+        {
+            io_uring_params p = default;
+            int fd = io_uring_setup(1, ref p);
+            if (fd >= 0)
+            {
+                close(fd);
+            }
+            else
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                reason = errno switch
+                {
+                    ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
+                    EPERM or EACCES => $"io_uring is disabled for this process ({DisabledBy()})",
+                    _ => $"io_uring_setup failed: {ErrorMessage(errno)}",
+                };
+            }
+        }
+
+        s_refusal = reason;
+        return reason.Length == 0 ? null : reason;
+    }
+
+    /// <summary>Which of the usual suspects disables io_uring: the sysctl, or (when it allows it) a seccomp profile.</summary>
+    private static string DisabledBy()
+    {
+        try
+        {
+            string value = File.ReadAllText("/proc/sys/kernel/io_uring_disabled").Trim();
+            return value switch
+            {
+                "2" => "sysctl kernel.io_uring_disabled = 2, the RHEL default",
+                "1" => "sysctl kernel.io_uring_disabled = 1: only members of kernel.io_uring_group may use it",
+                _ => "a seccomp profile: Docker and containerd block io_uring by default",
+            };
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return "sysctl kernel.io_uring_disabled or a seccomp profile";
+        }
+    }
+
     // Linux 6.1 is the floor: SINGLE_ISSUER (6.0) and DEFER_TASKRUN (6.1) are required, NO_SQARRAY (6.6) is used when
     // the kernel has it. An older kernel refuses them with EINVAL and the pool falls back to blocking calls on worker threads.
     private const uint Deferred = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED;
@@ -149,7 +211,7 @@ internal sealed class UringEngine : RingEngine
     {
         ENOMEM => $"io_uring_setup ran out of locked memory (RLIMIT_MEMLOCK is {MemlockLimit()}; Linux 6.14 to 7.3 charge every ring to it): " +
                   "raise it (systemd LimitMEMLOCK=, docker --ulimit memlock=, ulimit -l) or grant CAP_IPC_LOCK.",
-        EPERM or EACCES => $"io_uring is disabled for this process ({IoRingPlatform.DisabledBy()}).",
+        EPERM or EACCES => $"io_uring is disabled for this process ({DisabledBy()}).",
         ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor).",
         EINVAL => "the kernel is too old for the setup Evariops.IO.Rings needs (Linux 6.1 or later; 6.18 recommended).",
         EMFILE => "too many open files (RLIMIT_NOFILE).",

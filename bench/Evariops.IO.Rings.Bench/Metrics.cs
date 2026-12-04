@@ -257,7 +257,7 @@ internal static unsafe class Fingerprint
             ["os"] = Environment.OSVersion.Version.ToString(),
             ["dotnet"] = Environment.Version.ToString(),
             ["runtime"] = RuntimeLabel,
-            ["ioring"] = RingPool.Capabilities.ToString(),
+            ["ioring"] = RingPool.Platform,
             ["hvci"] = Try(() => Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", "?")?.ToString() ?? "?"),
             ["powerScheme"] = Try(PowerScheme),
         };

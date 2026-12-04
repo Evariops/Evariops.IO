@@ -129,7 +129,6 @@ internal static class Linux
     public const uint IORING_SETUP_NO_SQARRAY = 1u << 16;
 
     public const uint IORING_FEAT_SINGLE_MMAP = 1u << 0;
-    public const uint IORING_FEAT_EXT_ARG = 1u << 8;
 
     public const long IORING_OFF_SQ_RING = 0;
     public const long IORING_OFF_SQES = 0x10000000;
@@ -215,13 +214,10 @@ internal static class Linux
     public const int ENOMEM = 12;
     public const int EACCES = 13;
     public const int EBUSY = 16;
-    public const int EEXIST = 17;
     public const int EINVAL = 22;
     public const int EMFILE = 24;
     public const int ENOSYS = 38;
     public const int ETIME = 62;
-    public const int EOPNOTSUPP = 95;
-    public const int ETIMEDOUT = 110;
     public const int EALREADY = 114;
     public const int ECANCELED = 125;
 
@@ -250,8 +246,6 @@ internal static class Linux
 
     public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm ? 0x10000 : 0x4000;
 
-    public const int POSIX_FADV_RANDOM = 1;
-    public const int POSIX_FADV_SEQUENTIAL = 2;
     public const int POSIX_FADV_DONTNEED = 4;
     public const int FALLOC_FL_KEEP_SIZE = 1;
     public const int FALLOC_FL_WRITE_ZEROES = 0x80; // Linux 6.17 (ext4), 7.3 (XFS): written, zeroed extents

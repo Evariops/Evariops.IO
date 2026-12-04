@@ -303,7 +303,7 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Starts a pool: one thread and one I/O ring per <see cref="RingPoolOptions.Rings"/>. Dispose it with <see cref="DisposeAsync"/>.</summary>
     public RingPool(RingPoolOptions? options = null)
     {
-        IoRingPlatform.ThrowIfUnsupported();
+        RingEngine.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
         _nextRing.Value = -1;
         _rings = new RingThread[Options.Rings];
@@ -371,10 +371,10 @@ public sealed class RingPool : IAsyncDisposable
     public int RingCount => _rings.Length;
 
     /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit.</summary>
-    public static bool IsSupported => IoRingPlatform.IsSupported;
+    public static bool IsSupported => RingEngine.IsSupported;
 
-    /// <summary>What the kernel's I/O ring offers on this machine.</summary>
-    internal static IoRingCapabilities Capabilities => IoRingPlatform.Capabilities;
+    /// <summary>What this machine offers the rings: the I/O ring's version and limits on Windows, io_uring or why not on Linux.</summary>
+    internal static string Platform => RingEngine.PlatformDescription;
 
     /// <summary>True when the calling code runs on a ring thread (of any pool).</summary>
     internal static bool IsOnRingThread => RingThread.Current is not null;

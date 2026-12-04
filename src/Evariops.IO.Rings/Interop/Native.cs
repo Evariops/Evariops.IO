@@ -77,19 +77,9 @@ internal static class Native
 
     public const int S_OK = 0;
     public const uint INFINITE = 0xFFFFFFFF;
-    public const uint WAIT_OBJECT_0 = 0;
-    public const uint IORING_SUBMIT_WAIT_ALL = uint.MaxValue;
 
     public const int IORING_REF_RAW = 0;
 
-    public const int IORING_OP_READ = 1;
-    public const int IORING_OP_CANCEL = 4;
-    public const int IORING_OP_WRITE = 5;
-    public const int IORING_OP_FLUSH = 6;
-    public const int IORING_OP_READ_SCATTER = 7;
-
-    public const int IORING_FEATURE_UM_EMULATION = 1;
-    public const int IORING_FEATURE_SET_COMPLETION_EVENT = 2;
     public const int FILE_WRITE_FLAGS_WRITE_THROUGH = 1;
 
     public const int HRESULT_OPERATION_ABORTED = unchecked((int)0x800703E3);
@@ -100,12 +90,9 @@ internal static class Native
     public const uint FILE_FLAG_WRITE_THROUGH = 0x80000000;
     public const uint FILE_FLAG_OVERLAPPED = 0x40000000;
     public const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
-    public const uint FILE_FLAG_RANDOM_ACCESS = 0x10000000;
-    public const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
     public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
     public const int FileStorageInfo = 16;
     public const int FileAllocationInfo = 5;
-
 
     // ---- I/O ring -------------------------------------------------------------------------------
 
