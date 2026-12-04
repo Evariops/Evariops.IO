@@ -108,8 +108,13 @@ The scripts default to `/mnt/diskring/bench` for the benchmark's files.
 
 - **Run alone.** Another process using CPU skews everything. On Windows, stop WSL first: the VM shares the
   processors.
-- **Compare like with like.** A case run alone in a fresh process pays the JIT's first compilations, which a case
-  inside a longer run does not. Compare two builds with the same filter, in alternation.
+- **Compare like with like.** The first case of a process would pay the JIT's first compilations: every ring waits
+  for them at once, counts an overrun and stops running continuations inline for a while (Linux, 256 callers with
+  leases: 487K to 665K reads/s instead of 757K to 883K). `quick` runs its first case once, unmeasured, before the
+  measured repetitions. Compare two builds with the same filter, in alternation.
+- **Know the noise floor.** Two builds of the same code compared with `ab` differ by up to 4 % (file opens on
+  Windows) or 3 to 5 % (256 callers on the Linux test bed): a smaller difference between two builds means nothing.
+  On a shared machine, check `BusyProcesses` in each result file and drop the passes another workload disturbed.
 - **Read p99 and throughput, not only p50.** In a closed loop on a saturated machine, a change that lowers the p50
   without raising the throughput only moves latency from some callers to others.
 - **Do not share files between cached and uncached APIs.** On NTFS, uncached I/O on a file that has a cache section

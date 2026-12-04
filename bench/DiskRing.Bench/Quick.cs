@@ -85,36 +85,50 @@ internal static partial class Quick
         var counters = cases.ToDictionary(c => c.Id, _ => new List<Dictionary<string, double>>());
         var latencies = cases.ToDictionary(c => c.Id, _ => new Histogram());
 
+        // The first case of a process would also pay for compiling the code its continuations run: every ring waits for
+        // the JIT at once, each counts an overrun and stops running continuations inline for 100 times as long. One
+        // unmeasured run of that case absorbs it (Linux, 256 callers with leases: 487K to 665K reads/s and 14 to 17
+        // overruns as the first case of a process, 757K to 883K and 1 to 4 after another case).
+        RunCase(cases[0], $"warm-up {cases[0].Id}");
+        s_counters = null;
+        Log($"{s_currentCase,-30} (not measured)");
+
         for (int rep = 0; rep < reps; rep++)
         {
             IEnumerable<QuickCase> order = rep % 2 == 0 ? cases : cases.Reverse();
             foreach (QuickCase c in order)
             {
-                TestData.PurgeCache(s_data);
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                s_currentPool = null;
-                s_currentCase = $"rep {rep + 1}/{reps} {c.Id}";
-                s_phase = "setup";
-                s_phaseStart = Stopwatch.GetTimestamp();
-                Setup setup = c.Prepare();
-                s_phase = "run";
-                s_phaseStart = Stopwatch.GetTimestamp();
-                s_deadline = s_phaseStart + (long)(Stopwatch.Frequency * seconds);
-                Sample sample = Meter.Measure(setup.Body);
-                s_phase = "cleanup";
-                s_phaseStart = Stopwatch.GetTimestamp();
-                Harness.WaitFor(setup.Cleanup().AsTask());
+                (Sample sample, Setup setup) = RunCase(c, $"rep {rep + 1}/{reps} {c.Id}");
                 if (s_counters is { } recorded)
                     counters[c.Id].Add(recorded);
                 s_counters = null;
-                s_phase = "idle";
                 samples[c.Id].Add(sample);
                 if (setup.Latency is { } h)
                     latencies[c.Id].Merge(h);
                 string throughput = IsBandwidth(c.Id) ? $"{sample.GBps:F2} GB/s" : $"{sample.Iops:N0} IOPS";
                 Log($"{s_currentCase,-30} {throughput,14}  {sample.TotalUsPerOp,7:F2} µs/op  ({sample.Seconds:F1} s)");
             }
+        }
+
+        (Sample, Setup) RunCase(QuickCase c, string label)
+        {
+            TestData.PurgeCache(s_data);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            s_currentPool = null;
+            s_currentCase = label;
+            s_phase = "setup";
+            s_phaseStart = Stopwatch.GetTimestamp();
+            Setup setup = c.Prepare();
+            s_phase = "run";
+            s_phaseStart = Stopwatch.GetTimestamp();
+            s_deadline = s_phaseStart + (long)(Stopwatch.Frequency * seconds);
+            Sample sample = Meter.Measure(setup.Body);
+            s_phase = "cleanup";
+            s_phaseStart = Stopwatch.GetTimestamp();
+            Harness.WaitFor(setup.Cleanup().AsTask());
+            s_phase = "idle";
+            return (sample, setup);
         }
 
         Console.WriteLine("\n");
