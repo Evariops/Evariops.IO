@@ -27,7 +27,7 @@ internal sealed class IoRingEngine : RingEngine
     }
 
     /// <summary>Whether this Windows has I/O rings of the version the library needs.</summary>
-    public static bool IsSupported
+    public static bool IsAvailable
     {
         get
         {
@@ -42,7 +42,7 @@ internal sealed class IoRingEngine : RingEngine
         }
     }
 
-    public static void ThrowIfUnsupported()
+    public static void ThrowIfUnavailable()
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, MinWindowsBuild))
             throw new PlatformNotSupportedException(Requirement);
@@ -64,7 +64,7 @@ internal sealed class IoRingEngine : RingEngine
     public IoRingEngine(int submissionQueueSize, RingPoolOptions options)
         : base(options.Buffers, options.BufferSize)
     {
-        ThrowIfUnsupported();
+        ThrowIfUnavailable();
         IORING_CAPABILITIES caps = Capabilities;
         if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
             throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));

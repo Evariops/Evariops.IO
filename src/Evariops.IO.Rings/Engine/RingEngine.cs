@@ -46,14 +46,14 @@ internal abstract class RingEngine : IDisposable
     protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux.";
 
     /// <summary>Whether this machine can run a pool: a 64-bit process on Linux, or on a Windows with I/O rings of version 4.</summary>
-    public static bool IsSupported => Environment.Is64BitProcess && (OperatingSystem.IsLinux() || IoRingEngine.IsSupported);
+    public static bool IsSupported => Environment.Is64BitProcess && (OperatingSystem.IsLinux() || IoRingEngine.IsAvailable);
 
     public static void ThrowIfUnsupported()
     {
         if (!Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("Evariops.IO.Rings requires a 64-bit process.");
         if (!OperatingSystem.IsLinux())
-            IoRingEngine.ThrowIfUnsupported();
+            IoRingEngine.ThrowIfUnavailable();
     }
 
     /// <summary>What this machine offers the rings (the benchmark records it).</summary>

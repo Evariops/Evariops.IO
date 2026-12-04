@@ -918,44 +918,13 @@ internal sealed class RingThread
         return RentSharedOp();
     }
 
-    /// <summary>Rents an operation from any thread: the thread's own cache first, then the ring's shared stack (lock-free).</summary>
-    public IoOp RentSharedOp()
-    {
-        IoOp? op = OpCache.TryTake();
-        if (op is not null)
-        {
-            if (op.Home.Pool == Pool)
-            {
-                op.Ring = this;
-                return op;
-            }
+    /// <summary>Rents an operation from any thread: from the ring's shared stack (lock-free).</summary>
+    public IoOp RentSharedOp() => _sharedOps.TryPop(OpRegistry, out int index) ? OpRegistry[index] : new IoOp(this);
 
-            // An operation of another pool, used by this thread before: it goes home. Used here, it would keep that
-            // pool's ring (and everything the ring holds) alive for as long as it circulates in this pool.
-            op.Home.ReturnShared(op);
-        }
-
-        if (_sharedOps.TryPop(OpRegistry, out int index))
-        {
-            op = OpRegistry[index];
-            op.Ring = this;
-            return op;
-        }
-
-        return new IoOp(this);
-    }
-
-    /// <summary>Any thread (the finalizer thread too): an idle operation of this home goes back to its shared stack.</summary>
-    internal void ReturnShared(IoOp op)
-    {
-        Debug.Assert(op.Home == this);
-        op.Ring = this;
-        _sharedOps.Push(OpRegistry, op.PoolIndex);
-    }
-
-    /// <summary>Returns an operation to a pool, from any thread.</summary>
+    /// <summary>Returns an operation of this ring to its pools, from any thread.</summary>
     public void Recycle(IoOp op)
     {
+        Debug.Assert(op.Ring == this);
         op.Note(IoOp.Ev.Recycle);
         if (op.File is null)
             ThrowRecycledTwice(op);
@@ -969,18 +938,13 @@ internal sealed class RingThread
             int count = _opsCount;
             if (count < _opsCap)
             {
-                op.Ring = this;
                 _ops[count] = op;
                 _opsCount = count + 1;
                 return;
             }
         }
-        else if (OpCache.TryAdd(op))
-        {
-            return;
-        }
 
-        op.Home.ReturnShared(op);
+        _sharedOps.Push(OpRegistry, op.PoolIndex);
     }
 
     /// <summary>Ring thread: starts the operation, or queues it until a slot or a buffer frees up.</summary>

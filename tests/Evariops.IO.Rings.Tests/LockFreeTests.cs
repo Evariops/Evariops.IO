@@ -137,35 +137,6 @@ public class LockFreeTests
 
     // A ring keeps every operation it created (the registry behind its lock-free stack): the ones a thread held in
     // its cache when it ended must come back, or each thread that ends would leak them for good.
-    [Fact]
-    public async Task Operations_cached_by_a_thread_that_ends_go_back_to_their_ring()
-    {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 0, BufferSize = 4096 });
-        RingThread ring = pool.Rings[0];
-        int before = ring.IdleOps;
-        CacheOnAThreadThatEnds(ring, 5);
-        for (int attempt = 0; attempt < 50 && ring.IdleOps < before + 5; attempt++)
-        {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
-            await Task.Delay(20);
-        }
-
-        Assert.Equal(before + 5, ring.IdleOps);
-    }
-
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private static void CacheOnAThreadThatEnds(RingThread ring, int count)
-    {
-        var thread = new Thread(() =>
-        {
-            for (int i = 0; i < count; i++)
-                Assert.True(OpCache.TryAdd(new IoOp(ring)));
-        });
-        thread.Start();
-        thread.Join();
-    }
-
     private sealed class Item(int id)
     {
         public readonly int Id = id;

@@ -25,11 +25,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
 
-    /// <summary>The ring the operation runs on. Set again when an idle operation is rented for another ring (<see cref="OpCache"/>).</summary>
-    public RingThread Ring;
-
-    /// <summary>The ring that created it: its index in that ring's registry links it in that ring's shared stack.</summary>
-    public readonly RingThread Home;
+    /// <summary>The ring that created the operation, and the only one it runs on: its index in that ring's registry links it in that ring's shared stack.</summary>
+    public readonly RingThread Ring;
     public readonly int PoolIndex;
 
     public RingCompletionCore Core;
@@ -77,7 +74,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public IoOp(RingThread ring)
     {
         Ring = ring;
-        Home = ring;
         PoolIndex = ring.OpRegistry.Register(this);
     }
 
@@ -383,59 +379,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         finally
         {
             Ring.Recycle(this);
-        }
-    }
-}
-
-/// <summary>
-/// A few idle operations kept by each thread outside the rings. An operation recycled off-ring (its awaiter
-/// resumed on the thread pool) is rented again by that thread's next operation, for whatever ring, without
-/// touching the ring's shared stack.
-/// </summary>
-internal static class OpCache
-{
-    private const int Capacity = 8;
-
-    [ThreadStatic]
-    private static Cache? t_cache;
-
-    public static IoOp? TryTake()
-    {
-        Cache? cache = t_cache;
-        if (cache is null || cache.Count == 0)
-            return null;
-        int i = --cache.Count;
-        IoOp op = cache.Ops[i]!;
-        cache.Ops[i] = null;
-        return op;
-    }
-
-    public static bool TryAdd(IoOp op)
-    {
-        Cache cache = t_cache ??= new Cache();
-        if (cache.Count == Capacity)
-            return false;
-        cache.Ops[cache.Count++] = op;
-        return true;
-    }
-
-    /// <summary>
-    /// The cache of one thread. A ring keeps every operation it created (its registry gives them the index that links
-    /// them in its lock-free stack): an operation dropped with the cache of a thread that ended would never be used
-    /// again and never be collected. When the thread ends, they go back to their rings.
-    /// </summary>
-    private sealed class Cache
-    {
-        public readonly IoOp?[] Ops = new IoOp?[Capacity];
-        public int Count;
-
-        ~Cache()
-        {
-            for (int i = 0; i < Count; i++)
-            {
-                if (Ops[i] is { } op)
-                    op.Home.ReturnShared(op);
-            }
         }
     }
 }

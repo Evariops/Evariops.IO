@@ -699,19 +699,12 @@ public sealed class RingFile : IDisposable
     {
         short version = op.Core.Version;
         op.Note(IoOp.Ev.Post);
-        if (op.Ring != ring)
-            ThrowWrongRing(op, ring);
         if (onRing)
             ring.Issue(op);
         else
             ring.PostOperation(op);
         return version;
     }
-
-    // Thrown out of line: an interpolated message in a hot method costs a stack frame cleared on every call
-    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ThrowWrongRing(IoOp op, RingThread ring) =>
-        throw new InvalidOperationException($"I/O operation of ring {op.Ring.Index} started on ring {ring.Index}.");
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowLeaseTooLong(int length, int bufferSize) =>
