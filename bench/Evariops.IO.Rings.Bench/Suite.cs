@@ -161,8 +161,6 @@ internal sealed partial class Suite
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 16 writers, 1 ring", true, () => WalRing(16, 1, flush: false));
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 16 writers, 16 rings", true, () => WalRing(16, 16, flush: false));
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 16 writers, 8 rings", true, () => WalRing(16, 8, flush: false));
-        yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 16 writers, 16 rings, spin 100 µs", true, () => WalRing(16, 16, flush: false, spinMicroseconds: 100));
-        yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 1 writer, spin 100 µs", true, () => WalRing(1, 1, flush: false, spinMicroseconds: 100));
         yield return new(Wal, "Evariops.IO.Rings", $"WriteAsync(writeThrough) · 1 writer · {FromPool}", true, () => PoolWal(1));
         yield return new(Wal, "Evariops.IO.Rings", $"WriteAsync(writeThrough) · 16 writers · {FromPool}", true, () => PoolWal(16));
     }
@@ -973,10 +971,10 @@ internal sealed partial class Suite
         }
     }
 
-    private Counters WalRing(int writers, int rings, bool flush, double spinMicroseconds = 0)
+    private Counters WalRing(int writers, int rings, bool flush)
     {
         int perRing = writers / rings;
-        RingPool pool = new(new RingPoolOptions { Rings = rings, Depth = Math.Max(4, perRing * 2), Buffers = 0, BufferSize = Small, SpinBeforeSleep = TimeSpan.FromMicroseconds(spinMicroseconds) });
+        RingPool pool = new(new RingPoolOptions { Rings = rings, Depth = Math.Max(4, perRing * 2), Buffers = 0, BufferSize = Small });
         RingFile file = RingFile.Open(_walUncached, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, pool: pool);
         Histogram[] histograms = Enumerable.Range(0, rings).Select(_ => new Histogram()).ToArray(); // one per ring thread
         try

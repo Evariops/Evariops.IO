@@ -92,28 +92,11 @@ internal static class ProcStat
 internal static partial class Quick
 {
     /// <summary>
-    /// Linux mechanisms ("linux." cases), each against the code path it replaced: the io_uring options one at a time,
-    /// ring thread priority, the fallback engine, cancellation, durable commits and writers that extend files ahead.
+    /// Linux mechanisms ("linux." cases), each against the code path it replaced: ring thread priority, the fallback
+    /// engine, cancellation, durable commits and writers that extend files ahead.
     /// </summary>
     private static IEnumerable<QuickCase> LinuxCases()
     {
-        // Each io_uring mechanism switched off one at a time, every ring active and no spin (the mechanisms alone)
-        var mechanisms = new (string Id, Func<RingPoolOptions, RingPoolOptions> Tweak)[]
-        {
-            ("base", o => o),
-            ("submitfirst", o => o with { LinuxSleepSubmits = false }),
-            ("notimeout", o => o with { LinuxWaitTimeout = false }),
-            ("readwake", o => o with { LinuxMultishotWake = false }),
-            ("noregister", o => o with { LinuxRegisterRing = false }),
-            ("all", o => o with { LinuxSleepSubmits = false, LinuxWaitTimeout = false, LinuxMultishotWake = false, LinuxRegisterRing = false }),
-        };
-        foreach ((string id, Func<RingPoolOptions, RingPoolOptions> tweak) in mechanisms)
-        {
-            Func<RingPoolOptions, RingPoolOptions> plain = o => tweak(o with { AdaptiveRings = false, AdaptiveSpinLimit = TimeSpan.Zero });
-            yield return new($"linux.mech.{id}.c256", $"io_uring mechanisms, {id} · 256 callers", () => Callers(Api.RingMem, 256, tweak: plain));
-            yield return new($"linux.mech.{id}.wr256", $"io_uring mechanisms, {id} · 256 writers", () => Callers(Api.RingMem, 256, tweak: plain, write: true));
-        }
-
         // Ring threads at nice -5 (the AboveNormal default) against nice 0
         foreach ((ThreadPriority priority, string id) in new[] { (ThreadPriority.AboveNormal, "above"), (ThreadPriority.Normal, "normal") })
         {

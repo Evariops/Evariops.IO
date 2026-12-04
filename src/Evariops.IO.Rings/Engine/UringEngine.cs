@@ -35,9 +35,6 @@ internal sealed class UringEngine : RingEngine
     private readonly uint _features;
     private readonly bool _taskrunFlag;   // the kernel tells us (IORING_SQ_TASKRUN) when completions wait for a system call
     private readonly int _ioWorkers;
-    private readonly bool _sleepSubmits;
-    private readonly bool _waitTimeout;
-    private readonly bool _registerRing;
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
     private bool _attached;
 
@@ -96,10 +93,6 @@ internal sealed class UringEngine : RingEngine
         _features = p.features;
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _ioWorkers = options.IoWorkersPerRing;
-        _sleepSubmits = options.LinuxSleepSubmits;
-        _waitTimeout = options.LinuxWaitTimeout;
-        _multishotWake = options.LinuxMultishotWake;
-        _registerRing = options.LinuxRegisterRing;
         try
         {
             if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
@@ -184,7 +177,8 @@ internal sealed class UringEngine : RingEngine
         + (_ringRegistered ? ", registered ring" : "")
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
-    public override bool SleepSubmits => _sleepSubmits;
+    /// <summary>The ring submits in the same system call as it sleeps: one call per cycle instead of two.</summary>
+    public override bool SleepSubmits => true;
 
     public override void Attach()
     {
@@ -199,7 +193,7 @@ internal sealed class UringEngine : RingEngine
 
         // The ring's descriptor registered with this thread: io_uring_enter skips looking it up (fget/fput) each time.
         io_uring_rsrc_update update = new() { offset = uint.MaxValue, data = (ulong)_fd };
-        if (_registerRing && io_uring_register(_fd, IORING_REGISTER_RING_FDS, new Span<io_uring_rsrc_update>(ref update)) == 1)
+        if (io_uring_register(_fd, IORING_REGISTER_RING_FDS, new Span<io_uring_rsrc_update>(ref update)) == 1)
         {
             _enterFd = (int)update.offset;
             _enterFlags = IORING_ENTER_REGISTERED_RING;
@@ -424,9 +418,7 @@ internal sealed class UringEngine : RingEngine
     {
         kernel_timespec timeout = brief ? new() { tv_nsec = BriefMilliseconds * 1_000_000 } : new() { tv_sec = WaitTimeoutSeconds };
         io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
-        int r = _waitTimeout || brief
-            ? Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg))
-            : Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS);
+        int r = Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg));
         if (r == -ETIME && _inFlight > 0 && !brief)
             WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
         Submitted(r);

@@ -53,8 +53,8 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 | `gc.` | Readers under frequent and blocking garbage collections. |
 | `files.` | Many small files opened, read whole and closed. |
 | `adaptive.` | Adaptive rings and adaptive spin, alone and together, and their sweeps. |
-| `linux.` | Linux mechanisms each switched off in turn, thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
-| `rings.`, `iocp.`, `pages.`, `stream.`, `spin.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters; spinning before sleeping (an internal option). |
+| `linux.` | Thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
+| `rings.`, `iocp.`, `pages.`, `stream.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters. |
 
 ## Reading the output
 

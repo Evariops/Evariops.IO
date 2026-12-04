@@ -489,7 +489,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task Thread_pool_callers_wake_a_sleeping_ring_through_its_inbox()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ResumeCallersOnRing = false });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
 

@@ -44,7 +44,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
 - **The public surface** holds what an application cannot do without: ten types. Options whose default was
-  measured (spinning, resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
+  measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   diagnostics and group commit are internal: the tests and the benchmark reach them, applications get the measured
   defaults. Counters are published as .NET metrics (meter `Evariops.IO.Rings`) rather than through a type of the library.
 
@@ -215,7 +215,8 @@ The `def.*` benchmark cases redo the sweeps.
 | Waking a Linux ring with a `MSG_RING` completion instead of an eventfd | Measured equal. |
 | Callers submitting into a sleeping ring | Faster at light load, but it is a lock: removed. |
 | Adaptive rings and spin on Windows | Nothing gained: direct calls already serve light load. |
-| Spinning before sleeping | Kept as an internal option, for the benchmark: dependent reads go from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read of the default (which runs them as direct calls). |
+| Spinning before sleeping, whatever the ring has in flight | Dependent reads went from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read of the default (which runs them as direct calls). Removed, with its benchmark cases. |
+| Switches for each Linux mechanism (submitting in the call that sleeps, the one-second wait, the multishot wake-up, the registered ring descriptor) | Each one measured against its absence, then fixed: the switches made sixteen configurations of which one runs. Removed. |
 | Submitting in the middle of a batch of completions | Lower p50, higher p99: it only redistributes latency between callers. |
 
 ## How the code is checked

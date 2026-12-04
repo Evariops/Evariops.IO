@@ -73,35 +73,22 @@ public sealed class EngineTests : IAsyncLifetime
         }
     }
 
-    // ---- A ring asked to spin does not block in direct calls -----------------------------------
+    // ---- Dependent reads on a ring run as direct calls --------------------------------------------
 
     [Fact]
-    public async Task A_ring_asked_to_spin_does_not_run_solo_operations_as_blocking_calls()
+    public async Task Dependent_reads_on_an_idle_ring_run_as_direct_calls()
     {
-        string path = NewContentFile(1 << 20);
-        foreach (bool spin in new[] { false, true })
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        await pool.Run(async () =>
         {
-            await using var pool = new RingPool(new RingPoolOptions
-            {
-                Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096,
-                SpinBeforeSleep = spin ? TimeSpan.FromMicroseconds(50) : TimeSpan.Zero,
-            });
-            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, pool: pool);
-            using RingMemory memory = RingMemory.Allocate(4096);
-            await pool.Run(async () =>
-            {
-                for (int i = 0; i < 200; i++)
-                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
-                return true;
-            });
+            for (int i = 0; i < 200; i++)
+                await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+            return true;
+        });
 
-            long direct = pool.GetStatistics().DirectOperations;
-            if (spin)
-                Assert.Equal(0, direct);
-            else
-                Assert.True(direct > 0, "dependent reads should run direct without spin"); // a slow call (busy machine) turns it off for a second
-
-        }
+        Assert.True(pool.GetStatistics().DirectOperations > 0, "dependent reads should run direct"); // a slow call (busy machine) turns it off for a second
     }
 
     // ---- Every ring reads the file that was opened, even after the path names another one -------

@@ -27,7 +27,7 @@ internal static partial class Quick
         /// <summary>Evariops.IO.Rings from the thread pool, caller memory (default options).</summary>
         RingMem,
 
-        /// <summary>Evariops.IO.Rings from the thread pool with ResumeCallersOnRing: callers move to the rings.</summary>
+        /// <summary>Evariops.IO.Rings from the thread pool with ExternalContinuations.Inline: callers move to the rings.</summary>
         RingResume,
 
         /// <summary>Evariops.IO.Rings with the callers started on the rings (ForEachRing).</summary>
@@ -118,7 +118,7 @@ internal static partial class Quick
         Api.Ring => "Evariops.IO.Rings leases (default)",
         Api.RingTp => "Evariops.IO.Rings leases, pool continuations",
         Api.RingMem => "Evariops.IO.Rings caller memory (default)",
-        Api.RingResume => "Evariops.IO.Rings ResumeCallersOnRing",
+        Api.RingResume => "Evariops.IO.Rings, callers resumed on the rings",
         _ => "Evariops.IO.Rings callers on the rings",
     };
 
@@ -269,9 +269,15 @@ internal static partial class Quick
             }
 
             // What an application gets without tuning anything: the options of RingPool.Shared.
-            var options = new RingPoolOptions { ResumeCallersOnRing = api == Api.RingResume };
-            if (api == Api.RingTp)
-                options = options with { ExternalContinuations = ExternalContinuations.ThreadPool };
+            var options = new RingPoolOptions
+            {
+                ExternalContinuations = api switch
+                {
+                    Api.RingResume => ExternalContinuations.Inline,
+                    Api.RingTp => ExternalContinuations.ThreadPool,
+                    _ => ExternalContinuations.Adaptive,
+                },
+            };
             RingPool pool = NewPool(tweak is null ? options : tweak(options));
             return new Client(pool, RingFile.Open(path, FileMode.Open, access, share, pool: pool), null);
         }

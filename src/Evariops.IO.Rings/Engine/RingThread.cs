@@ -36,9 +36,8 @@ internal sealed class RingThread
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
 
-    // Waiting for work: a fixed spin (SpinBeforeSleep), or a spin as long as the next event usually takes
-    private readonly long _fixedSpinTicks;
-    private readonly long _adaptiveSpinLimit;  // 0: no adaptive spin
+    // Waiting for work: a spin as long as the next event usually takes (AdaptiveSpinLimit)
+    private readonly long _adaptiveSpinLimit;  // 0: no spin
     private long _waitEstimate;                 // ticks from "nothing to do" to the next event, moving average
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
@@ -184,12 +183,11 @@ internal sealed class RingThread
         _view.OpRegistry = new IndexRegistry<IoOp>();
         _depth = options.Depth;
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
-        _fixedSpinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _adaptiveSpinLimit = (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency);
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
-        _directIo = options.DirectIo && options.SpinBeforeSleep == TimeSpan.Zero; // A ring asked to spin must not block in a direct call
+        _directIo = options.DirectIo;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;
@@ -824,18 +822,15 @@ internal sealed class RingThread
     }
 
     /// <summary>
-    /// How long to poll before sleeping. An explicit <see cref="RingPoolOptions.SpinBeforeSleep"/> is a fixed spin.
-    /// Otherwise a ring with several operations in flight polls about as long as the next event usually takes,
-    /// when that is short (a fast device): its operations complete together, so the spin catches the whole burst.
-    /// Only while the pool keeps rings in reserve (light or moderate load): with every ring active the processors
-    /// are busy, rings rarely sleep anyway, and a spin takes time from the continuations and the thread pool
-    /// (measured at 256 callers: unstable, 717K to 1.06M reads/s, against 1.03M to 1.08M without).
+    /// How long to poll before sleeping: a ring with several operations in flight polls about as long as the next
+    /// event usually takes, when that is short (a fast device): its operations complete together, so the spin
+    /// catches the whole burst. Only while the pool keeps rings in reserve (light or moderate load): with every ring
+    /// active the processors are busy, rings rarely sleep anyway, and a spin takes time from the continuations and
+    /// the thread pool (measured at 256 callers: unstable, 717K to 1.06M reads/s, against 1.03M to 1.08M without).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private long SpinTicks()
     {
-        if (_fixedSpinTicks > 0)
-            return _engine.InFlight > 0 ? _fixedSpinTicks : 0;
         if (_adaptiveSpinLimit == 0 || _engine.InFlight < 2 || !Pool.HasSpareRings)
             return 0;
         long estimate = _waitEstimate;

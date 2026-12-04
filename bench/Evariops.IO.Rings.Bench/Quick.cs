@@ -266,10 +266,6 @@ internal static partial class Quick
         yield return new("s8.async", "S8 dependent reads QD1 · async on the ring", () => AsyncLatency(One(4, 4, Small)));
         yield return new("s8.net", "S8 dependent reads QD1 · RandomAccess.ReadAsync NoBuffering", () => NetLatency());
 
-        // ---- spin: SpinBeforeSleep trades CPU for latency
-        yield return new("spin.s1", "S1 random 4 KiB reads QD128 · spin 2 ms before sleeping", () => AsyncRandomTasks(false, s1 with { SpinBeforeSleep = TimeSpan.FromMilliseconds(2) }));
-        yield return new("spin.s8", "S8 dependent reads QD1 · spin 2 ms before sleeping", () => AsyncLatency(One(4, 4, Small) with { SpinBeforeSleep = TimeSpan.FromMilliseconds(2) }));
-
         // ---- rings: a total queue depth of 128 to 512 spread over rings
         foreach ((int rings, int depth) in new[] { (4, 64), (8, 32), (16, 32), (32, 16) })
             yield return new($"rings.r{rings}", $"S1 · {rings} rings x QD{depth}, async on the ring", () => AsyncMultiRing(rings, depth));

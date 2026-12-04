@@ -81,24 +81,7 @@ public sealed record RingPoolOptions
     /// </summary>
     public int QueueLimit { get; init; }
 
-    // ---- Internal options: the measured defaults, kept adjustable for the benchmark (docs/design.md) ----------------
-
-    /// <summary>
-    /// How long an idle ring keeps polling its completion queue before sleeping, whatever it has in flight
-    /// (default: zero, the ring decides by itself). Trades CPU for latency: measured on one NVMe, 2 ms of spin took
-    /// QD1 reads from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read. A ring asked to spin no longer
-    /// runs solo operations as blocking calls (that would block it where it is meant to poll).
-    /// </summary>
-    internal TimeSpan SpinBeforeSleep { get; init; }
-
-    /// <summary>
-    /// When code outside the pool (thread pool, ASP.NET...) awaits an operation, resume it on the ring thread
-    /// instead of the thread pool: from then on that code runs on the ring and its next operations skip the
-    /// inbox. With 256 callers: 1.05-1.09M random reads/s against 0.94-0.98M in the default (adaptive) mode, the
-    /// same as code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>; no difference with 16. The
-    /// price: no code of the process may ever block after awaiting this pool, or it freezes a ring. Default: false.
-    /// </summary>
-    internal bool ResumeCallersOnRing { get; init; }
+    // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/design.md) ---
 
     /// <summary>
     /// Ring threads run above normal priority: they sleep most of the time and must run promptly when an
@@ -107,18 +90,15 @@ public sealed record RingPoolOptions
     /// </summary>
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
-    private readonly ExternalContinuations _externalContinuations = ExternalContinuations.Adaptive;
-
-    /// <summary>Where awaiters without a ring context resume. <see cref="ResumeCallersOnRing"/> forces Inline.</summary>
-    internal ExternalContinuations ExternalContinuations
-    {
-        get => ResumeCallersOnRing ? ExternalContinuations.Inline : _externalContinuations;
-        init
-        {
-            ResumeCallersOnRing = value == ExternalContinuations.Inline;
-            _externalContinuations = value == ExternalContinuations.Inline ? ExternalContinuations.Adaptive : value;
-        }
-    }
+    /// <summary>
+    /// Where awaiters without a ring context resume (default: <see cref="ExternalContinuations.Adaptive"/>).
+    /// <see cref="ExternalContinuations.Inline"/>: code outside the pool (thread pool, ASP.NET...) that awaits an
+    /// operation moves onto the ring and stays there, its next operations skipping the inbox. With 256 callers:
+    /// 1.05-1.09M random reads/s against 0.94-0.98M in the adaptive mode, the same as code started with
+    /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>; no difference with 16. The price: no code of the process
+    /// may ever block after awaiting this pool, or it freezes a ring.
+    /// </summary>
+    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.Adaptive;
 
     /// <summary>
     /// Direct I/O: a ring that has nothing in flight and receives single operations one after the other (a commit
@@ -167,18 +147,6 @@ public sealed record RingPoolOptions
     /// <summary>Linux: writers extend the file ahead of their writes (see <see cref="RingWriter"/>).</summary>
     internal bool WriterExtendAhead { get; init; } = true;
 
-    /// <summary>Linux: a ring submits in the same system call as it sleeps, instead of submitting first.</summary>
-    internal bool LinuxSleepSubmits { get; init; } = true;
-
-    /// <summary>Linux: a ring's wait ends after a second at most (a lost wake-up cannot hang it).</summary>
-    internal bool LinuxWaitTimeout { get; init; } = true;
-
-    /// <summary>Linux: other threads wake a ring through a multishot poll on its eventfd (otherwise a read re-armed after each wake-up).</summary>
-    internal bool LinuxMultishotWake { get; init; } = true;
-
-    /// <summary>Linux: the ring's descriptor is registered with its thread (IORING_ENTER_REGISTERED_RING).</summary>
-    internal bool LinuxRegisterRing { get; init; } = true;
-
     /// <summary>
     /// Flushes of a file issued while one is in flight share the next one (one flush for all of them,
     /// started when the running one ends). Flushes with a cancellable token are not shared.
@@ -196,8 +164,6 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(BufferSize), "BufferSize must be a positive multiple of 4096.");
         if (Buffers < 0 || (long)Buffers * BufferSize > int.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(Buffers));
-        if (SpinBeforeSleep < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(SpinBeforeSleep));
         if (QueueLimit < 0)
             throw new ArgumentOutOfRangeException(nameof(QueueLimit));
         if (AdaptiveSpinLimit < TimeSpan.Zero)
