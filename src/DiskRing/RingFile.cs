@@ -556,8 +556,6 @@ public sealed class RingFile : IDisposable
 
     private ValueTask<int> StartPages(OpKind kind, long offset, ReadOnlySpan<Memory<byte>> pages, bool writeThrough, CancellationToken cancellationToken)
     {
-        if (!IoRingPlatform.Capabilities.SupportsScatterGather)
-            throw new PlatformNotSupportedException("Scatter/gather needs I/O ring version 4 (Windows 11 24H2 or later).");
         if (!Unbuffered)
             throw new InvalidOperationException("Scatter/gather needs an unbuffered file.");
         if (pages.IsEmpty)

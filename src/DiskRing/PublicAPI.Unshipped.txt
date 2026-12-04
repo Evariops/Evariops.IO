@@ -24,22 +24,6 @@ DiskRing.IoLease.IoLease() -> void
 DiskRing.IoLease.Length.get -> int
 DiskRing.IoLease.Memory.get -> System.Memory<byte>
 DiskRing.IoLease.Span.get -> System.Span<byte>
-DiskRing.IoRingCapabilities
-DiskRing.IoRingCapabilities.Deconstruct(out int MaxVersion, out uint MaxSubmissionQueueSize, out uint MaxCompletionQueueSize, out int Features) -> void
-DiskRing.IoRingCapabilities.Equals(DiskRing.IoRingCapabilities other) -> bool
-DiskRing.IoRingCapabilities.Features.get -> int
-DiskRing.IoRingCapabilities.Features.init -> void
-DiskRing.IoRingCapabilities.IoRingCapabilities() -> void
-DiskRing.IoRingCapabilities.IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features) -> void
-DiskRing.IoRingCapabilities.IsEmulated.get -> bool
-DiskRing.IoRingCapabilities.MaxCompletionQueueSize.get -> uint
-DiskRing.IoRingCapabilities.MaxCompletionQueueSize.init -> void
-DiskRing.IoRingCapabilities.MaxSubmissionQueueSize.get -> uint
-DiskRing.IoRingCapabilities.MaxSubmissionQueueSize.init -> void
-DiskRing.IoRingCapabilities.MaxVersion.get -> int
-DiskRing.IoRingCapabilities.MaxVersion.init -> void
-DiskRing.IoRingCapabilities.SupportsScatterGather.get -> bool
-DiskRing.IoRingCapabilities.SupportsWrites.get -> bool
 DiskRing.IoRingException
 DiskRing.IoRingException.Offset.get -> long
 DiskRing.RingFile
@@ -111,7 +95,6 @@ DiskRing.RingWriter.GetMemory(int sizeHint = 0) -> System.Memory<byte>
 DiskRing.RingWriter.GetSpan(int sizeHint = 0) -> System.Span<byte>
 DiskRing.RingWriter.Position.get -> long
 DiskRing.RingWriter.WriteAsync(System.ReadOnlyMemory<byte> data, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
-override DiskRing.IoRingCapabilities.GetHashCode() -> int
 override DiskRing.RingMemory.GetSpan() -> System.Span<byte>
 override DiskRing.RingMemory.Pin(int elementIndex = 0) -> System.Buffers.MemoryHandle
 override DiskRing.RingMemory.Unpin() -> void
@@ -141,14 +124,9 @@ override DiskRing.RingStream.Write(byte[]! buffer, int offset, int count) -> voi
 override DiskRing.RingStream.WriteAsync(System.ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 override DiskRing.RingStream.WriteAsync(byte[]! buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
 override DiskRing.RingStream.WriteByte(byte value) -> void
-static DiskRing.IoRingCapabilities.operator !=(DiskRing.IoRingCapabilities left, DiskRing.IoRingCapabilities right) -> bool
-static DiskRing.IoRingCapabilities.operator ==(DiskRing.IoRingCapabilities left, DiskRing.IoRingCapabilities right) -> bool
 static DiskRing.RingFile.Open(string! path, System.IO.FileMode mode = System.IO.FileMode.Open, System.IO.FileAccess access = System.IO.FileAccess.Read, System.IO.FileShare? share = null, bool buffered = false, DiskRing.RingPool? pool = null) -> DiskRing.RingFile!
 static DiskRing.RingMemory.Allocate(int length) -> DiskRing.RingMemory!
-static DiskRing.RingPool.Capabilities.get -> DiskRing.IoRingCapabilities
 static DiskRing.RingPool.IsSupported.get -> bool
 static DiskRing.RingPool.Shared.get -> DiskRing.RingPool!
 static DiskRing.RingPoolOptions.operator !=(DiskRing.RingPoolOptions? left, DiskRing.RingPoolOptions? right) -> bool
 static DiskRing.RingPoolOptions.operator ==(DiskRing.RingPoolOptions? left, DiskRing.RingPoolOptions? right) -> bool
-~override DiskRing.IoRingCapabilities.Equals(object obj) -> bool
-~override DiskRing.IoRingCapabilities.ToString() -> string

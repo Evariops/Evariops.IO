@@ -6,13 +6,13 @@ namespace DiskRing;
 
 /// <summary>What the kernel I/O ring of this machine supports.</summary>
 /// <param name="MaxVersion">
-/// Windows: 300 adds writes and flush (Windows 11 22H2), 400 adds scatter/gather (24H2).
+/// Windows: 300 adds writes and flush (Windows 11 22H2), 400 adds scatter/gather (24H2), the version DiskRing needs.
 /// Linux: always 400, every operation is available (with io_uring or without it).
 /// </param>
 /// <param name="MaxSubmissionQueueSize">Largest submission queue a ring can have.</param>
 /// <param name="MaxCompletionQueueSize">Largest completion queue a ring can have.</param>
 /// <param name="Features">Windows: IORING_FEATURE_FLAGS. Linux: IsEmulated when io_uring is not available to this process.</param>
-public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features)
+internal readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmissionQueueSize, uint MaxCompletionQueueSize, int Features)
 {
     /// <summary>
     /// The ring is emulated (no kernel ring for this process): it works, without the performance. On Linux the
@@ -20,15 +20,17 @@ public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmiss
     /// </summary>
     public bool IsEmulated => (Features & IORING_FEATURE_UM_EMULATION) != 0;
 
-    /// <summary>Writes and flushes are available (I/O ring version 3, Windows 11 22H2; always on Linux).</summary>
-    public bool SupportsWrites => MaxVersion >= 300;
-
-    /// <summary>Scatter/gather operations are available (I/O ring version 4, Windows 11 24H2; always on Linux).</summary>
+    /// <summary>Scatter/gather, and every other operation DiskRing issues (I/O ring version 4, Windows 11 24H2; always on Linux).</summary>
     public bool SupportsScatterGather => MaxVersion >= 400;
 }
 
 internal static class IoRingPlatform
 {
+    /// <summary>Windows 11 24H2 and Windows Server 2025: the first builds with I/O ring version 4 (scatter/gather).</summary>
+    private const int MinWindowsBuild = 26100;
+
+    private const string Requirement = "DiskRing requires Windows 11 24H2, Windows Server 2025 or later, or Linux.";
+
     private static IoRingCapabilities? s_capabilities;
     private static string? s_linuxRefusal;
 
@@ -44,7 +46,7 @@ internal static class IoRingPlatform
                 return true; // without io_uring, the operations run on worker threads
             try
             {
-                return OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && Capabilities.MaxVersion > 0;
+                return OperatingSystem.IsWindowsVersionAtLeast(10, 0, MinWindowsBuild) && Capabilities.SupportsScatterGather;
             }
             catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or IOException)
             {
@@ -59,8 +61,10 @@ internal static class IoRingPlatform
             throw new PlatformNotSupportedException("DiskRing requires a 64-bit process.");
         if (OperatingSystem.IsLinux())
             return;
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
-            throw new PlatformNotSupportedException("DiskRing requires Windows 11 or later, or Linux.");
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, MinWindowsBuild))
+            throw new PlatformNotSupportedException(Requirement);
+        if (!Capabilities.SupportsScatterGather)
+            throw new PlatformNotSupportedException($"{Requirement} The I/O ring of this system is version {Capabilities.MaxVersion}; DiskRing needs 400.");
     }
 
     private static IoRingCapabilities Query()

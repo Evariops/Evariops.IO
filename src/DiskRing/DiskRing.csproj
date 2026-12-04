@@ -19,7 +19,7 @@
 
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
-      <_Parameter1>windows10.0.22000</_Parameter1>
+      <_Parameter1>windows10.0.26100</_Parameter1>
     </AssemblyAttribute>
     <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
       <_Parameter1>linux</_Parameter1>

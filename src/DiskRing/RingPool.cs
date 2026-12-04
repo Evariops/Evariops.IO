@@ -369,7 +369,7 @@ public sealed class RingPool : IAsyncDisposable
 
     /// <summary>
     /// What drives the rings: <c>IoRing</c> on Windows; on Linux <c>io_uring (...)</c> with its setup, or
-    /// <c>threads (io_uring unavailable: why)</c> when this process cannot use io_uring (see <see cref="IoRingCapabilities.IsEmulated"/>).
+    /// <c>threads (io_uring unavailable: why)</c> when this process cannot use io_uring.
     /// </summary>
     public string Backend => string.Join("; ", _rings.GroupBy(r => r.Backend).Select(g => g.Count() == _rings.Length ? g.Key : $"{g.Count()} rings: {g.Key}"));
 
@@ -399,11 +399,11 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Number of rings (and of ring threads).</summary>
     public int RingCount => _rings.Length;
 
-    /// <summary>Whether this machine can run a pool: Windows 11 with the I/O ring, or 64-bit Linux.</summary>
+    /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit.</summary>
     public static bool IsSupported => IoRingPlatform.IsSupported;
 
     /// <summary>What the kernel's I/O ring offers on this machine.</summary>
-    public static IoRingCapabilities Capabilities => IoRingPlatform.Capabilities;
+    internal static IoRingCapabilities Capabilities => IoRingPlatform.Capabilities;
 
     /// <summary>True when the calling code runs on a ring thread (of any pool).</summary>
     internal static bool IsOnRingThread => RingThread.Current is not null;
