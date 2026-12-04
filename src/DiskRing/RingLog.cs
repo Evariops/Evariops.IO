@@ -1,3 +1,5 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
@@ -125,6 +127,8 @@ public sealed class RingLog : IAsyncDisposable, IOpTarget
             // A writer that never left would hold the batch, and the records of the others in it, for ever.
             LogRecord waiter = unused = RentRecord();
             (Batch batch, int place) = Reserve(record.Length); // throws when the log is full
+            if ((uint)place > (uint)(_maxBatch - record.Length))
+                FailOutsideBatch(batch, place, record.Length); // the copy below would write outside the batch's memory
             unused = null;
             record.CopyTo(RawMemory.Span(batch.Memory + place, record.Length));
             waiter.Arm(_file.Pool);
@@ -146,6 +150,22 @@ public sealed class RingLog : IAsyncDisposable, IOpTarget
             if (Interlocked.Decrement(ref _hot.Appending) == 0 && Volatile.Read(ref _disposed) != 0)
                 CheckDrained();
         }
+    }
+
+    /// <summary>
+    /// A reservation that ends beyond its batch: <see cref="Reserve"/> is broken, which cannot happen unless the state
+    /// word lies. Copied, the record would overwrite whatever follows the batch in native memory. The log fails instead:
+    /// the writer leaves the batch (a writer that stayed would hold it, and every record in it, for ever), the batch is
+    /// retired with the error when its turn comes (nothing written), and every record from then on fails.
+    /// </summary>
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private void FailOutsideBatch(Batch batch, int place, int length)
+    {
+        Interlocked.CompareExchange(ref _error, new LogError(unchecked((int)0x8000FFFF) /* E_UNEXPECTED */, Volatile.Read(ref batch.Offset) + place), null);
+        long state = Interlocked.Add(ref batch.State, -WriterUnit); // after the error: whoever writes the batch sees it
+        if (state < 0 && Writers(state) == 0)
+            _ready.Enqueue(_batches, batch.Index);
+        throw new InvalidOperationException($"The log reserved bytes {place} to {place + length} of a {_maxBatch}-byte batch: it is failed, no record is written any more.");
     }
 
     private int Aligned(long bytes) => (int)((bytes + _file.AlignmentMask) & ~(long)_file.AlignmentMask);
