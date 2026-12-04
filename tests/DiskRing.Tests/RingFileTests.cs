@@ -31,8 +31,8 @@ public sealed class RingFileTests : IAsyncLifetime
         return path;
     }
 
-    private RingFile Open(string path, FileAccess access = FileAccess.Read, RingFileOptions options = RingFileOptions.Unbuffered) =>
-        RingFile.Open(path, FileMode.Open, access, FileShare.ReadWrite, options, _pool);
+    private RingFile Open(string path, FileAccess access = FileAccess.Read, bool buffered = false) =>
+        RingFile.Open(path, FileMode.Open, access, FileShare.ReadWrite, buffered, _pool);
 
     // ---- consumers off the rings (pump mode: lock-free hand-over between the ring and the consumer) ----
 
@@ -96,7 +96,7 @@ public sealed class RingFileTests : IAsyncLifetime
         {
             await Task.Run(async () =>
             {
-                IAsyncEnumerator<IoBlock> blocks = (round % 2 == 0 ? file.ScanAsync(chunkSize: 65536) : file.ReadManyAsync(new long[] { 0, 65536, 131072 }, 4096)).GetAsyncEnumerator();
+                IAsyncEnumerator<IoBlock> blocks = (round % 2 == 0 ? file.ScanAsync(0, -1, 65536) : file.ReadManyAsync(new long[] { 0, 65536, 131072 }, 4096)).GetAsyncEnumerator();
                 Assert.True(await blocks.MoveNextAsync());
                 ValueTask first = blocks.DisposeAsync();
                 ValueTask second = blocks.DisposeAsync();
@@ -116,7 +116,6 @@ public sealed class RingFileTests : IAsyncLifetime
     {
         using RingFile file = Open(NewContentFile(1 << 20));
         using IoLease lease = await file.ReadAsync(8192, 4096);
-        Assert.Equal(8192, lease.Offset);
         Assert.Equal(4096, lease.Length);
         for (int i = 0; i < lease.Length; i++)
             Assert.Equal(Expected(8192 + i), lease.Span[i]);
@@ -183,7 +182,7 @@ public sealed class RingFileTests : IAsyncLifetime
     [Fact]
     public async Task Buffered_files_accept_any_offset_and_length()
     {
-        using RingFile file = Open(NewContentFile(10_000), options: RingFileOptions.None);
+        using RingFile file = Open(NewContentFile(10_000), buffered: true);
         using IoLease lease = await file.ReadAsync(123, 777);
         Assert.Equal(777, lease.Length);
         Assert.Equal(Expected(123), lease.Span[0]);
@@ -340,7 +339,7 @@ public sealed class RingFileTests : IAsyncLifetime
             {
                 Rings = 8, Depth = 8, Buffers = 0, BufferSize = 4096,
             });
-            using RingFile nul = RingFile.Open(OperatingSystem.IsWindows() ? @"\\.\NUL" : "/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
+            using RingFile nul = RingFile.Open(OperatingSystem.IsWindows() ? @"\\.\NUL" : "/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, pool: pool);
             long writes = 0;
             await Parallel.ForAsync(0, 64, new ParallelOptions { MaxDegreeOfParallelism = 64 }, async (task, _) =>
             {
@@ -500,7 +499,7 @@ public sealed class RingFileTests : IAsyncLifetime
         var rng = new Random(parallelism);
         using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool))
         {
-            await using RingWriter writer = file.CreateWriter(parallelism: parallelism, bufferCount: 4, bufferSize: 64 * 1024);
+            await using RingWriter writer = file.CreateWriter(0, parallelism, bufferCount: 4, bufferSize: 64 * 1024);
             long position = 0;
             while (position < total)
             {
@@ -533,7 +532,7 @@ public sealed class RingFileTests : IAsyncLifetime
         byte[] data = Enumerable.Range(0, 1 << 20).Select(i => Expected(i)).ToArray();
         using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool))
         {
-            await using RingWriter writer = file.CreateWriter(bufferCount: 2, bufferSize: 64 * 1024);
+            await using RingWriter writer = file.CreateWriter(0, parallelism: 2, bufferCount: 2, bufferSize: 64 * 1024);
             for (int i = 0; i < 8; i++)
                 await writer.WriteAsync(data);
         }
@@ -546,7 +545,7 @@ public sealed class RingFileTests : IAsyncLifetime
     {
         string path = NewPath();
         using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool);
-        RingWriter writer = file.CreateWriter(bufferCount: 2, bufferSize: 4096);
+        RingWriter writer = file.CreateWriter(0, parallelism: 2, bufferCount: 2, bufferSize: 4096);
         bool threw = false;
         try
         {

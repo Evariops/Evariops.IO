@@ -336,7 +336,7 @@ internal static partial class Quick
     private static Setup AsyncNul(RingPoolOptions options)
     {
         RingPool pool = NewPool(options);
-        RingFile nul = RingFile.Open(OperatingSystem.IsLinux() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
+        RingFile nul = RingFile.Open(OperatingSystem.IsLinux() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, pool: pool);
         return new Setup(() =>
         {
             long n = Harness.WaitFor(pool.Run(async () =>
@@ -513,7 +513,7 @@ internal static partial class Quick
         bool ring = mode is StreamMode.RingCopy or StreamMode.RingCopyOnRing or StreamMode.RingRead;
         RingPool? pool = ring ? NewPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = Large }) : null;
         Stream stream = ring
-            ? RingStream.OpenRead(s_stream, pool: pool)
+            ? RingFile.Open(s_stream, pool: pool).CreateReadStream(leaveOpen: false)
             : new FileStream(s_stream, new FileStreamOptions { Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.Read, BufferSize = 0, Options = FileOptions.Asynchronous | FileOptions.SequentialScan });
         return new Setup(() =>
         {

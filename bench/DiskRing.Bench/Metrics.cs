@@ -359,7 +359,7 @@ internal static unsafe class Fingerprint
         byte* output = stackalloc byte[352];
         new Span<byte>(output, 352).Clear();
         uint returned;
-        if (BenchNative.DeviceIoControl(handle, Native.FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
+        if (BenchNative.DeviceIoControl(handle, BenchNative.FSCTL_MANAGE_BYPASS_IO, input, 24, output, 352, &returned, 0) == 0)
             return $"query failed ({Marshal.GetLastPInvokeError()})";
         int status = *(int*)(output + 24);
         if (status == 0)

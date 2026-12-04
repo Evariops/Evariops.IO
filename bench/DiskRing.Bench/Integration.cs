@@ -608,7 +608,7 @@ internal static partial class Quick
                 Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.ReadWrite, BufferSize = 0,
                 Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
             })),
-            ScanApi.RingStream => ReadStream(load, file!.CreateReadStream(chunkSize: chunkSize)),
+            ScanApi.RingStream => ReadStream(load, RingStream.ForReading(file!, 0, chunkSize, ownsFile: false)),
             _ => ReadScan(load, file!, chunkSize),
         });
 
@@ -668,7 +668,7 @@ internal static partial class Quick
         long[] counts = load.Counts;
         while (!load.Stop)
         {
-            await foreach (IoBlock block in file.ScanAsync(chunkSize: chunkSize))
+            await foreach (IoBlock block in file.ScanAsync(0, -1, chunkSize))
             {
                 counts[0] += block.Length;
                 if (load.Stop)

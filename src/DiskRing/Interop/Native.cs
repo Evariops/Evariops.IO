@@ -107,7 +107,6 @@ internal static class Native
     public const int FileStorageInfo = 16;
     public const int FileAllocationInfo = 5;
 
-    public const uint FSCTL_MANAGE_BYPASS_IO = 0x00090448;
 
     // ---- I/O ring -------------------------------------------------------------------------------
 
@@ -226,10 +225,6 @@ internal static class Native
 
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int SetFileValidData(SafeFileHandle handle, long validDataLength);
-
-    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
-    public static extern int DeviceIoControl(SafeFileHandle handle, uint code, ref byte input, uint inputSize, ref byte output, uint outputSize,
-        out uint bytesReturned, nint overlapped);
 
     // ---- Events, waits, threads -----------------------------------------------------------------
 

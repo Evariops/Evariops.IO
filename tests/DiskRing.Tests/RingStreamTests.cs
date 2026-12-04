@@ -31,16 +31,16 @@ public sealed class RingStreamTests : IAsyncLifetime
         return path;
     }
 
-    private RingFile Open(string path, RingFileOptions options = RingFileOptions.Unbuffered) =>
-        RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, options, _pool);
+    private RingFile Open(string path, bool buffered = false) =>
+        RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, buffered, _pool);
 
     [Theory]
-    [InlineData(RingFileOptions.Unbuffered)]
-    [InlineData(RingFileOptions.None)]
-    public async Task CopyToAsync_copies_the_whole_file(RingFileOptions options)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CopyToAsync_copies_the_whole_file(bool buffered)
     {
         byte[] content = Content(1_000_003); // not a multiple of the sector or chunk size
-        using RingFile file = Open(NewContentFile(content), options);
+        using RingFile file = Open(NewContentFile(content), buffered);
         await using RingStream stream = file.CreateReadStream();
         var copy = new MemoryStream();
 
@@ -72,14 +72,14 @@ public sealed class RingStreamTests : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(RingFileOptions.Unbuffered)]
-    [InlineData(RingFileOptions.None)]
-    public async Task CopyToAsync_copies_every_byte_to_a_consumer_of_varying_pace(RingFileOptions options)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CopyToAsync_copies_every_byte_to_a_consumer_of_varying_pace(bool buffered)
     {
         for (int round = 0; round < 20; round++)
         {
             byte[] content = Content(1_000_003 + round * 4099);
-            using RingFile file = Open(NewContentFile(content), options);
+            using RingFile file = Open(NewContentFile(content), buffered);
             await using RingStream stream = file.CreateReadStream();
             var copy = new JitteryStream(round);
             await stream.CopyToAsync(copy);
@@ -146,7 +146,7 @@ public sealed class RingStreamTests : IAsyncLifetime
     {
         string path = NewPath();
         byte[] content = Content(3_000_001);
-        await using (RingStream stream = RingStream.OpenWrite(path, pool: _pool))
+        await using (RingStream stream = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool).CreateWriteStream(leaveOpen: false))
         {
             Assert.False(stream.CanSeek);
             for (int offset = 0, size = 1; offset < content.Length; offset += size, size = size * 7 % 100_003 + 1)
@@ -162,10 +162,10 @@ public sealed class RingStreamTests : IAsyncLifetime
     public async Task Owning_streams_close_the_file()
     {
         string path = NewPath();
-        await using (RingStream writer = RingStream.OpenWrite(path, pool: _pool))
+        await using (RingStream writer = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool).CreateWriteStream(leaveOpen: false))
             await writer.WriteAsync(Content(5000));
 
-        await using (RingStream reader = RingStream.OpenRead(path, pool: _pool))
+        await using (RingStream reader = RingFile.Open(path, pool: _pool).CreateReadStream(leaveOpen: false))
             Assert.Equal(5000, (await ReadAll(reader)).Length);
 
         File.Delete(path); // would fail if a handle were still open
@@ -204,7 +204,7 @@ public sealed class RingStreamTests : IAsyncLifetime
     public async Task Synchronous_dispose_is_refused_and_leaves_the_stream_open()
     {
         string path = NewPath();
-        RingStream stream = RingStream.OpenWrite(path, pool: _pool);
+        RingStream stream = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool).CreateWriteStream(leaveOpen: false);
         await stream.WriteAsync(Content(70_000));
 #pragma warning disable DR0002 // the refusal itself is what this test is about
         Assert.Throws<NotSupportedException>(stream.Dispose);

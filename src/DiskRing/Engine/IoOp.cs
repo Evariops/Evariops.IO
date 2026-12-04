@@ -388,7 +388,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
             if (!Succeeded && buffer >= 0)
                 Ring.ReleaseBuffer(buffer);
             Core.ThrowIfFailed();
-            return new IoLease(Ring, buffer, Offset, Bytes);
+            return new IoLease(Ring, buffer, Bytes);
         }
         finally
         {

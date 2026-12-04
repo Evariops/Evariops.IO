@@ -158,7 +158,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         await Task.Run(async () =>
         {
             int blocks = 0;
-            await foreach (IoBlock block in file.ScanAsync(chunkSize: 4096))
+            await foreach (IoBlock block in file.ScanAsync(0, -1, 4096))
             {
                 Assert.Equal(expected, block.Offset);
                 Assert.Equal(Expected(block.Offset), block.Span[0]);

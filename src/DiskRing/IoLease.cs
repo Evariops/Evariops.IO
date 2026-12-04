@@ -11,16 +11,12 @@ public readonly struct IoLease : IDisposable
     private readonly RingThread? _ring;
     private readonly int _buffer;
 
-    internal IoLease(RingThread ring, int buffer, long offset, int length)
+    internal IoLease(RingThread ring, int buffer, int length)
     {
         _ring = ring;
         _buffer = buffer;
-        Offset = offset;
         Length = length;
     }
-
-    /// <summary>File offset the bytes were read from.</summary>
-    public long Offset { get; }
 
     /// <summary>Bytes read (less than requested at end of file).</summary>
     public int Length { get; }
@@ -59,7 +55,7 @@ public readonly struct IoBlock
         Length = length;
     }
 
-    /// <summary>Index of the offset (<see cref="RingFile.ReadManyAsync"/>) or chunk number (<see cref="RingFile.ScanAsync"/>).</summary>
+    /// <summary>Index of the offset (<see cref="RingFile.ReadManyAsync"/>) or chunk number (<see cref="RingFile.ScanAsync(long, long)"/>).</summary>
     public int Index { get; }
 
     /// <summary>File offset of the block.</summary>

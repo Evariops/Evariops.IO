@@ -26,7 +26,7 @@ public sealed class RingOverloadedException : IOException
 public sealed class IoRingException : IOException
 {
     /// <summary>Creates the exception for an operation at <paramref name="offset"/> that failed with <paramref name="hresult"/>.</summary>
-    public IoRingException(int hresult, long offset)
+    internal IoRingException(int hresult, long offset)
         : base(Describe(hresult, offset))
     {
         HResult = hresult;

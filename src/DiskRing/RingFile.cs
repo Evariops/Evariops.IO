@@ -1,35 +1,13 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using DiskRing.Interop;
 using Microsoft.Win32.SafeHandles;
 using static DiskRing.Interop.Native;
 
 namespace DiskRing;
-
-/// <summary>How <see cref="RingFile.Open"/> opens a file.</summary>
-[Flags]
-public enum RingFileOptions
-{
-    /// <summary>The OS file cache is used, writes are not write-through.</summary>
-    None = 0,
-
-    /// <summary>Bypass the OS file cache (FILE_FLAG_NO_BUFFERING). Offsets, lengths and caller memory must be sector-aligned.</summary>
-    Unbuffered = 1,
-
-    /// <summary>Every write goes through the device cache (FILE_FLAG_WRITE_THROUGH / FUA).</summary>
-    WriteThrough = 2,
-
-    /// <summary>Cache-manager hint for buffered sequential access.</summary>
-    SequentialScan = 4,
-
-    /// <summary>Cache-manager hint for buffered random access.</summary>
-    RandomAccess = 8,
-}
 
 /// <summary>What <see cref="RingFile.FlushAsync"/> persists.</summary>
 public enum FlushMode
@@ -216,19 +194,19 @@ public sealed class RingFile : IDisposable
     }
 
     /// <summary>The file's handle (or descriptor on Linux).</summary>
-    public SafeFileHandle Handle { get; }
+    internal SafeFileHandle Handle { get; }
 
     /// <summary>The path the file was opened with.</summary>
-    public string Path { get; }
+    internal string Path { get; }
 
     /// <summary>Whether the OS file cache is bypassed: offsets, lengths and caller memory must then be aligned on <see cref="Alignment"/>.</summary>
-    public bool Unbuffered { get; }
+    internal bool Unbuffered { get; }
 
     /// <summary>Required alignment, in bytes, of offsets, lengths and caller memory (1 when the file is buffered).</summary>
     public int Alignment { get; }
 
     /// <summary>The pool that runs this file's operations.</summary>
-    public RingPool Pool => _pool ?? RingPool.Shared;
+    internal RingPool Pool => _pool ?? RingPool.Shared;
 
     /// <summary>The file's length, in bytes.</summary>
     public long Length => RandomAccess.GetLength(Handle);
@@ -247,10 +225,14 @@ public sealed class RingFile : IDisposable
     /// in the kernel (measured with 256 writers: 484K writes/s with ReadWrite, 237K with Read).
     /// Linux has no share modes: ignored there (every ring uses the descriptor of the file: measured as fast as one per ring).
     /// </param>
-    /// <param name="options">Unbuffered (default; O_DIRECT on Linux), write-through (O_DSYNC) and cache hints.</param>
+    /// <param name="buffered">
+    /// Use the OS file cache. Default false: the cache is bypassed (FILE_FLAG_NO_BUFFERING, O_DIRECT on Linux), and
+    /// offsets, lengths and memory must be multiples of <see cref="Alignment"/>. Never mix buffered and unbuffered
+    /// access to one file.
+    /// </param>
     /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
-        FileShare? share = null, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
+        FileShare? share = null, bool buffered = false, RingPool? pool = null)
     {
         FileShare sharing = share ?? (access.HasFlag(FileAccess.Write) ? FileShare.ReadWrite : FileShare.Read);
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -259,13 +241,11 @@ public sealed class RingFile : IDisposable
 
         string fullPath = System.IO.Path.GetFullPath(path);
         if (OperatingSystem.IsLinux())
-            return OpenLinux(fullPath, mode, access, options, pool);
+            return OpenLinux(fullPath, mode, access, !buffered, pool);
         uint desired = (access.HasFlag(FileAccess.Read) ? GENERIC_READ : 0) | (access.HasFlag(FileAccess.Write) ? GENERIC_WRITE : 0);
         uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED; // a synchronous handle serializes the ring
-        if (options.HasFlag(RingFileOptions.Unbuffered)) flags |= FILE_FLAG_NO_BUFFERING;
-        if (options.HasFlag(RingFileOptions.WriteThrough)) flags |= FILE_FLAG_WRITE_THROUGH;
-        if (options.HasFlag(RingFileOptions.SequentialScan)) flags |= FILE_FLAG_SEQUENTIAL_SCAN;
-        if (options.HasFlag(RingFileOptions.RandomAccess)) flags |= FILE_FLAG_RANDOM_ACCESS;
+        if (!buffered)
+            flags |= FILE_FLAG_NO_BUFFERING;
 
         // FileMode values 1..5 are exactly the Win32 creation dispositions.
         SafeFileHandle handle = CreateFileW(fullPath, desired, (uint)sharing, 0, (uint)mode, flags, 0);
@@ -276,14 +256,14 @@ public sealed class RingFile : IDisposable
             throw new IOException($"Cannot open '{fullPath}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
         }
 
-        return new RingFile(handle, fullPath, options.HasFlag(RingFileOptions.Unbuffered), pool, desired, (uint)sharing, flags);
+        return new RingFile(handle, fullPath, !buffered, pool, desired, (uint)sharing, flags);
     }
 
     /// <summary>
-    /// Linux: open(2). Unbuffered is O_DIRECT, WriteThrough is O_DSYNC, the cache hints become posix_fadvise.
-    /// There are no share modes: <see cref="FileShare"/> is ignored, as by most Linux programs.
+    /// Linux: open(2), unbuffered is O_DIRECT. There are no share modes: <see cref="FileShare"/> is ignored, as by most
+    /// Linux programs.
     /// </summary>
-    private static RingFile OpenLinux(string path, FileMode mode, FileAccess access, RingFileOptions options, RingPool? pool)
+    private static RingFile OpenLinux(string path, FileMode mode, FileAccess access, bool unbuffered, RingPool? pool)
     {
         int flags = Linux.O_CLOEXEC | access switch
         {
@@ -298,8 +278,8 @@ public sealed class RingFile : IDisposable
             FileMode.Truncate => Linux.O_TRUNC,
             _ => 0,
         };
-        if (options.HasFlag(RingFileOptions.Unbuffered)) flags |= Linux.O_DIRECT;
-        if (options.HasFlag(RingFileOptions.WriteThrough)) flags |= Linux.O_DSYNC;
+        if (unbuffered)
+            flags |= Linux.O_DIRECT;
 
         SafeFileHandle handle = OpenLinux(path, flags);
         if (handle.IsInvalid)
@@ -310,10 +290,7 @@ public sealed class RingFile : IDisposable
             throw errno == Linux.ENOENT ? new FileNotFoundException(message, path) : new IOException(message, Linux.StatusFromErrno(errno));
         }
 
-        int advice = options.HasFlag(RingFileOptions.SequentialScan) ? Linux.POSIX_FADV_SEQUENTIAL : options.HasFlag(RingFileOptions.RandomAccess) ? Linux.POSIX_FADV_RANDOM : 0;
-        if (advice != 0)
-            Linux.posix_fadvise((int)handle.DangerousGetHandle(), 0, 0, advice);
-        return new RingFile(handle, path, options.HasFlag(RingFileOptions.Unbuffered), pool, access: (uint)access, share: 0, flags: (uint)flags);
+        return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
     }
 
     private static SafeFileHandle OpenLinux(string path, int flags)
@@ -359,7 +336,7 @@ public sealed class RingFile : IDisposable
     /// for the file system to convert them (measured: 2.7 times slower commits than on written extents). For a log
     /// or any file of durable writes, use <see cref="TrySetValidLength"/>, which leaves written extents.
     /// </remarks>
-    public void Preallocate(long bytes)
+    internal void Preallocate(long bytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         if (OperatingSystem.IsLinux())
@@ -443,43 +420,6 @@ public sealed class RingFile : IDisposable
             RawMemory.Free(zeros);
             Linux.close(zfd);
         }
-    }
-
-    /// <summary>
-    /// Asks the file system for BypassIO on this file: reads then skip the file-system and filter stack
-    /// (Windows 11). Returns false with the name of the driver that refuses it (BitLocker, a filter...).
-    /// </summary>
-    public bool TryEnableBypassIo(out string? blockedBy)
-    {
-        if (OperatingSystem.IsLinux())
-        {
-            blockedBy = "BypassIO is a Windows feature (O_DIRECT already goes from the file system to the block layer).";
-            return false;
-        }
-
-        // FS_BPIO_INPUT (24 bytes) and FS_BPIO_OUTPUT (352 bytes): the status at 24, then the name of the driver that
-        // refuses BypassIO (its length in bytes at 28, 32 characters at 30) and its reason (length at 94, 128 characters at 96)
-        Span<byte> input = stackalloc byte[24];
-        input.Clear();
-        BinaryPrimitives.WriteInt32LittleEndian(input, 1); // FS_BPIO_OP_ENABLE
-        Span<byte> output = stackalloc byte[352];
-        output.Clear();
-        if (DeviceIoControl(Handle, FSCTL_MANAGE_BYPASS_IO, ref input[0], (uint)input.Length, ref output[0], (uint)output.Length, out _, 0) == 0)
-        {
-            blockedBy = Marshal.GetPInvokeErrorMessage(Marshal.GetLastPInvokeError());
-            return false;
-        }
-
-        if (BinaryPrimitives.ReadInt32LittleEndian(output[24..]) == 0)
-        {
-            blockedBy = null;
-            return true;
-        }
-
-        string driver = Encoding.Unicode.GetString(output.Slice(30, Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(output[28..]) / 2, 32) * 2));
-        string reason = Encoding.Unicode.GetString(output.Slice(96, Math.Min(BinaryPrimitives.ReadUInt16LittleEndian(output[94..]) / 2, 128) * 2));
-        blockedBy = $"{driver}: {reason}";
-        return false;
     }
 
     internal static bool TryEnablePrivilege(string name)
@@ -619,7 +559,7 @@ public sealed class RingFile : IDisposable
         if (!IoRingPlatform.Capabilities.SupportsScatterGather)
             throw new PlatformNotSupportedException("Scatter/gather needs I/O ring version 4 (Windows 11 24H2 or later).");
         if (!Unbuffered)
-            throw new InvalidOperationException("Scatter/gather needs a file opened with RingFileOptions.Unbuffered.");
+            throw new InvalidOperationException("Scatter/gather needs an unbuffered file.");
         if (pages.IsEmpty)
             throw new ArgumentException("At least one page is needed.", nameof(pages));
         CheckAligned(offset, pages.Length * 4096);
@@ -655,15 +595,18 @@ public sealed class RingFile : IDisposable
         new(this, offsets, length, 0, 0, scan: false);
 
     /// <summary>
-    /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until
-    /// the next iteration. The scan reads into its own window of chunks, not into the pool's lease buffers,
-    /// and its read-ahead follows the consumer: one small chunk in flight at first, more and larger ones each
-    /// time the consumer has to wait for the device. With <paramref name="chunkSize"/> 0 (default), chunks grow
-    /// from 128 KiB to 4 MiB (a fast consumer pays 60 µs of CPU per MiB instead of 150 with 256 KiB chunks; a
-    /// slow one keeps a quarter of a megabyte), and a range of at most 1 MiB (a small file) is read in one request;
-    /// a given size is kept (at most 8 MiB).
+    /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until the next
+    /// iteration. The scan reads into its own window of chunks, not into the pool's lease buffers, and its read-ahead
+    /// follows the consumer: chunks grow from 128 KiB to 4 MiB, and from one to four in flight, each time the consumer
+    /// has to wait for the device (a fast consumer pays 60 µs of CPU per MiB instead of 150 with 256 KiB chunks; a slow
+    /// one keeps a quarter of a megabyte). A range of at most 1 MiB (a small file) is read in one request.
     /// </summary>
-    public BlockSequence ScanAsync(long offset = 0, long length = -1, int chunkSize = 0) =>
+    /// <param name="offset">File offset of the first byte (sector-aligned for unbuffered files).</param>
+    /// <param name="length">Bytes to read (default: up to the end of the file).</param>
+    public BlockSequence ScanAsync(long offset = 0, long length = -1) => ScanAsync(offset, length, chunkSize: 0);
+
+    /// <summary>A scan with a fixed chunk size (at most 8 MiB; 0: adaptive).</summary>
+    internal BlockSequence ScanAsync(long offset, long length, int chunkSize) =>
         new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
 
     /// <summary>
@@ -677,7 +620,7 @@ public sealed class RingFile : IDisposable
     /// Writes of the log in flight at once (default 16). Measured with 256 committers of 4 KiB records on an NVMe
     /// drive: 1 write in flight 218K commits/s, 4 518K, 16 886K (when appends still took a lock; 1.36M with 16 since).
     /// </param>
-    public RingLog CreateLog(long start, long length, int maxBatchSize = 64 << 10, int maxWritesInFlight = 16)
+    internal RingLog CreateLog(long start, long length, int maxBatchSize = 64 << 10, int maxWritesInFlight = 16)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(length, 0);
         if (maxBatchSize < 4096 || maxBatchSize > 16 << 20 || (maxBatchSize & 4095) != 0)
@@ -688,31 +631,30 @@ public sealed class RingFile : IDisposable
         return new RingLog(this, start, length, maxBatchSize, maxWritesInFlight);
     }
 
-    /// <summary>Sequential write-behind stream starting at <paramref name="offset"/>.</summary>
-    /// <param name="parallelism">
-    /// Rings that share the writes (default 2): BitLocker encrypts on the submitting thread, so one ring is the
-    /// bottleneck of a fast device (rewrite from thread-pool code: 11.6 GB/s with 1 ring, 12.2 with 2 or 4;
-    /// from code running on a ring: 9.6, 11.0 and 11.7). No gain when the file grows as it is written.
-    /// </param>
+    /// <summary>
+    /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings
+    /// (BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device: rewrite from
+    /// thread-pool code 11.6 GB/s with 1 ring, 12.2 with 2 or 4).
+    /// </summary>
     /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
-    /// <param name="bufferCount">Buffers owned by the writer: how many can be in flight at once.</param>
-    /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
-    public RingWriter CreateWriter(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) =>
+    public RingWriter CreateWriter(long offset = 0) => new(this, offset, parallelism: 2, bufferCount: 8, bufferSize: 0);
+
+    /// <summary>A writer with its own number of rings, buffers and buffer size (default 1 MiB, multiple of 4096).</summary>
+    internal RingWriter CreateWriter(long offset, int parallelism, int bufferCount, int bufferSize) =>
         new(this, offset, parallelism, bufferCount, bufferSize);
 
-    /// <summary>A seekable read <see cref="Stream"/> with read-ahead, starting at <paramref name="offset"/> (any offset). The stream does not own the file.</summary>
-    /// <param name="offset">Initial position.</param>
-    /// <param name="chunkSize">Size of each read (default: grows from 128 KiB to 4 MiB with the consumer; otherwise a sector multiple, at most 8 MiB).</param>
-    public RingStream CreateReadStream(long offset = 0, int chunkSize = 0) =>
-        RingStream.ForReading(this, offset, chunkSize, ownsFile: false);
+    /// <summary>A seekable read <see cref="Stream"/> with read-ahead (like <see cref="ScanAsync(long, long)"/>), starting at <paramref name="offset"/>.</summary>
+    /// <param name="offset">Initial position (any offset).</param>
+    /// <param name="leaveOpen">False: disposing the stream closes this file (a stream handed to code that disposes it).</param>
+    public RingStream CreateReadStream(long offset = 0, bool leaveOpen = true) =>
+        RingStream.ForReading(this, offset, chunkSize: 0, ownsFile: !leaveOpen);
 
-    /// <summary>A forward-only write <see cref="Stream"/> (write-behind, see <see cref="CreateWriter"/>). The stream does not own the file.</summary>
+    /// <summary>A forward-only write <see cref="Stream"/>, written behind like <see cref="CreateWriter(long)"/>.</summary>
     /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
-    /// <param name="parallelism">Rings that share the writes.</param>
-    /// <param name="bufferCount">Buffers owned by the stream: how many can be in flight at once.</param>
-    /// <param name="bufferSize">Size of each buffer (default 1 MiB, multiple of 4096).</param>
-    public RingStream CreateWriteStream(long offset = 0, int parallelism = 2, int bufferCount = 8, int bufferSize = 0) =>
-        RingStream.ForWriting(this, offset, parallelism, bufferCount, bufferSize, ownsFile: false);
+    /// <param name="leaveOpen">False: disposing the stream closes this file.</param>
+    public RingStream CreateWriteStream(long offset = 0, bool leaveOpen = true) =>
+        RingStream.ForWriting(this, offset, parallelism: 2, bufferCount: 8, bufferSize: 0, ownsFile: !leaveOpen);
+
 
     // =============================================================================================
     // Plumbing

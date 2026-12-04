@@ -331,7 +331,7 @@ internal static partial class Quick
             for (int n = 0; !load.Stop; n++)
             {
                 using RingFile file = RingFile.Open(Path.Combine(dir, $"newfile-quick-{n & 1}.bin"), FileMode.Create, FileAccess.ReadWrite, pool: pool);
-                await using RingWriter w = file.CreateWriter(0, parallelism);
+                await using RingWriter w = file.CreateWriter(0, parallelism, bufferCount: 8, bufferSize: 0);
                 for (int i = 0; i < 512 && !load.Stop; i++)
                 {
                     await w.WriteAsync(chunk);

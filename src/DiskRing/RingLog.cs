@@ -27,7 +27,7 @@ namespace DiskRing;
 /// with the others; the batch is closed by CAS when it is full or when a write slot is free, and any thread may
 /// install the batch that follows it.</para>
 /// </remarks>
-public sealed class RingLog : IAsyncDisposable, IOpTarget
+internal sealed class RingLog : IAsyncDisposable, IOpTarget
 {
     // The state of a batch, one word changed by CAS: generation (bits 0-21: the installation the word belongs to, so
     // that a thread holding a batch recycled meanwhile fails its CAS), reserved bytes (22-46), writers still copying

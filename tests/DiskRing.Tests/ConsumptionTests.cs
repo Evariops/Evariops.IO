@@ -244,7 +244,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         var lengths = new List<int>();
         var copy = new MemoryStream();
-        await foreach (IoBlock chunk in file.ScanAsync(chunkSize: 1 << 20))
+        await foreach (IoBlock chunk in file.ScanAsync(0, -1, 1 << 20))
         {
             lengths.Add(chunk.Length);
             copy.Write(chunk.Span);
@@ -620,7 +620,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             var copy = new MemoryStream();
             if (i % 2 == 0)
             {
-                await foreach (IoBlock chunk in file.ScanAsync(chunkSize: 64 * 1024))
+                await foreach (IoBlock chunk in file.ScanAsync(0, -1, 64 * 1024))
                     copy.Write(chunk.Span);
             }
             else

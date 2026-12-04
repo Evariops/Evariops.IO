@@ -81,24 +81,24 @@ public sealed record RingPoolOptions
     /// </summary>
     public int QueueLimit { get; init; }
 
+    // ---- Internal options: the measured defaults, kept adjustable for the benchmark (docs/design.md) ----------------
+
     /// <summary>
     /// How long an idle ring keeps polling its completion queue before sleeping, whatever it has in flight
     /// (default: zero, the ring decides by itself). Trades CPU for latency: measured on one NVMe, 2 ms of spin took
     /// QD1 reads from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read. A ring asked to spin no longer
     /// runs solo operations as blocking calls (that would block it where it is meant to poll).
     /// </summary>
-    public TimeSpan SpinBeforeSleep { get; init; }
+    internal TimeSpan SpinBeforeSleep { get; init; }
 
     /// <summary>
     /// When code outside the pool (thread pool, ASP.NET...) awaits an operation, resume it on the ring thread
     /// instead of the thread pool: from then on that code runs on the ring and its next operations skip the
-    /// inbox. About 30 % less CPU per operation, and the fastest way to call DiskRing from ordinary async code
-    /// (measured: 880K random reads/s on 16 rings vs 856K for RandomAccess.ReadAsync). The price: that code
-    /// must never block, or it freezes the ring. Default: false.
+    /// inbox. With 256 callers: 1.05-1.09M random reads/s against 0.94-0.98M in the default (adaptive) mode, the
+    /// same as code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>; no difference with 16. The
+    /// price: no code of the process may ever block after awaiting this pool, or it freezes a ring. Default: false.
     /// </summary>
-    public bool ResumeCallersOnRing { get; init; }
-
-    // ---- Internal options: the measured defaults, kept adjustable for the benchmark (docs/design.md) ----------------
+    internal bool ResumeCallersOnRing { get; init; }
 
     /// <summary>
     /// Ring threads run above normal priority: they sleep most of the time and must run promptly when an
@@ -394,7 +394,7 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>The options, defaults resolved.</summary>
-    public RingPoolOptions Options { get; }
+    internal RingPoolOptions Options { get; }
 
     /// <summary>Number of rings (and of ring threads).</summary>
     public int RingCount => _rings.Length;
@@ -406,7 +406,7 @@ public sealed class RingPool : IAsyncDisposable
     public static IoRingCapabilities Capabilities => IoRingPlatform.Capabilities;
 
     /// <summary>True when the calling code runs on a ring thread (of any pool).</summary>
-    public static bool IsOnRingThread => RingThread.Current is not null;
+    internal static bool IsOnRingThread => RingThread.Current is not null;
 
     internal RingThread[] Rings => _rings;
 
@@ -433,7 +433,7 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>Runs one body per ring, concurrently, each on its own ring thread (index = ring number).</summary>
-    public Task ForEachRing(Func<int, ValueTask> body)
+    internal Task ForEachRing(Func<int, ValueTask> body)
     {
         ArgumentNullException.ThrowIfNull(body);
         var tasks = new Task[_rings.Length];
@@ -687,7 +687,7 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included). Linux: nanoseconds of CPU time.</summary>
-    public ulong RingCycles
+    internal ulong RingCycles
     {
         get
         {

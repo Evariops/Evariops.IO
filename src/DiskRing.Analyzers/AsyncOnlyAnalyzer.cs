@@ -54,14 +54,17 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
         context.RegisterCompilationStartAction(start =>
         {
-            // The rules are about DiskRing: nothing to look at in a compilation that does not know it
-            INamedTypeSymbol? ringStream = start.Compilation.GetTypeByMetadataName("DiskRing.RingStream");
-            if (ringStream is null || ringStream.ContainingAssembly?.Name != Library)
+            // The rules are about DiskRing: nothing to look at in a compilation that does not know it. Its entry point
+            // anchors that test; RingStream only matters to DR0002.
+            INamedTypeSymbol? ringFile = start.Compilation.GetTypeByMetadataName("DiskRing.RingFile");
+            if (ringFile is null || ringFile.ContainingAssembly?.Name != Library)
                 return;
 
+            INamedTypeSymbol? ringStream = start.Compilation.GetTypeByMetadataName("DiskRing.RingStream");
             start.RegisterOperationAction(operation => AnalyzeInvocation(operation, ringStream), OperationKind.Invocation);
             start.RegisterOperationAction(AnalyzeResult, OperationKind.PropertyReference);
-            start.RegisterOperationAction(operation => AnalyzeUsing(operation, ringStream), OperationKind.Using, OperationKind.UsingDeclaration);
+            if (ringStream is not null)
+                start.RegisterOperationAction(operation => AnalyzeUsing(operation, ringStream), OperationKind.Using, OperationKind.UsingDeclaration);
         });
     }
 
@@ -82,14 +85,14 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
             context.ReportDiagnostic(Diagnostic.Create(s_blocking, reference.Syntax.GetLocation(), "Result"));
     }
 
-    private static void AnalyzeInvocation(OperationAnalysisContext context, INamedTypeSymbol ringStream)
+    private static void AnalyzeInvocation(OperationAnalysisContext context, INamedTypeSymbol? ringStream)
     {
         var invocation = (IInvocationOperation)context.Operation;
         IMethodSymbol method = invocation.TargetMethod;
         IOperation? instance = invocation.Instance;
         CancellationToken cancellationToken = context.CancellationToken;
 
-        if (instance is not null && Derives(instance.Type, ringStream))
+        if (ringStream is not null && instance is not null && Derives(instance.Type, ringStream))
         {
             if (AsynchronousCounterpart(method) is { } instead)
                 context.ReportDiagnostic(Diagnostic.Create(s_synchronousStream, invocation.Syntax.GetLocation(), method.Name, instead));

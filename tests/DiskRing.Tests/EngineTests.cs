@@ -217,7 +217,7 @@ public sealed class EngineTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
         string path = NewContentFile(8 << 20);
         using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
-        await using (RingWriter writer = file.CreateWriter(1 << 20, bufferCount: 4, bufferSize: 64 * 1024))
+        await using (RingWriter writer = file.CreateWriter(1 << 20, parallelism: 2, bufferCount: 4, bufferSize: 64 * 1024))
             await writer.WriteAsync(new byte[1 << 20]);
         Assert.Equal(8 << 20, file.Length);
     }

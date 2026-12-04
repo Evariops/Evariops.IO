@@ -5,7 +5,7 @@ namespace DiskRing;
 /// <summary>
 /// A <see cref="Stream"/> over a <see cref="RingFile"/>, for code that consumes streams: <c>CopyToAsync</c>,
 /// hashing, serializers, compression, HTTP responses. A read stream keeps a window of sequential reads in
-/// flight (like <see cref="RingFile.ScanAsync"/>) and can seek; a write stream writes behind (like
+/// flight (like <see cref="RingFile.ScanAsync(long, long)"/>) and can seek; a write stream writes behind (like
 /// <see cref="RingWriter"/>) and is forward-only.
 /// </summary>
 /// <remarks>
@@ -58,35 +58,6 @@ public sealed class RingStream : Stream
 
     internal static RingStream ForWriting(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize, bool ownsFile) =>
         new(file, ownsFile, offset, 0, file.CreateWriter(offset, parallelism, bufferCount, bufferSize));
-
-    /// <summary>Opens a file for sequential reading; the stream owns the file.</summary>
-    /// <param name="path">File to read.</param>
-    /// <param name="options">How the file is opened (default: unbuffered).</param>
-    /// <param name="pool">Rings that run the reads (default: <see cref="RingPool.Shared"/>).</param>
-    public static RingStream OpenRead(string path, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null) =>
-        ForReading(RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read, options, pool), 0, 0, ownsFile: true);
-
-    /// <summary>Creates (or overwrites) a file for sequential writing; the stream owns the file.</summary>
-    /// <param name="path">File to write.</param>
-    /// <param name="mode">How to open it: <see cref="FileMode.Create"/> replaces an existing file.</param>
-    /// <param name="options">How the file is opened (default: unbuffered).</param>
-    /// <param name="pool">Rings that run the writes (default: <see cref="RingPool.Shared"/>).</param>
-    public static RingStream OpenWrite(string path, FileMode mode = FileMode.Create, RingFileOptions options = RingFileOptions.Unbuffered, RingPool? pool = null)
-    {
-        RingFile file = RingFile.Open(path, mode, FileAccess.ReadWrite, share: null, options, pool);
-        try
-        {
-            return ForWriting(file, 0, 2, 8, 0, ownsFile: true);
-        }
-        catch
-        {
-            file.Dispose();
-            throw;
-        }
-    }
-
-    /// <summary>The file read or written.</summary>
-    public RingFile File => _file;
 
     /// <summary>True for a stream opened for reading, until it is disposed.</summary>
     public override bool CanRead => _writer is null && !_disposed;

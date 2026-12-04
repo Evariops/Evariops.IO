@@ -20,6 +20,7 @@ internal static unsafe class BenchNative
     private const string Kernel32 = "kernel32.dll";
 
     public const byte FILE_SKIP_SET_EVENT_ON_HANDLE = 2;
+    public const uint FSCTL_MANAGE_BYPASS_IO = 0x00090448;
     public const uint FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073;
     public const int ERROR_MORE_DATA = 234;
 
