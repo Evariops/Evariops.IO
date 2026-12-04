@@ -563,12 +563,16 @@ public sealed class RingFile : IDisposable
     public ValueTask<int> WriteGatherAsync(long offset, ReadOnlyMemory<Memory<byte>> pages, bool writeThrough = false, CancellationToken cancellationToken = default) =>
         StartPages(OpKind.WriteGather, offset, pages.Span, writeThrough, cancellationToken);
 
+    private const int MaxPages = int.MaxValue / 4096;
+
     private ValueTask<int> StartPages(OpKind kind, long offset, ReadOnlySpan<Memory<byte>> pages, bool writeThrough, CancellationToken cancellationToken)
     {
         if (!Unbuffered)
             throw new InvalidOperationException("Scatter/gather needs an unbuffered file.");
         if (pages.IsEmpty)
             throw new ArgumentException("At least one page is needed.", nameof(pages));
+        if (pages.Length > MaxPages)
+            throw new ArgumentOutOfRangeException(nameof(pages), pages.Length, $"An operation carries at most {MaxPages} pages (its length is an int).");
         CheckAligned(offset, pages.Length * 4096);
 
         RingThread ring = Admit();

@@ -63,13 +63,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     private Posted _posted;
 
-    // scatter/gather: segment list (pinned array, reused) and the pins that keep the pages in place
-    private ulong[]? _segments;
-    private MemoryHandle[]? _pagePins;
-    private int _pinned;
-
-    /// <summary>Entries in the segment list: one per page on Windows, one per run of contiguous pages on Linux.</summary>
-    public int Segments;
+    private PageList? _pages;                                              // scatter/gather: made at the first one, kept
+    private readonly OpTrace? _trace = TraceResets ? new OpTrace() : null; // EVARIOPS_IO_RINGS_TRACE_OPS=1
 
     public IoOp(RingThread ring)
     {
@@ -86,65 +81,18 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Address = window.Address(slot);
     }
 
-    /// <summary>
-    /// Pins each 4 KiB page and points <see cref="Address"/> at their list: one address per page on Windows
-    /// (FILE_SEGMENT_ELEMENT[]); on Linux one iovec per run of pages that follow each other in memory (pages of
-    /// one RingMemory block are one iovec, which also keeps the request under the device's segment limit).
-    /// </summary>
+    /// <summary>Scatter/gather: pins the pages and points <see cref="Address"/> at their segment list (<see cref="PageList.Set"/>).</summary>
     public void SetPages(ReadOnlySpan<Memory<byte>> pages)
     {
-        bool linux = OperatingSystem.IsLinux();
-        int stride = linux ? 2 : 1;
-        if (_segments is null || _segments.Length < pages.Length * stride)
-        {
-            int capacity = Math.Max(16, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)pages.Length));
-            _segments = GC.AllocateUninitializedArray<ulong>(capacity * stride, pinned: true);
-            _pagePins = new MemoryHandle[capacity];
-        }
-
-        int segments = 0;
-        for (int i = 0; i < pages.Length; i++)
-        {
-            if (pages[i].Length != 4096)
-                ThrowBadPage(i);
-            MemoryHandle pin = pages[i].Pin();
-            _pagePins![_pinned++] = pin;
-            if ((RawMemory.Address(ref pin) & 4095) != 0)
-                ThrowBadPage(i);
-            ulong address = (ulong)RawMemory.Address(ref pin);
-            if (!linux)
-            {
-                _segments[segments++] = address;
-            }
-            else if (segments > 0 && _segments[segments * 2 - 2] + _segments[segments * 2 - 1] == address)
-            {
-                _segments[segments * 2 - 1] += 4096; // contiguous with the previous run
-            }
-            else
-            {
-                _segments[segments * 2] = address;
-                _segments[segments * 2 + 1] = 4096;
-                segments++;
-            }
-        }
-
-        Segments = segments;
-        Address = RawMemory.AddressOfPinned(_segments);
+        PageList list = _pages ??= new PageList();
+        list.Set(pages);
+        Address = list.Address;
     }
 
-    private static void ThrowBadPage(int index) =>
-        throw new ArgumentException($"Page {index} must be exactly 4096 bytes and 4 KiB-aligned (use RingMemory).");
+    /// <summary>Scatter/gather: entries in the segment list.</summary>
+    public int Segments => _pages!.Count;
 
-    public void UnpinPages()
-    {
-        for (int i = 0; i < _pinned; i++)
-        {
-            _pagePins![i].Dispose();
-            _pagePins[i] = default;
-        }
-
-        _pinned = 0;
-    }
+    public void UnpinPages() => _pages?.Unpin();
 
     /// <summary>An operation requested from outside the ring arrives here, on the ring thread.</summary>
     public override void Execute()
@@ -201,8 +149,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     internal enum Ev : byte { Rent = 1, Post, Execute, Start, Complete, OnCompleted, GetResult, Recycle, Pending }
 
-    private readonly long[]? _history = TraceResets ? new long[64] : null;
-    private int _historyCount;
 
     /// <summary>
     /// Records an event when tracing (eight per operation). The test is on a static read-only field, which tiered
@@ -217,29 +163,9 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void NoteTraced(Ev e)
-    {
-        if (_history is null)
-            return;
-        int i = Interlocked.Increment(ref _historyCount) - 1;
-        _history[i & 63] = (long)e | ((long)(ushort)Core.Version << 8) | ((long)(Environment.CurrentManagedThreadId & 0xFFFF) << 24)
-            | ((long)(ushort)InflightId << 40) | ((long)(RingThread.Current?.Index ?? 0xFF) << 56);
-    }
+    private void NoteTraced(Ev e) => _trace?.Record(e, Core.Version, InflightId);
 
-    internal string History()
-    {
-        if (_history is null)
-            return "(set EVARIOPS_IO_RINGS_TRACE_OPS=1 for the history)";
-        var lines = new System.Text.StringBuilder();
-        int count = Volatile.Read(ref _historyCount);
-        for (int i = Math.Max(0, count - 64); i < count; i++)
-        {
-            long h = _history[i & 63];
-            lines.Append($"{Environment.NewLine}  #{i} {(Ev)(h & 0xFF)} v{(ushort)(h >> 8)} thread {(h >> 24) & 0xFFFF} id {(short)((h >> 40) & 0xFFFF)} ring {(h >> 56) & 0xFF}");
-        }
-
-        return lines.ToString();
-    }
+    internal string History() => _trace?.ToString() ?? " (set EVARIOPS_IO_RINGS_TRACE_OPS=1 for the history)";
 
     /// <summary>Ring thread: the operation finished (or could not start).</summary>
     public void Complete(int hr, int bytes)
@@ -252,8 +178,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Done = true;
         Pin.Dispose();
         Pin = default;
-        if (_pinned != 0)
-            UnpinPages();
+        _pages?.Unpin();
 
         if (Target is { } target)
         {
@@ -261,28 +186,20 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
             return;
         }
 
+        // A failure too: its exception is made by GetResult, on the caller's thread rather than the ring's
         if (TraceResets)
-        {
-            SignalTraced(hr);
-            return;
-        }
-
-        if (hr < 0)
-            Core.SetException(ToException(), Ring, this);
+            SignalTraced();
         else
             Core.SetResult(Ring, this);
     }
 
     /// <summary>The signal with the operation's history added to a failure (EVARIOPS_IO_RINGS_TRACE_OPS=1): no exception handler on the usual path.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void SignalTraced(int hr)
+    private void SignalTraced()
     {
         try
         {
-            if (hr < 0)
-                Core.SetException(ToException(), Ring, this);
-            else
-                Core.SetResult(Ring, this);
+            Core.SetResult(Ring, this);
         }
         catch (InvalidOperationException e)
         {
@@ -293,12 +210,9 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     /// <summary>Thread pool: the awaiter's continuation, when the ring handed it over instead of running it inline.</summary>
     void IThreadPoolWorkItem.Execute() => Core.RunQueued();
 
-    public Exception ToException()
-    {
-        if (Result == HRESULT_OPERATION_ABORTED && CancellationToken.IsCancellationRequested)
-            return new OperationCanceledException(CancellationToken);
-        return new IoRingException(Result, Offset);
-    }
+    private bool Canceled => Result == HRESULT_OPERATION_ABORTED && CancellationToken.IsCancellationRequested;
+
+    public Exception ToException() => Canceled ? new OperationCanceledException(CancellationToken) : new IoRingException(Result, Offset);
 
     /// <summary>Clears the operation before it goes back to a pool.</summary>
     public void Reset()
@@ -314,7 +228,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         FlushLeader = false;
         FlushFollowers = null;
         FlushNext = null;
-        Segments = 0;
         Done = false;
         Result = 0;
         Bytes = 0;
@@ -326,7 +239,13 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     // ---- IValueTaskSource -----------------------------------------------------------------------
 
-    public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
+    public ValueTaskSourceStatus GetStatus(short token)
+    {
+        ValueTaskSourceStatus status = Core.GetStatus(token);
+        if (status == ValueTaskSourceStatus.Succeeded && Result < 0) // completed: the signal published Result
+            return Canceled ? ValueTaskSourceStatus.Canceled : ValueTaskSourceStatus.Faulted;
+        return status;
+    }
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
@@ -340,7 +259,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Core.ValidateCompleted(token); // a pending operation must never be recycled
         try
         {
-            Core.ThrowIfFailed();
+            if (Result < 0)
+                throw ToException();
         }
         finally
         {
@@ -354,7 +274,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Core.ValidateCompleted(token); // a pending operation must never be recycled
         try
         {
-            Core.ThrowIfFailed();
+            if (Result < 0)
+                throw ToException();
             return Bytes;
         }
         finally
@@ -371,9 +292,13 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Buffer = -1;
         try
         {
-            if (!Succeeded && buffer >= 0)
-                Ring.ReleaseBuffer(buffer);
-            Core.ThrowIfFailed();
+            if (Result < 0)
+            {
+                if (buffer >= 0)
+                    Ring.ReleaseBuffer(buffer);
+                throw ToException();
+            }
+
             return new IoLease(Ring, buffer, Bytes);
         }
         finally

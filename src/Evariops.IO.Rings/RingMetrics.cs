@@ -21,15 +21,16 @@ internal static class RingMetrics
 
     static RingMetrics()
     {
-        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings.", s => s.Operations);
-        Gauge("evariops.io.rings.operations.in_flight", "{operation}", "Operations in the kernel right now.", s => s.InFlight);
-        Gauge("evariops.io.rings.operations.waiting", "{operation}", "Operations waiting for a ring right now: the load beyond what the rings keep in the kernel.", s => s.Waiting);
-        Counter("evariops.io.rings.operations.refused", "{operation}", "Operations refused by RingPoolOptions.QueueLimit.", s => s.RefusedOperations);
-        Counter("evariops.io.rings.continuations.inline", "{continuation}", "Continuations of callers outside the pool that a ring ran itself (no thread hop).", s => s.InlineContinuations);
-        Counter("evariops.io.rings.continuations.handed_over", "{continuation}", "Continuations of such callers that a ring handed to the thread pool instead.", s => s.HandedOverContinuations);
-        Counter("evariops.io.rings.continuations.overruns", "{continuation}", "Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code after an await.", s => s.InlineOverruns);
-        Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", s => s.ThreadPoolStalls);
-        Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", s => s.WaitTimeouts);
+        // Each instrument sums its own counter over the rings, rather than taking a snapshot of all of them
+        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings.", r => Volatile.Read(ref r.Completions));
+        Gauge("evariops.io.rings.operations.in_flight", "{operation}", "Operations in the kernel right now.", r => r.InFlight);
+        Gauge("evariops.io.rings.operations.waiting", "{operation}", "Operations waiting for a ring right now: the load beyond what the rings keep in the kernel.", r => r.Waiting);
+        Counter("evariops.io.rings.operations.refused", "{operation}", "Operations refused by RingPoolOptions.QueueLimit.", r => r.Refused);
+        Counter("evariops.io.rings.continuations.inline", "{continuation}", "Continuations of callers outside the pool that a ring ran itself (no thread hop).", r => Volatile.Read(ref r.Inlined));
+        Counter("evariops.io.rings.continuations.handed_over", "{continuation}", "Continuations of such callers that a ring handed to the thread pool instead.", r => Volatile.Read(ref r.Shed));
+        Counter("evariops.io.rings.continuations.overruns", "{continuation}", "Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code after an await.", r => Volatile.Read(ref r.InlineOverruns));
+        Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", r => Volatile.Read(ref r.PoolStalls));
+        Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", r => r.WaitTimeouts);
     }
 
     /// <summary>Adds a pool that has started; returns its number, the value of its <see cref="PoolTag"/>.</summary>
@@ -60,18 +61,24 @@ internal static class RingMetrics
         }
     }
 
-    private static void Counter(string name, string unit, string description, Func<RingPoolStatistics, long> value) =>
+    private static void Counter(string name, string unit, string description, Func<RingThread, long> value) =>
         s_meter.CreateObservableCounter(name, () => Measure(value), unit, description);
 
-    private static void Gauge(string name, string unit, string description, Func<RingPoolStatistics, long> value) =>
+    private static void Gauge(string name, string unit, string description, Func<RingThread, long> value) =>
         s_meter.CreateObservableUpDownCounter(name, () => Measure(value), unit, description);
 
-    private static Measurement<long>[] Measure(Func<RingPoolStatistics, long> value)
+    private static Measurement<long>[] Measure(Func<RingThread, long> value)
     {
         RingPool[] pools = Volatile.Read(ref s_pools);
         var measurements = new Measurement<long>[pools.Length];
         for (int i = 0; i < pools.Length; i++)
-            measurements[i] = new Measurement<long>(value(pools[i].GetStatistics()), new KeyValuePair<string, object?>(PoolTag, pools[i].Id));
+        {
+            long sum = 0;
+            foreach (RingThread ring in pools[i].Rings)
+                sum += value(ring);
+            measurements[i] = new Measurement<long>(sum, new KeyValuePair<string, object?>(PoolTag, pools[i].Id));
+        }
+
         return measurements;
     }
 }

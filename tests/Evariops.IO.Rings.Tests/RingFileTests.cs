@@ -206,6 +206,28 @@ public sealed class RingFileTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await file.ReadAsync(0, 4096, cts.Token));
     }
 
+    [Fact]
+    public async Task A_failed_operation_reports_its_status_before_its_exception()
+    {
+        using RingFile file = Open(NewContentFile(4096));
+        using RingMemory memory = RingMemory.Allocate(4096);
+
+        ValueTask<int> pastTheEnd = file.ReadAsync(1L << 30, memory.Memory);
+        while (!pastTheEnd.IsCompleted)
+            await Task.Delay(1);
+        Assert.True(pastTheEnd.IsFaulted);
+        Assert.False(pastTheEnd.IsCanceled);
+        Assert.Equal(1L << 30, (await Assert.ThrowsAsync<IoRingException>(async () => await pastTheEnd)).Offset);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        ValueTask<int> cancelled = file.ReadAsync(0, memory.Memory, cts.Token);
+        while (!cancelled.IsCompleted)
+            await Task.Delay(1);
+        Assert.True(cancelled.IsCanceled);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await cancelled);
+    }
+
     // ---- scatter / gather ----------------------------------------------------------------------
 
     [Fact]
