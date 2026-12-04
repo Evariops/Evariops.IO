@@ -95,16 +95,9 @@ internal abstract class RingEngine : IDisposable
     /// </summary>
     public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData);
 
-    public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData);
+    public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData);
 
     public abstract int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData);
-
-    /// <summary>
-    /// Whether the engine itself holds a flush issued "after preceding operations" until they complete. When it
-    /// does not, <see cref="RingThread"/> holds the flush back itself (io_uring's drain would also wait for the
-    /// wake-up request that always sits in the ring, so it never starts).
-    /// </summary>
-    public virtual bool KernelOrdersFlushes => true;
 
     // ---- Submitting and popping ---------------------------------------------------------------------
 

@@ -184,9 +184,6 @@ internal sealed class UringEngine : RingEngine
         + (_ringRegistered ? ", registered ring" : "")
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
-    /// <summary>io_uring's drain would also wait for the wake-up poll, which never completes on its own.</summary>
-    public override bool KernelOrdersFlushes => false;
-
     public override bool SleepSubmits => _sleepSubmits;
 
     public override void Attach()
@@ -269,8 +266,7 @@ internal sealed class UringEngine : RingEngine
         return hr;
     }
 
-    /// <summary><paramref name="afterPreceding"/> is ignored: RingThread holds such a flush back itself (<see cref="KernelOrdersFlushes"/>).</summary>
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData)
+    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData)
     {
         int hr = (FlushMode)mode switch
         {

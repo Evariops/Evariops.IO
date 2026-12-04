@@ -528,22 +528,16 @@ public sealed class RingFile : IDisposable
     /// <see cref="TrySetValidLength"/>: one FUA write instead of a write plus a flush that the kernel runs on a worker thread.
     /// </remarks>
     /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
-    public ValueTask FlushAsync(CancellationToken cancellationToken = default) =>
-        FlushAsync(DefaultFlush, afterPrecedingOperations: false, cancellationToken);
+    public ValueTask FlushAsync(CancellationToken cancellationToken = default) => FlushAsync(DefaultFlush, cancellationToken);
 
     /// <summary>A flush of a given mode.</summary>
     /// <param name="mode">What to persist.</param>
-    /// <param name="afterPrecedingOperations">
-    /// Start only once every operation on this file issued before it on the same ring has completed (operations on
-    /// other files, and those issued after it, do not wait).
-    /// </param>
     /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
-    internal ValueTask FlushAsync(FlushMode mode, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
+    internal ValueTask FlushAsync(FlushMode mode, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
         IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
         op.FlushMode = (int)mode;
-        op.AfterPreceding = afterPrecedingOperations;
         return new ValueTask(op, Start(ring, op, onRing));
     }
 

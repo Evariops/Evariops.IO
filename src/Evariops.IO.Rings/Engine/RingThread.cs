@@ -115,10 +115,6 @@ internal sealed class RingThread
     private readonly int[] _freeIds;
     private int _freeIdCount;
     private int _cancelsInFlight;
-    private long _startSeq;
-
-    // flushes "after preceding operations" held back until those complete (engines that do not order them)
-    private readonly List<IoOp> _heldFlushes = [];
     private int _parkedFlushes;           // flushes of this ring waiting for a shared flush (TryShareFlush)
 
     // One registration per token and ring, not one per operation (a token shared by many callers would make
@@ -176,7 +172,7 @@ internal sealed class RingThread
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
         $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
-        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, held flushes {_heldFlushes.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
+        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
@@ -391,7 +387,7 @@ internal sealed class RingThread
                     }
                 }
 
-                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _heldFlushes.Count == 0 && _parkedFlushes == 0 && InboxEmpty)
+                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _parkedFlushes == 0 && InboxEmpty)
                     break;
 
                 Sleep();
@@ -724,17 +720,12 @@ internal sealed class RingThread
                 inflight[id] = null;
                 _freeIds[_freeIdCount++] = id;
                 op.InflightId = -1;
-                RingFile file = op.File!;
-                long seq = op.Seq;
-                int held = _heldFlushes.Count; // flushes held from now on (by the awaiter resumed below) did not count this operation
                 if (op.Watch is not null)
                     Unwatch(op);
                 int status = LinuxEndOfFile(cqe.Status, cqe.Bytes, op);
                 if (op.FlushLeader)
                     FlushLeaderDone(op, status);
                 op.Complete(status, cqe.Bytes); // may resume an awaiter inline (and recycle op)
-                if (held > 0)
-                    ReleaseHeldFlushes(file, seq, held); // after: a released flush may complete at once (direct call)
             }
         }
 
@@ -1017,12 +1008,8 @@ internal sealed class RingThread
             return true;
         }
 
-        // A flush that must follow the operations issued before it, on an engine that does not order it.
-        if (op.Kind == OpKind.Flush && op.AfterPreceding && !op.Released && !_engine.KernelOrdersFlushes && TryHoldFlush(op))
-            return true;
-
         // A flush issued while another flush of its file runs waits for the next one, which serves them all.
-        if (op.Kind == OpKind.Flush && _shareFlushes && !op.FlushLeader && !op.AfterPreceding && !op.CancellationToken.CanBeCanceled && TryShareFlush(op))
+        if (op.Kind == OpKind.Flush && _shareFlushes && !op.FlushLeader && !op.CancellationToken.CanBeCanceled && TryShareFlush(op))
             return true;
 
         // An operation issued while nothing else is in flight, several times in a row, each one after the
@@ -1059,7 +1046,7 @@ internal sealed class RingThread
             OpKind.Read => _engine.TryBuildRead(handle, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
             OpKind.Write => _engine.TryBuildWrite(handle, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
             OpKind.ReadScatter or OpKind.WriteGather => _engine.TryBuildScatterGather(handle, op.Offset, op.Address, op.Segments, op.Length, op.Kind == OpKind.WriteGather, op.WriteThrough, (nuint)id),
-            _ => _engine.TryBuildFlush(handle, op.FlushMode, op.AfterPreceding, (nuint)id),
+            _ => _engine.TryBuildFlush(handle, op.FlushMode, (nuint)id),
         };
 
         if (hr < 0)
@@ -1073,7 +1060,6 @@ internal sealed class RingThread
 
         _inflight[id] = op;
         op.InflightId = id;
-        op.Seq = _startSeq++;
         op.Note(IoOp.Ev.Start);
         if (op.CancellationToken.CanBeCanceled)
             Watch(op);
@@ -1142,28 +1128,6 @@ internal sealed class RingThread
     private sealed class WatchedCancel(RingThread ring, CancellationToken token) : RingWorkItem
     {
         public override void Execute() => ring.CancelWatched(token);
-    }
-
-    /// <summary>
-    /// Holds a flush back while operations on its file, started before it on this ring, are in flight; it starts
-    /// when the last of them completes (<see cref="ReleaseHeldFlushes"/>). Operations started after it do not
-    /// wait for it, and other files are not held either: unlike io_uring's drain, nothing else stops.
-    /// </summary>
-    private bool TryHoldFlush(IoOp flush)
-    {
-        int waits = 0;
-        foreach (IoOp? op in _inflight)
-        {
-            if (op is not null && op.File == flush.File)
-                waits++;
-        }
-
-        if (waits == 0)
-            return false;
-        flush.Waits = waits;
-        flush.Seq = _startSeq; // whatever starts from now on is not "preceding"
-        _heldFlushes.Add(flush);
-        return true;
     }
 
     /// <summary>
@@ -1265,23 +1229,6 @@ internal sealed class RingThread
     {
         Debug.Assert(flush.Ring == this && IsCurrent);
         _parkedFlushes--;
-    }
-
-    /// <summary>An operation on <paramref name="file"/> completed: the first <paramref name="held"/> held flushes counted it if they followed it.</summary>
-    private void ReleaseHeldFlushes(RingFile file, long seq, int held)
-    {
-        // Held flushes are appended: the first `held` ones were held before this completion (Issue below appends none:
-        // a released flush is never held again).
-        for (int i = held - 1; i >= 0; i--)
-        {
-            IoOp flush = _heldFlushes[i];
-            if (flush.File == file && seq < flush.Seq && --flush.Waits == 0)
-            {
-                _heldFlushes.RemoveAt(i);
-                flush.Released = true;
-                Issue(flush);
-            }
-        }
     }
 
     private bool TryDirect(IoOp op)

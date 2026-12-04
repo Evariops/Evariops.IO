@@ -45,9 +45,6 @@ internal sealed class ThreadEngine : RingEngine
     /// <summary>Worker threads started so far in this process (tests).</summary>
     internal static int WorkerThreads => Workers.Threads;
 
-    /// <summary>A flush after preceding operations is held back by RingThread until they complete.</summary>
-    public override bool KernelOrdersFlushes => false;
-
     /// <summary>No: submitting hands the work to the workers and costs no system call; the sleep only waits.</summary>
     public override bool SleepSubmits => false;
 
@@ -79,7 +76,7 @@ internal sealed class ThreadEngine : RingEngine
     public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData) =>
         Build(userData, gather ? Kind.WriteV : Kind.ReadV, file, offset, pages, count, gather && writeThrough);
 
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData) =>
+    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData) =>
         Build(userData, (FlushMode)mode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, file, 0, 0, 0, false);
 
     /// <summary>A blocking call cannot be cancelled: the cancellation completes at once, the operation completes normally.</summary>

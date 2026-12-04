@@ -138,7 +138,6 @@ internal static partial class Quick
         foreach (int writers in new[] { 1, 16 })
         {
             yield return new($"linux.commit.flush.w{writers}", $"write + FlushAsync · {writers} committer(s)", () => Commits(writers, Commit.Flush));
-            yield return new($"linux.commit.drain.w{writers}", $"write + FlushAsync(after preceding) · {writers} committer(s)", () => Commits(writers, Commit.Drain));
             yield return new($"linux.commit.dsync.w{writers}", $"write-through on written extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThrough));
             yield return new($"linux.commit.unwritten.w{writers}", $"write-through on unwritten extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThroughUnwritten));
         }
@@ -152,7 +151,7 @@ internal static partial class Quick
 
     private static readonly CancellationTokenSource s_sharedToken = new();
 
-    private enum Commit { Flush, Drain, WriteThrough, WriteThroughUnwritten, Net, Group }
+    private enum Commit { Flush, WriteThrough, WriteThroughUnwritten, Net, Group }
 
     /// <summary>
     /// Committers, each one 4 KiB durable record after the other. Evariops.IO.Rings kinds: each committer on a ring
@@ -164,7 +163,7 @@ internal static partial class Quick
     /// </summary>
     /// <param name="fromThreadPool">The committers are thread-pool code (the default: they are started on the rings).</param>
     /// <param name="starved">Every thread-pool worker is then blocked.</param>
-    /// <param name="flushMode">The flush of <see cref="Commit.Flush"/> and <see cref="Commit.Drain"/> (default: that of RingFile.FlushAsync()).</param>
+    /// <param name="flushMode">The flush of <see cref="Commit.Flush"/> (default: that of RingFile.FlushAsync()).</param>
     private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16,
         bool fromThreadPool = false, bool starved = false, FlushMode? flushMode = null)
     {
@@ -257,15 +256,6 @@ internal static partial class Quick
                         await file.WriteAsync(offset, memory.Memory);
                         await file.FlushAsync(flushMode ?? RingFile.DefaultFlush);
                         break;
-                    case Commit.Drain:
-                    {
-                        ValueTask<int> write = file.WriteAsync(offset, memory.Memory);
-                        ValueTask flush = file.FlushAsync(flushMode ?? RingFile.DefaultFlush, afterPrecedingOperations: true);
-                        await write;
-                        await flush;
-                        break;
-                    }
-
                     case Commit.Group:
                     {
                         RingLog current = Volatile.Read(ref log)!;

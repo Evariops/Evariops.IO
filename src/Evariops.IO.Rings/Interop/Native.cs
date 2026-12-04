@@ -90,7 +90,6 @@ internal static class Native
 
     public const int IORING_FEATURE_UM_EMULATION = 1;
     public const int IORING_FEATURE_SET_COMPLETION_EVENT = 2;
-    public const int IOSQE_FLAGS_DRAIN_PRECEDING_OPS = 1;
     public const int FILE_WRITE_FLAGS_WRITE_THROUGH = 1;
 
     public const int HRESULT_OPERATION_ABORTED = unchecked((int)0x800703E3);

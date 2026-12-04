@@ -43,40 +43,6 @@ public sealed class EngineTests : IAsyncLifetime
         return path;
     }
 
-    // ---- A flush after preceding operations completes, after them -----------------------------
-
-    [Fact]
-    public async Task Flush_after_preceding_operations_completes_after_them()
-    {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 4, BufferSize = 4096 });
-        using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
-        using RingFile other = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
-        using RingMemory memory = RingMemory.Allocate(8 * 4096);
-        using RingMemory scratch = RingMemory.Allocate(4096);
-
-        await pool.Run(async () =>
-        {
-            for (int round = 0; round < 50; round++)
-            {
-                var writes = new ValueTask<int>[8];
-                for (int i = 0; i < writes.Length; i++)
-                    writes[i] = file.WriteAsync(i * 4096, memory.Memory.Slice(i * 4096, 4096));
-                ValueTask flush = file.FlushAsync(FlushMode.Data, afterPrecedingOperations: true);
-                ValueTask<int> unrelated = other.ReadAsync(round * 4096, scratch.Memory); // another file: not held
-                await flush;
-                for (int i = 0; i < writes.Length; i++)
-                {
-                    Assert.True(writes[i].IsCompleted, $"round {round}: the flush completed before write {i}, issued before it ({pool.GetStatistics().DirectOperations} direct operations, {pool.Backend})");
-                    Assert.Equal(4096, await writes[i]);
-                }
-
-                Assert.Equal(4096, await unrelated);
-            }
-
-            return true;
-        }).WaitAsync(TimeSpan.FromSeconds(60)); // Linux before the fix: the drained flush never started
-    }
-
     // ---- Flows of one operation from the thread pool do not pile operations up ------------------
 
     [Fact]
@@ -181,7 +147,7 @@ public sealed class EngineTests : IAsyncLifetime
         {
             for (int i = 0; i < 64; i++)
                 Assert.Equal(4096, await file.WriteAsync(i * 4096L, memory.Memory, writeThrough: true));
-            await file.FlushAsync(RingFile.DefaultFlush, afterPrecedingOperations: true);
+            await file.FlushAsync();
             return true;
         });
 
@@ -246,10 +212,8 @@ public sealed class EngineTests : IAsyncLifetime
         memory.GetSpan().Fill(0x33);
         await pool.Run(async () =>
         {
-            ValueTask<int> write = file.WriteAsync(0, memory.Memory.Slice(0, 4096), writeThrough: true);
-            await file.FlushAsync(FlushMode.Data, afterPrecedingOperations: true);
-            Assert.True(write.IsCompleted);
-            await write;
+            Assert.Equal(4096, await file.WriteAsync(0, memory.Memory.Slice(0, 4096), writeThrough: true));
+            await file.FlushAsync(FlushMode.Data);
             return true;
         });
         Assert.Equal(0x33, File.ReadAllBytes(path)[100]);

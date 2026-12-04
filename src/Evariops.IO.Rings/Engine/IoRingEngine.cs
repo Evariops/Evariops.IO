@@ -82,9 +82,9 @@ internal sealed class IoRingEngine : RingEngine
         return hr;
     }
 
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, bool afterPreceding, nuint userData)
+    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData)
     {
-        int hr = BuildIoRingFlushFile(_handle, file, mode, userData, afterPreceding ? IOSQE_FLAGS_DRAIN_PRECEDING_OPS : 0);
+        int hr = BuildIoRingFlushFile(_handle, file, mode, userData, 0);
         if (hr >= 0)
             Built();
         return hr;

@@ -46,7 +46,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public MemoryHandle Pin;
     public bool WriteThrough;
     public int FlushMode;
-    public bool AfterPreceding;
     public IOpTarget? Target;
     public int Tag;
     public int Result;                // HRESULT
@@ -55,11 +54,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public int InflightId = -1;
     public CancellationToken CancellationToken;
     public object? Watch;             // the ring's watch of its token (RingThread.Watch): one registration per token and ring
-
-    // Ordering of a flush "after preceding operations" when the engine does not order it (RingThread.TryHoldFlush)
-    public long Seq;                  // ring sequence number given when the operation started
-    public int Waits;                 // a held flush: operations on its file, started before it, not completed yet
-    public bool Released;             // a held flush whose preceding operations have completed
 
     // Concurrent flushes of a file share one flush (RingThread.TryShareFlush): the flush in flight is the leader; the
     // flushes issued meanwhile wait for the next one, whose leader serves them as its followers (linked by FlushNext)
@@ -322,9 +316,6 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Address = 0;
         WantsBuffer = false;
         WriteThrough = false;
-        AfterPreceding = false;
-        Waits = 0;
-        Released = false;
         FlushLeader = false;
         FlushFollowers = null;
         FlushNext = null;
