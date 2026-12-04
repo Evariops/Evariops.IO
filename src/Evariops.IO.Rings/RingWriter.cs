@@ -361,18 +361,17 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         _nextRing = _nextRing + 1 == _rings.Length ? 0 : _nextRing + 1;
         bool onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
-        op.Kind = OpKind.Write;
-        op.File = _file;
-        op.Offset = offset;
-        op.Length = length;
+        op.Bind(_file, OpKind.Write, offset, length);
         op.Address = Buffer(buffer);
         op.Target = this;
         op.Tag = buffer;
         Interlocked.Increment(ref _inFlight);
-        if (onRing)
-            ring.Issue(op);
-        else
-            ring.PostOperation(op);
+        if (!ring.Accept(op, onRing))
+        {
+            Interlocked.Decrement(ref _inFlight);
+            ReturnBuffer(buffer);
+            _file.ThrowDisposed();
+        }
     }
 
     /// <summary>A ring thread (any of the writer's rings): a write completed.</summary>

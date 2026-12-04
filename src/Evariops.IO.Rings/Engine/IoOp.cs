@@ -74,6 +74,16 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     public bool Succeeded => Result >= 0;
 
+    /// <summary>What every operation sets before it is handed to its ring (<see cref="Reset"/> leaves these).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Bind(RingFile file, OpKind kind, long offset, int length)
+    {
+        File = file;
+        Kind = kind;
+        Offset = offset;
+        Length = length;
+    }
+
     /// <summary>Reads into chunk <paramref name="slot"/> of a scan window.</summary>
     public void UseChunk(ScanWindow window, int slot)
     {
@@ -173,6 +183,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Note(Ev.Complete);
         if (Done)
             ThrowCompletedTwice();
+        File!.ReleaseUse(); // counted since it was handed to its ring (RingThread.Accept)
         Result = hr;
         Bytes = bytes;
         Done = true;

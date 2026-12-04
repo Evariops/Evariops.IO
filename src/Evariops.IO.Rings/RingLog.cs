@@ -328,18 +328,17 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
         RingThread ring = current ?? _file.Pool.RingForCaller();
         bool onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
-        op.Kind = OpKind.Write;
-        op.File = _file;
-        op.Offset = batch.Offset;
-        op.Length = length;
+        op.Bind(_file, OpKind.Write, batch.Offset, length);
         op.Address = batch.Memory;
         op.WriteThrough = true;
         op.Target = this;
         op.Tag = batch.Index;
-        if (onRing)
-            ring.Issue(op);
-        else
-            ring.PostOperation(op);
+        if (!ring.Accept(op, onRing))
+        {
+            // The file was disposed under the log: this batch, and every record from now on, fails
+            Interlocked.CompareExchange(ref _error, new LogError(unchecked((int)0x80070006) /* E_HANDLE */, batch.Offset), null);
+            Retire(batch, current, Volatile.Read(ref _error), pump: false);
+        }
     }
 
     /// <summary>Ring thread: a batch is written. Its slot goes to the next batch first, then its records complete.</summary>

@@ -297,8 +297,38 @@ public sealed class RingFile : IDisposable
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 
+    // Operations of this file handed to a ring and not completed yet, plus one for the file while it is open (and the
+    // Closed bit once it is disposed). The handles are closed when the count drops to zero: an operation never reaches
+    // the kernel with a handle value that was closed meanwhile, and maybe given to another file.
+    private int _uses = 1;
+    private const int Closed = 1 << 30;
+    private int _handlesClosed;
+
+    /// <summary>Before an operation of this file is handed to its ring: false once the file is disposed.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryAddUse()
+    {
+        if ((Interlocked.Increment(ref _uses) & Closed) == 0)
+            return true;
+        ReleaseUse();
+        return false;
+    }
+
+    /// <summary>An operation of this file completed (or was not started after all): the last one after Dispose closes the handles.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void ReleaseUse()
+    {
+        if (Interlocked.Decrement(ref _uses) == Closed)
+            CloseHandles();
+    }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    internal void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingFile), $"The file '{Path}' is disposed.");
+
     /// <summary>
-    /// Closes the file. Every operation on it must have completed.
+    /// Closes the file. Operations issued from then on throw <see cref="ObjectDisposedException"/>; the handles are
+    /// closed once the operations still in flight have completed (closing a file with operations in flight is a bug of
+    /// the caller, but it never sends them to another file).
     /// </summary>
     /// <remarks>
     /// For the fastest concurrent writes, open writable files with <see cref="FileShare.ReadWrite"/>: each ring then
@@ -306,6 +336,14 @@ public sealed class RingFile : IDisposable
     /// </remarks>
     public void Dispose()
     {
+        if ((Interlocked.Or(ref _uses, Closed) & Closed) == 0)
+            ReleaseUse();
+    }
+
+    private void CloseHandles()
+    {
+        if (Interlocked.Exchange(ref _handlesClosed, 1) != 0)
+            return;
         if (_ringHandles is { } handles)
         {
             foreach (SafeFileHandle? handle in handles)
@@ -690,23 +728,18 @@ public sealed class RingFile : IDisposable
         onRing = ring.IsCurrent;
         IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
         op.Note(IoOp.Ev.Rent);
-        op.Kind = kind;
-        op.File = this;
-        op.Offset = offset;
-        op.Length = length;
+        op.Bind(this, kind, offset, length);
         op.CancellationToken = cancellationToken;
         return op;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static short Start(RingThread ring, IoOp op, bool onRing)
+    private short Start(RingThread ring, IoOp op, bool onRing)
     {
         short version = op.Core.Version;
         op.Note(IoOp.Ev.Post);
-        if (onRing)
-            ring.Issue(op);
-        else
-            ring.PostOperation(op);
+        if (!ring.Accept(op, onRing))
+            ThrowDisposed();
         return version;
     }
 

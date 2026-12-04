@@ -23,8 +23,27 @@ internal sealed partial class RingThread
         throw new RingOverloadedException(Waiting, _view.QueueLimit);
     }
 
+    /// <summary>
+    /// Hands a prepared operation to this ring: issued at once on the ring thread, posted from any other. Its file
+    /// counts it until it completes. False when the file is disposed: the operation goes back to the pool unstarted.
+    /// </summary>
+    public bool Accept(IoOp op, bool onRing)
+    {
+        if (!op.File!.TryAddUse())
+        {
+            Recycle(op);
+            return false;
+        }
+
+        if (onRing)
+            Issue(op);
+        else
+            PostOperation(op);
+        return true;
+    }
+
     /// <summary>Any thread: hands an operation to the ring thread.</summary>
-    public void PostOperation(IoOp op)
+    private void PostOperation(IoOp op)
     {
         Interlocked.Increment(ref _shared.PostedOps);
         Post(op);
