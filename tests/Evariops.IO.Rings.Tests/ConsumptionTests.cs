@@ -1,0 +1,638 @@
+namespace Evariops.IO.Rings.Tests;
+
+/// <summary>How code that consumes the library meets the rings: where continuations run, and what protects a ring.</summary>
+[Collection("Alone")]
+public sealed class ConsumptionTests : IAsyncLifetime
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-consumption-tests-" + Guid.NewGuid().ToString("N"));
+
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_dir);
+        return Task.CompletedTask;
+    }
+
+    public Task DisposeAsync()
+    {
+        Directory.Delete(_dir, recursive: true);
+        return Task.CompletedTask;
+    }
+
+    private static byte[] Content(int length) => Enumerable.Range(0, length).Select(i => (byte)(i * 31 + (i >> 9))).ToArray();
+
+    private string NewContentFile(int length)
+    {
+        string path = Path.Combine(_dir, Guid.NewGuid().ToString("N") + ".bin");
+        File.WriteAllBytes(path, Content(length));
+        return path;
+    }
+
+    private static bool OnRingThread => Thread.CurrentThread.Name?.StartsWith("Evariops.IO ring", StringComparison.Ordinal) == true;
+
+    [Fact]
+    public async Task Thread_pool_callers_with_short_continuations_resume_on_the_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        int onRing = await Task.Run(async () =>
+        {
+            int count = 0;
+            for (int i = 0; i < 200; i++)
+            {
+                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+                if (OnRingThread)
+                    count++;
+            }
+
+            return count;
+        });
+
+        RingPoolStatistics statistics = pool.GetStatistics();
+        // On a loaded machine a preempted ring thread can overrun its inline budget: the ring then stops inlining for a
+        // while, by design. Only an overrun excuses fewer continuations on the ring.
+        Assert.True(onRing > 100 || statistics.InlineOverruns > 0, $"only {onRing} of 200 continuations ran on a ring thread, and no overrun explains it");
+        Assert.True(statistics.InlineContinuations >= 1); // then the flow lives on the ring: its next reads may not even suspend
+        Assert.True(statistics.Operations >= 200);
+    }
+
+    [Fact]
+    public async Task A_continuation_that_blocks_a_ring_sends_the_next_ones_to_the_thread_pool()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        (bool blockedOnRing, int onRingAfterwards) = await Task.Run(async () =>
+        {
+            using (IoLease first = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            bool blocked = OnRingThread;
+            Thread.Sleep(30); // what a consumer must not do: if this is a ring thread, the ring is held for 30 ms
+
+            int count = 0;
+            for (int i = 1; i <= 20; i++)
+            {
+                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+                if (OnRingThread)
+                    count++;
+            }
+
+            return (blocked, count);
+        });
+
+        // The first continuation normally runs inline (nothing else competes for the ring's budget here).
+        if (blockedOnRing)
+        {
+            RingPoolStatistics statistics = pool.GetStatistics();
+            Assert.True(statistics.InlineOverruns >= 1);
+            Assert.True(statistics.HandedOverContinuations >= 1);
+            Assert.True(onRingAfterwards <= 1, $"{onRingAfterwards} continuations still ran on the ring right after it was blocked for 30 ms");
+        }
+    }
+
+    [Fact]
+    public async Task Code_started_on_a_ring_stays_on_it_even_when_it_is_slow()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        bool stayed = await pool.Run(async () =>
+        {
+            int thread = Environment.CurrentManagedThreadId;
+            bool same = OnRingThread;
+            for (int i = 0; i < 10; i++)
+            {
+                using (IoLease page = await file.ReadAsync(i * 4096L, 4096))
+                    same &= Environment.CurrentManagedThreadId == thread;
+                Thread.Sleep(2); // slow on purpose: code that asked for a ring keeps it
+            }
+
+            return same;
+        });
+
+        Assert.True(stayed);
+        Assert.Equal(0, pool.GetStatistics().HandedOverContinuations);
+    }
+
+    [Fact]
+    public async Task Awaiting_something_else_after_an_inline_resume_does_not_come_back_to_the_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        (bool onRingAfterRead, bool onRingAfterDelay) = await Task.Run(async () =>
+        {
+            using (IoLease page = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            bool afterRead = OnRingThread;
+            await Task.Delay(5);
+            return (afterRead, OnRingThread);
+        });
+
+        Assert.False(onRingAfterDelay, $"a timer continuation ran on a ring thread (after the read: on ring = {onRingAfterRead})");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_solo_flow_gets_the_same_results_through_direct_calls_and_through_the_ring(bool direct)
+    {
+        byte[] content = Content(10_000); // not a multiple of the sector size: the last read is short
+
+        // A direct call slower than 1 ms (a loaded machine) suspends the direct path for a second, by design: then the
+        // flow runs again on a fresh file and pool, at most three times.
+        for (int attempt = 1; ; attempt++)
+        {
+            (int shortRead, string atEnd, bool written, long directOps) = await Flow(attempt);
+            Assert.Equal(10_000 - 8192, shortRead);
+            Assert.Equal("error 0x80070026", atEnd); // ERROR_HANDLE_EOF, on both paths
+            Assert.True(written);
+            if (!direct)
+            {
+                Assert.Equal(0, directOps);
+                return;
+            }
+
+            if (directOps >= 5)
+                return;
+            Assert.True(attempt < 3, $"only {directOps} direct operations, three times");
+        }
+
+        async Task<(int, string, bool, long)> Flow(int attempt)
+        {
+            string path = Path.Combine(_dir, $"solo-{direct}-{attempt}.bin");
+            File.WriteAllBytes(path, content);
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct });
+            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
+
+            (int shortRead, string atEnd, bool written) = await pool.Run(async () =>
+            {
+                // dependent reads, one after the other: after a few of them a ring with direct I/O stops using the ring
+                for (int i = 0; i < 40; i++)
+                {
+                    int offset = i % 2 * 4096;
+                    using IoLease page = await file.ReadAsync(offset, 4096);
+                    Assert.Equal(4096, page.Length);
+                    Assert.True(page.Span.SequenceEqual(content.AsSpan(offset, 4096)));
+                }
+
+                int tail;
+                using (IoLease last = await file.ReadAsync(8192, 4096))
+                {
+                    tail = last.Length;
+                    Assert.True(last.Span.SequenceEqual(content.AsSpan(8192)));
+                }
+
+                string end;
+                try
+                {
+                    using IoLease beyond = await file.ReadAsync(12288, 4096);
+                    end = $"read {beyond.Length} bytes";
+                }
+                catch (IoRingException e)
+                {
+                    end = $"error 0x{e.HResult:X8}";
+                }
+
+                using RingMemory memory = RingMemory.Allocate(4096);
+                memory.GetSpan().Fill(0x5A);
+                Assert.Equal(4096, await file.WriteAsync(4096, memory.Memory, writeThrough: true));
+                Assert.Equal(4096, await file.WriteAsync(4096, memory.Memory));
+                using IoLease check = await file.ReadAsync(4096, 4096);
+                return (tail, end, check.Span.IndexOfAnyExcept((byte)0x5A) < 0);
+            });
+
+            return (shortRead, atEnd, written, pool.GetStatistics().DirectOperations);
+        }
+    }
+
+    [Fact]
+    public async Task Operations_issued_together_stay_concurrent_on_a_ring_with_direct_io()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        long directAfterPairs = await pool.Run(async () =>
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                // two reads issued before either result is read: a ring must never run them one after the other
+                ValueTask<IoLease> a = file.ReadAsync(i * 8192L, 4096);
+                ValueTask<IoLease> b = file.ReadAsync(i * 8192L + 4096, 4096);
+                using IoLease first = await a;
+                using IoLease second = await b;
+            }
+
+            return pool.GetStatistics().DirectOperations;
+        });
+
+        Assert.Equal(0, directAfterPairs);
+    }
+
+    [Fact]
+    public async Task Scans_read_large_chunks_whatever_the_size_of_the_pool_buffers()
+    {
+        byte[] content = Content((3 << 20) + 123);
+        string path = Path.Combine(_dir, "scan.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        var lengths = new List<int>();
+        var copy = new MemoryStream();
+        await foreach (IoBlock chunk in file.ScanAsync(0, -1, 1 << 20))
+        {
+            lengths.Add(chunk.Length);
+            copy.Write(chunk.Span);
+        }
+
+        Assert.Equal([1 << 20, 1 << 20, 1 << 20, 123], lengths);
+        Assert.Equal(content, copy.ToArray());
+    }
+
+    [Fact]
+    public async Task A_queue_limit_refuses_operations_instead_of_queueing_them()
+    {
+        byte[] content = Content(4 << 20);
+        string path = Path.Combine(_dir, "limit.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, QueueLimit = 8 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        // 400 reads issued at once on one ring that keeps 4 in the kernel and lets 8 wait
+        (int completed, int refused, bool intact) = await pool.Run(async () =>
+        {
+            var reads = new List<(long Offset, ValueTask<IoLease> Read)>();
+            int refusedNow = 0;
+            for (int i = 0; i < 400; i++)
+            {
+                try
+                {
+                    reads.Add((i * 4096L, file.ReadAsync(i * 4096L, 4096)));
+                }
+                catch (RingOverloadedException)
+                {
+                    refusedNow++;
+                }
+            }
+
+            bool ok = true;
+            foreach ((long offset, ValueTask<IoLease> read) in reads)
+            {
+                using IoLease page = await read;
+                ok &= page.Span.SequenceEqual(content.AsSpan((int)offset, 4096));
+            }
+
+            return (reads.Count, refusedNow, ok);
+        });
+
+        Assert.True(intact);
+        Assert.Equal(400, completed + refused);
+        Assert.InRange(completed, 12, 20); // 4 in flight + 8 waiting, a little more if some completed meanwhile
+        RingPoolStatistics statistics = pool.GetStatistics();
+        Assert.Equal(refused, statistics.RefusedOperations);
+        Assert.Equal(0, statistics.Waiting);
+        Assert.Equal(0, statistics.InFlight);
+
+        // the ring is idle again: nothing is refused
+        using IoLease after = await file.ReadAsync(0, 4096);
+        Assert.Equal(4096, after.Length);
+    }
+
+    // A ring watches the thread pool by counting what it hands over and what starts: a continuation that started
+    // without being counted would look like a pool that stopped, for ever.
+    [Fact]
+    public async Task Every_continuation_handed_to_the_thread_pool_is_counted_when_it_starts()
+    {
+        string path = NewContentFile(4 << 20);
+        foreach (ExternalContinuations mode in new[] { ExternalContinuations.Adaptive, ExternalContinuations.ThreadPool })
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = mode });
+            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
+            await using RingLog log = file.CreateLog(2 << 20, 2 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
+            byte[] record = new byte[256];
+
+            await Parallel.ForAsync(0, 48, new ParallelOptions { MaxDegreeOfParallelism = 48 }, async (task, _) =>
+            {
+                for (int i = 0; i < 300; i++)
+                {
+                    using (IoLease lease = await file.ReadAsync(((task * 31 + i) % 256) * 4096L, 4096))
+                    {
+                        if (i % 8 == 0)
+                            Thread.SpinWait(20_000); // heavy enough to spend the ring's inline budget: the rest is handed over
+                    }
+
+                    if (i % 16 == 0 && task % 4 == 0 && log.Position < log.Length - (64 << 10))
+                        await log.AppendAsync(record);
+                }
+
+                long read = 0;
+                await foreach (IoBlock block in file.ScanAsync(0, 1 << 20, chunkSize: 65536))
+                    read += block.Length;
+                Assert.Equal(1 << 20, read);
+            });
+
+            for (int wait = 0; wait < 200 && pool.Rings.Any(r => r.HandedOverNotStarted != 0); wait++)
+                await Task.Delay(10);
+            Assert.All(pool.Rings, ring => Assert.Equal(0, ring.HandedOverNotStarted));
+            Assert.True(pool.GetStatistics().HandedOverContinuations > 0 || mode == ExternalContinuations.ThreadPool);
+        }
+    }
+
+    // The consumer of a scan, the writers of a log, and every caller of a pool asked to resume them on the thread pool
+    // resume through the pool. With every worker blocked, they stopped with it (a new thread of the pool serves one
+    // round of continuations, then takes a blocking item). A drainer, a thread of the library, now keeps them going.
+    // Nothing is awaited while the pool is starved: the test must not need the pool it starves.
+    [Fact]
+    public async Task Consumers_that_resume_through_the_thread_pool_keep_going_when_it_is_starved()
+    {
+        string path = NewContentFile(8 << 20);
+        RingPool defaults = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        RingPool onThePool = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: defaults);
+        RingFile other = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: onThePool);
+        RingLog log = file.CreateLog(4 << 20, 4 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
+        const int Blockers = 2048;
+        var gate = new ManualResetEventSlim();
+        var blockersDone = new CountdownEvent(Blockers);
+        using var done = new CountdownEvent(3);
+        Exception? failure = null;
+        long scanned = 0, appended = 0, read = 0;
+        long drainedBefore = Volatile.Read(ref PoolContinuations.Drained);
+
+        async Task Scan()
+        {
+            try
+            {
+                await foreach (IoBlock block in file.ScanAsync(0, 4 << 20, chunkSize: 16 << 10))
+                    scanned += block.Length;
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                done.Signal();
+            }
+        }
+
+        async Task Append()
+        {
+            try
+            {
+                byte[] record = new byte[512];
+                for (int i = 0; i < 300; i++)
+                    appended += await log.AppendAsync(record) >= 0 ? 1 : 0;
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                done.Signal();
+            }
+        }
+
+        async Task Read()
+        {
+            try
+            {
+                using RingMemory memory = RingMemory.Allocate(4096);
+                for (int i = 0; i < 300; i++)
+                    read += await other.ReadAsync((i % 256) * 4096L, memory.Memory);
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                done.Signal();
+            }
+        }
+
+        try
+        {
+            for (int k = 0; k < Blockers; k++)
+                ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: gate, Done: blockersDone), preferLocal: false);
+            Thread.Sleep(400); // every worker has taken a blocker
+
+            // Started on a thread of their own: from their first await on, they go on wherever the library resumes them
+            var starter = new Thread(() =>
+            {
+                _ = Scan();
+                _ = Append();
+                _ = Read();
+            });
+            starter.Start();
+            starter.Join();
+            Assert.True(done.Wait(TimeSpan.FromSeconds(30)), $"stopped with the pool: scanned {scanned:N0} bytes, {appended} appends, {read:N0} bytes read");
+        }
+        finally
+        {
+            gate.Set();
+
+            // Not disposed before every blocker has run. The library resumes this method on its own threads, not through
+            // the pool's queue: it could reach its end while blockers still waited in that queue, and the first one to
+            // start then threw on a disposed gate, which killed the test host (the rest of the class went unreported).
+            Assert.True(blockersDone.Wait(TimeSpan.FromSeconds(30)), $"{blockersDone.CurrentCount} blockers never ran: the thread pool did not recover");
+            gate.Dispose();
+            blockersDone.Dispose();
+        }
+
+        Assert.Null(failure);
+        Assert.Equal(4 << 20, scanned);
+        Assert.Equal(300, appended);
+        Assert.Equal(300 * 4096, read);
+        Assert.True(Volatile.Read(ref PoolContinuations.Drained) > drainedBefore, "no continuation went through a drainer");
+
+        await log.DisposeAsync();
+        file.Dispose();
+        other.Dispose();
+        await defaults.DisposeAsync();
+        await onThePool.DisposeAsync();
+    }
+
+    // A garbage collection stops every thread: the continuation that was running on a ring did not hold it for that
+    // long. Charged to it, the ring stopped running continuations inline for 100 times the pause.
+    [Fact]
+    public async Task A_collection_during_an_inline_continuation_is_not_charged_to_it()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        int onRing = 0;
+        await Task.Run(async () =>
+        {
+            for (int i = 0; i < 12; i++)
+            {
+                await file.ReadAsync(i * 4096L, memory.Memory);
+                if (RingPool.IsOnRingThread)
+                {
+                    onRing++;
+                    GC.Collect(); // milliseconds, every thread stopped: far beyond the 400 µs of an overrun
+                }
+            }
+        });
+
+        Assert.True(onRing >= 6, $"only {onRing} of 12 continuations ran on the ring");
+        Assert.Equal(0, pool.GetStatistics().InlineOverruns);
+        Assert.True(pool.Rings[0].InlinePauses > 0);
+    }
+
+    [Fact]
+    public async Task Thread_pool_callers_wake_a_sleeping_ring_through_its_inbox()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ResumeCallersOnRing = false });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+
+        for (int i = 0; i < 50; i++)
+        {
+            // each read starts on a thread-pool thread while the ring sleeps: posted (one CAS), the ring woken
+            Assert.Equal(4096, await Task.Run(async () => await file.ReadAsync(i * 4096L, memory.Memory)));
+            await Task.Delay(1);
+        }
+
+        RingPoolStatistics statistics = pool.GetStatistics();
+        Assert.Equal(50, statistics.Operations);
+        Assert.True(statistics.Wakeups >= 25, $"only {statistics.Wakeups} wake-ups for 50 reads posted to a sleeping ring");
+    }
+
+    [Fact]
+    public async Task A_scan_grows_its_chunks_while_the_consumer_keeps_up_with_the_device()
+    {
+        byte[] content = Content(48 << 20);
+        string path = Path.Combine(_dir, "fast.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        var lengths = new List<int>();
+        long position = 0;
+        bool intact = true;
+        await foreach (IoBlock chunk in file.ScanAsync())
+        {
+            lengths.Add(chunk.Length);
+            intact &= chunk.Offset == position && chunk.Span.SequenceEqual(content.AsSpan((int)position, chunk.Length));
+            position += chunk.Length;
+        }
+
+        Assert.True(intact);
+        Assert.Equal(content.Length, position);
+        Assert.Equal(128 << 10, lengths[0]);
+        Assert.Equal(4 << 20, lengths.Max()); // a consumer that only compares bytes waits for the device: the chunks grow to the limit
+    }
+
+    [Fact]
+    public async Task A_scan_keeps_a_small_window_for_a_consumer_slower_than_the_device()
+    {
+        string path = NewContentFile(4 << 20);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        var lengths = new List<int>();
+        await foreach (IoBlock chunk in file.ScanAsync())
+        {
+            lengths.Add(chunk.Length);
+            await Task.Delay(5); // the next chunk is ready long before the consumer asks for it
+        }
+
+        Assert.Equal(4 << 20, lengths.Sum());
+        Assert.True(lengths.Max() <= 256 << 10, $"a slow consumer got chunks of {lengths.Max()} bytes");
+    }
+
+    [Fact]
+    public async Task A_stream_copied_on_a_ring_stays_on_it_and_grows_its_chunks()
+    {
+        byte[] content = Content(48 << 20);
+        string path = Path.Combine(_dir, "copy.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+        var sink = new RecordingStream();
+
+        await pool.Run(async () =>
+        {
+            await using RingStream stream = file.CreateReadStream();
+            await stream.CopyToAsync(sink);
+        });
+
+        Assert.Equal(content.Length, sink.Sizes.Sum(s => (long)s));
+        Assert.True(sink.OffRing == 0, $"{sink.OffRing} of {sink.Sizes.Count} writes ran off the ring");
+        Assert.True(sink.Sizes.Max() == 4 << 20, $"largest chunk {sink.Sizes.Max()}, {sink.Sizes.Count} writes");
+    }
+
+    private sealed class RecordingStream : Stream
+    {
+        public List<int> Sizes { get; } = [];
+
+        public int OffRing { get; private set; }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Sizes.Add(buffer.Length);
+            if (!OnRingThread)
+                OffRing++;
+            return default;
+        }
+
+        public override bool CanRead => false;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => true;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Many_concurrent_scans_and_streams_share_the_pool()
+    {
+        byte[] content = Content((2 << 20) + 4097);
+        string path = Path.Combine(_dir, "many.bin");
+        File.WriteAllBytes(path, content);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 4, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool);
+
+        byte[][] copies = await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(async () =>
+        {
+            var copy = new MemoryStream();
+            if (i % 2 == 0)
+            {
+                await foreach (IoBlock chunk in file.ScanAsync(0, -1, 64 * 1024))
+                    copy.Write(chunk.Span);
+            }
+            else
+            {
+                await using RingStream stream = file.CreateReadStream();
+                await stream.CopyToAsync(copy);
+            }
+
+            return copy.ToArray();
+        })));
+
+        foreach (byte[] copy in copies)
+            Assert.Equal(content, copy);
+    }
+}

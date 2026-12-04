@@ -1,6 +1,6 @@
-# Using DiskRing in an application
+# Using Evariops.IO.Rings in an application
 
-This guide covers what you need to write correct, fast code with DiskRing: opening files, reading, writing, where
+This guide covers what you need to write correct, fast code with Evariops.IO.Rings: opening files, reading, writing, where
 your code runs after an `await`, how the library behaves under load, and what to watch in production. The numbers
 quoted come from the benchmark's integration scenarios (Windows, NVMe, .NET 10, every option at its default);
 [performance.md](performance.md) has the full tables.
@@ -107,12 +107,12 @@ When ordinary code awaits an operation, the ring that completes it decides where
 - A continuation that holds the ring for more than 400 µs is CPU-heavy or blocking: the ring then stops running
   continuations inline for 100 times that long. Such code can cost a ring about 1 % of its time, no more.
 - When the thread pool stops starting what a ring hands to it, the ring keeps running its continuations itself.
-  When the pool starts nothing for 100 ms, threads of the library named `DiskRing continuations` run the
+  When the pool starts nothing for 100 ms, threads of the library named `Evariops.IO continuations` run the
   continuations bound for it until it recovers.
 
 What it means for your code:
 
-- After an `await` you may be on a thread named `DiskRing ring N`. Async code that is correct on any thread is
+- After an `await` you may be on a thread named `Evariops.IO ring N`. Async code that is correct on any thread is
   correct there. Code that checks `Thread.CurrentThread.IsThreadPoolThread` is not.
 - The continuation has no `SynchronizationContext`. Awaiting a timer or a socket from there continues wherever those
   continue, not on the ring.
@@ -134,7 +134,7 @@ the rest of the flow.
 
 **Expensive code after an await.** 256 callers, each spending CPU on every 4 KiB block it reads:
 
-| CPU per block | Best .NET | DiskRing |
+| CPU per block | Best .NET | Evariops.IO.Rings |
 |---|---:|---:|
 | 5 µs (a lookup) | 603K/s | **953K/s** |
 | 50 µs (a decode) | 359K/s | **396K/s** |
@@ -191,11 +191,11 @@ The package includes an analyzer that reports these as compile errors:
 
 | Rule | Reports |
 |---|---|
-| `DR0001` | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on a DiskRing operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted` is fine. |
-| `DR0002` | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
+| `EVA1001` | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted` is fine. |
+| `EVA1002` | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
 
-The rules follow DiskRing's own operations, not your methods that wrap them. To lower a severity, set
-`dotnet_diagnostic.DR0001.severity = warning` in `.editorconfig`.
+The rules follow Evariops.IO.Rings's own operations, not your methods that wrap them. To lower a severity, set
+`dotnet_diagnostic.EVA1001.severity = warning` in `.editorconfig`.
 
 ## Options
 
@@ -216,31 +216,31 @@ Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers
 `pool.Waiting` is the load gauge: operations waiting for a ring right now, 0 while the pool keeps up. It is cheap
 enough to read before every request.
 
-Every pool publishes its counters as .NET metrics on the meter `DiskRing`, one series per pool (tag
-`diskring.pool`): `dotnet-counters monitor -n <process> --counters DiskRing` shows them, and OpenTelemetry collects
-them with `AddMeter("DiskRing")`. They are summed over the rings only when a listener collects them: the rings pay
+Every pool publishes its counters as .NET metrics on the meter `Evariops.IO.Rings`, one series per pool (tag
+`evariops.io.rings.pool`): `dotnet-counters monitor -n <process> --counters Evariops.IO.Rings` shows them, and OpenTelemetry collects
+them with `AddMeter("Evariops.IO.Rings")`. They are summed over the rings only when a listener collects them: the rings pay
 nothing for them.
 
 | Instrument | What it tells |
 |---|---|
-| `diskring.operations` | Operations completed. |
-| `diskring.operations.in_flight`, `diskring.operations.waiting` | Operations in the kernel, and waiting for a ring, right now. |
-| `diskring.operations.refused` | Operations refused by `QueueLimit`. |
-| `diskring.continuations.inline`, `diskring.continuations.handed_over` | How much of your code runs on the rings. Mostly handed over: continuations are long (fine), or the rings are saturated by them. |
-| `diskring.continuations.overruns` | Continuations that held a ring for more than 400 µs. A steady growth points at CPU-heavy or blocking code after an await: contained, but worth a look. |
-| `diskring.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `DiskRing continuations` in a dump mean it lasted 100 ms or more. |
-| `diskring.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
+| `evariops.io.rings.operations` | Operations completed. |
+| `evariops.io.rings.operations.in_flight`, `evariops.io.rings.operations.waiting` | Operations in the kernel, and waiting for a ring, right now. |
+| `evariops.io.rings.operations.refused` | Operations refused by `QueueLimit`. |
+| `evariops.io.rings.continuations.inline`, `evariops.io.rings.continuations.handed_over` | How much of your code runs on the rings. Mostly handed over: continuations are long (fine), or the rings are saturated by them. |
+| `evariops.io.rings.continuations.overruns` | Continuations that held a ring for more than 400 µs. A steady growth points at CPU-heavy or blocking code after an await: contained, but worth a look. |
+| `evariops.io.rings.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `Evariops.IO continuations` in a dump mean it lasted 100 ms or more. |
+| `evariops.io.rings.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
 
 `RingPool.Backend` names the engine: `IoRing`, `io_uring (...)`, or `threads (io_uring unavailable: <why>)`.
 
 ## Checklist
 
-- Await every operation; the analyzer catches the exceptions (`DR0001`, `DR0002`).
+- Await every operation; the analyzer catches the exceptions (`EVA1001`, `EVA1002`).
 - Dispose leases promptly, and do not hold them across heavy work or other awaits.
 - Heavy CPU work after an await is fine in the default mode, never inside `pool.Run`.
 - Never mix buffered and unbuffered access to one file.
 - Open loop? Set `QueueLimit`, and shed on `pool.Waiting`.
-- Watch `diskring.continuations.overruns`, `diskring.thread_pool.stalls` and `diskring.operations.waiting` in production.
+- Watch `evariops.io.rings.continuations.overruns`, `evariops.io.rings.thread_pool.stalls` and `evariops.io.rings.operations.waiting` in production.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
-  `kernel.io_uring_disabled`. DiskRing then runs on worker threads. Log `RingPool.Backend` at startup, and allow
+  `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads. Log `RingPool.Backend` at startup, and allow
   `io_uring_setup`, `io_uring_enter` and `io_uring_register` to get the rings.

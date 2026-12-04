@@ -1,0 +1,102 @@
+#nullable enable
+Evariops.IO.Rings.IoBlock
+Evariops.IO.Rings.IoBlock.Index.get -> int
+Evariops.IO.Rings.IoBlock.IoBlock() -> void
+Evariops.IO.Rings.IoBlock.Length.get -> int
+Evariops.IO.Rings.IoBlock.Memory.get -> System.ReadOnlyMemory<byte>
+Evariops.IO.Rings.IoBlock.Offset.get -> long
+Evariops.IO.Rings.IoBlock.Span.get -> System.ReadOnlySpan<byte>
+Evariops.IO.Rings.IoLease
+Evariops.IO.Rings.IoLease.Dispose() -> void
+Evariops.IO.Rings.IoLease.IoLease() -> void
+Evariops.IO.Rings.IoLease.Length.get -> int
+Evariops.IO.Rings.IoLease.Memory.get -> System.Memory<byte>
+Evariops.IO.Rings.IoLease.Span.get -> System.Span<byte>
+Evariops.IO.Rings.IoRingException
+Evariops.IO.Rings.IoRingException.Offset.get -> long
+Evariops.IO.Rings.RingFile
+Evariops.IO.Rings.RingFile.Alignment.get -> int
+Evariops.IO.Rings.RingFile.CreateReadStream(long offset = 0, bool leaveOpen = true) -> Evariops.IO.Rings.RingStream!
+Evariops.IO.Rings.RingFile.CreateWriteStream(long offset = 0, bool leaveOpen = true) -> Evariops.IO.Rings.RingStream!
+Evariops.IO.Rings.RingFile.CreateWriter(long offset = 0) -> Evariops.IO.Rings.RingWriter!
+Evariops.IO.Rings.RingFile.Dispose() -> void
+Evariops.IO.Rings.RingFile.FlushAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingFile.Length.get -> long
+Evariops.IO.Rings.RingFile.ReadAsync(long offset, System.Memory<byte> destination, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.RingFile.ReadAsync(long offset, int length, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<Evariops.IO.Rings.IoLease>
+Evariops.IO.Rings.RingFile.ReadManyAsync(System.ReadOnlyMemory<long> offsets, int length = 0) -> System.Collections.Generic.IAsyncEnumerable<Evariops.IO.Rings.IoBlock>!
+Evariops.IO.Rings.RingFile.ReadScatterAsync(long offset, System.ReadOnlyMemory<System.Memory<byte>> pages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.RingFile.ScanAsync(long offset = 0, long length = -1) -> System.Collections.Generic.IAsyncEnumerable<Evariops.IO.Rings.IoBlock>!
+Evariops.IO.Rings.RingFile.SetLength(long length) -> void
+Evariops.IO.Rings.RingFile.TrySetValidLength(long length) -> bool
+Evariops.IO.Rings.RingFile.WriteAsync(long offset, System.ReadOnlyMemory<byte> source, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.RingFile.WriteGatherAsync(long offset, System.ReadOnlyMemory<System.Memory<byte>> pages, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.RingMemory
+Evariops.IO.Rings.RingOverloadedException
+Evariops.IO.Rings.RingPool
+Evariops.IO.Rings.RingPool.Backend.get -> string!
+Evariops.IO.Rings.RingPool.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingPool.RingCount.get -> int
+Evariops.IO.Rings.RingPool.RingPool(Evariops.IO.Rings.RingPoolOptions? options = null) -> void
+Evariops.IO.Rings.RingPool.Run(System.Func<System.Threading.Tasks.ValueTask>! body) -> System.Threading.Tasks.Task!
+Evariops.IO.Rings.RingPool.Run<T>(System.Func<System.Threading.Tasks.ValueTask<T>>! body) -> System.Threading.Tasks.Task<T>!
+Evariops.IO.Rings.RingPool.Waiting.get -> int
+Evariops.IO.Rings.RingPoolOptions
+Evariops.IO.Rings.RingPoolOptions.<Clone>$() -> Evariops.IO.Rings.RingPoolOptions!
+Evariops.IO.Rings.RingPoolOptions.BufferSize.get -> int
+Evariops.IO.Rings.RingPoolOptions.BufferSize.init -> void
+Evariops.IO.Rings.RingPoolOptions.Buffers.get -> int
+Evariops.IO.Rings.RingPoolOptions.Buffers.init -> void
+Evariops.IO.Rings.RingPoolOptions.Depth.get -> int
+Evariops.IO.Rings.RingPoolOptions.Depth.init -> void
+Evariops.IO.Rings.RingPoolOptions.Equals(Evariops.IO.Rings.RingPoolOptions? other) -> bool
+Evariops.IO.Rings.RingPoolOptions.QueueLimit.get -> int
+Evariops.IO.Rings.RingPoolOptions.QueueLimit.init -> void
+Evariops.IO.Rings.RingPoolOptions.RingPoolOptions() -> void
+Evariops.IO.Rings.RingPoolOptions.Rings.get -> int
+Evariops.IO.Rings.RingPoolOptions.Rings.init -> void
+Evariops.IO.Rings.RingStream
+Evariops.IO.Rings.RingWriter
+Evariops.IO.Rings.RingWriter.Advance(int count) -> void
+Evariops.IO.Rings.RingWriter.CompleteAsync(bool flushToDisk = false) -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingWriter.DisposeAsync() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingWriter.FlushAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingWriter.GetMemory(int sizeHint = 0) -> System.Memory<byte>
+Evariops.IO.Rings.RingWriter.GetSpan(int sizeHint = 0) -> System.Span<byte>
+Evariops.IO.Rings.RingWriter.Position.get -> long
+Evariops.IO.Rings.RingWriter.WriteAsync(System.ReadOnlyMemory<byte> data, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+override Evariops.IO.Rings.RingMemory.GetSpan() -> System.Span<byte>
+override Evariops.IO.Rings.RingMemory.Pin(int elementIndex = 0) -> System.Buffers.MemoryHandle
+override Evariops.IO.Rings.RingMemory.Unpin() -> void
+override Evariops.IO.Rings.RingPoolOptions.Equals(object? obj) -> bool
+override Evariops.IO.Rings.RingPoolOptions.GetHashCode() -> int
+override Evariops.IO.Rings.RingPoolOptions.ToString() -> string!
+override Evariops.IO.Rings.RingStream.CanRead.get -> bool
+override Evariops.IO.Rings.RingStream.CanSeek.get -> bool
+override Evariops.IO.Rings.RingStream.CanWrite.get -> bool
+override Evariops.IO.Rings.RingStream.CopyTo(System.IO.Stream! destination, int bufferSize) -> void
+override Evariops.IO.Rings.RingStream.CopyToAsync(System.IO.Stream! destination, int bufferSize, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+override Evariops.IO.Rings.RingStream.DisposeAsync() -> System.Threading.Tasks.ValueTask
+override Evariops.IO.Rings.RingStream.Flush() -> void
+override Evariops.IO.Rings.RingStream.FlushAsync(System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+override Evariops.IO.Rings.RingStream.Length.get -> long
+override Evariops.IO.Rings.RingStream.Position.get -> long
+override Evariops.IO.Rings.RingStream.Position.set -> void
+override Evariops.IO.Rings.RingStream.Read(System.Span<byte> buffer) -> int
+override Evariops.IO.Rings.RingStream.Read(byte[]! buffer, int offset, int count) -> int
+override Evariops.IO.Rings.RingStream.ReadAsync(System.Memory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+override Evariops.IO.Rings.RingStream.ReadAsync(byte[]! buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task<int>!
+override Evariops.IO.Rings.RingStream.ReadByte() -> int
+override Evariops.IO.Rings.RingStream.Seek(long offset, System.IO.SeekOrigin origin) -> long
+override Evariops.IO.Rings.RingStream.SetLength(long value) -> void
+override Evariops.IO.Rings.RingStream.Write(System.ReadOnlySpan<byte> buffer) -> void
+override Evariops.IO.Rings.RingStream.Write(byte[]! buffer, int offset, int count) -> void
+override Evariops.IO.Rings.RingStream.WriteAsync(System.ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+override Evariops.IO.Rings.RingStream.WriteAsync(byte[]! buffer, int offset, int count, System.Threading.CancellationToken cancellationToken) -> System.Threading.Tasks.Task!
+override Evariops.IO.Rings.RingStream.WriteByte(byte value) -> void
+static Evariops.IO.Rings.RingFile.Open(string! path, System.IO.FileMode mode = System.IO.FileMode.Open, System.IO.FileAccess access = System.IO.FileAccess.Read, System.IO.FileShare? share = null, bool buffered = false, Evariops.IO.Rings.RingPool? pool = null) -> Evariops.IO.Rings.RingFile!
+static Evariops.IO.Rings.RingMemory.Allocate(int length) -> Evariops.IO.Rings.RingMemory!
+static Evariops.IO.Rings.RingPool.IsSupported.get -> bool
+static Evariops.IO.Rings.RingPool.Shared.get -> Evariops.IO.Rings.RingPool!
+static Evariops.IO.Rings.RingPoolOptions.operator !=(Evariops.IO.Rings.RingPoolOptions? left, Evariops.IO.Rings.RingPoolOptions? right) -> bool
+static Evariops.IO.Rings.RingPoolOptions.operator ==(Evariops.IO.Rings.RingPoolOptions? left, Evariops.IO.Rings.RingPoolOptions? right) -> bool

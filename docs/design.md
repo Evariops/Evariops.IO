@@ -1,4 +1,4 @@
-# How DiskRing works
+# How Evariops.IO.Rings works
 
 This page explains the design: what runs where, why each mechanism exists, and the measurements behind each
 choice, including the ideas that were measured and dropped. Read [guide.md](guide.md) first if you want to use
@@ -22,7 +22,7 @@ system call; completions come back through a second queue. The submission side i
 a worker. That is a thread hop per operation, plus a queue, plus a wake-up.
 
 Resuming the awaiter directly on the thread that reaps completions removes the hop. It also means that any slow or
-blocking continuation now delays every other operation of that ring. DiskRing is built around that tension: run
+blocking continuation now delays every other operation of that ring. Evariops.IO.Rings is built around that tension: run
 continuations on the ring whenever that is cheap and safe, and never let user code take the ring hostage.
 
 Most of the gain comes from that execution model, not from the I/O ring itself. A benchmark-only engine with the
@@ -46,7 +46,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **The public surface** holds what an application cannot do without: ten types. Options whose default was
   measured (spinning, resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   diagnostics and group commit are internal: the tests and the benchmark reach them, applications get the measured
-  defaults. Counters are published as .NET metrics (meter `DiskRing`) rather than through a type of the library.
+  defaults. Counters are published as .NET metrics (meter `Evariops.IO.Rings`) rather than through a type of the library.
 
 ## Where continuations run
 
@@ -61,7 +61,7 @@ than the default mode, for code that never blocks. Everything else goes through 
 - A ring counts every continuation it hands to the thread pool and every start. When what it handed over is not
   started for **1 ms**, the pool is stalled, and the ring keeps running continuations itself.
 - Some awaiters always resume through the pool: the consumer of a scan or a stream, a group-commit record appended
-  from thread-pool code. When the pool starts nothing for **100 ms**, library threads (`DiskRing continuations`, one per
+  from thread-pool code. When the pool starts nothing for **100 ms**, library threads (`Evariops.IO continuations`, one per
   logical processor at most) take over what was bound for it, and leave once a probe shows the pool answers again.
   At 10 ms these threads started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a
   processor when the rings take them all.
@@ -131,7 +131,7 @@ operations issued together always use the ring.
 
 ## Windows
 
-- **I/O ring version**: DiskRing needs version 4 (Windows 11 24H2, Windows Server 2025), so that reads, writes,
+- **I/O ring version**: Evariops.IO.Rings needs version 4 (Windows 11 24H2, Windows Server 2025), so that reads, writes,
   flushes and scatter/gather are always available. Every earlier Windows 11 release is out of servicing.
 - **Handles**: a handle opened without `FILE_FLAG_OVERLAPPED` serializes the ring (13K reads/s at any depth,
   against 117K). `RingFile` always opens overlapped handles with `CreateFileW`.
@@ -179,7 +179,7 @@ operations issued together always use the ring.
 - **Errors** keep their Windows HRESULTs where the library gives them a meaning (end of file, cancellation); other
   `errno` values arrive as `0xA000xxxx` with the Linux message.
 - **Without io_uring** (a sysctl, a seccomp profile, an old kernel, a low `RLIMIT_MEMLOCK`, or
-  `DISKRING_IO_URING=0`) the same rings run their operations as blocking calls on shared worker threads. Everything
+  `EVARIOPS_IO_RINGS_DISABLEIOURING=1`) the same rings run their operations as blocking calls on shared worker threads. Everything
   works, at the speed of .NET's own file I/O.
 
 ## Defaults
@@ -223,7 +223,7 @@ The `def.*` benchmark cases redo the sweeps.
 - **Allocation**: tests run a steady stream of reads, scans and appends and fail if they allocate.
 - **No lock**: the metadata test above, plus stress tests of each lock-free structure.
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
-- **Both engines**: the suite runs on Windows and Linux, and on Linux once more with `DISKRING_IO_URING=0`.
+- **Both engines**: the suite runs on Windows and Linux, and on Linux once more with `EVARIOPS_IO_RINGS_DISABLEIOURING=1`.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.
 - **Performance changes** are measured with an A/B of two builds run in alternation on the same cases

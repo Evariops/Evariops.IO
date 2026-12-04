@@ -1,9 +1,9 @@
-# DiskRing
+# Evariops.IO.Rings
 
 Asynchronous disk I/O for .NET on the kernel's I/O ring: IoRing on Windows 11, io_uring on Linux.
 
 In .NET, every asynchronous file operation ends on the thread pool: the completion is handed to a worker, and your
-code resumes there. DiskRing runs each I/O ring on a thread of its own and resumes your code on that thread when it
+code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own and resumes your code on that thread when it
 is safe to. Short continuations cost no thread hop, operations allocate nothing, and I/O keeps going when the
 thread pool is busy or starved.
 
@@ -11,7 +11,7 @@ thread pool is busy or starved.
 > this repository.
 
 ```csharp
-using DiskRing;
+using Evariops.IO.Rings;
 
 using RingFile file = RingFile.Open("data.bin", FileMode.Open, FileAccess.ReadWrite);
 
@@ -34,7 +34,7 @@ await foreach (IoBlock chunk in file.ScanAsync())
 Called from ordinary thread-pool code, with every option at its default, against the fastest code we could write
 with the .NET file APIs (`RandomAccess` on an unbuffered handle). .NET 10, throughput per second.
 
-| Scenario | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+| Scenario | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---|---:|---:|---:|---:|
 | Hundreds of callers reading 4 KiB blocks | 931K | **1.07M** | 251K | **1.21M** |
 | One caller reading block after block (CPU per read) | 61 µs | **20 µs** | 102 µs | **16 µs** |
@@ -44,23 +44,23 @@ with the .NET file APIs (`RandomAccess` on an unbuffered handle). .NET 10, throu
 | 64 readers next to a starved thread pool | 20K (0 on .NET 11) | **626K** | 226K | **714K** |
 
 Windows: an NVMe drive (PCIe 5.0). Linux: WSL 2 on the same machine, with a RAM-backed device that has a 50 µs
-latency, so those numbers show the software path rather than a drive. DiskRing does not win everywhere: sequential
+latency, so those numbers show the software path rather than a drive. Evariops.IO.Rings does not win everywhere: sequential
 writes and durable commits are level with .NET, for less CPU. [docs/performance.md](docs/performance.md) has the
 details and the method.
 
 ## Is it for you?
 
-DiskRing pays off for code that does a lot of disk I/O: a database or a storage engine, an index, a log, a file
+Evariops.IO.Rings pays off for code that does a lot of disk I/O: a database or a storage engine, an index, a log, a file
 server, a pipeline that reads large files. It also helps any service whose thread pool is under pressure, since its
 I/O no longer waits for a pool worker.
 
 It is not for you if:
 
-- **Your code is synchronous.** DiskRing is asynchronous only, and blocking on one of its operations (`.Result`,
+- **Your code is synchronous.** Evariops.IO.Rings is asynchronous only, and blocking on one of its operations (`.Result`,
   `.Wait()`) is not supported. Use .NET's synchronous file API on that path.
 - **You open a file now and then.** `FileStream` and `File.ReadAllBytesAsync` are simpler, and fast enough.
 - **You run on Windows 10, Windows Server 2022 or a Windows 11 release before 24H2.** Their I/O ring lacks what
-  DiskRing needs, or they have none.
+  Evariops.IO.Rings needs, or they have none.
 
 ## Requirements
 
@@ -72,30 +72,30 @@ It is not for you if:
 
 ## Four rules
 
-1. **Always await.** The package includes an analyzer that reports blocking waits on a DiskRing operation
-   (`DR0001`) and synchronous use of a `RingStream` (`DR0002`) as compile errors.
+1. **Always await.** The package includes an analyzer that reports blocking waits on an Evariops.IO.Rings operation
+   (`EVA1001`) and synchronous use of a `RingStream` (`EVA1002`) as compile errors.
 2. **Dispose every `IoLease` once, and soon.** A lease holds one of its ring's buffers.
 3. **Unbuffered files need aligned I/O.** Files open unbuffered by default: offsets, lengths and memory must be
    multiples of `file.Alignment`. Leases and `RingMemory` are aligned.
-4. **Expect to resume on a `DiskRing ring N` thread.** Code that is correct on any thread is correct there. Code
+4. **Expect to resume on a `Evariops.IO ring N` thread.** Code that is correct on any thread is correct there. Code
    started with `pool.Run` stays on its ring: it must never block.
 
 ## Documentation
 
-- [docs/guide.md](docs/guide.md): using DiskRing in an application. Reading, writing, where your code runs,
+- [docs/guide.md](docs/guide.md): using Evariops.IO.Rings in an application. Reading, writing, where your code runs,
   behavior under load, options, monitoring.
 - [docs/design.md](docs/design.md): how it works and why, with the measurements behind each choice.
-- [docs/performance.md](docs/performance.md): the numbers, where DiskRing does not win, how they were measured.
+- [docs/performance.md](docs/performance.md): the numbers, where Evariops.IO.Rings does not win, how they were measured.
 - [docs/benchmarks.md](docs/benchmarks.md): running the benchmarks and the measurement tools.
 
 ## Build and test
 
 ```sh
 dotnet build -c Release                       # library, analyzer, tests, benchmark, tools
-dotnet test tests/DiskRing.Tests -c Release   # net8.0, net10.0 and net11.0
+dotnet test tests/Evariops.IO.Rings.Tests -c Release   # net8.0, net10.0 and net11.0
 ```
 
-On Linux, `DISKRING_IO_URING=0 dotnet test ...` runs the whole suite on the worker-thread engine.
+On Linux, `EVARIOPS_IO_RINGS_DISABLEIOURING=1 dotnet test ...` runs the whole suite on the worker-thread engine.
 
 ## License
 

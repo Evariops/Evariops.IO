@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Evariops.IO.Rings/Evariops.IO.Rings.csproj" />
+    <Project Path="src/Evariops.IO.Rings.Analyzers/Evariops.IO.Rings.Analyzers.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Evariops.IO.Rings.Tests/Evariops.IO.Rings.Tests.csproj" />
+  </Folder>
+  <Folder Name="/bench/">
+    <Project Path="bench/Evariops.IO.Rings.Bench/Evariops.IO.Rings.Bench.csproj" />
+  </Folder>
+</Solution>

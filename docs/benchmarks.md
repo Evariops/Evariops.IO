@@ -1,6 +1,6 @@
 # Benchmarks and measurement tools
 
-How to measure DiskRing on your own machine, and the tools used to decide every change and every default.
+How to measure Evariops.IO.Rings on your own machine, and the tools used to decide every change and every default.
 
 - [The benchmark](#the-benchmark) · [Case families](#case-families) · [Reading the output](#reading-the-output)
 - [Comparing two builds](#comparing-two-builds)
@@ -10,25 +10,25 @@ How to measure DiskRing on your own machine, and the tools used to decide every 
 
 ## The benchmark
 
-`bench/DiskRing.Bench` measures DiskRing against the .NET file APIs. It needs a folder on the drive to measure, and
+`bench/Evariops.IO.Rings.Bench` measures Evariops.IO.Rings against the .NET file APIs. It needs a folder on the drive to measure, and
 room for its test files: 56 GiB for `quick`, about 100 GiB with `bench`. `--small` divides the `quick` files by 8
 for a first look (the device's caches then weigh more in the results).
 
 ```powershell
 # A first look: the cost family, on small files
-dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --small
+dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --small
 
 # The integration scenarios: callers on the thread pool, pressure on the pool, overload (about 10 minutes)
-dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --filter i.
+dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter i.
 
 # Several families, fewer repetitions
-dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --filter commit.,gc. --reps 3 --seconds 1
+dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter commit.,gc. --reps 3 --seconds 1
 
 # Every case id with its description
-dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- cases
+dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- cases
 ```
 
-On Linux, use `-f net10.0`. `--dir` can also come from the `DISKRING_BENCH_DIR` environment variable.
+On Linux, use `-f net10.0`. `--dir` can also come from the `EVARIOPS_IO_RINGS_BENCH_DIR` environment variable.
 
 | Command | What it does |
 |---|---|
@@ -46,7 +46,7 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 | Family | What it measures |
 |---|---|
 | `f0.`, `s1.`, `s2.`, `s8.` | The cost family (default): CPU per operation of each way to call the ring. F0 writes to the null device, S1 reads random 4 KiB blocks at queue depth 128, S2 scans, S8 reads blocks that depend on each other. `.net` cases are the .NET baseline. |
-| `i.` | Integration scenarios: callers on the thread pool from 1 to 100,000, CPU work after each read, a busy or starved thread pool, writers, sequential readers, overload with and without `QueueLimit`. Each scenario runs with .NET and with DiskRing's ways of being called. |
+| `i.` | Integration scenarios: callers on the thread pool from 1 to 100,000, CPU work after each read, a busy or starved thread pool, writers, sequential readers, overload with and without `QueueLimit`. Each scenario runs with .NET and with Evariops.IO.Rings's ways of being called. |
 | `def.` | The default sweeps: every default value against the scenarios it could affect (depth, buffers, priority, early submission, share mode, scan read-ahead, writer parallelism, inline budget, direct calls, ring count, flush mode). |
 | `commit.`, `append.` | Durable 4 KiB commits from 1 to 256 committers (.NET, write-through writes, write + flush, group commit), and logs appended with `WriteAsync`. |
 | `starved.` | Consumers that resume through a starved thread pool: scans, streams, commits. |
@@ -95,14 +95,14 @@ numbers show the software path (the library, .NET, io_uring and the block layer)
 |---|---|
 | `provision.sh` | Installs the tools and the .NET SDK on a fresh Ubuntu. |
 | `null-blk-module.sh` | Builds the `null_blk` module the WSL kernel lacks, from the running kernel's own source. |
-| `ramdisk.sh` | Creates a `null_blk` device with a chosen size and completion latency, formats it XFS, mounts it on `/mnt/diskring`. |
+| `ramdisk.sh` | Creates a `null_blk` device with a chosen size and completion latency, formats it XFS, mounts it on `/mnt/evariops-io`. |
 | `sync-build.sh` | Copies the Windows working tree into the Linux file system and builds it there. |
 | `fio-reference.sh` | fio with io_uring on the benchmark's files: what a native program gets. |
 | `trace-counters.sh` | Kernel counters while a command runs: io_uring calls, waits, requests handed to kernel workers, wake-ups. |
 | `profile.sh` | A `perf` profile of one benchmark case, with managed frames, summarized by module and symbol. |
 | `ab.sh` | The A/B comparison, on Linux. |
 
-The scripts default to `/mnt/diskring/bench` for the benchmark's files.
+The scripts default to `/mnt/evariops-io/bench` for the benchmark's files.
 
 ## Pitfalls
 

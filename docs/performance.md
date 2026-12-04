@@ -1,21 +1,21 @@
 # Performance
 
-What an application gets from DiskRing, compared with the fastest code we could write with the .NET file APIs.
-Unless a line says otherwise, DiskRing is called from ordinary thread-pool code, with the default pool and every
+What an application gets from Evariops.IO.Rings, compared with the fastest code we could write with the .NET file APIs.
+Unless a line says otherwise, Evariops.IO.Rings is called from ordinary thread-pool code, with the default pool and every
 option at its default. Throughput is per second; CPU is per operation and includes the machine's interrupt time.
 
 - [At a glance](#at-a-glance)
 - [Every .NET file API](#every-net-file-api) · [Reading](#reading) · [Writing](#writing) · [Durable commits](#durable-commits)
 - [Under pressure](#under-pressure)
 - [Linux](#linux)
-- [Where DiskRing does not win](#where-diskring-does-not-win)
+- [Where Evariops.IO.Rings does not win](#where-evariopsiorings-does-not-win)
 - [How it was measured](#how-it-was-measured)
 
 ## At a glance
 
 **Windows**, an NVMe drive (PCIe 5.0), .NET 10:
 
-| Scenario | Best .NET | DiskRing | |
+| Scenario | Best .NET | Evariops.IO.Rings | |
 |---|---:|---:|---:|
 | One caller reading 4 KiB blocks one after the other | 13K · 61 µs · p50 70 µs | **15K** · 20 µs · p50 57 µs | ⅓ of the CPU |
 | 512 callers reading 4 KiB | 931K · 22.7 µs | **1.07M** · 20.4 µs | 1.15x |
@@ -31,7 +31,7 @@ option at its default. Throughput is per second; CPU is per operation and includ
 not a drive). .NET has no asynchronous file I/O on Linux: `RandomAccess.ReadAsync` is a blocking `pread` on a
 thread-pool thread.
 
-| Scenario | Best .NET | DiskRing | |
+| Scenario | Best .NET | Evariops.IO.Rings | |
 |---|---:|---:|---:|
 | One caller reading 4 KiB blocks one after the other | 10K · 102 µs | **13K** · 15.7 µs | ⅙ of the CPU |
 | 256 callers reading 4 KiB | 251K · 24.4 µs | **1.21M** · 12.0 µs | 4.8x |
@@ -46,7 +46,7 @@ Windows, .NET 10, throughput then CPU per operation in µs. "Best .NET" is `Rand
 (it needs the undocumented `(FileOptions)0x20000000`) and, for sequential reads, a hand-written pipeline of 8
 overlapping requests.
 
-| Scenario | `FileStream` | Memory-mapped | Best .NET | DiskRing |
+| Scenario | `FileStream` | Memory-mapped | Best .NET | Evariops.IO.Rings |
 |---|---:|---:|---:|---:|
 | Random read 4 KiB | 192K · 59 | 188K · 32 | 931K · 22.7 | **1.07M** · 20.4 |
 | Sequential read 1 MiB | 6.27 GB/s · 114 | 2.35 GB/s · 348 | 11.55 GB/s · 105 | **13.74 GB/s** · 56 |
@@ -54,7 +54,7 @@ overlapping requests.
 | Sequential rewrite 1 MiB | 3.68 GB/s · 353 | 1.70 GB/s · 550 | **12.58 GB/s** · 380 | 12.22 GB/s · 267 |
 | New file, 1 MiB writes | 3.22 GB/s · 312 | | **5.82 GB/s** · 249 | 5.77 GB/s · 241 |
 
-Against what most code uses, `FileStream` and memory-mapped files, DiskRing reads and writes 2 to 16 times faster
+Against what most code uses, `FileStream` and memory-mapped files, Evariops.IO.Rings reads and writes 2 to 16 times faster
 for less CPU. .NET 10, .NET 11 and .NET 11 with runtime async give the same results within 5 % on these
 scenarios.
 
@@ -62,7 +62,7 @@ scenarios.
 
 Random 4 KiB reads, by number of callers:
 
-| Callers | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+| Callers | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---:|---:|---:|---:|---:|
 | 1 | 13K · 61 µs | **15K** · 20 µs | 10K · 102 µs | **13K** · 15.7 µs |
 | 16 | | | 167K · 35.5 µs | **225K** · 12.5 µs |
@@ -84,7 +84,7 @@ Sequential reads of a whole file:
 
 Many small files, each opened, read whole and closed (512 files of 64 KiB, files per second):
 
-| Callers | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+| Callers | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---:|---:|---:|---:|---:|
 | 1 | 2,620 · 424 µs | **2,747** · 280 µs | 2,683 | **3,144** |
 | 16 | 28.1K · 366 µs | **29.9K** · 288 µs | 40.8K | **48.1K** |
@@ -94,13 +94,13 @@ Many small files, each opened, read whole and closed (512 files of 64 KiB, files
 
 Windows, .NET 10:
 
-| Scenario | `FileStream` | Best .NET | DiskRing |
+| Scenario | `FileStream` | Best .NET | Evariops.IO.Rings |
 |---|---:|---:|---:|
 | Random write 4 KiB | 30K · 39 µs | 373K · 56 µs | **486K** · 40 µs |
 | Sequential rewrite 1 MiB | 3.68 GB/s | **12.58 GB/s** · 380 µs/MiB | 12.22 GB/s · 267 µs/MiB |
 | New file, 1 MiB writes | 3.22 GB/s | **5.82 GB/s** | 5.77 GB/s |
 
-Sequential writes reach the device's ceiling with both; DiskRing gets there with 30 % less CPU. On Linux,
+Sequential writes reach the device's ceiling with both; Evariops.IO.Rings gets there with 30 % less CPU. On Linux,
 `RingWriter` creates new 512 MiB files at 10.6 to 11.1 GB/s by extending them ahead of its writes (6.7 GB/s when
 every write extends the file).
 
@@ -127,21 +127,21 @@ handle per thread.
 
 64 readers while the rest of the application misuses the thread pool:
 
-| | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---|---:|---:|---:|---:|
 | Pool busy with 2 ms CPU work items | 46K · p50 234 µs | **673K** · p50 86 µs | 281K · p50 108 µs | **663K** · p50 83 µs |
 | Pool starved by blocking calls | 20K (0 on .NET 11) | **626K** | 226K · p50 99 µs | **714K** · p50 75 µs |
 
 Consumers that always resume through the thread pool, with every pool worker blocked:
 
-| | Windows: .NET | Windows: DiskRing | Linux: DiskRing |
+| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: Evariops.IO.Rings |
 |---|---:|---:|---:|
 | Sequential read, `FileStream` or `RingStream.ReadAsync` 1 MiB | 1 MiB/s | **10.3 GB/s** | 17.8 GB/s |
 | Sequential read, `ScanAsync` | | **11.6 GB/s** | 15.9 GB/s |
 
 Garbage collections, 256 readers:
 
-| | Windows: .NET | Windows: DiskRing | Linux: .NET | Linux: DiskRing |
+| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---|---:|---:|---:|---:|
 | A thread allocating 3 GB/s | 846K | **1.06M** | 258K | **991K** |
 | A blocking full collection every 100 ms | 735K | **954K** | 269K | **898K** |
@@ -152,23 +152,23 @@ that sheds on `pool.Waiting` serves 275K/s at a p50 of 2 ms and a p99 of 5 ms.
 
 ## Linux
 
-- DiskRing on io_uring runs about 5 times the throughput of .NET at 256 callers, because .NET has no asynchronous
+- Evariops.IO.Rings on io_uring runs about 5 times the throughput of .NET at 256 callers, because .NET has no asynchronous
   file I/O there.
 - fio (native C, io_uring) on the same files: 1.07M random reads/s, 943K writes/s, 13.3 GB/s sequential. Called
-  from thread-pool code, DiskRing matches it on random reads and passes it on sequential reads.
+  from thread-pool code, Evariops.IO.Rings matches it on random reads and passes it on sequential reads.
 - From kernel 7.3 on, writes cost 40 % less CPU: 16 writers, 175K writes/s at 22 µs on 6.18 against 218K at 13 µs on
   7.4.
 - Without io_uring, on worker threads: 12.9K reads/s from one caller, 649K from 256, 13.3 GB/s for a scan.
 - At 256 callers and beyond, the test bed saturates on its own RAM disk (most samples sit in a lock of `null_blk`).
-  Results there vary by up to a quarter from run to run for .NET, within 5 % for DiskRing.
+  Results there vary by up to a quarter from run to run for .NET, within 5 % for Evariops.IO.Rings.
 
-## Where DiskRing does not win
+## Where Evariops.IO.Rings does not win
 
 - **Durable commits.** One synchronous write-through write per commit is 8 to 11 % faster at 16 to 64 committers,
-  and level at 1 and 256; DiskRing uses 5 to 27 % less CPU per commit.
+  and level at 1 and 256; Evariops.IO.Rings uses 5 to 27 % less CPU per commit.
 - **Sequential writes**: level with the best .NET code (0.97x rewriting a file, 0.99x creating one), for 30 % less
   CPU.
-- **Many small files on Windows**: opening and closing a file costs the same with both; DiskRing is level with .NET
+- **Many small files on Windows**: opening and closing a file costs the same with both; Evariops.IO.Rings is level with .NET
   and uses 20 to 35 % less CPU up to 16 callers.
 - **Synchronous code.** Blocking on an operation is not supported. .NET's synchronous file API serves a blocked
   thread best.

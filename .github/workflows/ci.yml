@@ -28,18 +28,18 @@ jobs:
             11.0.x
 
       - name: Build (warnings are errors)
-        run: dotnet build DiskRing.slnx -c Release -warnaserror
+        run: dotnet build Evariops.IO.slnx -c Release -warnaserror
 
       - name: Test (net8.0, net10.0 and net11.0)
-        run: dotnet test tests/DiskRing.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
+        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - name: Pack
-        run: dotnet pack src/DiskRing/DiskRing.csproj -c Release --no-build -o artifacts
+        run: dotnet pack src/Evariops.IO.Rings/Evariops.IO.Rings.csproj -c Release --no-build -o artifacts
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: diskring-${{ github.run_number }}
+          name: evariops-io-${{ github.run_number }}
           path: |
             artifacts/*.nupkg
             TestResults/**/*.trx
@@ -64,8 +64,8 @@ jobs:
 
       - name: Build (warnings are errors)
         run: |
-          dotnet build tests/DiskRing.Tests -c Release -warnaserror
-          dotnet build bench/DiskRing.Bench -c Release -warnaserror
+          dotnet build tests/Evariops.IO.Rings.Tests -c Release -warnaserror
+          dotnet build bench/Evariops.IO.Rings.Bench -c Release -warnaserror
 
       - name: Test (net8.0, net10.0 and net11.0)
-        run: dotnet test tests/DiskRing.Tests -c Release --no-build --blame-hang-timeout 2m
+        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m
