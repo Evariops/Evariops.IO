@@ -1,0 +1,118 @@
+# Benchmarks and measurement tools
+
+How to measure DiskRing on your own machine, and the tools used to decide every change and every default.
+
+- [The benchmark](#the-benchmark) · [Case families](#case-families) · [Reading the output](#reading-the-output)
+- [Comparing two builds](#comparing-two-builds)
+- [Kernel traces on Windows](#kernel-traces-on-windows)
+- [A Linux test bed in WSL](#a-linux-test-bed-in-wsl)
+- [Pitfalls](#pitfalls)
+
+## The benchmark
+
+`bench/DiskRing.Bench` measures DiskRing against the .NET file APIs. It needs a folder on the drive to measure, and
+room for its test files: 56 GiB for `quick`, about 100 GiB with `bench`. `--small` divides the `quick` files by 8
+for a first look (the device's caches then weigh more in the results).
+
+```powershell
+# A first look: the cost family, on small files
+dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --small
+
+# The integration scenarios: callers on the thread pool, pressure on the pool, overload (about 10 minutes)
+dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --filter i.
+
+# Several families, fewer repetitions
+dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- quick --dir <bench dir> --filter commit.,gc. --reps 3 --seconds 1
+
+# Every case id with its description
+dotnet run -c Release -f net10.0-windows --project bench/DiskRing.Bench -- cases
+```
+
+On Linux, use `-f net10.0`. `--dir` can also come from the `DISKRING_BENCH_DIR` environment variable.
+
+| Command | What it does |
+|---|---|
+| `quick` | Runs the cases whose id starts with one of the `--filter` prefixes (comma-separated), `--reps` times each, alternating, `--seconds` per run. Writes a JSON report (`--out`, default under `bench/results/`). Without a filter: the cost family. |
+| `bench` | The campaign against every .NET file API (`FileStream`, `RandomAccess`, memory-mapped files), cached and uncached, on Windows. |
+| `matrix` | Builds comparison tables from campaign and `quick` reports of several runtimes. |
+| `compare a.json b.json` | The significant differences between two `quick` reports. |
+| `ab dirA dirB` | Pools the reports of two A/B sides (used by the A/B scripts). |
+| `diag` | Shows the NTFS cached/uncached trap on a fresh file. |
+
+Raw reports stay out of the repository (`bench/results/` is ignored).
+
+## Case families
+
+| Family | What it measures |
+|---|---|
+| `f0.`, `s1.`, `s2.`, `s8.` | The cost family (default): CPU per operation of each way to call the ring. F0 writes to the null device, S1 reads random 4 KiB blocks at queue depth 128, S2 scans, S8 reads blocks that depend on each other. `.net` cases are the .NET baseline. |
+| `i.` | Integration scenarios: callers on the thread pool from 1 to 100,000, CPU work after each read, a busy or starved thread pool, writers, sequential readers, overload with and without `QueueLimit`. Each scenario runs with .NET and with DiskRing's ways of being called. |
+| `def.` | The default sweeps: every default value against the scenarios it could affect (depth, buffers, priority, early submission, share mode, scan read-ahead, writer parallelism, inline budget, direct calls, ring count). |
+| `commit.`, `append.` | Durable 4 KiB commits from 1 to 256 committers (.NET, write-through writes, write + flush, `RingLog`), and logs appended with `WriteAsync`. |
+| `starved.` | Consumers that resume through a starved thread pool: scans, streams, commits. |
+| `gc.` | Readers under frequent and blocking garbage collections. |
+| `files.` | Many small files opened, read whole and closed. |
+| `adaptive.` | Adaptive rings and adaptive spin, alone and together, and their sweeps. |
+| `linux.` | Linux mechanisms each switched off in turn, thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
+| `rings.`, `iocp.`, `pages.`, `stream.`, `spin.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters; `SpinBeforeSleep`. |
+
+## Reading the output
+
+Before the cases, `quick` measures the machine's idle load for two seconds and names the processes that use CPU:
+a busy machine makes every number unreliable. Then each case prints its throughput and its CPU per operation, split
+into the benchmark process and the machine's interrupt and DPC time (Windows: an exact cycle count). Integration
+cases also print the pool's counters per operation: kernel calls, sleeps, wake-ups, direct calls, active rings. A
+watchdog dumps the state of the rings if a case stalls.
+
+## Comparing two builds
+
+A change is kept when it measures better, so the tools compare two builds in alternation on the same cases: A then
+B, then B then A, so that a drift of the machine does not land on one side only.
+
+```powershell
+tools\ab.ps1 -Dir <bench dir> -Base main -Filter i.load.c16,i.load.c256 -Passes 5
+```
+
+`-Base` and `-Head` are commits (built in temporary worktrees) or `WORKTREE` (the working tree, the default for
+`-Head`). The report, in `reports\ab\<name>\ab.md`, gives each case's throughput and CPU per operation on both
+sides, and a verdict: a difference counts when it exceeds twice the combined standard deviation. `tools/linux/ab.sh`
+does the same on Linux.
+
+## Kernel traces on Windows
+
+`tools\trace.ps1 -Case <case id> -Dir <bench dir>` records an ETW trace of one case from an elevated terminal: CPU
+samples, DPC and interrupt times, disk I/O. The light default barely slows the run; `-Full` adds call stacks and
+file events, at a third of the throughput. `tools/EtlSummary` then breaks the trace down per disk I/O: CPU by
+context (benchmark threads, DPCs, interrupts, system threads) and by module, `--symbols ntoskrnl.exe,storport.sys`
+down to functions, and `--split <module>` for the share of one driver in other processes.
+
+## A Linux test bed in WSL
+
+`tools/linux` sets up a Linux test machine in WSL 2, with a RAM-backed device that behaves like an NVMe drive. Its
+numbers show the software path (the library, .NET, io_uring and the block layer), not a device.
+
+| Script | Purpose |
+|---|---|
+| `provision.sh` | Installs the tools and the .NET SDK on a fresh Ubuntu. |
+| `null-blk-module.sh` | Builds the `null_blk` module the WSL kernel lacks, from the running kernel's own source. |
+| `ramdisk.sh` | Creates a `null_blk` device with a chosen size and completion latency, formats it XFS, mounts it on `/mnt/diskring`. |
+| `sync-build.sh` | Copies the Windows working tree into the Linux file system and builds it there. |
+| `fio-reference.sh` | fio with io_uring on the benchmark's files: what a native program gets. |
+| `trace-counters.sh` | Kernel counters while a command runs: io_uring calls, waits, requests handed to kernel workers, wake-ups. |
+| `profile.sh` | A `perf` profile of one benchmark case, with managed frames, summarized by module and symbol. |
+| `ab.sh` | The A/B comparison, on Linux. |
+
+The scripts default to `/mnt/diskring/bench` for the benchmark's files.
+
+## Pitfalls
+
+- **Run alone.** Another process using CPU skews everything. On Windows, stop WSL first: the VM shares the
+  processors.
+- **Compare like with like.** A case run alone in a fresh process pays the JIT's first compilations, which a case
+  inside a longer run does not. Compare two builds with the same filter, in alternation.
+- **Read p99 and throughput, not only p50.** In a closed loop on a saturated machine, a change that lowers the p50
+  without raising the throughput only moves latency from some callers to others.
+- **Do not share files between cached and uncached APIs.** On NTFS, uncached I/O on a file that has a cache section
+  serializes. The benchmark keeps separate copies.
+- **Write a RAM disk's free space once** before a write benchmark: `null_blk` allocates a page on the first write of
+  each block.
