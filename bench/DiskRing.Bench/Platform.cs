@@ -498,7 +498,7 @@ internal static partial class Quick
         });
     }
 
-    /// <summary>Cases that exercise the Windows I/O ring itself (PoC pull API, IOCP, Windows-only knobs). F0 runs on Linux over /dev/null.</summary>
+    /// <summary>Cases that exercise the Windows I/O ring itself (IOCP, Windows-only knobs). F0 runs on Linux over /dev/null.</summary>
     private static bool IsWindowsOnly(string id) =>
-        id.EndsWith(".pull") || id.Contains(".iocp.") || id.StartsWith("x.k11") || id.StartsWith("x.k15") || id.StartsWith("x.k6");
+        id.Contains(".iocp.") || id.StartsWith("x.k11") || id.StartsWith("x.k15") || id.StartsWith("x.k6");
 }

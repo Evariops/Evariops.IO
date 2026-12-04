@@ -33,28 +33,7 @@ internal static class TestData
 
         Console.Write($"  creating {path} ({size >> 30} GiB)... ");
         var sw = Stopwatch.StartNew();
-        const int chunk = 1 << 20;
-        if (!OperatingSystem.IsWindows())
-        {
-            WriteUnbuffered(path, size, chunk);
-            Console.WriteLine($"{size / sw.Elapsed.TotalSeconds / 1e9:F2} GB/s");
-            return;
-        }
-
-        using (var file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
-        using (var ring = new PullRing(16, chunk))
-        using (PullWriter writer = ring.CreateWriter(file))
-        {
-            for (long offset = 0; offset < size; offset += chunk)
-            {
-                Span<byte> span = writer.GetSpan(chunk)[..chunk];
-                Stamp(span, offset);
-                writer.Advance(chunk);
-            }
-
-            writer.Complete(flushToDisk: true);
-        }
-
+        WriteUnbuffered(path, size, chunk: 1 << 20);
         Console.WriteLine($"{size / sw.Elapsed.TotalSeconds / 1e9:F2} GB/s");
     }
 
@@ -81,7 +60,7 @@ internal static class TestData
             throw new IOException($"Cannot open {path} for cache purge: {Marshal.GetLastPInvokeError()}");
     }
 
-    /// <summary>Portable creation: 1 MiB sequential unbuffered writes (O_DIRECT on Linux).</summary>
+    /// <summary>1 MiB sequential unbuffered writes (O_DIRECT on Linux), then a flush: the device's cache holds none of it.</summary>
     private static unsafe void WriteUnbuffered(string path, long size, int chunk)
     {
         byte* buffer = (byte*)NativeMemory.AlignedAlloc((nuint)chunk, 4096);
@@ -94,6 +73,8 @@ internal static class TestData
                 Stamp(span, offset);
                 RandomAccess.Write(file, span, offset);
             }
+
+            RandomAccess.FlushToDisk(file);
         }
         finally
         {

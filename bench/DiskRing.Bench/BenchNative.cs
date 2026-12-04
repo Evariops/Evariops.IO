@@ -27,6 +27,9 @@ internal static unsafe class BenchNative
     public static extern int SetFileCompletionNotificationModes(SafeFileHandle handle, byte flags);
 
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern int FlushFileBuffers(SafeFileHandle handle);
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int DeviceIoControl(SafeFileHandle handle, uint code, void* input, uint inputSize, void* output, uint outputSize,
         uint* bytesReturned, nint overlapped);
 

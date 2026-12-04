@@ -367,7 +367,7 @@ internal sealed partial class Suite
 
     private static void FlushToDisk(SafeFileHandle handle)
     {
-        if (Native.FlushFileBuffers(handle) == 0)
+        if (BenchNative.FlushFileBuffers(handle) == 0)
             throw new IOException($"FlushFileBuffers failed: {Marshal.GetLastPInvokeError()}");
     }
 

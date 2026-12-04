@@ -8,7 +8,7 @@ using DiskRing.Bench;
 //   compare  a.json b.json                                                      significant differences only
 //   ab       dirA dirB [--out ab.md]                                            A/B of two builds, every JSON of each side pooled (tools/ab.ps1)
 //   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
-//   probe | diag                                                                platform assumptions, NTFS trap
+//   diag                                                                        NTFS trap
 // common: --dir <bench dir> (Linux: /mnt/diskring/bench)
 // quick file sizes: --data-gib 32 --write-gib 16 --stream-gib 8 (smaller on a RAM disk)
 
@@ -20,9 +20,6 @@ Sizes.StreamGiB = (int)Num("--stream-gib", Sizes.StreamGiB);
 
 switch (command)
 {
-    case "probe":
-        Probe.Run(dir);
-        break;
     case "diag":
         Diag.Run(dir);
         break;
@@ -51,7 +48,7 @@ switch (command)
             seqWriteGiB: (int)Num("--seq-write-gib", 8)).Run();
         break;
     default:
-        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | compare | matrix | bench | probe | diag)");
+        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | compare | matrix | bench | diag)");
         return 1;
 }
 

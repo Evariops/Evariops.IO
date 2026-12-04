@@ -244,18 +244,14 @@ internal static partial class Quick
     private static IEnumerable<QuickCase> Cases()
     {
         RingPoolOptions s1 = One(Depth, Depth, Small);
-        yield return new("f0.pull", "F0 NUL write 4K QD128 · PoC pull, 1 thread", () => PullNul());
         yield return new("f0.async", "F0 NUL write 4K QD128 · async on ring, 128 tasks", () => AsyncNul(One(Depth, 0, Small)));
-        yield return new("s1.pull", "S1 rand read 4K QD128 · PoC pull, 1 thread", () => PullRandom());
         yield return new("s1.async.tasks", "S1 rand read 4K QD128 · async on ring, 128 tasks", () => AsyncRandomTasks(external: false, s1));
         yield return new("s1.async.many", "S1 rand read 4K QD128 · ReadManyAsync on ring", () => AsyncReadMany(onRing: true));
         yield return new("s1.async.many.ext", "S1 rand read 4K QD128 · ReadManyAsync off ring", () => AsyncReadMany(onRing: false));
         yield return new("s1.async.ext", "S1 rand read 4K QD128 · 128 tasks off ring (thread pool)", () => AsyncRandomTasks(external: true, s1));
         yield return new("s1.net", "S1 rand read 4K QD128 · RandomAccess.ReadAsync NoBuffering", () => NetRandom(Depth));
-        yield return new("s2.pull", "S2 scan 1 MiB QD8 · PoC pull Scan", () => PullScan());
         yield return new("s2.async", "S2 scan 1 MiB QD8 · ScanAsync on ring", () => AsyncScan(onRing: true));
         yield return new("s2.async.ext", "S2 scan 1 MiB QD8 · ScanAsync off ring", () => AsyncScan(onRing: false));
-        yield return new("s8.pull", "S8 dependent reads QD1 · PoC pull", () => PullLatency());
         yield return new("s8.async", "S8 dependent reads QD1 · async on ring", () => AsyncLatency(One(4, 4, Small)));
         yield return new("s8.net", "S8 dependent reads QD1 · RandomAccess.ReadAsync NoBuffering", () => NetLatency());
 
@@ -376,29 +372,6 @@ internal static partial class Quick
 
     // ---- F0: \\.\NUL completes immediately: the floor of syscall + I/O manager + ring --------------
 
-    private static Setup PullNul()
-    {
-        RingFile nul = RingFile.Open(@"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None);
-        var ring = new PullRing(Depth, Small);
-        return new Setup(() =>
-        {
-            long n = 0;
-            while (!Expired)
-            {
-                for (int k = 0; k < 64; k++)
-                {
-                    ring.BeginWrite();
-                    ring.CommitWrite(nul, 0, Small);
-                }
-
-                n += 64;
-            }
-
-            ring.Drain();
-            return (n, n * Small);
-        }, () => Done(ring, nul));
-    }
-
     /// <summary>F0 async. Linux: /dev/null, whose writes io_uring completes while it submits them (the floor of the Linux path).</summary>
     private static Setup AsyncNul(RingPoolOptions options)
     {
@@ -439,26 +412,6 @@ internal static partial class Quick
     }
 
     // ---- S1: random 4K reads at QD128 ------------------------------------------------------------
-
-    private static Setup PullRandom()
-    {
-        RingFile file = RingFile.Open(s_data);
-        var ring = new PullRing(Depth, Small);
-        return new Setup(() =>
-        {
-            long n = 0;
-            ReadOnlySpan<long> offsets = s_offsets;
-            while (true)
-            {
-                foreach (PullBlock block in ring.Read(file, offsets))
-                {
-                    Verify(block.Data, block.Offset);
-                    if ((++n & 63) == 0 && Expired)
-                        return (n, n * Small);
-                }
-            }
-        }, () => Done(ring, file));
-    }
 
     private static Setup AsyncRandomTasks(bool external, RingPoolOptions options, bool skipSetEvent = false)
     {
@@ -887,24 +840,6 @@ internal static partial class Quick
             Verify(chunk[b..], offset + b);
     }
 
-    private static Setup PullScan()
-    {
-        RingFile file = RingFile.Open(s_data);
-        var ring = new PullRing(8, Large);
-        return new Setup(() =>
-        {
-            long bytes = 0, n = 0;
-            foreach (PullBlock chunk in ring.Scan(file, 0, ScanBytes))
-            {
-                VerifyChunk(chunk.Data, chunk.Offset);
-                bytes += chunk.Data.Length;
-                n++;
-            }
-
-            return (n, bytes);
-        }, () => Done(ring, file));
-    }
-
     private static Setup AsyncScan(bool onRing)
     {
         RingPool pool = NewPool(8, 8, Large);
@@ -934,28 +869,6 @@ internal static partial class Quick
     }
 
     // ---- S8: one read at a time (dependent reads): latency --------------------------------------
-
-    private static Setup PullLatency()
-    {
-        RingFile file = RingFile.Open(s_data);
-        var ring = new PullRing(1, Small);
-        var histogram = new Histogram();
-        return new Setup(() =>
-        {
-            long n = 0;
-            long[] offsets = s_offsets;
-            while (!Expired)
-            {
-                long t0 = Stopwatch.GetTimestamp();
-                foreach (PullBlock block in ring.Read(file, offsets.AsSpan((int)(n % offsets.Length), 1)))
-                    Verify(block.Data, block.Offset);
-                histogram.Record(Stopwatch.GetTimestamp() - t0);
-                n++;
-            }
-
-            return (n, n * Small);
-        }, () => Done(ring, file), histogram);
-    }
 
     private static Setup AsyncLatency(RingPoolOptions options)
     {

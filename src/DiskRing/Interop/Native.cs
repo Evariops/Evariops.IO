@@ -200,9 +200,6 @@ internal static class Native
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint desiredAccess, uint shareMode, uint flagsAndAttributes);
 
-    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
-    public static extern int FlushFileBuffers(SafeFileHandle handle);
-
     // Synchronous positional I/O on a handle opened without FILE_FLAG_OVERLAPPED (the offset travels in the OVERLAPPED).
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true, EntryPoint = "ReadFile")]
     private static extern unsafe int ReadFileRaw(nint handle, nint buffer, uint length, uint* read, NativeOverlapped* overlapped);
