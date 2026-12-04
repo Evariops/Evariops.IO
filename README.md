@@ -40,13 +40,12 @@ with the .NET file APIs (`RandomAccess` on an unbuffered handle). .NET 10, throu
 | One caller reading block after block (CPU per read) | 61 µs | **20 µs** | 102 µs | **16 µs** |
 | Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.4 GB/s (`FileStream`) | **15.6 GB/s** |
 | 256 writers, 4 KiB | 373K | **486K** | 267K | **1.17M** |
-| Durable 4 KiB commits, 256 committers | 545K | **1.36M** (`RingLog`) | | |
 | 64 readers next to a thread pool busy with CPU work | 46K | **673K** | 281K | **663K** |
 | 64 readers next to a starved thread pool | 20K (0 on .NET 11) | **626K** | 226K | **714K** |
 
 Windows: an NVMe drive (PCIe 5.0). Linux: WSL 2 on the same machine, with a RAM-backed device that has a 50 µs
 latency, so those numbers show the software path rather than a drive. DiskRing does not win everywhere: sequential
-writes and a few dozen durable committers are level with .NET. [docs/performance.md](docs/performance.md) has the
+writes and durable commits are level with .NET, for less CPU. [docs/performance.md](docs/performance.md) has the
 details and the method.
 
 ## Is it for you?
@@ -60,12 +59,13 @@ It is not for you if:
 - **Your code is synchronous.** DiskRing is asynchronous only, and blocking on one of its operations (`.Result`,
   `.Wait()`) is not supported. Use .NET's synchronous file API on that path.
 - **You open a file now and then.** `FileStream` and `File.ReadAllBytesAsync` are simpler, and fast enough.
-- **You run on Windows 10 or Windows Server 2022.** They have no I/O ring.
+- **You run on Windows 10, Windows Server 2022 or a Windows 11 release before 24H2.** Their I/O ring lacks what
+  DiskRing needs, or they have none.
 
 ## Requirements
 
 - .NET 8, 10 or 11, 64-bit.
-- Windows 11 (22H2 or later for writes, 24H2 for scatter/gather) or Windows Server 2025.
+- Windows 11 24H2 or later, or Windows Server 2025 (I/O ring version 4).
 - Linux 6.1 or later; 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.

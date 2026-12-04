@@ -22,7 +22,7 @@ option at its default. Throughput is per second; CPU is per operation and includ
 | 256 callers, 5 µs of CPU per block | 603K | **953K** | 1.58x |
 | Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** · 56 µs/MiB | 1.19x |
 | 256 writers, 4 KiB | 373K | **486K** | 1.30x |
-| Durable 4 KiB commits, 256 committers (`RingLog`) | 545K · 51 µs | **1.36M** · 10 µs | 2.5x, ⅕ of the CPU |
+| Durable 4 KiB commits, 256 committers (write-through writes) | 545K · 51 µs | 544K · **37 µs** | level, ¾ of the CPU |
 | 64 readers next to a thread pool busy with CPU work | 46K · p50 234 µs | **673K** · p50 86 µs | 14.6x |
 | 64 readers next to a thread pool starved by blocking code | 20K (0 on .NET 11) | **626K** | 31x |
 | 100,000 concurrent callers | 716K, 150 MB allocated | **1.09M**, under 10 MB | 1.52x |
@@ -110,17 +110,16 @@ every write extends the file).
 write-through write is a FUA write. The best .NET code is one synchronous write-through write per commit, on a
 handle per thread.
 
-| Committers | Best .NET | `WriteAsync(..., writeThrough: true)` | `RingLog` |
-|---:|---:|---:|---:|
-| 1 | 26.0K · 27 µs | **27.2K** · 26 µs | 26.6K · 21 µs |
-| 16 | **236K** · 44 µs | 218K · 42 µs | 203K · 36 µs |
-| 64 | **533K** · 52 µs | 473K · 41 µs | 520K · **20 µs** |
-| 256 | 545K · 51 µs | 544K · 37 µs | **1.36M · 10 µs** |
+| Committers | Best .NET | `WriteAsync(..., writeThrough: true)` |
+|---:|---:|---:|
+| 1 | 26.0K · 27 µs | **27.2K** · 26 µs |
+| 16 | **236K** · 44 µs | 218K · **42 µs** |
+| 64 | **533K** · 52 µs | 473K · **41 µs** |
+| 256 | 545K · 51 µs | 544K · **37 µs** |
 
-- From thread-pool code next to a starved pool, `RingLog` keeps about 400K commits/s from 64 committers (497K with
-  a healthy pool).
-- Write, then `FlushAsync`, from 64 committers: 279K commits/s on Windows, where concurrent flushes of a file are
-  shared (79K without).
+- Write, then `FlushAsync`: 9.7K commits/s from 16 committers and 37K from 64 on Windows, where concurrent flushes
+  of a file are shared (7.0K and 11.7K without). A flush asks the drive to empty its volatile cache, about 0.7 ms
+  on this drive: for commits, a write-through write is the request to make.
 - On Linux, a write-through write into extents prepared by `TrySetValidLength` is a single FUA write: 1.5 to 1.8
   times the commits of a write followed by a flush.
 
@@ -139,7 +138,6 @@ Consumers that always resume through the thread pool, with every pool worker blo
 |---|---:|---:|---:|
 | Sequential read, `FileStream` or `RingStream.ReadAsync` 1 MiB | 1 MiB/s | **10.3 GB/s** | 17.8 GB/s |
 | Sequential read, `ScanAsync` | | **11.6 GB/s** | 15.9 GB/s |
-| `RingLog`, 64 committers in thread-pool code | | **397K** commits/s | 405K |
 
 Garbage collections, 256 readers:
 
@@ -166,8 +164,8 @@ that sheds on `pool.Waiting` serves 275K/s at a p50 of 2 ms and a p99 of 5 ms.
 
 ## Where DiskRing does not win
 
-- **A few dozen durable committers.** One synchronous write-through write per commit is 5 to 15 % faster at 16 to
-  64 committers. `RingLog` uses less CPU there, and is faster beyond about a hundred committers.
+- **Durable commits.** One synchronous write-through write per commit is 8 to 11 % faster at 16 to 64 committers,
+  and level at 1 and 256; DiskRing uses 5 to 27 % less CPU per commit.
 - **Sequential writes**: level with the best .NET code (0.97x rewriting a file, 0.99x creating one), for 30 % less
   CPU.
 - **Many small files on Windows**: opening and closing a file costs the same with both; DiskRing is level with .NET

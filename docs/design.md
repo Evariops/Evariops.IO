@@ -43,11 +43,15 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   sleeping thread and little memory.
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
+- **The public surface** holds what an application cannot do without: ten types. Options whose default was
+  measured (spinning, resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
+  diagnostics and group commit are internal: the tests and the benchmark reach them, applications get the measured
+  defaults. Counters are published as .NET metrics (meter `DiskRing`) rather than through a type of the library.
 
 ## Where continuations run
 
-Code that runs on a ring (started with `pool.Run`, or every caller with `ResumeCallersOnRing`) always resumes on
-it. Everything else goes through **adaptive resumption**:
+Code that runs on a ring (started with `pool.Run`) always resumes on it: with 256 callers, about 10 % more reads
+than the default mode, for code that never blocks. Everything else goes through **adaptive resumption**:
 
 - A ring runs continuations inline for at most **100 µs per turn**. The rest of the turn's continuations go to the
   thread pool's high-priority queue. Short continuations cost no hop; CPU-heavy consumers keep the whole thread
@@ -56,8 +60,8 @@ it. Everything else goes through **adaptive resumption**:
   its duration. A blocking continuation can therefore take about 1 % of a ring's time, whatever it does.
 - A ring counts every continuation it hands to the thread pool and every start. When what it handed over is not
   started for **1 ms**, the pool is stalled, and the ring keeps running continuations itself.
-- Some awaiters always resume through the pool: the consumer of a scan or a stream, a `RingLog` appended from
-  thread-pool code. When the pool starts nothing for **100 ms**, library threads (`DiskRing continuations`, one per
+- Some awaiters always resume through the pool: the consumer of a scan or a stream, a group-commit record appended
+  from thread-pool code. When the pool starts nothing for **100 ms**, library threads (`DiskRing continuations`, one per
   logical processor at most) take over what was bound for it, and leave once a probe shows the pool answers again.
   At 10 ms these threads started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a
   processor when the rings take them all.
@@ -83,12 +87,12 @@ belongs to its thread; other threads reach it through lock-free structures:
 | Pooled operations | A stack linked by index, its head tagged against ABA |
 | Completing an awaitable | One atomic exchange publishes the result and claims the continuation |
 | Blocks for a consumer off the ring | A single-producer ring buffer |
-| `RingLog` writers | Each reserves its place by compare-and-swap, then copies its record in parallel with the others; full batches wait in a lock-free queue |
+| Group-commit writers | Each reserves its place by compare-and-swap, then copies its record in parallel with the others; full batches wait in a lock-free queue |
 | Shared flushes, pool regulation | One compare-and-swap word, per-ring snapshots |
 
 Before this, callers could submit directly into a sleeping ring while holding its turn. That was a lock, and it
 went: in the mode where every continuation goes to the thread pool, light load lost 12 to 17 %, but next to a busy
-pool that mode went from 32K to 495K reads/s. The default mode did not move. `RingLog` at 256 committers gained 70 %.
+pool that mode went from 32K to 495K reads/s. The default mode did not move. Group commit at 256 committers gained 70 %.
 
 A test reads the assembly's metadata and fails on any lock, monitor, blocking wait, concurrent collection, timer or
 thread-blocking primitive. It cannot see protocol races, so each race found in the lock-free code is replayed by a
@@ -116,17 +120,19 @@ operations issued together always use the ring.
 - **`RingWriter`** writes behind in 1 MiB buffers spread over 2 rings. On Windows, BitLocker encrypts on the
   submitting thread, which makes a single ring the bottleneck of a fast device (1, 2 and 4 rings: 9.6, 11.0 and
   11.7 GB/s).
-- **`RingLog`** is group commit: records appended concurrently share write-through writes, up to 16 in flight, in
-  batches of at most 64 KiB padded to the sector size. 256 committers: 1.36M commits/s at 10 µs of CPU each.
+- **Group commit** (`RingLog`, internal for now): records appended concurrently share write-through writes, up to 16
+  in flight, in batches of at most 64 KiB padded to the sector size. 256 committers: 1.36M commits/s at 10 µs of CPU
+  each, against 545K for the best .NET code. It stays internal until its public shape (record framing, recovery,
+  rotation) is settled with a real consumer.
 - **Shared flushes** (Windows): a flush issued while another flush of the same file runs waits for the next one,
-  which serves every flush that waited. NTFS serializes concurrent flushes: 64 committers doing write + flush went
-  from 79K to 279K commits/s. On Linux, XFS already merges concurrent fsyncs, and sharing halved the throughput, so
+  which serves every flush that waited. NTFS serializes concurrent flushes: committers doing write + flush went
+  from 7.0K to 9.7K commits/s with 16 of them, from 11.7K to 37K with 64. On Linux, XFS already merges concurrent fsyncs, and sharing halved the throughput, so
   it is off there.
 
 ## Windows
 
-- **I/O ring version**: reads need Windows 11; writes and flushes need version 3 (22H2); scatter/gather needs
-  version 4 (24H2). `RingPool.Capabilities` reports what the machine has.
+- **I/O ring version**: DiskRing needs version 4 (Windows 11 24H2, Windows Server 2025), so that reads, writes,
+  flushes and scatter/gather are always available. Every earlier Windows 11 release is out of servicing.
 - **Handles**: a handle opened without `FILE_FLAG_OVERLAPPED` serializes the ring (13K reads/s at any depth,
   against 117K). `RingFile` always opens overlapped handles with `CreateFileW`.
 - **One file object per ring**: writes through one file object serialize in the kernel (8 rings: 235K against
@@ -141,7 +147,8 @@ operations issued together always use the ring.
   with queue depth: one ring tops out around 140K reads/s.
 - **NTFS trap**: once a file has been read through the cache, unbuffered I/O on it must stay coherent with the cache
   section and serializes (390K to 8K reads/s); the cache section can outlive the handles that created it.
-- **BypassIO** (`TryEnableBypassIo`) is refused on a BitLocker volume; it reports the driver that blocks it.
+- **BypassIO**, which lets reads skip the file-system stack, is refused on a BitLocker volume (the benchmark reports
+  the driver that blocks it).
 
 ## Linux
 
@@ -191,8 +198,9 @@ The `def.*` benchmark cases redo the sweeps.
 | Share mode of a written file | `ReadWrite` | Lets each ring have its own file object: 484K against 237K writes/s from 256 writers. |
 | Scan read-ahead | Adaptive, 128 KiB to 4 x 4 MiB | Fast consumers get large requests, slow ones keep memory low. |
 | `RingWriter` rings | 2 | See above: one ring is the bottleneck on Windows. |
+| `FlushAsync` | FlushFileBuffers on Windows, fdatasync on Linux | Write + flush commits on XFS: fdatasync made 4 to 8 % more than fsync, for 8 to 10 % less CPU and half the p99. On NTFS the minimal-metadata flush made 7 % more with 64 committers and the same with 1 or 16, and FlushFileBuffers works on every file system. A data-only flush (`FILE_FLUSH_DATA`) does not empty the drive's cache: ten times the commits, and not durable. |
 | `QueueLimit` | None | The right bound is the latency the application accepts. |
-| `RingLog` | 16 writes in flight, batches of 64 KiB | 4 or 64 writes in flight measured worse. |
+| Group commit (internal) | 16 writes in flight, batches of 64 KiB | 4 or 64 writes in flight measured worse. |
 
 ## Measured and dropped
 
@@ -207,7 +215,7 @@ The `def.*` benchmark cases redo the sweeps.
 | Waking a Linux ring with a `MSG_RING` completion instead of an eventfd | Measured equal. |
 | Callers submitting into a sleeping ring | Faster at light load, but it is a lock: removed. |
 | Adaptive rings and spin on Windows | Nothing gained: direct calls already serve light load. |
-| Spinning before sleeping (`SpinBeforeSleep`) | Kept as an option only: dependent reads go from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read of the default (which runs them as direct calls). |
+| Spinning before sleeping | Kept as an internal option, for the benchmark: dependent reads go from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read of the default (which runs them as direct calls). |
 | Submitting in the middle of a batch of completions | Lower p50, higher p99: it only redistributes latency between callers. |
 
 ## How the code is checked

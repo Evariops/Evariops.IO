@@ -27,7 +27,7 @@ using RingFile index = RingFile.Open("index.bin", pool: pool);
 
 `RingFile.Open` opens files **unbuffered** by default: the OS file cache is bypassed, which is what makes the I/O
 cheap and predictable. Offsets, lengths and memory must then be multiples of `file.Alignment` (the sector size,
-usually 4 KiB). Leases and `RingMemory` are aligned for you. Pass `RingFileOptions.None` to use the file cache,
+usually 4 KiB). Leases and `RingMemory` are aligned for you. Pass `buffered: true` to use the file cache,
 for files that are small or read again and again.
 
 Do not mix buffered and unbuffered access to the same file. On Windows, once a file has been read through the
@@ -46,7 +46,7 @@ object: writes through a single one serialize in the kernel (256 writers: 484K w
 | Many independent blocks | `await foreach (IoBlock b in file.ReadManyAsync(offsets, length))` | Blocks arrive as they complete, not in order: `b.Index` says which offset. |
 | A whole file or a large range, in order | `await foreach (IoBlock chunk in file.ScanAsync())` | The read-ahead follows the consumer (below). |
 | A contiguous range into separate pages | `await file.ReadScatterAsync(offset, pages)` | One request for contiguous 4 KiB pages held in separate buffers: 16 pages cost about 6 times less CPU per page than 16 reads. |
-| A `Stream` for an API that takes one | `file.CreateReadStream()` or `RingStream.OpenRead(path)` | `CopyToAsync` hands the chunks over without copying. Close it with `await using`. |
+| A `Stream` for an API that takes one | `file.CreateReadStream()` | `CopyToAsync` hands the chunks over without copying. Close it with `await using`. With `leaveOpen: false` the stream closes the file: for a stream handed to code that disposes it (an HTTP response). |
 
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
@@ -66,14 +66,14 @@ object: writes through a single one serialize in the kernel (256 writers: 484K w
 
 | You need | Call | Notes |
 |---|---|---|
-| A record that must be durable | `await file.WriteAsync(offset, record, writeThrough: true)` | One request, durable when it completes. A single committer gets the latency of a synchronous write. |
-| Durable records from many concurrent writers (a write-ahead log) | `RingLog log = file.CreateLog(start, length)`, then `long at = await log.AppendAsync(record)` | Group commit: concurrent records share write-through writes. 256 committers: 1.36M commits/s against 545K for the best .NET code, at a fifth of the CPU. |
-| Writes, then a flush | `WriteAsync`, then `FlushAsync()` | On Windows, flushes of a file issued while another one runs share the next one (64 committers: 279K commits/s instead of 79K). |
+| A record that must be durable | `await file.WriteAsync(offset, record, writeThrough: true)` | One request, durable when it completes. A single committer gets the latency of a synchronous write; 256 committers, 544K commits/s, level with the best .NET code for three quarters of its CPU. |
+| Writes, then a flush | `WriteAsync`, then `FlushAsync()` | The flush persists the data and the metadata needed to read it back (FlushFileBuffers; fdatasync on Linux). On Windows, flushes of a file issued while another one runs share the next one (64 committers: 37K commits/s instead of 11.7K). |
 | A large sequential output | `file.CreateWriter()` (`GetSpan`, `Advance`, `FlushAsync`, `CompleteAsync`) or `file.CreateWriteStream()` | Write-behind in 1 MiB buffers, spread over 2 rings. |
 | Dirty pages of a buffer pool | `await file.WriteGatherAsync(offset, pages)` | One request for contiguous pages held in separate buffers. |
 
-- `RingLog` and `WriteAsync(..., writeThrough: true)` are equally fast up to a few dozen committers. Beyond, and
-  for CPU at any count, `RingLog` wins.
+- For commits, prefer `writeThrough: true` to a write followed by a flush. A flush asks the drive to empty its
+  volatile cache (about 0.7 ms on the NVMe drive of the measurements): 16 committers make 218K commits/s with
+  write-through writes, 9.7K with write + flush.
 - `RingWriter.CompleteAsync(flushToDisk: true)` makes the output durable; without it, the data reaches the device
   but not necessarily its stable storage.
 
@@ -82,7 +82,6 @@ object: writes through a single one serialize in the kernel (256 writers: 484K w
 - Prepare a log once with `file.TrySetValidLength(size)`: the range becomes written, zeroed extents. A write-through
   write below that length is then a single FUA write, with no flush and no kernel worker thread: 1.5 to 1.8 times
   the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents.
-  Prepare a `RingLog`'s range the same way.
 - `RingWriter` extends a growing file ahead of its writes and sets the exact length in `CompleteAsync`: a write
   that extends a file cannot be issued without blocking. After a crash before `CompleteAsync`, the file may end
   with zeros.
@@ -94,8 +93,7 @@ object: writes through a single one serialize in the kernel (256 writers: 484K w
 | Your code | After `await`, it runs | Use it for |
 |---|---|---|
 | Ordinary async code (thread pool, ASP.NET, a library): **the default** | On the ring's thread while continuations are short, on the thread pool otherwise | Everything. Nothing to decide. |
-| Started with `pool.Run(...)` or `pool.ForEachRing(...)` | Always on that ring | Pipelines of dependent reads, work partitioned per core. |
-| Any code, with `RingPoolOptions.ResumeCallersOnRing` | On the ring, and it stays there | Code known to be short and non-blocking, when every microsecond counts. |
+| Started with `pool.Run(...)` | Always on that ring | Pipelines of dependent reads, code known to be short and non-blocking: with 256 callers, about 10 % more reads than the default. |
 
 ### The default: adaptive resumption
 
@@ -143,8 +141,7 @@ the rest of the flow.
 | 500 µs (a heavy parse) | 57.8K/s | 59.1K/s |
 
 Short work runs on the rings and saves the hop; heavy work goes to the thread pool while the rings keep doing I/O.
-Forcing everything onto the rings (`ResumeCallersOnRing`, or heavy code inside `pool.Run`) lowers the CPU per
-block, but every continuation then delays the I/O of the others on its ring.
+Heavy code inside `pool.Run` lowers the CPU per block, but every continuation then delays the I/O of the others on its ring.
 
 **A thread pool busy with CPU work.** 64 readers next to a pool whose every worker runs 2 ms items: 673K reads/s
 (`RandomAccess.ReadAsync`: 46K). Ring threads run above normal priority, and continuations that run on them do not
@@ -211,28 +208,28 @@ a reason.
 | `Depth` | 64 operations in the kernel per ring | The device's latency is a millisecond or more. On a fast NVMe drive a deeper queue adds nothing and lengthens the tail under overload. |
 | `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. Pages are committed on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
-| `SpinBeforeSleep` | Off | Rarely. A ring already runs a lone flow through synchronous calls, and on Linux a busy ring already polls. A fixed spin trades a lot of CPU for a little latency. |
-| `ResumeCallersOnRing` | Off | Every continuation is known to be short and non-blocking. |
 
 Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers.
 
 ## Monitoring
 
-`pool.Waiting` is the load gauge: operations waiting for a ring right now, 0 while the pool keeps up.
-`pool.GetStatistics()` returns counters summed over the rings since the pool started:
+`pool.Waiting` is the load gauge: operations waiting for a ring right now, 0 while the pool keeps up. It is cheap
+enough to read before every request.
 
-| Counter | What it tells |
+Every pool publishes its counters as .NET metrics on the meter `DiskRing`, one series per pool (tag
+`diskring.pool`): `dotnet-counters monitor -n <process> --counters DiskRing` shows them, and OpenTelemetry collects
+them with `AddMeter("DiskRing")`. They are summed over the rings only when a listener collects them: the rings pay
+nothing for them.
+
+| Instrument | What it tells |
 |---|---|
-| `InFlight`, `Waiting` | Operations in the kernel, and waiting for a ring. |
-| `InlineContinuations`, `HandedOverContinuations` | How much of your code runs on the rings. Mostly handed over: continuations are long (fine), or the rings are saturated by them. |
-| `InlineOverruns` | Continuations that held a ring for more than 400 µs. A steady growth points at CPU-heavy or blocking code after an await: contained, but worth a look. |
-| `ThreadPoolStalls` | The thread pool stopped starting work for 1 ms or more. Threads named `DiskRing continuations` in a dump mean it lasted 100 ms or more. |
-| `RefusedOperations` | Operations refused by `QueueLimit`. |
-| `Operations`, `Submissions` | Operations per submission: how much the rings batch. |
-| `DirectOperations` | Operations a ring ran as a synchronous call because they came alone. |
-| `KernelCalls`, `Wakeups`, `Sleeps` | System calls, wake-ups of sleeping rings, and rings going idle. |
-| `WaitTimeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
-| `ActiveRings` | Rings that outside callers are routed to (Linux uses fewer under light load). |
+| `diskring.operations` | Operations completed. |
+| `diskring.operations.in_flight`, `diskring.operations.waiting` | Operations in the kernel, and waiting for a ring, right now. |
+| `diskring.operations.refused` | Operations refused by `QueueLimit`. |
+| `diskring.continuations.inline`, `diskring.continuations.handed_over` | How much of your code runs on the rings. Mostly handed over: continuations are long (fine), or the rings are saturated by them. |
+| `diskring.continuations.overruns` | Continuations that held a ring for more than 400 µs. A steady growth points at CPU-heavy or blocking code after an await: contained, but worth a look. |
+| `diskring.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `DiskRing continuations` in a dump mean it lasted 100 ms or more. |
+| `diskring.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
 
 `RingPool.Backend` names the engine: `IoRing`, `io_uring (...)`, or `threads (io_uring unavailable: <why>)`.
 
@@ -240,10 +237,10 @@ Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers
 
 - Await every operation; the analyzer catches the exceptions (`DR0001`, `DR0002`).
 - Dispose leases promptly, and do not hold them across heavy work or other awaits.
-- Heavy CPU work after an await is fine in the default mode, never inside `pool.Run` or with `ResumeCallersOnRing`.
+- Heavy CPU work after an await is fine in the default mode, never inside `pool.Run`.
 - Never mix buffered and unbuffered access to one file.
 - Open loop? Set `QueueLimit`, and shed on `pool.Waiting`.
-- Watch `InlineOverruns`, `ThreadPoolStalls` and `Waiting` in production.
+- Watch `diskring.continuations.overruns`, `diskring.thread_pool.stalls` and `diskring.operations.waiting` in production.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
   `kernel.io_uring_disabled`. DiskRing then runs on worker threads. Log `RingPool.Backend` at startup, and allow
   `io_uring_setup`, `io_uring_enter` and `io_uring_register` to get the rings.

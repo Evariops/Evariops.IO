@@ -47,14 +47,14 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 |---|---|
 | `f0.`, `s1.`, `s2.`, `s8.` | The cost family (default): CPU per operation of each way to call the ring. F0 writes to the null device, S1 reads random 4 KiB blocks at queue depth 128, S2 scans, S8 reads blocks that depend on each other. `.net` cases are the .NET baseline. |
 | `i.` | Integration scenarios: callers on the thread pool from 1 to 100,000, CPU work after each read, a busy or starved thread pool, writers, sequential readers, overload with and without `QueueLimit`. Each scenario runs with .NET and with DiskRing's ways of being called. |
-| `def.` | The default sweeps: every default value against the scenarios it could affect (depth, buffers, priority, early submission, share mode, scan read-ahead, writer parallelism, inline budget, direct calls, ring count). |
-| `commit.`, `append.` | Durable 4 KiB commits from 1 to 256 committers (.NET, write-through writes, write + flush, `RingLog`), and logs appended with `WriteAsync`. |
+| `def.` | The default sweeps: every default value against the scenarios it could affect (depth, buffers, priority, early submission, share mode, scan read-ahead, writer parallelism, inline budget, direct calls, ring count, flush mode). |
+| `commit.`, `append.` | Durable 4 KiB commits from 1 to 256 committers (.NET, write-through writes, write + flush, group commit), and logs appended with `WriteAsync`. |
 | `starved.` | Consumers that resume through a starved thread pool: scans, streams, commits. |
 | `gc.` | Readers under frequent and blocking garbage collections. |
 | `files.` | Many small files opened, read whole and closed. |
 | `adaptive.` | Adaptive rings and adaptive spin, alone and together, and their sweeps. |
 | `linux.` | Linux mechanisms each switched off in turn, thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
-| `rings.`, `iocp.`, `pages.`, `stream.`, `spin.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters; `SpinBeforeSleep`. |
+| `rings.`, `iocp.`, `pages.`, `stream.`, `spin.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters; spinning before sleeping (an internal option). |
 
 ## Reading the output
 
