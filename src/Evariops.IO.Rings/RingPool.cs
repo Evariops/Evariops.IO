@@ -137,7 +137,7 @@ public sealed record RingPoolOptions
     /// Adaptive spin: a ring with several operations in flight polls for about as long as its next event usually
     /// takes, when that is at most this long (a fast device); a slower one sleeps. Only while the pool keeps rings
     /// in reserve (<see cref="AdaptiveRings"/>): under full load the processors are better spent on continuations.
-    /// Zero: never.
+    /// Zero: never. Linux only: the Windows I/O ring offers no way to look at its completion queue without popping.
     /// </summary>
     internal TimeSpan AdaptiveSpinLimit { get; init; } = OperatingSystem.IsLinux() ? TimeSpan.FromMicroseconds(200) : TimeSpan.Zero;
 

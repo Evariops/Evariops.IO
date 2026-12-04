@@ -34,7 +34,8 @@ internal enum FlushMode
 /// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
 public sealed class RingFile : IDisposable
 {
-    internal readonly IORING_HANDLE_REF Ref;
+    /// <summary>The value of <see cref="Handle"/> (a descriptor on Linux), as the engines take it.</summary>
+    private readonly nint _handle;
     internal readonly long AlignmentMask;
     private readonly RingPool? _pool;
 
@@ -53,7 +54,7 @@ public sealed class RingFile : IDisposable
 
     /// <summary>Operations a file opened for reading sees through its main handle before each ring opens its own.</summary>
     private const int OwnHandlesAfter = 256;
-    private IORING_HANDLE_REF[]? _ringRefs;
+    private nint[]? _ringHandleValues;
     private SafeFileHandle?[]? _ringHandles;
 
     // Synchronous file objects, per ring and per write-through flavor, for operations a ring runs alone
@@ -77,7 +78,7 @@ public sealed class RingFile : IDisposable
         Unbuffered = unbuffered;
         Alignment = !unbuffered ? 1 : OperatingSystem.IsLinux() ? QueryDirectIoAlignment(handle) : QuerySectorSize(handle);
         AlignmentMask = Alignment - 1;
-        Ref = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = handle.DangerousGetHandle() };
+        _handle = handle.DangerousGetHandle();
         _pool = pool;
         _access = access;
         _share = share;
@@ -87,52 +88,49 @@ public sealed class RingFile : IDisposable
 
     /// <summary>The handle a ring uses for this file: its own file object when possible (ring thread only).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal IORING_HANDLE_REF RefFor(RingThread ring)
+    internal nint HandleFor(RingThread ring)
     {
-        IORING_HANDLE_REF[]? refs = _ringRefs;
-        if (refs is not null && ring.Index < refs.Length && refs[ring.Index].Handle != 0)
-            return refs[ring.Index];
+        nint[]? handles = _ringHandleValues;
+        if (handles is not null && ring.Index < handles.Length && handles[ring.Index] != 0)
+            return handles[ring.Index];
         return OpenRingHandle(ring);
     }
 
-    private IORING_HANDLE_REF OpenRingHandle(RingThread ring)
+    private nint OpenRingHandle(RingThread ring)
     {
         if (_access == 0 || ring.Pool != Pool)
-            return Ref;
+            return _handle;
         if (_readOnly && _operationsBeforeOwnHandles < OwnHandlesAfter)
         {
             _operationsBeforeOwnHandles++; // a file that is read and closed never pays the opens
-            return Ref;
+            return _handle;
         }
 
-        IORING_HANDLE_REF[] refs = _ringRefs ?? InitRingRefs(ring.Pool.RingCount);
+        nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingCount);
         if (OperatingSystem.IsLinux())
         {
             // One descriptor shared by every ring did as well as a descriptor per ring (256 readers 991K vs 862K
             // reads/s, 256 writers 933K vs 908K), without an open per ring and file.
-            refs[ring.Index] = Ref;
-            return Ref;
+            return handles[ring.Index] = _handle;
         }
 
-        IORING_HANDLE_REF opened = ReopenFor(ring, refs);
+        nint opened = ReopenFor(ring, handles);
         ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         return opened;
     }
 
     /// <summary>Windows: the ring's own file object for this file.</summary>
-    private IORING_HANDLE_REF ReopenFor(RingThread ring, IORING_HANDLE_REF[] refs)
+    private nint ReopenFor(RingThread ring, nint[] handles)
     {
         SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
-            refs[ring.Index] = Ref; // sharing mode does not allow it: share the main handle
-            return Ref;
+            return handles[ring.Index] = _handle; // sharing mode does not allow it: share the main handle
         }
 
         _ringHandles![ring.Index] = reopened;
-        refs[ring.Index] = new IORING_HANDLE_REF { Kind = IORING_REF_RAW, Handle = reopened.DangerousGetHandle() };
-        return refs[ring.Index];
+        return handles[ring.Index] = reopened.DangerousGetHandle();
     }
 
     /// <summary>The synchronous handle of a ring for this file, or 0 when it cannot have one (ring thread only).</summary>
@@ -140,9 +138,9 @@ public sealed class RingFile : IDisposable
     internal nint DirectHandleFor(RingThread ring, bool writeThrough)
     {
         if (OperatingSystem.IsLinux())
-            return RefFor(ring).Handle; // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
+            return HandleFor(ring); // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
         if (_readOnly)
-            RefFor(ring); // a direct call counts too towards the ring's own handle: opened at a known point, not at the first operation that is not direct, whenever that is
+            HandleFor(ring); // a direct call counts too towards the ring's own handle: opened at a known point, not at the first operation that is not direct, whenever that is
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
         nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;
@@ -185,12 +183,12 @@ public sealed class RingFile : IDisposable
         return handles[slot] = reopened.DangerousGetHandle();
     }
 
-    private IORING_HANDLE_REF[] InitRingRefs(int count)
+    private nint[] InitRingHandles(int count)
     {
-        // Created once, by whichever ring comes first (CAS); the handles first: whoever sees the refs sees them.
+        // Created once, by whichever ring comes first (CAS); the safe handles first: whoever sees the values sees them.
         if (Volatile.Read(ref _ringHandles) is null)
             Interlocked.CompareExchange(ref _ringHandles, new SafeFileHandle?[count], null);
-        return Volatile.Read(ref _ringRefs) ?? Interlocked.CompareExchange(ref _ringRefs, new IORING_HANDLE_REF[count], null) ?? _ringRefs!;
+        return Volatile.Read(ref _ringHandleValues) ?? Interlocked.CompareExchange(ref _ringHandleValues, new nint[count], null) ?? _ringHandleValues!;
     }
 
     /// <summary>The file's handle (or descriptor on Linux).</summary>

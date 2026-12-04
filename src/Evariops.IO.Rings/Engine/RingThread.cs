@@ -183,7 +183,7 @@ internal sealed class RingThread
         _view.OpRegistry = new IndexRegistry<IoOp>();
         _depth = options.Depth;
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
-        _adaptiveSpinLimit = (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency);
+        _adaptiveSpinLimit = OperatingSystem.IsLinux() ? (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency) : 0; // the Windows ring cannot be peeked at
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
@@ -784,8 +784,7 @@ internal sealed class RingThread
             long now;
             do
             {
-                // An engine that can look at its queue says so; the others are looked at by popping
-                if (!InboxEmpty || !ReturnedBuffersEmpty || (_engine.PeeksCompletions ? _engine.HasCompletions : Reap() > 0))
+                if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions)
                 {
                     if (_adaptiveSpinLimit != 0)
                         NoteWait(Stopwatch.GetTimestamp() - t0);
@@ -1034,16 +1033,7 @@ internal sealed class RingThread
         }
 
         int id = _freeIds[--_freeIdCount];
-        RingFile file = op.File!;
-        IORING_HANDLE_REF handle = file.RefFor(this);
-        int hr = op.Kind switch
-        {
-            OpKind.Read => _engine.TryBuildRead(handle, op.Offset, op.Buffer, op.Address, op.Length, (nuint)id),
-            OpKind.Write => _engine.TryBuildWrite(handle, op.Offset, op.Buffer, op.Address, op.Length, op.WriteThrough, (nuint)id),
-            OpKind.ReadScatter or OpKind.WriteGather => _engine.TryBuildScatterGather(handle, op.Offset, op.Address, op.Segments, op.Length, op.Kind == OpKind.WriteGather, op.WriteThrough, (nuint)id),
-            _ => _engine.TryBuildFlush(handle, op.FlushMode, (nuint)id),
-        };
-
+        int hr = _engine.TryBuild(op, op.File!.HandleFor(this), (nuint)id);
         if (hr < 0)
         {
             _freeIds[_freeIdCount++] = id;
@@ -1355,7 +1345,7 @@ internal sealed class RingThread
             return;
         }
 
-        if (_engine.TryBuildCancel(op.File!.RefFor(this), (nuint)op.InflightId, CancelUserData) >= 0)
+        if (_engine.TryBuildCancel(op.File!.HandleFor(this), (nuint)op.InflightId, CancelUserData) >= 0)
             _cancelsInFlight++;
     }
 

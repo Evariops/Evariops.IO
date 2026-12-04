@@ -41,62 +41,32 @@ internal sealed class IoRingEngine : RingEngine
 
     // ---- Building -------------------------------------------------------------------------------
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static IORING_HANDLE_REF FileRef(nint file) => new() { Kind = IORING_REF_RAW, Handle = file };
+
     /// <summary>
     /// Buffers are passed by address. Registering them with the kernel made no measurable difference and would pin
     /// every page up front.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private IORING_BUFFER_REF BufferRef(int buffer, nint raw)
+    private static IORING_BUFFER_REF BufferRef(nint address) => new() { Kind = IORING_REF_RAW, Address = address };
+
+    /// <summary>Scatter/gather: one address per page (FILE_SEGMENT_ELEMENT).</summary>
+    protected override int Build(IoOp op, nint file, nuint userData)
     {
-        IORING_BUFFER_REF r = default;
-        r.Kind = IORING_REF_RAW;
-        r.Address = buffer >= 0 ? Buffer(buffer) : raw;
-        return r;
+        int writeFlags = op.WriteThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0;
+        return op.Kind switch
+        {
+            OpKind.Read => BuildIoRingReadFile(_handle, FileRef(file), BufferRef(MemoryOf(op)), (uint)op.Length, (ulong)op.Offset, userData, 0),
+            OpKind.Write => BuildIoRingWriteFile(_handle, FileRef(file), BufferRef(MemoryOf(op)), (uint)op.Length, (ulong)op.Offset, writeFlags, userData, 0),
+            OpKind.ReadScatter => BuildIoRingReadFileScatter(_handle, FileRef(file), (uint)op.Segments, op.Address, (uint)op.Length, (ulong)op.Offset, userData, 0),
+            OpKind.WriteGather => BuildIoRingWriteFileGather(_handle, FileRef(file), (uint)op.Segments, op.Address, (uint)op.Length, (ulong)op.Offset, writeFlags, userData, 0),
+            _ => BuildIoRingFlushFile(_handle, FileRef(file), op.FlushMode, userData, 0),
+        };
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData)
-    {
-        int hr = BuildIoRingReadFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData)
-    {
-        int hr = BuildIoRingWriteFile(_handle, file, BufferRef(buffer, raw), (uint)length, (ulong)offset,
-            writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    /// <summary><paramref name="pages"/>: one address per page (FILE_SEGMENT_ELEMENT).</summary>
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
-    {
-        int hr = gather
-            ? BuildIoRingWriteFileGather(_handle, file, (uint)count, pages, (uint)bytes, (ulong)offset, writeThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0, userData, 0)
-            : BuildIoRingReadFileScatter(_handle, file, (uint)count, pages, (uint)bytes, (ulong)offset, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData)
-    {
-        int hr = BuildIoRingFlushFile(_handle, file, mode, userData, 0);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public override int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData)
-    {
-        int hr = BuildIoRingCancelRequest(_handle, file, target, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
+    protected override int BuildCancel(nint file, nuint target, nuint userData) =>
+        BuildIoRingCancelRequest(_handle, FileRef(file), target, userData);
 
     // ---- Submitting and popping -----------------------------------------------------------------
 
@@ -111,34 +81,18 @@ internal sealed class IoRingEngine : RingEngine
         ThrowIfFailed(hr);
     }
 
-    public override void SubmitAndWait(int count, uint milliseconds)
-    {
-        uint submitted = 0;
-        KernelCalls++;
-        int hr = SubmitIoRing(_handle, (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight)), milliseconds, ref submitted);
-        _unsubmitted -= (int)submitted;
-        if (hr < 0 && hr != unchecked((int)0x800705B4) /* ERROR_TIMEOUT: what SubmitIoRing returns */ && hr != unchecked((int)0x80070102) /* WAIT_TIMEOUT */)
-            ThrowIfFailed(hr);
-    }
-
     /// <summary>User mode, no syscall.</summary>
-    public override bool TryPop(out RingCompletion completion)
+    public override int TryPopMany(Span<RingCompletion> completions)
     {
-        if (PopIoRingCompletion(_handle, out IORING_CQE local) != S_OK)
-        {
-            completion = default;
-            return false;
-        }
-
-        _inFlight--;
-        completion = new RingCompletion(local.UserData, local.ResultCode, (int)local.Information);
-        return true;
+        int n = 0;
+        while (n < completions.Length && PopIoRingCompletion(_handle, out IORING_CQE cqe) == S_OK)
+            completions[n++] = new RingCompletion(cqe.UserData, cqe.ResultCode, (int)cqe.Information);
+        _inFlight -= n;
+        return n;
     }
 
-    /// <summary>The Windows ring has no way to peek: unknown, so false (only used to tune the adaptive spin, which Windows does not use).</summary>
+    /// <summary>The Windows ring has no way to peek, and the spin that would ask is Linux only.</summary>
     public override bool HasCompletions => false;
-
-    public override bool PeeksCompletions => false;
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
@@ -149,6 +103,7 @@ internal sealed class IoRingEngine : RingEngine
     /// </summary>
     public override bool PrepareSleep()
     {
+        // Reset before the caller's last look: a completion published after that look signals the event again
         ResetEvent(_completionEvent);
         return true;
     }
@@ -177,7 +132,7 @@ internal sealed class IoRingEngine : RingEngine
         {
             try
             {
-                DrainDiscarding();
+                Drain();
                 idle = true;
             }
             catch
@@ -194,5 +149,23 @@ internal sealed class IoRingEngine : RingEngine
             CloseHandle(_completionEvent);
         if (idle)
             FreeSlab();
+    }
+
+    /// <summary>Waits for every operation still in flight; their completions are discarded.</summary>
+    private void Drain()
+    {
+        Span<RingCompletion> discarded = stackalloc RingCompletion[16];
+        while (_inFlight > 0)
+        {
+            uint submitted = 0;
+            KernelCalls++;
+            int hr = SubmitIoRing(_handle, (uint)_inFlight, 1000, ref submitted);
+            _unsubmitted -= (int)submitted;
+            if (hr < 0 && hr != unchecked((int)0x800705B4) /* ERROR_TIMEOUT: what SubmitIoRing returns */ && hr != unchecked((int)0x80070102) /* WAIT_TIMEOUT */)
+                ThrowIfFailed(hr);
+            while (TryPopMany(discarded) > 0)
+            {
+            }
+        }
     }
 }

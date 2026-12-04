@@ -233,53 +233,27 @@ internal sealed class UringEngine : RingEngine
         return 0;
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData)
+    /// <summary>Scatter/gather: <see cref="IoOp.Segments"/> iovecs.</summary>
+    protected override int Build(IoOp op, nint file, nuint userData)
     {
-        int hr = Prep(IORING_OP_READ, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, 0, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData)
-    {
-        uint flags = writeThrough ? RWF_DSYNC : 0;
-        int hr = Prep(IORING_OP_WRITE, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, flags, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    /// <summary><paramref name="pages"/>: <paramref name="count"/> iovecs.</summary>
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData)
-    {
-        int hr = Prep(gather ? IORING_OP_WRITEV : IORING_OP_READV, (int)file.Handle, (ulong)pages, (uint)count, (ulong)offset,
-            gather && writeThrough ? RWF_DSYNC : 0, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
-
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData)
-    {
-        int hr = (FlushMode)mode switch
+        int fd = (int)file;
+        uint dsync = op.WriteThrough ? RWF_DSYNC : 0;
+        return op.Kind switch
         {
-            FlushMode.NoSync => Prep(IORING_OP_SYNC_FILE_RANGE, (int)file.Handle, 0, 0, 0, SYNC_FILE_RANGE_WRITE, userData),
-            FlushMode.Full => Prep(IORING_OP_FSYNC, (int)file.Handle, 0, 0, 0, 0, userData),
-            _ => Prep(IORING_OP_FSYNC, (int)file.Handle, 0, 0, 0, IORING_FSYNC_DATASYNC, userData),
+            OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData),
+            OpKind.Write => Prep(IORING_OP_WRITE, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, dsync, userData),
+            OpKind.ReadScatter => Prep(IORING_OP_READV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, 0, userData),
+            OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData),
+            _ => (FlushMode)op.FlushMode switch
+            {
+                FlushMode.NoSync => Prep(IORING_OP_SYNC_FILE_RANGE, fd, 0, 0, 0, SYNC_FILE_RANGE_WRITE, userData),
+                FlushMode.Full => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, 0, userData),
+                _ => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, IORING_FSYNC_DATASYNC, userData),
+            },
         };
-        if (hr >= 0)
-            Built();
-        return hr;
     }
 
-    public override int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData)
-    {
-        int hr = Prep(IORING_OP_ASYNC_CANCEL, -1, target, 0, 0, 0, userData);
-        if (hr >= 0)
-            Built();
-        return hr;
-    }
+    protected override int BuildCancel(nint file, nuint target, nuint userData) => Prep(IORING_OP_ASYNC_CANCEL, -1, target, 0, 0, 0, userData);
 
     /// <summary>
     /// The request that lets other threads wake the ring: a multishot poll on the eventfd (one completion per
@@ -339,27 +313,12 @@ internal sealed class UringEngine : RingEngine
         Submitted(Enter((uint)_unsubmitted, 0, _taskrunFlag ? IORING_ENTER_GETEVENTS : 0));
     }
 
-    public override void SubmitAndWait(int count, uint milliseconds)
+    /// <summary>Submits and waits a second at most for one completion (closing the ring).</summary>
+    private unsafe void SubmitAndWaitOne()
     {
-        uint minimum = (uint)Math.Clamp(count, 1, Math.Max(1, _inFlight));
-        if (milliseconds == uint.MaxValue)
-        {
-            Submitted(Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS));
-            return;
-        }
-
-        kernel_timespec timeout = new() { tv_sec = milliseconds / 1000, tv_nsec = milliseconds % 1000 * 1_000_000L };
-        unsafe
-        {
-            io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
-            Submitted(Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg)));
-        }
-    }
-
-    public override bool TryPop(out RingCompletion completion)
-    {
-        completion = default;
-        return TryPopMany(new Span<RingCompletion>(ref completion)) == 1;
+        kernel_timespec timeout = new() { tv_sec = 1 };
+        io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
+        Submitted(Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg)));
     }
 
     /// <summary>
@@ -407,8 +366,6 @@ internal sealed class UringEngine : RingEngine
         *_cqHead != Volatile.Read(ref *_cqTail) || (_taskrunFlag && (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0);
 
     // ---- Sleeping -------------------------------------------------------------------------------
-
-    public override bool PrepareSleep() => false; // io_uring_enter checks the queue and sleeps atomically
 
     /// <summary>
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
@@ -469,10 +426,11 @@ internal sealed class UringEngine : RingEngine
             if (_wakeArmed && _attached && Prep(IORING_OP_ASYNC_CANCEL, -1, WakeUserData, 0, 0, 0, EngineCancelUserData) >= 0)
                 _unsubmitted++;
 
+            Span<RingCompletion> discarded = stackalloc RingCompletion[16];
             while (_attached && (_inFlight > 0 || _wakeArmed))
             {
-                SubmitAndWait(1, 1000);
-                while (TryPop(out _))
+                SubmitAndWaitOne();
+                while (TryPopMany(discarded) > 0)
                 {
                 }
             }

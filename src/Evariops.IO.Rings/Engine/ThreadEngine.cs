@@ -50,40 +50,34 @@ internal sealed class ThreadEngine : RingEngine
 
     // ---- Building -------------------------------------------------------------------------------
 
-    private int Build(nuint userData, Kind kind, in IORING_HANDLE_REF file, long offset, nint address, int length, bool dsync)
+    /// <summary>Scatter/gather: <see cref="IoOp.Segments"/> iovecs.</summary>
+    protected override int Build(IoOp op, nint file, nuint userData)
     {
         if (userData >= (nuint)_work.Length)
             return StatusFromErrno(EINVAL);
         Work w = _work[userData];
-        w.Kind = kind;
-        w.Fd = (int)file.Handle;
-        w.Offset = offset;
-        w.Address = address;
-        w.Length = length;
-        w.DSync = dsync;
+        (w.Kind, w.Address, w.Length) = op.Kind switch
+        {
+            OpKind.Read => (Kind.Read, MemoryOf(op), op.Length),
+            OpKind.Write => (Kind.Write, MemoryOf(op), op.Length),
+            OpKind.ReadScatter => (Kind.ReadV, op.Address, op.Segments),
+            OpKind.WriteGather => (Kind.WriteV, op.Address, op.Segments),
+            _ => ((FlushMode)op.FlushMode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, 0, 0),
+        };
+        w.Fd = (int)file;
+        w.Offset = op.Offset;
+        w.DSync = op.WriteThrough && op.Kind is OpKind.Write or OpKind.WriteGather;
         w.UserData = userData;
         _built.Add(w);
-        Built();
         return 0;
     }
 
-    public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData) =>
-        Build(userData, Kind.Read, file, offset, buffer >= 0 ? Buffer(buffer) : raw, length, false);
-
-    public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData) =>
-        Build(userData, Kind.Write, file, offset, buffer >= 0 ? Buffer(buffer) : raw, length, writeThrough);
-
-    public override int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData) =>
-        Build(userData, gather ? Kind.WriteV : Kind.ReadV, file, offset, pages, count, gather && writeThrough);
-
-    public override int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData) =>
-        Build(userData, (FlushMode)mode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, file, 0, 0, 0, false);
-
-    /// <summary>A blocking call cannot be cancelled: the cancellation completes at once, the operation completes normally.</summary>
-    public override int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData)
+    /// <summary>
+    /// A blocking call cannot be cancelled: the cancellation completes at once, the operation completes normally.
+    /// (It counts as built until the next <see cref="Submit"/>, which has nothing of it to hand over.)
+    /// </summary>
+    protected override int BuildCancel(nint file, nuint target, nuint userData)
     {
-        Built();
-        _unsubmitted--;
         _cancels.Enqueue(new RingCompletion(userData, StatusFromErrno(EALREADY), 0));
         return 0;
     }
@@ -98,35 +92,28 @@ internal sealed class ThreadEngine : RingEngine
         _unsubmitted = 0;
     }
 
-    public override void SubmitAndWait(int count, uint milliseconds)
+    public override int TryPopMany(Span<RingCompletion> completions)
     {
-        Submit();
-        WaitSignal(milliseconds == uint.MaxValue ? -1 : milliseconds * 1_000_000L);
-    }
-
-    public override bool TryPop(out RingCompletion completion)
-    {
-        if (_cancels.TryDequeue(out completion))
+        int n = 0;
+        while (n < completions.Length && _cancels.TryDequeue(out RingCompletion cancel))
+            completions[n++] = cancel;
+        while (n < completions.Length)
         {
-            _inFlight--;
-            return true;
+            Work? work = _done ?? Interlocked.Exchange(ref _doneHead, null);
+            if (work is null)
+                break;
+            _done = work.NextDone;
+            work.NextDone = null;
+            completions[n++] = new RingCompletion(work.UserData, work.Status, work.Bytes);
         }
 
-        Work? work = _done ?? Interlocked.Exchange(ref _doneHead, null);
-        if (work is null)
-            return false;
-        _done = work.NextDone;
-        work.NextDone = null;
-        completion = new RingCompletion(work.UserData, work.Status, work.Bytes);
-        _inFlight--;
-        return true;
+        _inFlight -= n;
+        return n;
     }
 
     public override bool HasCompletions => _cancels.Count > 0 || _done is not null || Volatile.Read(ref _doneHead) is not null;
 
     // ---- Sleeping -------------------------------------------------------------------------------
-
-    public override bool PrepareSleep() => false;
 
     public override void Sleep(bool brief = false) => WaitSignal(brief ? BriefMilliseconds * 1_000_000L : 1_000_000_000, expected: brief);
 
@@ -210,10 +197,11 @@ internal sealed class ThreadEngine : RingEngine
         if (Interlocked.Exchange(ref _closing, 1) != 0)
             return;
         Submit();
+        Span<RingCompletion> discarded = stackalloc RingCompletion[16];
         while (_inFlight > 0)
         {
             WaitSignal(1_000_000_000); // waits for the kernel calls in flight, not for a lock
-            while (TryPop(out _))
+            while (TryPopMany(discarded) > 0)
             {
             }
         }

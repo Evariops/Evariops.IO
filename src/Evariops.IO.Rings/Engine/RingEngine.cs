@@ -4,10 +4,15 @@ using Evariops.IO.Rings.Interop;
 namespace Evariops.IO.Rings;
 
 /// <summary>One completion popped from a ring, in the same terms on every platform.</summary>
-/// <param name="UserData">The id given when the operation was built.</param>
-/// <param name="Status">HRESULT: negative on failure (see <see cref="Linux.StatusFromErrno"/> on Linux).</param>
-/// <param name="Bytes">Bytes transferred.</param>
-internal readonly record struct RingCompletion(nuint UserData, int Status, int Bytes);
+/// <param name="userData">The id given when the operation was built.</param>
+/// <param name="status">HRESULT: negative on failure (see <see cref="Linux.StatusFromErrno"/> on Linux).</param>
+/// <param name="bytes">Bytes transferred.</param>
+internal readonly struct RingCompletion(nuint userData, int status, int bytes)
+{
+    public readonly nuint UserData = userData;
+    public readonly int Status = status;
+    public readonly int Bytes = bytes;
+}
 
 /// <summary>
 /// Mechanism only: one kernel I/O ring (Windows IoRing or Linux io_uring), its buffer slab, building
@@ -74,56 +79,64 @@ internal abstract class RingEngine : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public nint Buffer(int index) => _slab + (nint)index * _bufferSize;
 
+    /// <summary>The memory of an operation: its slab buffer, or the caller's memory (scatter/gather: the segment list).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    protected void Built()
-    {
-        _unsubmitted++;
-        _inFlight++;
-    }
+    protected nint MemoryOf(IoOp op) => op.Buffer >= 0 ? Buffer(op.Buffer) : op.Address;
 
-    // ---- Building: each returns a negative HRESULT when the operation could not be built ------------
-
-    /// <summary>Reads into slab buffer <paramref name="buffer"/>, or at the address <paramref name="raw"/> when buffer is -1.</summary>
-    public abstract int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData);
-
-    public abstract int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData);
+    // ---- Building -----------------------------------------------------------------------------------
 
     /// <summary>
-    /// One operation over <paramref name="count"/> segments laid out by <see cref="IoOp.SetPages"/> at the address
-    /// <paramref name="pages"/>: 4 KiB page addresses on Windows, iovecs (contiguous pages merged) on Linux;
-    /// <paramref name="gather"/> = write.
+    /// Builds <paramref name="op"/> (its kind, offset, length, memory, write-through flag, flush mode) on the file
+    /// <paramref name="file"/> (a handle, or a descriptor on Linux), as id <paramref name="userData"/>. Returns a
+    /// negative HRESULT when it could not be built; otherwise the operation counts as built and in flight.
     /// </summary>
-    public abstract int TryBuildScatterGather(in IORING_HANDLE_REF file, long offset, nint pages, int count, int bytes, bool gather, bool writeThrough, nuint userData);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int TryBuild(IoOp op, nint file, nuint userData)
+    {
+        int hr = Build(op, file, userData);
+        if (hr >= 0)
+        {
+            _unsubmitted++;
+            _inFlight++;
+        }
 
-    public abstract int TryBuildFlush(in IORING_HANDLE_REF file, int mode, nuint userData);
+        return hr;
+    }
 
-    public abstract int TryBuildCancel(in IORING_HANDLE_REF file, nuint target, nuint userData);
+    /// <summary>Asks the kernel to cancel the operation built as <paramref name="target"/>; its own completion comes as <paramref name="userData"/>.</summary>
+    public int TryBuildCancel(nint file, nuint target, nuint userData)
+    {
+        int hr = BuildCancel(file, target, userData);
+        if (hr >= 0)
+        {
+            _unsubmitted++;
+            _inFlight++;
+        }
+
+        return hr;
+    }
+
+    /// <summary>
+    /// One operation into the submission queue. Scatter/gather: <see cref="IoOp.Address"/> holds the segments laid out
+    /// by <see cref="IoOp.SetPages"/> (4 KiB page addresses on Windows, iovecs on Linux), <see cref="IoOp.Segments"/> of them.
+    /// </summary>
+    protected abstract int Build(IoOp op, nint file, nuint userData);
+
+    protected abstract int BuildCancel(nint file, nuint target, nuint userData);
 
     // ---- Submitting and popping ---------------------------------------------------------------------
 
     /// <summary>Hands every built operation to the kernel (one syscall), without waiting.</summary>
     public abstract void Submit();
 
-    /// <summary>Submits and blocks until <paramref name="count"/> completions are queued (or the timeout).</summary>
-    public abstract void SubmitAndWait(int count, uint milliseconds);
-
-    /// <summary>Pops one completion.</summary>
-    public abstract bool TryPop(out RingCompletion completion);
-
     /// <summary>Pops up to <c>completions.Length</c> completions; returns how many.</summary>
-    public virtual int TryPopMany(Span<RingCompletion> completions)
-    {
-        int n = 0;
-        while (n < completions.Length && TryPop(out completions[n]))
-            n++;
-        return n;
-    }
+    public abstract int TryPopMany(Span<RingCompletion> completions);
 
-    /// <summary>Whether a completion can be popped right now (a cheap look, no system call).</summary>
+    /// <summary>
+    /// Whether a completion can be popped right now (a cheap look, no system call), for the spin of a ring that is
+    /// about to sleep. The spin is Linux only (<see cref="RingPoolOptions.AdaptiveSpinLimit"/>).
+    /// </summary>
     public abstract bool HasCompletions { get; }
-
-    /// <summary>Whether <see cref="HasCompletions"/> really looks; otherwise only popping tells.</summary>
-    public virtual bool PeeksCompletions => true;
 
     // ---- Threads --------------------------------------------------------------------------------------
 
@@ -136,7 +149,7 @@ internal abstract class RingEngine : IDisposable
     public virtual bool SleepSubmits => false;
 
     /// <summary>Ring thread, about to sleep: true when the completion queue must be looked at once more first.</summary>
-    public abstract bool PrepareSleep();
+    public virtual bool PrepareSleep() => false;
 
     /// <summary>
     /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called.
@@ -152,18 +165,7 @@ internal abstract class RingEngine : IDisposable
 
     // ---- Lifetime ------------------------------------------------------------------------------------
 
-    /// <summary>Waits for every operation still in flight; their completions are discarded.</summary>
-    public void DrainDiscarding()
-    {
-        while (_inFlight > 0)
-        {
-            SubmitAndWait(_inFlight, 1000);
-            while (TryPop(out _))
-            {
-            }
-        }
-    }
-
+    /// <summary>Waits for every operation still in flight (their completions are discarded), then frees everything.</summary>
     public abstract void Dispose();
 
     /// <summary>Frees the slab: only once the kernel can no longer write into it.</summary>
