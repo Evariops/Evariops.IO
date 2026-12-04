@@ -1,6 +1,6 @@
 namespace DiskRing.Tests;
 
-/// <summary>A test of the Windows I/O ring itself (the PoC pull API): skipped elsewhere.</summary>
+/// <summary>A test of a Windows-only behavior: skipped elsewhere.</summary>
 public sealed class WindowsFactAttribute : FactAttribute
 {
     public WindowsFactAttribute()

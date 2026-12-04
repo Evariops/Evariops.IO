@@ -5,9 +5,9 @@ using System.Text.Json;
 namespace DiskRing.Bench;
 
 /// <summary>
-/// Builds the complete comparison (docs/comparison.md) from campaign reports (<c>bench</c>) and integration
+/// Builds comparison tables (a markdown file) from campaign reports (<c>bench</c>) and integration
 /// runs (<c>quick --filter i.</c>) recorded on several runtimes:
-/// <c>matrix --campaign a.json,b.json --quick x.json,y.json --out docs/comparison.md</c>.
+/// <c>matrix --campaign a.json,b.json --quick x.json,y.json --out comparison.md</c>.
 /// The first runtime in the list is the reference.
 /// </summary>
 internal static class Matrix
@@ -88,7 +88,7 @@ internal static class Matrix
                 scenarios.RemoveAll(s => s.Runtime == runtime && s.Id + "." + s.Mode == id);
                 (string suffix, _) = s_modes.First(m => id.EndsWith("." + m.Suffix));
                 string name = c.GetProperty("Name").GetString()!;
-                string label = name[(name.IndexOf(' ') + 1)..];
+                string label = name;
                 int cut = label.LastIndexOf(" · ", StringComparison.Ordinal);
                 scenarios.Add(new Scenario(runtime, id[..^(suffix.Length + 1)], cut > 0 ? label[..cut] : label, suffix,
                     c.GetProperty("Iops").GetDouble(), c.GetProperty("GBps").GetDouble(), c.GetProperty("TotalUsPerOp").GetDouble(),

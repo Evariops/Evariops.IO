@@ -398,7 +398,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 }
 
 /// <summary>
-/// A few idle operations kept by each thread outside the rings (P6). An operation recycled off-ring (its awaiter
+/// A few idle operations kept by each thread outside the rings. An operation recycled off-ring (its awaiter
 /// resumed on the thread pool) is rented again by that thread's next operation, for whatever ring, without
 /// touching the ring's shared stack.
 /// </summary>

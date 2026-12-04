@@ -45,8 +45,6 @@ internal sealed class ThreadEngine : RingEngine
     /// <summary>Worker threads started so far in this process (tests).</summary>
     internal static int WorkerThreads => Workers.Threads;
 
-    public override bool RegisteredBuffers => false;
-
     /// <summary>A flush after preceding operations is held back by RingThread until they complete.</summary>
     public override bool KernelOrdersFlushes => false;
 
@@ -133,7 +131,7 @@ internal sealed class ThreadEngine : RingEngine
 
     public override bool PrepareSleep() => false;
 
-    public override void Sleep(int batch, bool brief = false) => WaitSignal(brief ? BriefMilliseconds * 1_000_000L : 1_000_000_000, expected: brief);
+    public override void Sleep(bool brief = false) => WaitSignal(brief ? BriefMilliseconds * 1_000_000L : 1_000_000_000, expected: brief);
 
     private void WaitSignal(long timeoutNanoseconds, bool expected = false)
     {

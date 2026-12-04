@@ -10,16 +10,9 @@ namespace DiskRing;
 /// </summary>
 internal sealed class IoRingEngine : RingEngine
 {
-    private const nuint ControlUserData = 0xFFFF_FFFF; // above any in-flight id
-
     private nint _handle;
-    private nint _bufferInfo; // IORING_BUFFER_INFO[BufferCount], native: the kernel reads it when the registration is submitted
-    private readonly bool _registered;
     private readonly nint _wakeEvent;
     private readonly nint _completionEvent;
-    private readonly bool _manualResetCompletion;
-    private bool _controlDone;
-    private int _controlResult;
 
     public IoRingEngine(int submissionQueueSize, RingPoolOptions options)
         : base(options.Buffers, options.BufferSize)
@@ -29,26 +22,13 @@ internal sealed class IoRingEngine : RingEngine
         if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
             throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
 
-        bool batchedWaits = options.WaitMode == RingWaitMode.Batched;
-        _manualResetCompletion = options.ManualResetCompletionEvent && !batchedWaits;
-        IORING_CREATE_FLAGS flags = default;
-        if (options.SkipBuilderChecks)
-            flags.Advisory = IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS;
-
-        ThrowIfFailed(CreateIoRing(caps.MaxVersion, flags, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
+        ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
         _handle = handle;
         try
         {
-            if (options.Buffers > 0 && options.RegisterBuffers)
-            {
-                RawMemory.Clear(Slab, (nuint)options.Buffers * (nuint)options.BufferSize); // registration pins every page: fault them in now
-                _registered = TryRegisterBuffers();
-            }
-
             _wakeEvent = CreateEventW(0, 0, 0, 0);
-            _completionEvent = CreateEventW(0, _manualResetCompletion ? 1 : 0, 0, 0);
-            if (!batchedWaits)
-                ThrowIfFailed(SetIoRingCompletionEvent(_handle, _completionEvent));
+            _completionEvent = CreateEventW(0, 1, 0, 0); // manual reset: see PrepareSleep
+            ThrowIfFailed(SetIoRingCompletionEvent(_handle, _completionEvent));
         }
         catch
         {
@@ -57,27 +37,20 @@ internal sealed class IoRingEngine : RingEngine
         }
     }
 
-    public override bool RegisteredBuffers => _registered;
-
     public override string Description => "IoRing";
 
     // ---- Building -------------------------------------------------------------------------------
 
+    /// <summary>
+    /// Buffers are passed by address. Registering them with the kernel made no measurable difference and would pin
+    /// every page up front.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private IORING_BUFFER_REF BufferRef(int buffer, nint raw)
     {
         IORING_BUFFER_REF r = default;
-        if (buffer >= 0 && _registered)
-        {
-            r.Kind = IORING_REF_REGISTERED;
-            r.BufferIndex = (uint)buffer;
-        }
-        else
-        {
-            r.Kind = IORING_REF_RAW;
-            r.Address = buffer >= 0 ? Buffer(buffer) : raw;
-        }
-
+        r.Kind = IORING_REF_RAW;
+        r.Address = buffer >= 0 ? Buffer(buffer) : raw;
         return r;
     }
 
@@ -170,19 +143,17 @@ internal sealed class IoRingEngine : RingEngine
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>
-    /// K-15: a manual-reset completion event stays signaled while the ring is busy (completions then skip the
-    /// kernel's event lock). Clear it, then the caller looks at the queue once more: a completion published after
-    /// that check signals it again.
+    /// The completion event is manual-reset: it stays signaled while the ring is busy, so completions skip the
+    /// kernel's event lock (a busy ring spends 9 % less CPU per read than with an auto-reset event). Clear it, then
+    /// the caller looks at the queue once more: a completion published after that check signals it again.
     /// </summary>
     public override bool PrepareSleep()
     {
-        if (!_manualResetCompletion)
-            return false;
         ResetEvent(_completionEvent);
         return true;
     }
 
-    public override void Sleep(int batch, bool brief = false)
+    public override void Sleep(bool brief = false)
     {
         KernelCalls++;
         WaitForEither(_completionEvent, _wakeEvent, brief ? BriefMilliseconds : INFINITE); // brief: rounded up to the system's timer tick
@@ -192,39 +163,6 @@ internal sealed class IoRingEngine : RingEngine
     {
         Interlocked.Increment(ref WakesSent);
         SetEvent(_wakeEvent);
-    }
-
-    // ---- Registration ---------------------------------------------------------------------------
-
-    private bool TryRegisterBuffers()
-    {
-        _bufferInfo = RawMemory.Alloc<IORING_BUFFER_INFO>(BufferCount);
-        Span<IORING_BUFFER_INFO> buffers = RawMemory.Span<IORING_BUFFER_INFO>(_bufferInfo, BufferCount);
-        for (int i = 0; i < buffers.Length; i++)
-        {
-            buffers[i].Address = Buffer(i);
-            buffers[i].Length = (uint)BufferSize;
-        }
-
-        if (BuildIoRingRegisterBuffers(_handle, (uint)BufferCount, _bufferInfo, ControlUserData) < 0)
-            return false;
-
-        Built();
-        _controlDone = false;
-        while (!_controlDone)
-        {
-            SubmitAndWait(1, INFINITE);
-            while (TryPop(out RingCompletion cqe))
-            {
-                if (cqe.UserData == ControlUserData)
-                {
-                    _controlDone = true;
-                    _controlResult = cqe.Status;
-                }
-            }
-        }
-
-        return _controlResult >= 0;
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -255,10 +193,6 @@ internal sealed class IoRingEngine : RingEngine
         if (_completionEvent != 0)
             CloseHandle(_completionEvent);
         if (idle)
-        {
             FreeSlab();
-            RawMemory.Free(_bufferInfo);
-            _bufferInfo = 0;
-        }
     }
 }

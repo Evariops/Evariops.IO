@@ -51,13 +51,6 @@ internal struct IORING_BUFFER_REF
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct IORING_BUFFER_INFO
-{
-    public nint Address;
-    public uint Length;
-}
-
-[StructLayout(LayoutKind.Sequential)]
 internal struct IORING_CQE
 {
     public nuint UserData;
@@ -88,7 +81,6 @@ internal static class Native
     public const uint IORING_SUBMIT_WAIT_ALL = uint.MaxValue;
 
     public const int IORING_REF_RAW = 0;
-    public const int IORING_REF_REGISTERED = 1;
 
     public const int IORING_OP_READ = 1;
     public const int IORING_OP_CANCEL = 4;
@@ -98,7 +90,6 @@ internal static class Native
 
     public const int IORING_FEATURE_UM_EMULATION = 1;
     public const int IORING_FEATURE_SET_COMPLETION_EVENT = 2;
-    public const int IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS = 1;
     public const int IOSQE_FLAGS_DRAIN_PRECEDING_OPS = 1;
     public const int FILE_WRITE_FLAGS_WRITE_THROUGH = 1;
 
@@ -186,10 +177,6 @@ internal static class Native
 
     [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
     public static extern int BuildIoRingCancelRequest(nint ioRing, IORING_HANDLE_REF file, nuint opToCancel, nuint userData);
-
-    /// <summary><paramref name="buffers"/>: the address of an array of <see cref="IORING_BUFFER_INFO"/> that stays in place until the operation completes.</summary>
-    [DllImport(IoRingApi, ExactSpelling = true)]
-    public static extern int BuildIoRingRegisterBuffers(nint ioRing, uint count, nint buffers, nuint userData);
 
     // ---- Files ----------------------------------------------------------------------------------
 
@@ -291,13 +278,6 @@ internal static class Native
 
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern int QueryThreadCycleTime(nint thread, out ulong cycles);
-
-    [DllImport(Kernel32, ExactSpelling = true)]
-    public static extern nuint SetThreadAffinityMask(nint thread, nuint mask);
-
-    /// <summary>With a null <paramref name="buffer"/>, only writes the length needed.</summary>
-    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
-    public static extern int GetLogicalProcessorInformationEx(int relationship, [Out] byte[]? buffer, ref uint length);
 
     // ---- Privileges (SetFileValidData needs SeManageVolumePrivilege enabled in the token) ---------
 

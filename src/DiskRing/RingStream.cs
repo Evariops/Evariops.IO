@@ -88,12 +88,16 @@ public sealed class RingStream : Stream
     /// <summary>The file read or written.</summary>
     public RingFile File => _file;
 
+    /// <summary>True for a stream opened for reading, until it is disposed.</summary>
     public override bool CanRead => _writer is null && !_disposed;
 
+    /// <summary>True for a stream opened for reading, until it is disposed.</summary>
     public override bool CanSeek => _writer is null && !_disposed;
 
+    /// <summary>True for a stream opened for writing, until it is disposed.</summary>
     public override bool CanWrite => _writer is not null && !_disposed;
 
+    /// <summary>The file's length; for a write stream, what was written so far.</summary>
     public override long Length
     {
         get
@@ -103,6 +107,7 @@ public sealed class RingStream : Stream
         }
     }
 
+    /// <summary>The position in the file. Seeking a read stream inside the current block costs no I/O.</summary>
     public override long Position
     {
         get => _writer?.Position ?? _position;
@@ -118,6 +123,7 @@ public sealed class RingStream : Stream
         }
     }
 
+    /// <summary>Moves the position of a read stream.</summary>
     public override long Seek(long offset, SeekOrigin origin)
     {
         ThrowIfNotSeekable();
@@ -136,6 +142,7 @@ public sealed class RingStream : Stream
     // Reading
     // =============================================================================================
 
+    /// <summary>Copies the next bytes into <paramref name="buffer"/>; the read-ahead keeps the next blocks in flight.</summary>
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ThrowIfNotReadable();
@@ -146,6 +153,7 @@ public sealed class RingStream : Stream
         return ReadBlockAsync(buffer, cancellationToken);
     }
 
+    /// <inheritdoc/>
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
         ValidateBufferArguments(buffer, offset, count);
@@ -241,12 +249,14 @@ public sealed class RingStream : Stream
     // Writing
     // =============================================================================================
 
+    /// <summary>Copies <paramref name="buffer"/> into the write-behind buffers; waits only when they are all in flight.</summary>
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         ThrowIfNotWritable();
         return _writer!.WriteAsync(buffer, cancellationToken);
     }
 
+    /// <inheritdoc/>
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
         ValidateBufferArguments(buffer, offset, count);
@@ -264,25 +274,34 @@ public sealed class RingStream : Stream
     // Synchronous members: not supported (async only)
     // =============================================================================================
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override int Read(byte[] buffer, int offset, int count) => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override int Read(Span<byte> buffer) => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override int ReadByte() => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override void Write(byte[] buffer, int offset, int count) => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override void Write(ReadOnlySpan<byte> buffer) => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>).</summary>
     public override void WriteByte(byte value) => throw AsyncOnly();
 
+    /// <summary>Not supported: RingStream is asynchronous only (throws <see cref="NotSupportedException"/>). Use CopyToAsync.</summary>
     public override void CopyTo(Stream destination, int bufferSize) => throw AsyncOnly();
 
+    /// <summary>Does nothing: buffers are written as they fill (see <see cref="FlushAsync(CancellationToken)"/>).</summary>
     public override void Flush()
     {
         // nothing to do synchronously: buffers are written as they fill (see FlushAsync)
     }
 
+    /// <summary>Not supported: use <see cref="RingFile.SetLength"/>.</summary>
     public override void SetLength(long value) => throw new NotSupportedException("Use RingFile.SetLength.");
 
     private static NotSupportedException AsyncOnly() =>
@@ -292,6 +311,7 @@ public sealed class RingStream : Stream
     // Lifetime
     // =============================================================================================
 
+    /// <summary>Writes what is buffered (write stream), stops the read-ahead (read stream) and closes the file when the stream owns it.</summary>
     public override async ValueTask DisposeAsync()
     {
         if (_disposed)

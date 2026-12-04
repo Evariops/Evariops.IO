@@ -338,7 +338,7 @@ public sealed class RingFileTests : IAsyncLifetime
         {
             await using var pool = new RingPool(new RingPoolOptions
             {
-                Rings = 8, Depth = 8, Buffers = 0, BufferSize = 4096, ExternalRouting = ExternalRouting.RoundRobin,
+                Rings = 8, Depth = 8, Buffers = 0, BufferSize = 4096,
             });
             using RingFile nul = RingFile.Open(OperatingSystem.IsWindows() ? @"\\.\NUL" : "/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, RingFileOptions.None, pool);
             long writes = 0;
@@ -365,7 +365,7 @@ public sealed class RingFileTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions
         {
-            Rings = 4, Depth = 8, Buffers = 8, BufferSize = 4096, ExternalRouting = ExternalRouting.RoundRobin,
+            Rings = 4, Depth = 8, Buffers = 8, BufferSize = 4096,
         });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         long reads = 0;

@@ -65,8 +65,6 @@ internal abstract class RingEngine : IDisposable
 
     public int BufferSize => _bufferSize;
 
-    public abstract bool RegisteredBuffers { get; }
-
     public int Unsubmitted => _unsubmitted;
 
     /// <summary>Operations built (submitted or not) and not yet popped.</summary>
@@ -75,9 +73,6 @@ internal abstract class RingEngine : IDisposable
     /// <summary>The address of slab buffer <paramref name="index"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public nint Buffer(int index) => _slab + (nint)index * _bufferSize;
-
-    /// <summary>The slab, for registration with the kernel.</summary>
-    protected nint Slab => _slab;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     protected void Built()
@@ -151,11 +146,10 @@ internal abstract class RingEngine : IDisposable
     public abstract bool PrepareSleep();
 
     /// <summary>
-    /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called. <paramref name="batch"/> &gt; 1:
-    /// the caller would rather be woken once that many completions are queued (a hint, see RingPoolOptions.MinWait).
+    /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called.
     /// <paramref name="brief"/>: also wake after <see cref="BriefMilliseconds"/> at the latest.
     /// </summary>
-    public abstract void Sleep(int batch, bool brief = false);
+    public abstract void Sleep(bool brief = false);
 
     /// <summary>A brief sleep ends after about this long at the latest (the caller has something to look at again).</summary>
     protected const int BriefMilliseconds = 2;

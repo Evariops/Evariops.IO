@@ -19,16 +19,19 @@ public readonly struct IoLease : IDisposable
         Length = length;
     }
 
+    /// <summary>File offset the bytes were read from.</summary>
     public long Offset { get; }
 
     /// <summary>Bytes read (less than requested at end of file).</summary>
     public int Length { get; }
 
+    /// <summary>The bytes read, in ring memory. Valid until the lease is disposed.</summary>
     public Span<byte> Span => _ring is null ? default : RawMemory.Span(_ring.BufferAddress(_buffer), Length);
 
     /// <summary>The same bytes as <see cref="Memory{T}"/>: already pinned, so it can be written back with <see cref="RingFile.WriteAsync"/> without copy.</summary>
     public Memory<byte> Memory => _ring is null ? default : _ring.BufferMemory(_buffer)[..Length];
 
+    /// <summary>Gives the buffer back to its ring. Dispose every lease exactly once.</summary>
     public void Dispose() => _ring?.ReleaseBuffer(_buffer);
 }
 
@@ -59,15 +62,19 @@ public readonly struct IoBlock
     /// <summary>Index of the offset (<see cref="RingFile.ReadManyAsync"/>) or chunk number (<see cref="RingFile.ScanAsync"/>).</summary>
     public int Index { get; }
 
+    /// <summary>File offset of the block.</summary>
     public long Offset { get; }
 
+    /// <summary>Bytes in the block (less than asked for at the end of the file).</summary>
     public int Length { get; }
 
+    /// <summary>The block's bytes, valid until the enumeration moves on.</summary>
     public ReadOnlySpan<byte> Span =>
         _chunk is not null ? _chunk.GetSpan()[..Length]
         : _ring is null ? default
         : RawMemory.ReadOnlySpan(_ring.BufferAddress(_buffer), Length);
 
+    /// <summary>The block's bytes as memory, valid until the enumeration moves on.</summary>
     public ReadOnlyMemory<byte> Memory =>
         _chunk is not null ? _chunk.Memory[..Length]
         : _ring is null ? default
@@ -97,14 +104,18 @@ public sealed class RingMemory : MemoryManager<byte>
         return new RingMemory(length);
     }
 
+    /// <inheritdoc/>
     public override Span<byte> GetSpan() => RawMemory.Span(_address, _length);
 
+    /// <inheritdoc/>
     public override MemoryHandle Pin(int elementIndex = 0) => RawMemory.Pin(_address + elementIndex);
 
+    /// <inheritdoc/>
     public override void Unpin()
     {
     }
 
+    /// <summary>Frees the native memory.</summary>
     protected override void Dispose(bool disposing)
     {
         if (_address != 0)

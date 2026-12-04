@@ -29,6 +29,10 @@ internal static unsafe class BenchNative
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int FlushFileBuffers(SafeFileHandle handle);
 
+    /// <summary>With a null <paramref name="buffer"/>, only writes the length needed.</summary>
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern int GetLogicalProcessorInformationEx(int relationship, [Out] byte[]? buffer, ref uint length);
+
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int DeviceIoControl(SafeFileHandle handle, uint code, void* input, uint inputSize, void* output, uint outputSize,
         uint* bytesReturned, nint overlapped);

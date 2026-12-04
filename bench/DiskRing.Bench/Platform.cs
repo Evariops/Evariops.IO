@@ -92,122 +92,61 @@ internal static class ProcStat
 internal static partial class Quick
 {
     /// <summary>
-    /// Linux experiments (u.*): how io_uring delivers completions (IPI, COOP_TASKRUN, DEFER_TASKRUN) and
-    /// registered buffers, on the same consumer scenarios as i.*.
+    /// Linux mechanisms ("linux." cases), each against the code path it replaced: the io_uring options one at a time,
+    /// ring thread priority, the fallback engine, cancellation, durable commits and writers that extend files ahead.
     /// </summary>
     private static IEnumerable<QuickCase> LinuxCases()
     {
-        foreach ((UringSetup setup, string id) in new[] { (UringSetup.Interrupt, "irq"), (UringSetup.Cooperative, "coop"), (UringSetup.Deferred, "defer") })
-        {
-            Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { LinuxSetup = setup };
-            yield return new($"u.{id}.s8", $"{id} · dependent reads on a ring", () => AsyncLatency(One(4, 4, Small) with { LinuxSetup = setup }));
-            yield return new($"u.{id}.c1", $"{id} · 1 caller", () => Callers(Api.Ring, 1, tweak: tweak));
-            yield return new($"u.{id}.c16", $"{id} · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
-            yield return new($"u.{id}.c256", $"{id} · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
-            yield return new($"u.{id}.w5", $"{id} · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
-            yield return new($"u.{id}.busy", $"{id} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
-            yield return new($"u.{id}.onring", $"{id} · 256 callers on the rings", () => Callers(Api.RingOnRing, 256, tweak: tweak));
-            yield return new($"u.{id}.write", $"{id} · 16 writers", () => Callers(Api.RingMem, 16, tweak: tweak, write: true));
-        }
-
-        Func<RingPoolOptions, RingPoolOptions> registered = o => o with { RegisterBuffers = true };
-        yield return new("u.reg.c256", "registered buffers · 256 callers", () => Callers(Api.Ring, 256, tweak: registered));
-        yield return new("u.reg.onring", "registered buffers · 256 callers on the rings", () => Callers(Api.RingOnRing, 256, tweak: registered));
-
-        // ---- Phase 11 (audit): each new mechanism against what it replaces ---------------------------------
-
-        // P1 / P2: adaptive rings and spin, alone and together, against the former defaults (every ring, no spin)
-        var variants = new (string Id, string Name, Func<RingPoolOptions, RingPoolOptions> Tweak)[]
-        {
-            ("former", "every ring, no spin (former defaults)", o => o with { AdaptiveRings = false, AdaptiveSpinLimit = TimeSpan.Zero }),
-            ("allrings", "every ring, adaptive spin", o => o with { AdaptiveRings = false }),
-            ("nospin", "adaptive rings, no spin", o => o with { AdaptiveSpinLimit = TimeSpan.Zero }),
-            ("new", "adaptive rings and spin (new defaults)", o => o),
-        };
-        foreach ((string id, string name, Func<RingPoolOptions, RingPoolOptions> tweak) in variants)
-        {
-            foreach (int callers in new[] { 1, 4, 16, 64, 256, 4096 })
-                yield return new($"u.p1.{id}.c{callers}", $"{name} · {callers} callers", () => Callers(Api.RingMem, callers, tweak: tweak));
-            yield return new($"u.p1.{id}.w5", $"{name} · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
-            yield return new($"u.p1.{id}.w50", $"{name} · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
-            yield return new($"u.p1.{id}.busy", $"{name} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
-            yield return new($"u.p1.{id}.starved", $"{name} · 64 callers, thread pool starved", () => Callers(Api.Ring, 64, pressure: Pressure.Starved, tweak: tweak));
-            yield return new($"u.p1.{id}.tp16", $"{name} · 16 callers, pool continuations", () => Callers(Api.RingTp, 16, tweak: tweak));
-            yield return new($"u.p1.{id}.wr16", $"{name} · 16 writers", () => Callers(Api.RingMem, 16, tweak: tweak, write: true));
-            yield return new($"u.p1.{id}.wr256", $"{name} · 256 writers", () => Callers(Api.RingMem, 256, tweak: tweak, write: true));
-        }
-
-        // Diagnosis of the high-concurrency gap with 5705654: the former defaults, one Linux change switched off at a time
-        var diagnoses = new (string Id, Func<RingPoolOptions, RingPoolOptions> Tweak)[]
+        // Each io_uring mechanism switched off one at a time, every ring active and no spin (the mechanisms alone)
+        var mechanisms = new (string Id, Func<RingPoolOptions, RingPoolOptions> Tweak)[]
         {
             ("base", o => o),
             ("submitfirst", o => o with { LinuxSleepSubmits = false }),
             ("notimeout", o => o with { LinuxWaitTimeout = false }),
             ("readwake", o => o with { LinuxMultishotWake = false }),
             ("noregister", o => o with { LinuxRegisterRing = false }),
-            ("nice0", o => o with { Priority = ThreadPriority.Normal }),
-            ("fdring", o => o with { LinuxDescriptorPerRing = true }),
-            ("all", o => o with { LinuxSleepSubmits = false, LinuxWaitTimeout = false, LinuxMultishotWake = false, LinuxRegisterRing = false, Priority = ThreadPriority.Normal, LinuxDescriptorPerRing = true }),
+            ("all", o => o with { LinuxSleepSubmits = false, LinuxWaitTimeout = false, LinuxMultishotWake = false, LinuxRegisterRing = false }),
         };
-        foreach ((string id, Func<RingPoolOptions, RingPoolOptions> tweak) in diagnoses)
+        foreach ((string id, Func<RingPoolOptions, RingPoolOptions> tweak) in mechanisms)
         {
-            Func<RingPoolOptions, RingPoolOptions> former = o => tweak(o with { AdaptiveRings = false, AdaptiveSpinLimit = TimeSpan.Zero });
-            yield return new($"u.diag.{id}.c256", $"former defaults, {id} · 256 callers", () => Callers(Api.RingMem, 256, tweak: former));
-            yield return new($"u.diag.{id}.wr256", $"former defaults, {id} · 256 writers", () => Callers(Api.RingMem, 256, tweak: former, write: true));
+            Func<RingPoolOptions, RingPoolOptions> plain = o => tweak(o with { AdaptiveRings = false, AdaptiveSpinLimit = TimeSpan.Zero });
+            yield return new($"linux.mech.{id}.c256", $"io_uring mechanisms, {id} · 256 callers", () => Callers(Api.RingMem, 256, tweak: plain));
+            yield return new($"linux.mech.{id}.wr256", $"io_uring mechanisms, {id} · 256 writers", () => Callers(Api.RingMem, 256, tweak: plain, write: true));
         }
 
-        // B4: one descriptor per ring against one shared by every ring, every ring active (most sharing)
-        foreach (bool perRing in new[] { true, false })
-        {
-            string fd = perRing ? "ring" : "shared";
-            Func<RingPoolOptions, RingPoolOptions> fdTweak = o => o with { LinuxDescriptorPerRing = perRing, AdaptiveRings = false };
-            yield return new($"u.fd.{fd}.c16", $"{fd} descriptor, every ring · 16 callers", () => Callers(Api.RingMem, 16, tweak: fdTweak));
-            yield return new($"u.fd.{fd}.c256", $"{fd} descriptor, every ring · 256 callers", () => Callers(Api.RingMem, 256, tweak: fdTweak));
-            yield return new($"u.fd.{fd}.wr256", $"{fd} descriptor, every ring · 256 writers", () => Callers(Api.RingMem, 256, tweak: fdTweak, write: true));
-        }
-
-        // B5: ring threads at nice -5 (the AboveNormal default) against nice 0
+        // Ring threads at nice -5 (the AboveNormal default) against nice 0
         foreach ((ThreadPriority priority, string id) in new[] { (ThreadPriority.AboveNormal, "above"), (ThreadPriority.Normal, "normal") })
         {
             Func<RingPoolOptions, RingPoolOptions> nice = o => o with { Priority = priority };
-            yield return new($"u.nice.{id}.busy", $"{id} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: nice));
-            yield return new($"u.nice.{id}.w50", $"{id} · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: nice));
-            yield return new($"u.nice.{id}.c256", $"{id} · 256 callers", () => Callers(Api.RingMem, 256, tweak: nice));
+            yield return new($"linux.nice.{id}.busy", $"{id} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: nice));
+            yield return new($"linux.nice.{id}.w50", $"{id} · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: nice));
+            yield return new($"linux.nice.{id}.c256", $"{id} · 256 callers", () => Callers(Api.RingMem, 256, tweak: nice));
         }
 
-        // P9: min_wait batches under load (0: the default)
-        foreach (int wait in new[] { 0, 10, 25, 50 })
-        {
-            Func<RingPoolOptions, RingPoolOptions> minWait = o => o with { MinWait = TimeSpan.FromMicroseconds(wait) };
-            yield return new($"u.minwait.m{wait}.c64", $"min_wait {wait} µs · 64 callers", () => Callers(Api.RingMem, 64, tweak: minWait));
-            yield return new($"u.minwait.m{wait}.c256", $"min_wait {wait} µs · 256 callers", () => Callers(Api.RingMem, 256, tweak: minWait));
-            yield return new($"u.minwait.m{wait}.w5", $"min_wait {wait} µs · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: minWait));
-        }
-
-        // P10: the fallback engine (blocking calls on worker threads), as a process without io_uring gets it
+        // The fallback engine (blocking calls on worker threads), as a process without io_uring gets it
         Func<RingPoolOptions, RingPoolOptions> threads = o => o with { LinuxBackend = LinuxBackend.Threads };
         foreach (int callers in new[] { 1, 16, 256 })
-            yield return new($"u.threads.c{callers}", $"fallback engine · {callers} callers", () => Callers(Api.RingMem, callers, tweak: threads));
-        yield return new("u.threads.wr16", "fallback engine · 16 writers", () => Callers(Api.RingMem, 16, tweak: threads, write: true));
-        yield return new("u.threads.scan", "fallback engine · ScanAsync", () => Scans(ScanApi.RingScan, Pressure.None, tweak: threads));
+            yield return new($"linux.threads.c{callers}", $"fallback engine · {callers} callers", () => Callers(Api.RingMem, callers, tweak: threads));
+        yield return new("linux.threads.wr16", "fallback engine · 16 writers", () => Callers(Api.RingMem, 16, tweak: threads, write: true));
+        yield return new("linux.threads.scan", "fallback engine · ScanAsync", () => Scans(ScanApi.RingScan, Pressure.None, tweak: threads));
 
-        // P11: a cancellation token shared by every caller (registration on a single source)
-        yield return new("u.cancel.none.c256", "no token · 256 callers", () => Callers(Api.RingMem, 256));
-        yield return new("u.cancel.shared.c256", "one shared token · 256 callers", () => Callers(Api.RingMem, 256, token: s_sharedToken.Token));
+        // A cancellation token shared by every caller (one registration per ring and token)
+        yield return new("linux.cancel.none.c256", "no token · 256 callers", () => Callers(Api.RingMem, 256));
+        yield return new("linux.cancel.shared.c256", "one shared token · 256 callers", () => Callers(Api.RingMem, 256, token: s_sharedToken.Token));
 
-        // P3: durable commits of 4 KiB, on one ring then 16
+        // Durable commits of 4 KiB, on one ring then 16
         foreach (int writers in new[] { 1, 16 })
         {
-            yield return new($"u.commit.flush.w{writers}", $"write + FlushAsync · {writers} committer(s)", () => Commits(writers, Commit.Flush));
-            yield return new($"u.commit.drain.w{writers}", $"write + FlushAsync(after preceding) · {writers} committer(s)", () => Commits(writers, Commit.Drain));
-            yield return new($"u.commit.dsync.w{writers}", $"write-through on written extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThrough));
-            yield return new($"u.commit.unwritten.w{writers}", $"write-through on unwritten extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThroughUnwritten));
+            yield return new($"linux.commit.flush.w{writers}", $"write + FlushAsync · {writers} committer(s)", () => Commits(writers, Commit.Flush));
+            yield return new($"linux.commit.drain.w{writers}", $"write + FlushAsync(after preceding) · {writers} committer(s)", () => Commits(writers, Commit.Drain));
+            yield return new($"linux.commit.dsync.w{writers}", $"write-through on written extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThrough));
+            yield return new($"linux.commit.unwritten.w{writers}", $"write-through on unwritten extents · {writers} committer(s)", () => Commits(writers, Commit.WriteThroughUnwritten));
         }
 
-        // P4: a writer creating files, with and without extending them ahead
+        // A writer creating files, with and without extending them ahead
         foreach (bool extend in new[] { true, false })
             foreach (int parallelism in new[] { 1, 2 })
-                yield return new($"u.newfile.{(extend ? "ext" : "noext")}.p{parallelism}", $"RingWriter, new 512 MiB files, {(extend ? "extended ahead" : "growing")} · {parallelism} ring(s)",
+                yield return new($"linux.newfile.{(extend ? "ext" : "noext")}.p{parallelism}", $"RingWriter, new 512 MiB files, {(extend ? "extended ahead" : "growing")} · {parallelism} ring(s)",
                     () => NewFiles(extend, parallelism));
     }
 
@@ -498,7 +437,6 @@ internal static partial class Quick
         });
     }
 
-    /// <summary>Cases that exercise the Windows I/O ring itself (IOCP, Windows-only knobs). F0 runs on Linux over /dev/null.</summary>
-    private static bool IsWindowsOnly(string id) =>
-        id.Contains(".iocp.") || id.StartsWith("x.k11") || id.StartsWith("x.k15") || id.StartsWith("x.k6");
+    /// <summary>Cases built on Windows calls (the IOCP baseline). F0 runs on Linux over /dev/null.</summary>
+    private static bool IsWindowsOnly(string id) => id.Contains(".iocp.");
 }

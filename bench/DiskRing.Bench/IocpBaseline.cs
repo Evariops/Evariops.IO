@@ -5,7 +5,7 @@ using Microsoft.Win32.SafeHandles;
 namespace DiskRing.Bench;
 
 /// <summary>
-/// R-2 reference: the same "one thread owns its queue" model as a ring, built on classic overlapped I/O and a
+/// The IOCP reference (iocp.* cases): the same "one thread owns its queue" model as a ring, built on classic overlapped I/O and a
 /// private completion port (ReadFile/WriteFile x depth, completions reaped 64 at a time, no thread pool).
 /// Tells whether a gain comes from the I/O ring itself or from the execution model.
 /// </summary>

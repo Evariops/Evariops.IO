@@ -11,9 +11,11 @@ using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
+/// <summary>How <see cref="RingFile.Open"/> opens a file.</summary>
 [Flags]
 public enum RingFileOptions
 {
+    /// <summary>The OS file cache is used, writes are not write-through.</summary>
     None = 0,
 
     /// <summary>Bypass the OS file cache (FILE_FLAG_NO_BUFFERING). Offsets, lengths and caller memory must be sector-aligned.</summary>
@@ -58,11 +60,11 @@ public sealed class RingFile : IDisposable
     internal readonly long AlignmentMask;
     private readonly RingPool? _pool;
 
-    // One file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
+    // Windows: one file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
     // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
     // 8 rings). Reads do not serialize, but every ring then counts its references on the same object: worth an
     // open per ring on a file that stays, not on one that is read once (an open per ring and per file made a
-    // 64 KiB file cost up to 31 % more than with .NET, phase 13). So a file opened for reading keeps one handle
+    // 64 KiB file cost up to 31 % more than with .NET). So a file opened for reading keeps one handle
     // for its first operations, and each ring opens its own after that. When the share mode forbids reopening,
     // every ring uses the main handle.
     private readonly uint _access;
@@ -126,8 +128,10 @@ public sealed class RingFile : IDisposable
         }
 
         IORING_HANDLE_REF[] refs = _ringRefs ?? InitRingRefs(ring.Pool.RingCount);
-        if (OperatingSystem.IsLinux() && !ring.Pool.Options.LinuxDescriptorPerRing)
+        if (OperatingSystem.IsLinux())
         {
+            // One descriptor shared by every ring did as well as a descriptor per ring (256 readers 991K vs 862K
+            // reads/s, 256 writers 933K vs 908K), without an open per ring and file.
             refs[ring.Index] = Ref;
             return Ref;
         }
@@ -137,14 +141,10 @@ public sealed class RingFile : IDisposable
         return opened;
     }
 
+    /// <summary>Windows: the ring's own file object for this file.</summary>
     private IORING_HANDLE_REF ReopenFor(RingThread ring, IORING_HANDLE_REF[] refs)
     {
-
-        // Linux: its own open file description (no reference count shared between rings), opened through
-        // /proc/self/fd so that it is the same file even if the path has been renamed, replaced or removed (B4).
-        SafeFileHandle reopened = OperatingSystem.IsLinux()
-            ? OpenLinux($"/proc/self/fd/{(int)Handle.DangerousGetHandle()}", (int)_flags & ~(Linux.O_CREAT | Linux.O_EXCL | Linux.O_TRUNC))
-            : ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
+        SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, _flags & 0xFFFF0000); // FILE_FLAG_* only: attributes are rejected
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
@@ -215,19 +215,25 @@ public sealed class RingFile : IDisposable
         return Volatile.Read(ref _ringRefs) ?? Interlocked.CompareExchange(ref _ringRefs, new IORING_HANDLE_REF[count], null) ?? _ringRefs!;
     }
 
+    /// <summary>The file's handle (or descriptor on Linux).</summary>
     public SafeFileHandle Handle { get; }
 
+    /// <summary>The path the file was opened with.</summary>
     public string Path { get; }
 
+    /// <summary>Whether the OS file cache is bypassed: offsets, lengths and caller memory must then be aligned on <see cref="Alignment"/>.</summary>
     public bool Unbuffered { get; }
 
     /// <summary>Required alignment, in bytes, of offsets, lengths and caller memory (1 when the file is buffered).</summary>
     public int Alignment { get; }
 
+    /// <summary>The pool that runs this file's operations.</summary>
     public RingPool Pool => _pool ?? RingPool.Shared;
 
+    /// <summary>The file's length, in bytes.</summary>
     public long Length => RandomAccess.GetLength(Handle);
 
+    /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
     public void SetLength(long length) => RandomAccess.SetLength(Handle, length);
 
     /// <summary>Opens a file for ring I/O: always overlapped, never bound to the thread pool.</summary>

@@ -1,35 +1,24 @@
 using System.Buffers.Binary;
-using DiskRing.Interop;
 
-namespace DiskRing;
+namespace DiskRing.Bench;
 
-/// <summary>Physical cores of processor group 0 (Windows) or of CPUs 0-63 (Linux), as affinity masks (one bit per logical processor).</summary>
+/// <summary>Physical cores of processor group 0 (Windows) or of CPUs 0-63 (Linux), as affinity masks (one bit per logical processor), for the environment of a report.</summary>
 internal static class CpuTopology
 {
     private static ulong[]? s_cores;
 
     public static ulong[] PhysicalCores => s_cores ??= OperatingSystem.IsLinux() ? QueryLinux() : Query();
 
-    /// <summary>The first logical processor of the n-th physical core (wraps around).</summary>
-    public static nint FirstLogicalOfCore(int core)
-    {
-        ulong[] cores = PhysicalCores;
-        if (cores.Length == 0)
-            return 0;
-        ulong mask = cores[core % cores.Length];
-        return (nint)(mask & (ulong)-(long)mask); // lowest set bit
-    }
-
     private static ulong[] Query()
     {
         const int RelationProcessorCore = 0;
         uint length = 0;
-        Native.GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref length);
+        BenchNative.GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref length);
         if (length == 0)
             return [];
 
         byte[] buffer = new byte[length];
-        if (Native.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref length) == 0)
+        if (BenchNative.GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, ref length) == 0)
             return [];
 
         // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX entries: their size at 4; for a core, the affinity mask of its

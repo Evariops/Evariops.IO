@@ -123,7 +123,6 @@ internal static class Linux
     public const uint IORING_SETUP_CLAMP = 1u << 4;
     public const uint IORING_SETUP_R_DISABLED = 1u << 6;
     public const uint IORING_SETUP_SUBMIT_ALL = 1u << 7;
-    public const uint IORING_SETUP_COOP_TASKRUN = 1u << 8;
     public const uint IORING_SETUP_TASKRUN_FLAG = 1u << 9;
     public const uint IORING_SETUP_SINGLE_ISSUER = 1u << 12;
     public const uint IORING_SETUP_DEFER_TASKRUN = 1u << 13;
@@ -131,7 +130,6 @@ internal static class Linux
 
     public const uint IORING_FEAT_SINGLE_MMAP = 1u << 0;
     public const uint IORING_FEAT_EXT_ARG = 1u << 8;
-    public const uint IORING_FEAT_MIN_TIMEOUT = 1u << 15;
 
     public const long IORING_OFF_SQ_RING = 0;
     public const long IORING_OFF_SQES = 0x10000000;
@@ -147,8 +145,6 @@ internal static class Linux
     public const byte IORING_OP_READV = 1;
     public const byte IORING_OP_WRITEV = 2;
     public const byte IORING_OP_FSYNC = 3;
-    public const byte IORING_OP_READ_FIXED = 4;
-    public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
     public const byte IORING_OP_SYNC_FILE_RANGE = 8;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
@@ -162,7 +158,6 @@ internal static class Linux
     public const uint SYNC_FILE_RANGE_WRITE = 2;
     public const uint RWF_DSYNC = 2;
 
-    public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
@@ -342,9 +337,6 @@ internal static class Linux
 
     [DllImport(Libc)]
     public static extern int gettid();
-
-    [DllImport(Libc, SetLastError = true)]
-    public static extern int sched_setaffinity(int pid, nuint size, in ulong mask);
 
     public const int RUSAGE_THREAD = 1;
 

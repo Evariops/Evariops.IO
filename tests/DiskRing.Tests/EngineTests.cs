@@ -14,7 +14,7 @@ public sealed class LinuxFactAttribute : FactAttribute
 [CollectionDefinition("Alone", DisableParallelization = true)]
 public sealed class AloneCollection;
 
-/// <summary>The fixes and mechanisms of the Linux performance audit (phase 11).</summary>
+/// <summary>Engine mechanisms, and the defects they fixed (most found on Linux).</summary>
 [Collection("Alone")]
 public sealed class EngineTests : IAsyncLifetime
 {
@@ -43,7 +43,7 @@ public sealed class EngineTests : IAsyncLifetime
         return path;
     }
 
-    // ---- B1: a flush after preceding operations completes, after them -----------------------------
+    // ---- A flush after preceding operations completes, after them -----------------------------
 
     [Fact]
     public async Task Flush_after_preceding_operations_completes_after_them()
@@ -77,7 +77,7 @@ public sealed class EngineTests : IAsyncLifetime
         }).WaitAsync(TimeSpan.FromSeconds(60)); // Linux before the fix: the drained flush never started
     }
 
-    // ---- B2: flows of one operation from the thread pool do not pile operations up ------------------
+    // ---- Flows of one operation from the thread pool do not pile operations up ------------------
 
     [Fact]
     public async Task Isolated_reads_from_the_thread_pool_do_not_retain_operations()
@@ -107,7 +107,7 @@ public sealed class EngineTests : IAsyncLifetime
         }
     }
 
-    // ---- B3: a ring asked to spin does not block in direct calls -----------------------------------
+    // ---- A ring asked to spin does not block in direct calls -----------------------------------
 
     [Fact]
     public async Task A_ring_asked_to_spin_does_not_run_solo_operations_as_blocking_calls()
@@ -138,7 +138,7 @@ public sealed class EngineTests : IAsyncLifetime
         }
     }
 
-    // ---- B4: every ring reads the file that was opened, even after the path names another one -------
+    // ---- Every ring reads the file that was opened, even after the path names another one -------
 
     [LinuxFact]
     public async Task Rings_read_the_opened_file_after_its_path_is_replaced()
@@ -160,7 +160,7 @@ public sealed class EngineTests : IAsyncLifetime
         });
     }
 
-    // ---- P3: written extents for durable writes ------------------------------------------------------
+    // ---- Written extents for durable writes ------------------------------------------------------
 
     [LinuxFact]
     public async Task Valid_length_on_Linux_writes_zeros_and_takes_write_through_writes()
@@ -190,7 +190,7 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.True(memory.GetSpan().IndexOfAnyExcept((byte)0x5A) < 0);
     }
 
-    // ---- P4: a writer extends the file ahead and leaves the exact length -------------------------------
+    // ---- A writer extends the file ahead and leaves the exact length -------------------------------
 
     [LinuxFact]
     public async Task Writer_extends_ahead_then_leaves_the_exact_length()
@@ -222,7 +222,7 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(8 << 20, file.Length);
     }
 
-    // ---- P10: the fallback engine ---------------------------------------------------------------------
+    // ---- The fallback engine ---------------------------------------------------------------------
 
     [LinuxFact]
     public async Task Fallback_engine_serves_every_operation()
@@ -266,7 +266,7 @@ public sealed class EngineTests : IAsyncLifetime
         })));
     }
 
-    // ---- P1: light load is served by fewer rings, correctly ------------------------------------------
+    // ---- Light load is served by fewer rings, correctly ------------------------------------------
 
     [LinuxFact]
     public async Task Light_load_is_routed_to_fewer_rings()
@@ -293,7 +293,7 @@ public sealed class EngineTests : IAsyncLifetime
             Assert.InRange(pool.GetStatistics().ActiveRings, 1, 7);
     }
 
-    // ---- P11: scatter over pages that are partly contiguous in memory --------------------------------
+    // ---- Scatter over pages that are partly contiguous in memory --------------------------------
 
     [Fact]
     public async Task Scatter_over_runs_of_contiguous_pages()
@@ -313,7 +313,7 @@ public sealed class EngineTests : IAsyncLifetime
         }
     }
 
-    // ---- P11: one token shared by many operations --------------------------------------------------------
+    // ---- One token shared by many operations --------------------------------------------------------
 
     [Fact]
     public async Task A_token_shared_by_many_operations_cancels_them_and_the_rest_complete()

@@ -20,8 +20,10 @@ public readonly record struct IoRingCapabilities(int MaxVersion, uint MaxSubmiss
     /// </summary>
     public bool IsEmulated => (Features & IORING_FEATURE_UM_EMULATION) != 0;
 
+    /// <summary>Writes and flushes are available (I/O ring version 3, Windows 11 22H2; always on Linux).</summary>
     public bool SupportsWrites => MaxVersion >= 300;
 
+    /// <summary>Scatter/gather operations are available (I/O ring version 4, Windows 11 24H2; always on Linux).</summary>
     public bool SupportsScatterGather => MaxVersion >= 400;
 }
 

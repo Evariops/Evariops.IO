@@ -4,7 +4,7 @@ using System.Reflection.PortableExecutable;
 
 namespace DiskRing.Tests;
 
-/// <summary>The library takes no lock (docs/experiments.md, phase 13), and its lock-free building blocks hold under stress.</summary>
+/// <summary>The library takes no lock (docs/design.md), and its lock-free building blocks hold under stress.</summary>
 public class LockFreeTests
 {
     // Types whose use means a thread may wait for another one to release something (or a type that locks inside)

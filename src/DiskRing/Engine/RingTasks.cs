@@ -229,7 +229,7 @@ internal struct RingCompletionCore
     // sentinel it may consume the result and recycle this core for the next operation, so the signaling thread
     // reads nothing from it when no awaiter was registered. (Publishing completion and claiming the slot in two
     // steps let a late CompareExchange plant the sentinel into the next use of a recycled operation: double
-    // resumption, found by the multi-ring stress in bench quick, see docs/experiments.md.)
+    // resumption, found by a multi-ring stress run.)
     private void Signal(RingThread? ring, IPoolCarrier carrier)
     {
         Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);

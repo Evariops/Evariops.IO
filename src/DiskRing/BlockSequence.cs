@@ -22,6 +22,7 @@ public readonly struct BlockSequence : IAsyncEnumerable<IoBlock>
         _scan = scan;
     }
 
+    /// <summary>Starts the enumeration. Blocks come in completion order (ReadManyAsync) or file order (ScanAsync).</summary>
     public BlockEnumerator GetAsyncEnumerator(CancellationToken cancellationToken = default) =>
         new(_file, _offsets, _length, _start, _end, _scan, cancellationToken);
 
@@ -137,6 +138,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         _carrier = new QueuedContinuation(this);
     }
 
+    /// <summary>The current block, borrowed until the next call to <see cref="MoveNextAsync"/>.</summary>
     public IoBlock Current
     {
         get
@@ -151,6 +153,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         }
     }
 
+    /// <summary>Waits for the next block; false once every block was returned.</summary>
     public ValueTask<bool> MoveNextAsync()
     {
         if (_mode == Mode.Unset)
@@ -172,6 +175,7 @@ public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSourc
         _mode = Mode.Pump;
     }
 
+    /// <summary>Stops the enumeration: cancels what is still in flight and gives the buffers back.</summary>
     public ValueTask DisposeAsync() => _mode == Mode.Pump ? PumpDispose() : DirectDispose();
 
     // =============================================================================================

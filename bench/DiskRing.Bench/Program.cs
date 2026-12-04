@@ -2,29 +2,31 @@ using System.Globalization;
 using DiskRing.Bench;
 
 // dotnet run -c Release --project bench/DiskRing.Bench -- <command> [options]
-//   quick    [--reps 5] [--seconds 2] [--filter id-prefix] [--out file.json]   inner loop: cost per operation
-//   cases                                                                       list the quick case ids
-//   matrix   --campaign a.json,b.json --quick x.json,y.json --out file.md        the complete comparison, runtimes side by side
-//   compare  a.json b.json                                                      significant differences only
-//   ab       dirA dirB [--out ab.md]                                            A/B of two builds, every JSON of each side pooled (tools/ab.ps1)
-//   bench    [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]       full campaign vs every .NET API
-//   diag                                                                        NTFS trap
-// common: --dir <bench dir> (Linux: /mnt/diskring/bench)
-// quick file sizes: --data-gib 32 --write-gib 16 --stream-gib 8 (smaller on a RAM disk)
+//   quick    --dir D [--reps 5] [--seconds 2] [--filter prefixes] [--out file.json]   CPU and throughput per case (docs/benchmarks.md)
+//   cases                                                                         list the quick case ids
+//   bench    --dir D [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]    campaign against every .NET file API
+//   matrix   --campaign a.json,b.json --quick x.json,y.json --out file.md          the comparison tables, runtimes side by side
+//   compare  a.json b.json                                                        significant differences only
+//   ab       dirA dirB [--out ab.md]                                              A/B of two builds, every JSON of each side pooled (tools/ab.ps1)
+//   diag     --dir D                                                              the NTFS cached/uncached trap
+// --dir (or DISKRING_BENCH_DIR): where the test files go, on the drive to measure. quick creates 56 GiB of them, bench
+// about 100 GiB (the two share some). quick --small makes its files 8 times smaller: a first look, where the device's
+// caches matter more. quick file sizes one by one: --data-gib 32 --write-gib 16 --stream-gib 8.
 
-string command = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : "bench";
-string dir = Arg("--dir") ?? (OperatingSystem.IsWindows() ? @"<bench dir>" : "/mnt/diskring/bench");
-Sizes.DataGiB = (int)Num("--data-gib", Sizes.DataGiB);
-Sizes.WriteGiB = (int)Num("--write-gib", Sizes.WriteGiB);
-Sizes.StreamGiB = (int)Num("--stream-gib", Sizes.StreamGiB);
+string command = args.Length > 0 && !args[0].StartsWith('-') ? args[0] : "quick";
+bool small = args.Contains("--small");
+int scale = small ? 8 : 1;
+Sizes.DataGiB = (int)Num("--data-gib", Sizes.DataGiB / scale);
+Sizes.WriteGiB = (int)Num("--write-gib", Sizes.WriteGiB / scale);
+Sizes.StreamGiB = (int)Num("--stream-gib", Sizes.StreamGiB / scale);
 
 switch (command)
 {
     case "diag":
-        Diag.Run(dir);
+        Diag.Run(Dir());
         break;
     case "quick":
-        return Quick.Run(dir, (int)Num("--reps", 5), Num("--seconds", 2), Arg("--filter"), Arg("--out"));
+        return Quick.Run(Dir(), (int)Num("--reps", 5), Num("--seconds", 2), Arg("--filter"), Arg("--out"));
     case "cases":
         Quick.ListCases();
         break;
@@ -38,7 +40,7 @@ switch (command)
         return Quick.Ab(args[1], args[2], Arg("--out"));
     case "bench":
         new Suite(
-            dir,
+            Dir(),
             readSeconds: Num("--seconds", 3),
             writeSeconds: Num("--write-seconds", 2),
             reps: (int)Num("--reps", 3),
@@ -48,11 +50,23 @@ switch (command)
             seqWriteGiB: (int)Num("--seq-write-gib", 8)).Run();
         break;
     default:
-        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | compare | matrix | bench | diag)");
+        Console.Error.WriteLine($"unknown command '{command}' (quick | cases | bench | matrix | compare | ab | diag)");
         return 1;
 }
 
 return 0;
+
+string Dir()
+{
+    string? dir = Arg("--dir") ?? Environment.GetEnvironmentVariable("DISKRING_BENCH_DIR");
+    if (string.IsNullOrEmpty(dir))
+    {
+        Console.Error.WriteLine($"{command}: --dir <folder> is required (or DISKRING_BENCH_DIR): the test files go there (quick: 56 GiB, 7 GiB with --small; bench: about 100 GiB).");
+        Environment.Exit(1);
+    }
+
+    return dir;
+}
 
 string? Arg(string name)
 {

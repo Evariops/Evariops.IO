@@ -22,8 +22,10 @@ public sealed class RingOverloadedException : IOException
     }
 }
 
+/// <summary>An I/O operation that the kernel failed. <see cref="Exception.HResult"/> carries the error (a Windows HRESULT, or 0xA000xxxx for a Linux errno).</summary>
 public sealed class IoRingException : IOException
 {
+    /// <summary>Creates the exception for an operation at <paramref name="offset"/> that failed with <paramref name="hresult"/>.</summary>
     public IoRingException(int hresult, long offset)
         : base(Describe(hresult, offset))
     {
@@ -152,7 +154,7 @@ internal sealed class ScanWindow
 }
 /// <summary>
 /// Memory for large I/O (scan chunks, writer buffers). On Linux a block of 2 MiB or more is aligned on 2 MiB and
-/// asked to be backed by transparent huge pages (P8: honoured in the usual "madvise" mode): a 4 MiB read then pins
+/// asked to be backed by transparent huge pages (honoured in the usual "madvise" mode): a 4 MiB read then pins
 /// 2 pages and maps 2 segments instead of 1,024. Free with <see cref="RawMemory.AlignedFree"/>.
 /// </summary>
 internal static class LargeBuffers

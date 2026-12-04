@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace DiskRing;
 
 // Lock-free building blocks. The library takes no lock anywhere: no thread ever waits for another one to release
-// something (docs/experiments.md, phase 13). Threads only wait for the kernel (a ring with nothing to do, an I/O in
+// something (docs/design.md). Threads only wait for the kernel (a ring with nothing to do, an I/O in
 // progress). They allocate nothing once their items are registered. A test reads the metadata of the assembly and
 // fails on any lock, blocking wait or concurrent collection.
 

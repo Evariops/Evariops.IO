@@ -5,31 +5,20 @@ using static DiskRing.Interop.Linux;
 
 namespace DiskRing;
 
-/// <summary>How a Linux ring delivers completions (io_uring setup flags).</summary>
-internal enum UringSetup
-{
-    /// <summary>The kernel interrupts the ring thread to post completions (task work signalled with an IPI). Experiments only.</summary>
-    Interrupt,
-
-    /// <summary>COOP_TASKRUN: completions wait for the ring thread's next system call, no IPI. Experiments only.</summary>
-    Cooperative,
-
-    /// <summary>
-    /// SINGLE_ISSUER + DEFER_TASKRUN: completions are posted only when the ring thread asks for them, in batches,
-    /// on its own processor. The recommended mode for a ring owned by one thread (D-11). Only the ring thread submits.
-    /// </summary>
-    Deferred,
-}
-
 /// <summary>
 /// Linux io_uring (6.1+), through raw system calls and the rings mapped into the process. The ring thread sleeps
 /// in io_uring_enter until a completion arrives, and submits what it built in the same call; other threads wake
 /// it through an eventfd watched by a multishot poll that stays in the ring.
 /// </summary>
 /// <remarks>
+/// Rings are created SINGLE_ISSUER | DEFER_TASKRUN: completions are posted only when the ring thread asks for
+/// them, in batches, on its own processor, and only the ring thread submits. The cooperative and interrupt-driven
+/// modes measured the same in a VM.
+/// <para>
 /// The rings are memory shared with the kernel, read and written for every operation: they are the one place of the
 /// library that dereferences pointers on the I/O path (fields and methods marked unsafe below). Every index into
 /// them is masked by the ring's size.
+/// </para>
 /// </remarks>
 internal sealed class UringEngine : RingEngine
 {
@@ -45,8 +34,6 @@ internal sealed class UringEngine : RingEngine
     private readonly uint _setupFlags;
     private readonly uint _features;
     private readonly bool _taskrunFlag;   // the kernel tells us (IORING_SQ_TASKRUN) when completions wait for a system call
-    private readonly bool _registered;
-    private readonly int _minWaitMicroseconds;
     private readonly int _ioWorkers;
     private readonly bool _sleepSubmits;
     private readonly bool _waitTimeout;
@@ -82,7 +69,7 @@ internal sealed class UringEngine : RingEngine
         uint entries = (uint)submissionQueueSize + 2; // + the wake-up request and its cancellation
         io_uring_params p = default;
         int errno = 0;
-        foreach (uint flags in Candidates(options.LinuxSetup))
+        foreach (uint flags in SetupCandidates)
         {
             p = default;
             p.flags = flags | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
@@ -108,7 +95,6 @@ internal sealed class UringEngine : RingEngine
         _enterFd = _fd;
         _features = p.features;
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
-        _minWaitMicroseconds = (_features & IORING_FEAT_MIN_TIMEOUT) != 0 ? (int)options.MinWait.TotalMicroseconds : 0;
         _ioWorkers = options.IoWorkersPerRing;
         _sleepSubmits = options.LinuxSleepSubmits;
         _waitTimeout = options.LinuxWaitTimeout;
@@ -152,9 +138,6 @@ internal sealed class UringEngine : RingEngine
             if (_eventFd < 0)
                 throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
             _wakeValue = RawMemory.AlignedAlloc(64, 64);
-
-            if (options.RegisterBuffers && BufferCount > 0)
-                _registered = TryRegisterBuffers();
         }
         catch
         {
@@ -163,19 +146,10 @@ internal sealed class UringEngine : RingEngine
         }
     }
 
-    private static uint[] Candidates(UringSetup setup)
-    {
-        // Linux 6.18 is the floor: SINGLE_ISSUER (6.0), DEFER_TASKRUN (6.1) and NO_SQARRAY (6.6) are always there.
-        // An older kernel refuses them with EINVAL and the pool falls back to blocking calls on worker threads.
-        const uint Deferred = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED;
-        const uint Cooperative = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
-        return setup switch
-        {
-            UringSetup.Deferred => [Deferred | IORING_SETUP_NO_SQARRAY, Deferred],
-            UringSetup.Cooperative => [Cooperative | IORING_SETUP_NO_SQARRAY, Cooperative],
-            _ => [IORING_SETUP_SUBMIT_ALL | IORING_SETUP_NO_SQARRAY, IORING_SETUP_SUBMIT_ALL],
-        };
-    }
+    // Linux 6.1 is the floor: SINGLE_ISSUER (6.0) and DEFER_TASKRUN (6.1) are required, NO_SQARRAY (6.6) is used when
+    // the kernel has it. An older kernel refuses them with EINVAL and the pool falls back to blocking calls on worker threads.
+    private const uint Deferred = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED;
+    private static readonly uint[] SetupCandidates = [Deferred | IORING_SETUP_NO_SQARRAY, Deferred];
 
     /// <summary>Why io_uring_setup failed, in terms an operator can act on.</summary>
     private static string SetupFailure(int errno) => errno switch
@@ -204,21 +178,13 @@ internal sealed class UringEngine : RingEngine
         return address;
     }
 
-    /// <summary>Which mode the kernel accepted.</summary>
-    public UringSetup Setup =>
-        (_setupFlags & IORING_SETUP_DEFER_TASKRUN) != 0 ? UringSetup.Deferred
-        : (_setupFlags & IORING_SETUP_COOP_TASKRUN) != 0 ? UringSetup.Cooperative
-        : UringSetup.Interrupt;
-
     public override string Description =>
-        "io_uring (" + (Setup == UringSetup.Deferred ? "SINGLE_ISSUER | DEFER_TASKRUN" : Setup.ToString())
+        "io_uring (SINGLE_ISSUER | DEFER_TASKRUN"
         + ((_setupFlags & IORING_SETUP_NO_SQARRAY) != 0 ? ", NO_SQARRAY" : "")
         + (_ringRegistered ? ", registered ring" : "")
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
-    public override bool RegisteredBuffers => _registered;
-
-    /// <summary>io_uring's drain would also wait for the wake-up poll, which never completes on its own (B1).</summary>
+    /// <summary>io_uring's drain would also wait for the wake-up poll, which never completes on its own.</summary>
     public override bool KernelOrdersFlushes => false;
 
     public override bool SleepSubmits => _sleepSubmits;
@@ -258,7 +224,7 @@ internal sealed class UringEngine : RingEngine
 
     /// <summary>Fills the next SQE. The tail is published to the kernel only before the next system call.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufferIndex = 0)
+    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData)
     {
         uint tail = _sqLocalTail;
         if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries)
@@ -272,16 +238,13 @@ internal sealed class UringEngine : RingEngine
         sqe->len = length;
         sqe->op_flags = opFlags;
         sqe->user_data = userData;
-        sqe->buf_index = bufferIndex;
         _sqLocalTail = tail + 1;
         return 0;
     }
 
     public override int TryBuildRead(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, nuint userData)
     {
-        int hr = buffer >= 0 && _registered
-            ? Prep(IORING_OP_READ_FIXED, (int)file.Handle, (ulong)Buffer(buffer), (uint)length, (ulong)offset, 0, userData, bufferIndex: (ushort)buffer)
-            : Prep(IORING_OP_READ, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, 0, userData);
+        int hr = Prep(IORING_OP_READ, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, 0, userData);
         if (hr >= 0)
             Built();
         return hr;
@@ -290,9 +253,7 @@ internal sealed class UringEngine : RingEngine
     public override int TryBuildWrite(in IORING_HANDLE_REF file, long offset, int buffer, nint raw, int length, bool writeThrough, nuint userData)
     {
         uint flags = writeThrough ? RWF_DSYNC : 0;
-        int hr = buffer >= 0 && _registered
-            ? Prep(IORING_OP_WRITE_FIXED, (int)file.Handle, (ulong)Buffer(buffer), (uint)length, (ulong)offset, flags, userData, bufferIndex: (ushort)buffer)
-            : Prep(IORING_OP_WRITE, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, flags, userData);
+        int hr = Prep(IORING_OP_WRITE, (int)file.Handle, (ulong)(buffer >= 0 ? Buffer(buffer) : raw), (uint)length, (ulong)offset, flags, userData);
         if (hr >= 0)
             Built();
         return hr;
@@ -463,21 +424,13 @@ internal sealed class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override unsafe void Sleep(int batch, bool brief = false)
+    public override unsafe void Sleep(bool brief = false)
     {
         kernel_timespec timeout = brief ? new() { tv_nsec = BriefMilliseconds * 1_000_000 } : new() { tv_sec = WaitTimeoutSeconds };
-        io_uring_getevents_arg arg = new() { ts = _waitTimeout || brief ? (ulong)&timeout : 0 };
-        uint minimum = 1;
-        if (batch > 1 && _minWaitMicroseconds > 0)
-        {
-            // Wake once a batch is ready, or after min_wait with whatever has completed by then.
-            minimum = (uint)batch;
-            arg.min_wait_usec = (uint)_minWaitMicroseconds;
-        }
-
-        int r = _waitTimeout || brief || arg.min_wait_usec != 0
-            ? Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg))
-            : Enter((uint)_unsubmitted, minimum, IORING_ENTER_GETEVENTS);
+        io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
+        int r = _waitTimeout || brief
+            ? Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg))
+            : Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS);
         if (r == -ETIME && _inFlight > 0 && !brief)
             WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
         Submitted(r);
@@ -509,21 +462,6 @@ internal sealed class UringEngine : RingEngine
     {
         if (Interlocked.Decrement(ref _eventFdRefs) == 0 && _eventFd >= 0)
             close(_eventFd); // the last one out
-    }
-
-    // ---- Registration ---------------------------------------------------------------------------
-
-    /// <summary>Pins the slab once: reads and writes into it skip pinning their pages each time (READ_FIXED/WRITE_FIXED).</summary>
-    private bool TryRegisterBuffers()
-    {
-        var vectors = new IoVec[BufferCount]; // read by the call itself, not after it
-        for (int i = 0; i < vectors.Length; i++)
-        {
-            vectors[i].iov_base = Buffer(i);
-            vectors[i].iov_len = (nuint)BufferSize;
-        }
-
-        return io_uring_register(_fd, IORING_REGISTER_BUFFERS, vectors.AsSpan()) >= 0; // fails beyond RLIMIT_MEMLOCK
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------

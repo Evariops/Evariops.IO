@@ -34,15 +34,12 @@ internal sealed class RingThread
     private readonly Thread _thread;
     private readonly int _depth;
     private readonly int _submitBatch;
-    private readonly bool _batchedWaits;
-    private readonly nint _pinMask;
     private readonly ThreadPriority _priority;
 
-    // Waiting for work: a fixed spin (SpinBeforeSleep), or a spin as long as the next event usually takes (P2)
+    // Waiting for work: a fixed spin (SpinBeforeSleep), or a spin as long as the next event usually takes
     private readonly long _fixedSpinTicks;
     private readonly long _adaptiveSpinLimit;  // 0: no adaptive spin
     private long _waitEstimate;                 // ticks from "nothing to do" to the next event, moving average
-    private readonly bool _minWait;             // batched sleeps under load (RingPoolOptions.MinWait)
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
     private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
@@ -92,7 +89,7 @@ internal sealed class RingThread
         [FieldOffset(112)] public int Index;
     }
 
-    // (Grouping these by writer, 128 bytes apart, was measured in phase 13: no difference at 16 or 256 callers.)
+    // (Grouping these by writer, 128 bytes apart, made no difference at 16 or 256 callers.)
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Shared
     {
@@ -120,11 +117,11 @@ internal sealed class RingThread
     private int _cancelsInFlight;
     private long _startSeq;
 
-    // flushes "after preceding operations" held back until those complete (engines that do not order them, B1)
+    // flushes "after preceding operations" held back until those complete (engines that do not order them)
     private readonly List<IoOp> _heldFlushes = [];
     private int _parkedFlushes;           // flushes of this ring waiting for a shared flush (TryShareFlush)
 
-    // P11: one registration per token and ring, not one per operation (a token shared by many callers would make
+    // One registration per token and ring, not one per operation (a token shared by many callers would make
     // every operation register on the same source's lock: -30 % at 256 callers)
     private readonly Dictionary<CancellationToken, TokenWatch> _watches = [];
     private readonly Stack<TokenWatch> _freeWatches = new();
@@ -147,7 +144,7 @@ internal sealed class RingThread
     // pools
     private readonly IoOp[] _ops;                    // idle operations of the ring thread (a stack)
     private int _opsCount;
-    private readonly int _opsCap;                    // beyond this, operations recycled on the ring go to the shared stack (B2)
+    private readonly int _opsCap;                    // beyond this, operations recycled on the ring go to the shared stack
     private IndexStack _sharedOps;                   // idle operations of this home, rented and returned from any thread
 
     /// <summary>Operations created for this ring (their home).</summary>
@@ -183,7 +180,7 @@ internal sealed class RingThread
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
-    public RingThread(RingPool pool, int index, RingPoolOptions options, nint pinMask)
+    public RingThread(RingPool pool, int index, RingPoolOptions options)
     {
         _view.Pool = pool;
         _view.Index = index;
@@ -193,15 +190,12 @@ internal sealed class RingThread
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
         _fixedSpinTicks = (long)(options.SpinBeforeSleep.TotalSeconds * Stopwatch.Frequency);
         _adaptiveSpinLimit = (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency);
-        _minWait = options.MinWait > TimeSpan.Zero;
-        _batchedWaits = options.WaitMode == RingWaitMode.Batched;
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
-        _directIo = options.DirectIo && options.SpinBeforeSleep == TimeSpan.Zero; // B3: a ring asked to spin must not block in a direct call
+        _directIo = options.DirectIo && options.SpinBeforeSleep == TimeSpan.Zero; // A ring asked to spin must not block in a direct call
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
-        _pinMask = pinMask;
         _priority = options.Priority;
         _opsCap = 4 * _depth + 64;
         _ops = new IoOp[_opsCap];
@@ -247,7 +241,7 @@ internal sealed class RingThread
 
     internal long Refused => Volatile.Read(ref _shared.Refused);
 
-    /// <summary>Idle operations kept by this ring (its own stack and the shared one): bounded (tests, B2). Racy reads, good enough for a bound.</summary>
+    /// <summary>Idle operations kept by this ring (its own stack and the shared one): bounded (tests). Racy reads, good enough for a bound.</summary>
     internal int IdleOps => Volatile.Read(ref _opsCount) + _sharedOps.CountApproximately(OpRegistry);
 
     internal long KernelCalls => Volatile.Read(ref _engine.KernelCalls);
@@ -314,7 +308,7 @@ internal sealed class RingThread
     /// <summary>
     /// Ring thread: samples how often it was preempted (one getrusage every 10 ms at most), then lets the pool
     /// adapt. A ring thread that the scheduler preempts competes with other threads for the processors: the pool
-    /// must not give rings up nor spin then (P1, P2).
+    /// must not give rings up nor spin then.
     /// </summary>
     private void Regulate(long now)
     {
@@ -384,7 +378,7 @@ internal sealed class RingThread
                     continue;
                 }
 
-                // P5: where the engine submits in the same call as it sleeps (io_uring), submitting first would
+                // Where the engine submits in the same call as it sleeps (io_uring), submitting first would
                 // cost a second system call per cycle.
                 if (_engine.Unsubmitted > 0 && !_engine.SleepSubmits)
                 {
@@ -419,8 +413,6 @@ internal sealed class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AttachWindowsThread()
     {
-        if (_pinMask != 0)
-            SetThreadAffinityMask(GetCurrentThread(), (nuint)_pinMask);
         _threadHandle = OpenOwnThreadHandle();
     }
 
@@ -428,11 +420,8 @@ internal sealed class RingThread
     private void AttachLinuxThread()
     {
         _tid = Linux.gettid();
-        ulong mask = (ulong)_pinMask;
-        if (mask != 0)
-            Linux.sched_setaffinity(0, sizeof(ulong), in mask);
 
-        // B5: .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
+        // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
         // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.
         int nice = _priority switch
         {
@@ -824,12 +813,6 @@ internal sealed class RingThread
             return;
 
         Sleeps++;
-        if (_batchedWaits && _engine.InFlight > 0)
-        {
-            // One syscall that wakes once a batch is ready; the inbox waits at most 1 ms.
-            _engine.SubmitAndWait(Math.Max(1, _engine.InFlight / 4), 1);
-            return;
-        }
 
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
         // reads the inbox behind a full fence. One of the two sees the other.
@@ -841,10 +824,8 @@ internal sealed class RingThread
             return;
         }
 
-        // P9: under load, with nothing posted, the engine may wait for a batch of completions (min_wait).
         // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
-        int batch = _minWait && _engine.InFlight >= 8 ? Math.Min(_engine.InFlight / 4, 16) : 1;
-        _engine.Sleep(batch, brief: _handedOver != _shedRunSeen);
+        _engine.Sleep(brief: _handedOver != _shedRunSeen);
 
         Volatile.Write(ref _shared.Sleeping, 0);
         if (_adaptiveSpinLimit != 0 && _engine.InFlight > 0)
@@ -853,7 +834,7 @@ internal sealed class RingThread
 
     /// <summary>
     /// How long to poll before sleeping. An explicit <see cref="RingPoolOptions.SpinBeforeSleep"/> is a fixed spin.
-    /// Otherwise (P2) a ring with several operations in flight polls about as long as the next event usually takes,
+    /// Otherwise a ring with several operations in flight polls about as long as the next event usually takes,
     /// when that is short (a fast device): its operations complete together, so the spin catches the whole burst.
     /// Only while the pool keeps rings in reserve (light or moderate load): with every ring active the processors
     /// are busy, rings rarely sleep anyway, and a spin takes time from the continuations and the thread pool
@@ -998,7 +979,7 @@ internal sealed class RingThread
         op.Reset();
         if (IsCurrent)
         {
-            // B2: operations rented off-ring whose awaiter resumed here would pile up for ever in the ring's own
+            // Operations rented off-ring whose awaiter resumed here would pile up for ever in the ring's own
             // stack (flows that end after one operation): beyond a working set, they go back to the shared stack.
             int count = _opsCount;
             if (count < _opsCap)
@@ -1036,7 +1017,7 @@ internal sealed class RingThread
             return true;
         }
 
-        // B1: a flush that must follow the operations issued before it, on an engine that does not order it.
+        // A flush that must follow the operations issued before it, on an engine that does not order it.
         if (op.Kind == OpKind.Flush && op.AfterPreceding && !op.Released && !_engine.KernelOrdersFlushes && TryHoldFlush(op))
             return true;
 

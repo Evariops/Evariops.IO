@@ -33,7 +33,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private int _freed;
     private int _nextRing;
 
-    // P4 (Linux): the file is extended ahead of the writes
+    // Linux: the file is extended ahead of the writes
     private readonly long _start;
     private readonly long _initialLength;
     private long _extendedTo;
@@ -116,18 +116,21 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     // IBufferWriter
     // =============================================================================================
 
+    /// <inheritdoc/>
     public Span<byte> GetSpan(int sizeHint = 0)
     {
         EnsureSpace(sizeHint);
         return BufferSpan(_current)[_filled..];
     }
 
+    /// <inheritdoc/>
     public Memory<byte> GetMemory(int sizeHint = 0)
     {
         EnsureSpace(sizeHint);
         return _managers[_current].Memory[_filled..];
     }
 
+    /// <inheritdoc/>
     public void Advance(int count)
     {
         if (_current < 0 || (uint)count > (uint)(_bufferSize - _filled))
@@ -251,6 +254,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         return (end, paddedEnd, lengthBefore);
     }
 
+    /// <summary>Completes the writer if <see cref="CompleteAsync"/> was not called, then frees its buffers.</summary>
     public async ValueTask DisposeAsync()
     {
         try

@@ -127,85 +127,85 @@ internal static partial class Quick
         Api[] all = [Api.Net, Api.Ring, Api.RingTp, Api.RingMem, Api.RingResume, Api.RingOnRing];
         Api[] modes = [Api.Net, Api.Ring, Api.RingTp, Api.RingResume, Api.RingOnRing];
 
-        // I-1 / I-2: callers that await one 4K read at a time, from 1 (latency) to 4096 (throughput)
+        // Callers that await one 4K read at a time, from 1 (latency) to 4096 (throughput)
         foreach (int callers in new[] { 1, 16, 256, 4096 })
             foreach (Api api in all)
-                yield return new($"i.load.c{callers}.{Id(api)}", $"I-1 {callers} caller{(callers == 1 ? "" : "s")} · {Name(api)}", () => Callers(api, callers));
+                yield return new($"i.load.c{callers}.{Id(api)}", $"{callers} caller{(callers == 1 ? "" : "s")} · {Name(api)}", () => Callers(api, callers));
 
-        // I-3: CPU work on every block (a lookup: 5 µs, a decode: 50 µs, a heavy parse: 500 µs), 256 callers
+        // CPU work on every block (a lookup: 5 µs, a decode: 50 µs, a heavy parse: 500 µs), 256 callers
         foreach (int work in new[] { 5, 50, 500 })
             foreach (Api api in modes)
-                yield return new($"i.work.w{work}.{Id(api)}", $"I-3 256 callers, {work} µs of CPU per block · {Name(api)}", () => Callers(api, 256, work));
+                yield return new($"i.work.w{work}.{Id(api)}", $"256 callers, {work} µs of CPU per block · {Name(api)}", () => Callers(api, 256, work));
 
-        // I-4: the rest of the application starves the thread pool while 64 callers read
+        // The rest of the application starves the thread pool while 64 callers read
         foreach (Api api in modes)
-            yield return new($"i.starved.{Id(api)}", $"I-4 64 callers, thread pool starved · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Starved));
+            yield return new($"i.starved.{Id(api)}", $"64 callers, thread pool starved · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Starved));
 
-        // I-5: the rest of the application keeps every thread-pool worker busy with CPU work
+        // The rest of the application keeps every thread-pool worker busy with CPU work
         foreach (Api api in modes)
-            yield return new($"i.busy.{Id(api)}", $"I-5 64 callers, thread pool busy · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Busy));
+            yield return new($"i.busy.{Id(api)}", $"64 callers, thread pool busy · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Busy));
 
-        // I-6: far more callers than the device can serve at once
+        // Far more callers than the device can serve at once
         foreach (int callers in new[] { 10_000, 100_000 })
             foreach (Api api in new[] { Api.Net, Api.Ring, Api.RingResume })
-                yield return new($"i.over.c{callers / 1000}k.{Id(api)}", $"I-6 {callers:N0} callers · {Name(api)}", () => Callers(api, callers));
+                yield return new($"i.over.c{callers / 1000}k.{Id(api)}", $"{callers:N0} callers · {Name(api)}", () => Callers(api, callers));
 
-        // I-9: callers that write one 4 KiB block at a time (no flush: the steady state of a write-heavy application)
+        // Callers that write one 4 KiB block at a time (no flush: the steady state of a write-heavy application)
         foreach (int callers in new[] { 1, 16, 256 })
             foreach (Api api in new[] { Api.Net, Api.RingMem, Api.RingOnRing })
-                yield return new($"i.write.c{callers}.{Id(api)}", $"I-9 {callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync NoBuffering" : Name(api))}", () => Callers(api, callers, write: true));
+                yield return new($"i.write.c{callers}.{Id(api)}", $"{callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync NoBuffering" : Name(api))}", () => Callers(api, callers, write: true));
 
-        // I-10: open loop on a pool of 4 rings (about 500K reads/s). Requests arrive at 1M per second whether or
+        // Open loop on a pool of 4 rings (about 500K reads/s). Requests arrive at 1M per second whether or
         // not the previous ones are done: no limit, a queue limit (refusals are exceptions), and a caller that
         // looks at RingPool.Waiting before it starts a request
-        yield return new("i.flood.free", "I-10 1M requests/s on 4 rings · no limit", () => Flood(1_000_000, queueLimit: 0, shed: false));
-        yield return new("i.flood.limit", "I-10 1M requests/s on 4 rings · QueueLimit 256 per ring", () => Flood(1_000_000, queueLimit: 256, shed: false));
-        yield return new("i.flood.shed", "I-10 1M requests/s on 4 rings · QueueLimit 256, caller sheds on Waiting", () => Flood(1_000_000, queueLimit: 256, shed: true));
-        // I-8: one sequential reader of a whole file (1 MiB reads), alone and next to a busy thread pool
+        yield return new("i.flood.free", "1M requests/s on 4 rings · no limit", () => Flood(1_000_000, queueLimit: 0, shed: false));
+        yield return new("i.flood.limit", "1M requests/s on 4 rings · QueueLimit 256 per ring", () => Flood(1_000_000, queueLimit: 256, shed: false));
+        yield return new("i.flood.shed", "1M requests/s on 4 rings · QueueLimit 256, caller sheds on Waiting", () => Flood(1_000_000, queueLimit: 256, shed: true));
+        // One sequential reader of a whole file (1 MiB reads), alone and next to a busy thread pool
         foreach (Pressure pressure in new[] { Pressure.None, Pressure.Busy })
         {
             string p = pressure == Pressure.None ? "idle" : "busy";
             string label = pressure == Pressure.None ? "sequential read" : "sequential read, thread pool busy";
-            yield return new($"i.scan.{p}.fs", $"I-8 {label} · FileStream.ReadAsync 1 MiB", () => Scans(ScanApi.FileStream, pressure));
-            yield return new($"i.scan.{p}.ring.stream", $"I-8 {label} · RingStream.ReadAsync 1 MiB (default pool)", () => Scans(ScanApi.RingStream, pressure));
-            yield return new($"i.scan.{p}.ring.scan", $"I-8 {label} · ScanAsync (default pool)", () => Scans(ScanApi.RingScan, pressure));
-            yield return new($"i.scan.{p}.ring.scan1m", $"I-8 {label} · ScanAsync (16 x 1 MiB buffers)", () => Scans(ScanApi.RingScan, pressure, bigBuffers: true));
+            yield return new($"i.scan.{p}.fs", $"{label} · FileStream.ReadAsync 1 MiB", () => Scans(ScanApi.FileStream, pressure));
+            yield return new($"i.scan.{p}.ring.stream", $"{label} · RingStream.ReadAsync 1 MiB (default pool)", () => Scans(ScanApi.RingStream, pressure));
+            yield return new($"i.scan.{p}.ring.scan", $"{label} · ScanAsync (default pool)", () => Scans(ScanApi.RingScan, pressure));
+            yield return new($"i.scan.{p}.ring.scan1m", $"{label} · ScanAsync (16 x 1 MiB buffers)", () => Scans(ScanApi.RingScan, pressure, bigBuffers: true));
         }
 
-        // Inline budget of the adaptive mode (x.budget.*): what a turn may spend in inline continuations
+        // Inline budget of the adaptive mode: what a turn may spend in inline continuations
         foreach (int budget in new[] { 10, 25, 50, 100, 200, 400 })
         {
             Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { InlineBudget = TimeSpan.FromMicroseconds(budget) };
-            yield return new($"x.budget.b{budget}.c16", $"budget {budget} µs · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
-            yield return new($"x.budget.b{budget}.c256", $"budget {budget} µs · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
-            yield return new($"x.budget.b{budget}.w5", $"budget {budget} µs · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
-            yield return new($"x.budget.b{budget}.w50", $"budget {budget} µs · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
-            yield return new($"x.budget.b{budget}.busy", $"budget {budget} µs · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+            yield return new($"def.budget.b{budget}.c16", $"budget {budget} µs · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"def.budget.b{budget}.c256", $"budget {budget} µs · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"def.budget.b{budget}.w5", $"budget {budget} µs · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"def.budget.b{budget}.w50", $"budget {budget} µs · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
+            yield return new($"def.budget.b{budget}.busy", $"budget {budget} µs · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
 
-        // K-16: solo operations through a synchronous call (direct) or through the I/O ring
+        // Direct I/O: solo operations through a synchronous call (direct) or through the I/O ring
         foreach (bool direct in new[] { false, true })
         {
             string d = direct ? "direct" : "ring";
             Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { DirectIo = direct };
-            yield return new($"x.k16.{d}.s8", $"K-16 {d} · dependent reads on a ring", () => AsyncLatency(One(4, 4, Small) with { DirectIo = direct }));
-            yield return new($"x.k16.{d}.c1", $"K-16 {d} · 1 caller", () => Callers(Api.Ring, 1, tweak: tweak));
-            yield return new($"x.k16.{d}.c16", $"K-16 {d} · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
-            yield return new($"x.k16.{d}.c256", $"K-16 {d} · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
-            yield return new($"x.k16.{d}.w5", $"K-16 {d} · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
-            yield return new($"x.k16.{d}.busy", $"K-16 {d} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+            yield return new($"def.direct.{d}.s8", $"solo operations {d} · dependent reads on a ring", () => AsyncLatency(One(4, 4, Small) with { DirectIo = direct }));
+            yield return new($"def.direct.{d}.c1", $"solo operations {d} · 1 caller", () => Callers(Api.Ring, 1, tweak: tweak));
+            yield return new($"def.direct.{d}.c16", $"solo operations {d} · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"def.direct.{d}.c256", $"solo operations {d} · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"def.direct.{d}.w5", $"solo operations {d} · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"def.direct.{d}.busy", $"solo operations {d} · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
 
-        // Number of rings of the default pool, for callers on the thread pool (x.rings.*)
+        // Number of rings of the default pool, for callers on the thread pool
         foreach (int rings in new[] { 8, 16, 24, 32 })
         {
             Func<RingPoolOptions, RingPoolOptions> tweak = o => o with { Rings = rings };
-            yield return new($"x.rings.r{rings}.c16", $"{rings} rings · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
-            yield return new($"x.rings.r{rings}.c256", $"{rings} rings · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
-            yield return new($"x.rings.r{rings}.c4096", $"{rings} rings · 4096 callers", () => Callers(Api.Ring, 4096, tweak: tweak));
-            yield return new($"x.rings.r{rings}.w5", $"{rings} rings · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
-            yield return new($"x.rings.r{rings}.w50", $"{rings} rings · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
-            yield return new($"x.rings.r{rings}.busy", $"{rings} rings · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
+            yield return new($"def.rings.r{rings}.c16", $"{rings} rings · 16 callers", () => Callers(Api.Ring, 16, tweak: tweak));
+            yield return new($"def.rings.r{rings}.c256", $"{rings} rings · 256 callers", () => Callers(Api.Ring, 256, tweak: tweak));
+            yield return new($"def.rings.r{rings}.c4096", $"{rings} rings · 4096 callers", () => Callers(Api.Ring, 4096, tweak: tweak));
+            yield return new($"def.rings.r{rings}.w5", $"{rings} rings · 256 callers, 5 µs of CPU per block", () => Callers(Api.Ring, 256, 5, tweak: tweak));
+            yield return new($"def.rings.r{rings}.w50", $"{rings} rings · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
+            yield return new($"def.rings.r{rings}.busy", $"{rings} rings · 64 callers, thread pool busy", () => Callers(Api.Ring, 64, pressure: Pressure.Busy, tweak: tweak));
         }
     }
 
