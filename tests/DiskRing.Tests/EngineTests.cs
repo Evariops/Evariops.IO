@@ -181,7 +181,7 @@ public sealed class EngineTests : IAsyncLifetime
         {
             for (int i = 0; i < 64; i++)
                 Assert.Equal(4096, await file.WriteAsync(i * 4096L, memory.Memory, writeThrough: true));
-            await file.FlushAsync(afterPrecedingOperations: true);
+            await file.FlushAsync(RingFile.DefaultFlush, afterPrecedingOperations: true);
             return true;
         });
 

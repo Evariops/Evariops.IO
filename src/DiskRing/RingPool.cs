@@ -182,7 +182,8 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Flushes of a file issued while one is in flight share the next one (one flush for all of them,
     /// started when the running one ends). Flushes after preceding operations or with a cancellable token are not shared.
-    /// Windows only by default: NTFS serializes concurrent flushes (64 committers, write + flush: 79K -> 279K/s);
+    /// Windows only by default: NTFS serializes concurrent flushes (write + FlushAsync commits: 16 committers 7.0K -> 9.7K/s,
+    /// 64: 11.7K -> 37K/s, 256: 10.4K -> 126K/s);
     /// XFS already merges concurrent fsyncs into one log write, and sharing serialized them (64 committers: 294K -> 164K/s).
     /// </summary>
     internal bool ShareFlushes { get; init; } = !OperatingSystem.IsLinux();

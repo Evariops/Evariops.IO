@@ -164,8 +164,9 @@ internal static partial class Quick
     /// </summary>
     /// <param name="fromThreadPool">The committers are thread-pool code (the default: they are started on the rings).</param>
     /// <param name="starved">Every thread-pool worker is then blocked.</param>
+    /// <param name="flushMode">The flush of <see cref="Commit.Flush"/> and <see cref="Commit.Drain"/> (default: that of RingFile.FlushAsync()).</param>
     private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16,
-        bool fromThreadPool = false, bool starved = false)
+        bool fromThreadPool = false, bool starved = false, FlushMode? flushMode = null)
     {
         const long Region = 1L << 20; // 256 records per committer, rewritten in turn: preparing 256 committers stays quick
         string path = Path.Combine(Path.GetDirectoryName(s_data)!, "commit-quick.bin");
@@ -254,12 +255,12 @@ internal static partial class Quick
                 {
                     case Commit.Flush:
                         await file.WriteAsync(offset, memory.Memory);
-                        await file.FlushAsync(FlushMode.Data);
+                        await file.FlushAsync(flushMode ?? RingFile.DefaultFlush);
                         break;
                     case Commit.Drain:
                     {
                         ValueTask<int> write = file.WriteAsync(offset, memory.Memory);
-                        ValueTask flush = file.FlushAsync(FlushMode.Data, afterPrecedingOperations: true);
+                        ValueTask flush = file.FlushAsync(flushMode ?? RingFile.DefaultFlush, afterPrecedingOperations: true);
                         await write;
                         await flush;
                         break;

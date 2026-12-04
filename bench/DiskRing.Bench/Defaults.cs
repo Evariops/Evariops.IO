@@ -31,6 +31,14 @@ internal static partial class Quick
             yield return new($"def.buffers.b{buffers}.w50", $"Buffers {buffers} · 256 callers, 50 µs of CPU per block", () => Callers(Api.Ring, 256, 50, tweak: tweak));
         }
 
+        // Flush mode of RingFile.FlushAsync(): write + flush commits with each durable mode (Data is not durable for a
+        // file that grew on Windows, it is measured to see what the metadata costs)
+        foreach ((FlushMode mode, string id) in new[] { (FlushMode.Full, "full"), (FlushMode.MinimalMetadata, "meta"), (FlushMode.Data, "data") })
+        {
+            foreach (int writers in new[] { 1, 16, 64 })
+                yield return new($"def.flush.{id}.w{writers}", $"FlushAsync {mode} · {writers} committer(s), write + flush", () => Commits(writers, Commit.Flush, flushMode: mode));
+        }
+
         // Priority of the ring threads, where they compete with the application for processors
         foreach (ThreadPriority priority in new[] { ThreadPriority.Normal, ThreadPriority.AboveNormal })
         {

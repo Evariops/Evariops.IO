@@ -6,11 +6,6 @@ DiskRing.BlockEnumerator.MoveNextAsync() -> System.Threading.Tasks.ValueTask<boo
 DiskRing.BlockSequence
 DiskRing.BlockSequence.BlockSequence() -> void
 DiskRing.BlockSequence.GetAsyncEnumerator(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> DiskRing.BlockEnumerator!
-DiskRing.FlushMode
-DiskRing.FlushMode.Data = 1 -> DiskRing.FlushMode
-DiskRing.FlushMode.Full = 0 -> DiskRing.FlushMode
-DiskRing.FlushMode.MinimalMetadata = 2 -> DiskRing.FlushMode
-DiskRing.FlushMode.NoSync = 3 -> DiskRing.FlushMode
 DiskRing.IoBlock
 DiskRing.IoBlock.Index.get -> int
 DiskRing.IoBlock.IoBlock() -> void
@@ -32,7 +27,7 @@ DiskRing.RingFile.CreateReadStream(long offset = 0, bool leaveOpen = true) -> Di
 DiskRing.RingFile.CreateWriteStream(long offset = 0, bool leaveOpen = true) -> DiskRing.RingStream!
 DiskRing.RingFile.CreateWriter(long offset = 0) -> DiskRing.RingWriter!
 DiskRing.RingFile.Dispose() -> void
-DiskRing.RingFile.FlushAsync(DiskRing.FlushMode mode = DiskRing.FlushMode.Full, bool afterPrecedingOperations = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
+DiskRing.RingFile.FlushAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask
 DiskRing.RingFile.Length.get -> long
 DiskRing.RingFile.ReadAsync(long offset, System.Memory<byte> destination, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 DiskRing.RingFile.ReadAsync(long offset, int length, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<DiskRing.IoLease>

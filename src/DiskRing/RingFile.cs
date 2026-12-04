@@ -9,19 +9,19 @@ using static DiskRing.Interop.Native;
 
 namespace DiskRing;
 
-/// <summary>What <see cref="RingFile.FlushAsync"/> persists.</summary>
-public enum FlushMode
+/// <summary>What a flush persists: the FILE_FLUSH_MODE of the Windows I/O ring, mapped to fsync, fdatasync or sync_file_range on Linux.</summary>
+internal enum FlushMode
 {
-    /// <summary>Data and metadata, like FlushFileBuffers.</summary>
+    /// <summary>Data and metadata, like FlushFileBuffers (Linux: fsync).</summary>
     Full = 0,
 
-    /// <summary>Data only.</summary>
+    /// <summary>Windows: data only, not even the metadata needed to read it back. Linux: fdatasync.</summary>
     Data = 1,
 
-    /// <summary>Data and the minimal metadata needed to read it back.</summary>
+    /// <summary>Data and the minimal metadata needed to read it back (Linux: fdatasync).</summary>
     MinimalMetadata = 2,
 
-    /// <summary>Writes the file system's dirty data without waiting for the device cache.</summary>
+    /// <summary>Writes the file system's dirty data without waiting for the device cache: not durable.</summary>
     NoSync = 3,
 }
 
@@ -510,18 +510,35 @@ public sealed class RingFile : IDisposable
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 
-    /// <summary>Persists completed writes (FlushFileBuffers through the ring).</summary>
+    /// <summary>
+    /// The flush of <see cref="FlushAsync(CancellationToken)"/>: data and the metadata needed to read it back, at least.
+    /// Linux: fdatasync (write + flush commits on XFS against fsync: +4 to +8 % throughput, 8 to 10 % less CPU, p99
+    /// halved). Windows: FlushFileBuffers, which every file system supports; the minimal-metadata flush made 7 % more
+    /// commits with 64 committers on NTFS and the same with 1 or 16. Data only (FILE_FLUSH_DATA) does not ask the
+    /// device to flush its cache: ten times the commits, and not durable.
+    /// </summary>
+    internal static readonly FlushMode DefaultFlush = OperatingSystem.IsLinux() ? FlushMode.MinimalMetadata : FlushMode.Full;
+
+    /// <summary>
+    /// Makes the writes that have completed durable: their data, and the metadata needed to read it back, reach
+    /// stable storage (FlushFileBuffers through the ring; fdatasync on Linux).
+    /// </summary>
     /// <remarks>
     /// For durable commits on Linux, prefer a write with <c>writeThrough: true</c> into a range made ready by
     /// <see cref="TrySetValidLength"/>: one FUA write instead of a write plus a flush that the kernel runs on a worker thread.
     /// </remarks>
+    /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
+    public ValueTask FlushAsync(CancellationToken cancellationToken = default) =>
+        FlushAsync(DefaultFlush, afterPrecedingOperations: false, cancellationToken);
+
+    /// <summary>A flush of a given mode.</summary>
+    /// <param name="mode">What to persist.</param>
     /// <param name="afterPrecedingOperations">
     /// Start only once every operation on this file issued before it on the same ring has completed (operations on
     /// other files, and those issued after it, do not wait).
     /// </param>
-    /// <param name="mode">What to persist.</param>
     /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
-    public ValueTask FlushAsync(FlushMode mode = FlushMode.Full, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
+    internal ValueTask FlushAsync(FlushMode mode, bool afterPrecedingOperations = false, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
         IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
