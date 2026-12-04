@@ -307,20 +307,3 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         }
     }
 }
-
-/// <summary>
-/// The flushes of one file and one mode, across the rings: at most one in flight. Flushes issued while it runs wait
-/// for the next one, started as soon as it ends: one flush serves them all, and each of them is still started after
-/// it was issued, so it covers every write completed before it (RingThread.TryShareFlush).
-/// </summary>
-/// <remarks>
-/// One word, changed by CAS: null when no flush runs, <see cref="Running"/> when one runs and none waits, otherwise
-/// the latest flush that waits, on a stack linked by <see cref="IoOp.FlushNext"/>. Flushes push themselves; the leader
-/// that ends takes the whole stack (no ABA: nothing else pops).
-/// </remarks>
-internal sealed class FlushGroup
-{
-    public static readonly object Running = new();
-
-    public object? State;
-}

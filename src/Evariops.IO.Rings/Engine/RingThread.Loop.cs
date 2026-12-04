@@ -1,0 +1,233 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Evariops.IO.Rings.Interop;
+using static Evariops.IO.Rings.Interop.Native;
+
+namespace Evariops.IO.Rings;
+
+// The ring thread's loop: one turn takes the inbox, reaps completions, submits, then sleeps (or spins) when there
+// is nothing left to do. Also the attachment of the thread to the system, and the regulation it runs now and then.
+internal sealed partial class RingThread
+{
+    /// <summary>
+    /// Ring thread: samples how often it was preempted (one getrusage every 10 ms at most), then lets the pool
+    /// adapt. A ring thread that the scheduler preempts competes with other threads for the processors: the pool
+    /// must not give rings up nor spin then.
+    /// </summary>
+    private void Regulate(long now)
+    {
+        _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
+        if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
+        {
+            _nextContentionSample = now + Stopwatch.Frequency / 100;
+            SampleContention();
+        }
+
+        Pool.MaybeRegulate(now, Index);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SampleContention()
+    {
+        long switches = Linux.InvoluntarySwitches();
+        if (switches >= 0)
+            Volatile.Write(ref _shared.Preemptions, switches);
+    }
+
+    /// <summary>Time this ring has spent waiting for work, up to <paramref name="now"/> (any thread: approximate).</summary>
+    internal long IdleTicksAt(long now)
+    {
+        long since = Volatile.Read(ref _shared.IdleSince);
+        long idle = Volatile.Read(ref _shared.IdleTicks);
+        return since != 0 && now > since ? idle + (now - since) : idle;
+    }
+
+    public void Start() => _thread.Start();
+
+    private void Loop()
+    {
+        t_current = this;
+        SynchronizationContext.SetSynchronizationContext(_context);
+        if (OperatingSystem.IsLinux())
+            AttachLinuxThread();
+        else
+            AttachWindowsThread();
+
+        try
+        {
+            _engine.Attach();
+            while (true)
+            {
+                if ((++Turns & 63) == 0)
+                    Regulate(Stopwatch.GetTimestamp()); // a ring that never sleeps still lets the pool adapt
+                _inlineStamp = 0; // a new turn: a new inline budget
+                bool progress = DrainInbox();
+                progress |= DrainReturnedBuffers();
+                if (_pendingCount > 0)
+                    IssuePending();
+
+                if (Reap() > 0 || progress)
+                {
+                    if (_pendingCount > 0)
+                        IssuePending();
+                    if (_engine.Unsubmitted >= _submitBatch)
+                        Submit();
+                    continue;
+                }
+
+                // Where the engine submits in the same call as it sleeps (io_uring), submitting first would
+                // cost a second system call per cycle.
+                if (_engine.Unsubmitted > 0 && !_engine.SleepSubmits)
+                {
+                    Submit();
+                    if (_engine.Unsubmitted > 0)
+                    {
+                        // The kernel took only part of the queue: never sleep on operations it has not seen.
+                        PartialSubmits++;
+                        continue;
+                    }
+                }
+
+                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _parkedFlushes == 0 && InboxEmpty)
+                    break;
+
+                Sleep();
+            }
+        }
+        finally
+        {
+            _engine.Dispose();
+            if (_threadHandle != 0)
+                CloseHandle(_threadHandle);
+            _threadHandle = 0;
+            t_current = null;
+            _exited.TrySetResult();
+        }
+    }
+
+    // Platform calls live in their own methods: the JIT binds a [SuppressGCTransition] import when it compiles the
+    // calling method, even in a branch that never runs, and kernel32 does not exist on Linux.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AttachWindowsThread()
+    {
+        _threadHandle = OpenOwnThreadHandle();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AttachLinuxThread()
+    {
+        _tid = Linux.gettid();
+
+        // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
+        // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.
+        int nice = _priority switch
+        {
+            ThreadPriority.Highest => -10,
+            ThreadPriority.AboveNormal => -5,
+            ThreadPriority.BelowNormal => 5,
+            ThreadPriority.Lowest => 10,
+            _ => 0,
+        };
+        if (nice != 0)
+            Linux.setpriority(Linux.PRIO_PROCESS, (uint)_tid, nice);
+    }
+
+    private static nint OpenOwnThreadHandle()
+    {
+        // GetCurrentThread returns a pseudo-handle valid only on this thread; duplicate a real one.
+        // (With 0x0400, THREAD_SET_LIMITED_INFORMATION, every QueryThreadCycleTime failed: RingPool.RingCycles stayed 0.)
+        nint process = GetCurrentProcess();
+        return DuplicateHandle(process, GetCurrentThread(), process, out nint real, THREAD_QUERY_LIMITED_INFORMATION, 0, 0) != 0 ? real : 0;
+    }
+
+    private void Submit()
+    {
+        Submits++;
+        _engine.Submit();
+    }
+
+    private void Sleep()
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _shared.IdleSince, t0);
+        WaitForWork(t0);
+        long t1 = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _shared.IdleSince, 0);
+        Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        if (_handedOver != _shedRunSeen)
+            ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
+        Regulate(t1);
+    }
+
+    private void WaitForWork(long t0)
+    {
+        long spin = SpinTicks();
+        if (spin > 0)
+        {
+            // Completions are visible in user mode: polling for a while saves the sleep and the wake-up.
+            if (_engine.Unsubmitted > 0)
+                Submit(); // never wait for operations the kernel has not seen
+            long until = t0 + spin;
+            long now;
+            do
+            {
+                if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions)
+                {
+                    if (_adaptiveSpinLimit != 0)
+                        NoteWait(Stopwatch.GetTimestamp() - t0);
+                    return;
+                }
+
+                Thread.SpinWait(1);
+                now = Stopwatch.GetTimestamp();
+            }
+            while (now < until);
+        }
+
+        if (_engine.PrepareSleep() && Reap() > 0)
+            return;
+
+        Sleeps++;
+
+        // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
+        // reads the inbox behind a full fence. One of the two sees the other.
+        Volatile.Write(ref _shared.Sleeping, 1);
+        Interlocked.MemoryBarrier();
+        if (!InboxEmpty || !ReturnedBuffersEmpty)
+        {
+            Volatile.Write(ref _shared.Sleeping, 0);
+            return;
+        }
+
+        // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
+        _engine.Sleep(brief: _handedOver != _shedRunSeen);
+
+        Volatile.Write(ref _shared.Sleeping, 0);
+        if (_adaptiveSpinLimit != 0 && _engine.InFlight > 0)
+            NoteWait(Stopwatch.GetTimestamp() - t0);
+    }
+
+    /// <summary>
+    /// How long to poll before sleeping: a ring with several operations in flight polls about as long as the next
+    /// event usually takes, when that is short (a fast device): its operations complete together, so the spin
+    /// catches the whole burst. Only while the pool keeps rings in reserve (light or moderate load): with every ring
+    /// active the processors are busy, rings rarely sleep anyway, and a spin takes time from the continuations and
+    /// the thread pool (measured at 256 callers: unstable, 717K to 1.06M reads/s, against 1.03M to 1.08M without).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long SpinTicks()
+    {
+        if (_adaptiveSpinLimit == 0 || _engine.InFlight < 2 || !Pool.HasSpareRings)
+            return 0;
+        long estimate = _waitEstimate;
+        return estimate <= _adaptiveSpinLimit ? estimate + estimate / 4 : 0;
+    }
+
+    /// <summary>Only with an adaptive spin (the caller checks: the timestamp is not free).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void NoteWait(long ticks)
+    {
+        long sample = Math.Min(ticks, _adaptiveSpinLimit * 4); // a timeout or a long idle period must not dominate
+        _waitEstimate += (sample - _waitEstimate) / 8;
+    }
+}

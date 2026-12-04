@@ -1,0 +1,125 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+namespace Evariops.IO.Rings;
+
+// Cross-thread entry points: admission, the inbox (a lock-free stack any thread pushes onto, taken whole by the
+// ring), waking a sleeping ring, stopping it.
+internal sealed partial class RingThread
+{
+    /// <summary>Any thread, before an operation is prepared: refuses it when too many already wait (QueueLimit).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Admit()
+    {
+        int limit = _view.QueueLimit;
+        if (limit > 0 && Waiting >= limit)
+            Refuse();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Refuse()
+    {
+        Interlocked.Increment(ref _shared.Refused);
+        throw new RingOverloadedException(Waiting, _view.QueueLimit);
+    }
+
+    /// <summary>Any thread: hands an operation to the ring thread.</summary>
+    public void PostOperation(IoOp op)
+    {
+        Interlocked.Increment(ref _shared.PostedOps);
+        Post(op);
+    }
+
+    private bool DrainInbox()
+    {
+        int budget = 1024;
+        bool any = false;
+        while (budget-- > 0)
+        {
+            RingWorkItem? item = _inboxBatch;
+            if (item is null)
+            {
+                if (Volatile.Read(ref _shared.InboxHead) is null)
+                    break;
+                item = TakeInbox();
+            }
+
+            _inboxBatch = item.NextInInbox;
+            item.NextInInbox = null; // before it runs: it may be posted again
+            any = true;
+            item.Execute();
+        }
+
+        return any;
+    }
+
+    /// <summary>Takes every item posted so far, in the order they were posted.</summary>
+    private RingWorkItem TakeInbox()
+    {
+        RingWorkItem? lifo = Interlocked.Exchange(ref _shared.InboxHead, null);
+        RingWorkItem? fifo = null;
+        while (lifo is not null)
+        {
+            RingWorkItem? next = lifo.NextInInbox;
+            lifo.NextInInbox = fifo;
+            fifo = lifo;
+            lifo = next;
+        }
+
+        return fifo!;
+    }
+
+    /// <summary>Nothing posted waits for the ring (exact on the ring thread, a hint elsewhere).</summary>
+    private bool InboxEmpty => _inboxBatch is null && Volatile.Read(ref _shared.InboxHead) is null;
+
+    /// <summary>
+    /// Any thread: hands work to the ring thread (one CAS) and wakes it if it sleeps. An item is in one inbox at a
+    /// time: an item that is reused must not be posted again before it has started running.
+    /// </summary>
+    public void Post(RingWorkItem item)
+    {
+        Debug.Assert(item.NextInInbox is null && Volatile.Read(ref _shared.InboxHead) != item, "A work item was posted twice.");
+        RingWorkItem? head = Volatile.Read(ref _shared.InboxHead);
+        while (true)
+        {
+            item.NextInInbox = head;
+            RingWorkItem? seen = Interlocked.CompareExchange(ref _shared.InboxHead, item, head);
+            if (seen == head)
+                break;
+            head = seen;
+        }
+
+        Wake();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Wake()
+    {
+        if (Volatile.Read(ref _shared.Sleeping) == 1)
+            WakeSleeping();
+    }
+
+    /// <summary>
+    /// Out of line: the system call keeps its GC transition, and inlined into the caller it made every post (asleep or
+    /// not) set up a P/Invoke frame and save eight registers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void WakeSleeping()
+    {
+        if (Interlocked.Exchange(ref _shared.Sleeping, 0) == 1)
+            _engine.Wake();
+    }
+
+    public void Stop()
+    {
+        _stopping = true;
+        Post(new NoOp());
+    }
+
+    private sealed class NoOp : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
+}

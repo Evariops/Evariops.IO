@@ -1,0 +1,171 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
+namespace Evariops.IO.Rings;
+
+// Adaptive resumption: which continuations of awaiters that are not bound to this ring run inline, which go to the
+// thread pool, and whether the thread pool still starts what the ring hands to it.
+internal sealed partial class RingThread
+{
+    /// <summary>
+    /// Ring thread: may the continuation of an awaiter that is not bound to this ring run inline now?
+    /// Yes while this turn has spent less than the budget in such continuations, and the ring is not paying
+    /// for an earlier overrun.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryBeginInline()
+    {
+        long now = _inlineStamp;
+        if (now == 0)
+        {
+            now = Stopwatch.GetTimestamp();
+            _inlineStamp = now;
+            _inlineTurnStart = now;
+            ObservePool(now);
+        }
+
+        // A stuck thread pool (starved by blocking code elsewhere in the application) would hold every
+        // continuation handed to it: the turn budget no longer applies. The backoff after an overrun still does.
+        if (now < _noInlineUntil || (now - _inlineTurnStart >= _inlineBudget && !_poolStalled))
+        {
+            Shed++;
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Once per turn, and after a sleep that left continuations with the pool: is the thread pool starting what
+    /// this ring handed to it? Every continuation handed over on this thread counts, whatever carries it (an
+    /// operation, a log record, the consumer of a scan, a writer), and each start is counted back.
+    /// </summary>
+    private void ObservePool(long now)
+    {
+        long started = Volatile.Read(ref _shared.ShedRun);
+        if (started != _shedRunSeen || started == _handedOver)
+        {
+            _shedRunSeen = started;
+            _shedProgressStamp = now;
+            _poolStalled = false;
+        }
+        else if (now - _shedProgressStamp > _poolStallTicks)
+        {
+            // The garbage collector stopped every thread meanwhile: the pool's workers did not have that time either
+            // (taken for a stall, each collection started a drainer: -40 % with a collection every 200 ms)
+            int collections = GC.CollectionCount(0);
+            if (collections != _collectionsObserved)
+            {
+                _collectionsObserved = collections;
+                _shedProgressStamp = now;
+                return;
+            }
+
+            if (!_poolStalled)
+                PoolStalls++;
+            _poolStalled = true;
+
+            // Nothing started for a hundred times as long: the pool's workers are blocked (starvation). Short of that
+            // they are only late, and that ends by itself: with every ring at full load the ring threads, which run
+            // above normal priority, leave the workers no processor for 10 to 30 ms at a time (traced: 50 items
+            // pending in the pool, none completed, no collection). A drainer started then is one more thread fighting
+            // for a processor: measured, -25 %. From now on continuations are kept for a drainer, a thread no blocking
+            // work item takes away. One for every ring at first; one more each time this ring still sees nothing
+            // start that long after.
+            if (now - _shedProgressStamp > CaptureAfter * _poolStallTicks && now - _captureStamp > CaptureAfter * _poolStallTicks)
+            {
+                _captureStamp = now;
+                PoolContinuations.Capture(Pool, another: PoolContinuations.IsCaptive);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ring thread: a continuation goes to the thread pool. The pool is looked at first (once per turn), before
+    /// this one counts: a continuation handed over after a long idle time is not a pool that stopped. The ring
+    /// remembers its last ones: a drainer takes those the pool never started.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void NoteHandedOver(IPoolCarrier carrier)
+    {
+        Debug.Assert(IsCurrent);
+        if (_inlineStamp == 0)
+        {
+            long now = Stopwatch.GetTimestamp();
+            _inlineStamp = now;
+            _inlineTurnStart = now;
+            ObservePool(now);
+        }
+
+        RecentlyHandedOver[(int)_handedOver & (RecentlyHandedOver.Length - 1)] = carrier;
+        _handedOver++;
+    }
+
+    /// <summary>Thread pool: a continuation handed over by this ring starts running.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void NoteStarted() => Interlocked.Increment(ref _shared.ShedRun);
+
+    /// <summary>Continuations this ring handed to the thread pool that have not started yet (any thread: approximate while the ring works).</summary>
+    internal long HandedOverNotStarted => Volatile.Read(ref _handedOver) - Volatile.Read(ref _shared.ShedRun);
+
+    /// <summary>
+    /// Ring thread: runs a continuation inline, without the ring's context (what it awaits next does not come
+    /// back here on its own), and charges its duration to the turn.
+    /// </summary>
+    public void RunInline(Action<object?> continuation, object? state)
+    {
+        Inlined++;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
+        {
+            continuation(state);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(_context);
+        }
+
+        long now = Stopwatch.GetTimestamp();
+        long burst = now - _inlineStamp;
+        _inlineStamp = now;
+        if (burst > _inlineBudget * OverrunFactor)
+            NoteOverrun(now, burst);
+    }
+
+    /// <summary>
+    /// Ring thread: the time just spent is the library's own (opening this ring's handle of a file, the first time an
+    /// operation on that file reaches it), not the caller's continuation that issued the operation. Charged to the
+    /// continuation, one such open (hundreds of µs behind a file-system filter) was an overrun on every ring: each
+    /// file opened suspended inlining on each ring for 100 times as long.
+    /// </summary>
+    internal void ExcludeFromInline()
+    {
+        if (_inlineStamp == 0)
+            return;
+        long now = Stopwatch.GetTimestamp();
+        _inlineStamp = now;
+        _inlineTurnStart = now;
+    }
+
+    /// <summary>
+    /// A continuation held the ring for more than four budgets. If the garbage collector ran since this ring last
+    /// looked (<see cref="Regulate"/>, a few turns ago at most), the time is its pause, during which every thread
+    /// was stopped, not the continuation's. Charged, each collection suspended inlining for 100 times its pause on
+    /// every ring that was running a continuation: with a 16 to 21 ms collection eight times per second, 256 callers
+    /// read 650K blocks per second instead of 921K (p50 266 to 381 µs instead of 168 to 178).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteOverrun(long now, long burst)
+    {
+        int collections = GC.CollectionCount(0);
+        if (collections != _collectionsSeen)
+        {
+            _collectionsSeen = collections;
+            InlinePauses++;
+            return;
+        }
+
+        InlineOverruns++;
+        _noInlineUntil = now + burst * InlineBackoff;
+    }
+}
