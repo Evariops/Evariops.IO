@@ -606,8 +606,8 @@ public sealed class RingFile : IDisposable
     /// </summary>
     /// <param name="length">Bytes per block (default: the pool buffer size).</param>
     /// <param name="offsets">File offset of each block (sector-aligned for unbuffered files).</param>
-    public BlockSequence ReadManyAsync(ReadOnlyMemory<long> offsets, int length = 0) =>
-        new(this, offsets, length, 0, 0, scan: false);
+    public IAsyncEnumerable<IoBlock> ReadManyAsync(ReadOnlyMemory<long> offsets, int length = 0) =>
+        new BlockSequence(this, offsets, length, 0, 0, scan: false);
 
     /// <summary>
     /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until the next
@@ -618,11 +618,15 @@ public sealed class RingFile : IDisposable
     /// </summary>
     /// <param name="offset">File offset of the first byte (sector-aligned for unbuffered files).</param>
     /// <param name="length">Bytes to read (default: up to the end of the file).</param>
-    public BlockSequence ScanAsync(long offset = 0, long length = -1) => ScanAsync(offset, length, chunkSize: 0);
+    public IAsyncEnumerable<IoBlock> ScanAsync(long offset = 0, long length = -1) => ScanAsync(offset, length, chunkSize: 0);
 
     /// <summary>A scan with a fixed chunk size (at most 8 MiB; 0: adaptive).</summary>
-    internal BlockSequence ScanAsync(long offset, long length, int chunkSize) =>
-        new(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
+    internal IAsyncEnumerable<IoBlock> ScanAsync(long offset, long length, int chunkSize) =>
+        new BlockSequence(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
+
+    /// <summary>The window of a scan of [<paramref name="start"/>, <paramref name="end"/>), for code that drives it directly.</summary>
+    internal BlockEnumerator OpenScan(long start, long end, int chunkSize) =>
+        new(this, default, chunkSize, start, end, scan: true, cancellationToken: default);
 
     /// <summary>
     /// A durable append-only log over [<paramref name="start"/>, <paramref name="start"/> + <paramref name="length"/>)

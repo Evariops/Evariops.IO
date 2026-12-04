@@ -2,8 +2,11 @@ using System.Threading.Tasks.Sources;
 
 namespace DiskRing;
 
-/// <summary>An asynchronous stream of blocks read through a ring: <c>await foreach (IoBlock block in ...)</c>.</summary>
-public readonly struct BlockSequence : IAsyncEnumerable<IoBlock>
+/// <summary>
+/// The blocks of <see cref="RingFile.ScanAsync(long, long)"/> or <see cref="RingFile.ReadManyAsync"/>, consumed with
+/// <c>await foreach</c>. Each enumeration has its own window of reads (<see cref="BlockEnumerator"/>).
+/// </summary>
+internal sealed class BlockSequence : IAsyncEnumerable<IoBlock>
 {
     private readonly RingFile _file;
     private readonly ReadOnlyMemory<long> _offsets;
@@ -45,7 +48,7 @@ public readonly struct BlockSequence : IAsyncEnumerable<IoBlock>
 /// </list>
 /// The window itself (issue, completion, retirement, the scan's memory) belongs to the ring thread in both modes.
 /// </remarks>
-public sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSource<bool>, IValueTaskSource, IOpTarget
+internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSource<bool>, IValueTaskSource, IOpTarget
 {
     private enum Mode : byte { Unset, Direct, Pump }
 

@@ -1,11 +1,4 @@
 #nullable enable
-DiskRing.BlockEnumerator
-DiskRing.BlockEnumerator.Current.get -> DiskRing.IoBlock
-DiskRing.BlockEnumerator.DisposeAsync() -> System.Threading.Tasks.ValueTask
-DiskRing.BlockEnumerator.MoveNextAsync() -> System.Threading.Tasks.ValueTask<bool>
-DiskRing.BlockSequence
-DiskRing.BlockSequence.BlockSequence() -> void
-DiskRing.BlockSequence.GetAsyncEnumerator(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> DiskRing.BlockEnumerator!
 DiskRing.IoBlock
 DiskRing.IoBlock.Index.get -> int
 DiskRing.IoBlock.IoBlock() -> void
@@ -31,9 +24,9 @@ DiskRing.RingFile.FlushAsync(System.Threading.CancellationToken cancellationToke
 DiskRing.RingFile.Length.get -> long
 DiskRing.RingFile.ReadAsync(long offset, System.Memory<byte> destination, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 DiskRing.RingFile.ReadAsync(long offset, int length, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<DiskRing.IoLease>
-DiskRing.RingFile.ReadManyAsync(System.ReadOnlyMemory<long> offsets, int length = 0) -> DiskRing.BlockSequence
+DiskRing.RingFile.ReadManyAsync(System.ReadOnlyMemory<long> offsets, int length = 0) -> System.Collections.Generic.IAsyncEnumerable<DiskRing.IoBlock>!
 DiskRing.RingFile.ReadScatterAsync(long offset, System.ReadOnlyMemory<System.Memory<byte>> pages, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
-DiskRing.RingFile.ScanAsync(long offset = 0, long length = -1) -> DiskRing.BlockSequence
+DiskRing.RingFile.ScanAsync(long offset = 0, long length = -1) -> System.Collections.Generic.IAsyncEnumerable<DiskRing.IoBlock>!
 DiskRing.RingFile.SetLength(long length) -> void
 DiskRing.RingFile.TrySetValidLength(long length) -> bool
 DiskRing.RingFile.WriteAsync(long offset, System.ReadOnlyMemory<byte> source, bool writeThrough = false, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>

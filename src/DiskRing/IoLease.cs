@@ -31,7 +31,7 @@ public readonly struct IoLease : IDisposable
     public void Dispose() => _ring?.ReleaseBuffer(_buffer);
 }
 
-/// <summary>One block of a <see cref="BlockSequence"/>, borrowed until the enumeration moves on.</summary>
+/// <summary>One block of <see cref="RingFile.ScanAsync(long, long)"/> or <see cref="RingFile.ReadManyAsync"/>, borrowed until the enumeration moves on.</summary>
 public readonly struct IoBlock
 {
     private readonly RingThread? _ring;

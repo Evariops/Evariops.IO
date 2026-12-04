@@ -20,7 +20,7 @@ namespace DiskRing;
 /// end of file they are issued inline (measured: 1.00 to 0.11 punts per write, +31 % to +83 % throughput). After a
 /// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros.</para>
 /// </remarks>
-public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget, IValueTaskSource
+public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget
 {
     private const long MinExtendStep = 64L << 20;
     private const long MaxExtendStep = 1L << 30;
@@ -433,17 +433,32 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         RaceWindow.Hook?.Invoke(RaceWindow.WriterWaitPublished);
         if (Ready(reason) && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
             return default; // nobody will signal: the core stays unused
-        return new ValueTask(this, version);
+        return new ValueTask(_carrier, version);
     }
 
-    /// <summary>Carries the caller's continuation to the thread pool when the ring hands it over.</summary>
-    private sealed class QueuedContinuation(RingWriter owner) : IPoolCarrier
+    /// <summary>
+    /// The awaitable of the producer's waits, which also carries its continuation to the thread pool when the ring
+    /// hands it over. A private object rather than the writer itself: the writer is public, and a public
+    /// <see cref="IValueTaskSource"/> would let any code complete or observe its waits.
+    /// </summary>
+    private sealed class QueuedContinuation(RingWriter owner) : IPoolCarrier, IValueTaskSource
     {
         private IPoolCarrier? _nextCaptive;
 
         public ref IPoolCarrier? NextCaptive => ref _nextCaptive;
 
         public void Execute() => owner._core.RunQueued();
+
+        public ValueTaskSourceStatus GetStatus(short token) => owner._core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            owner._core.OnCompleted(owner.CompletionOwner, this, continuation, state, token, flags);
+
+        public void GetResult(short token)
+        {
+            owner._core.Validate(token);
+            owner._core.ThrowIfFailed();
+        }
     }
 
     private void Arm()
@@ -464,15 +479,4 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     // A single-ring writer resumes awaiters of that ring inline; with several rings the completion can
     // arrive on any of them, so the awaiter's own ring context is captured instead.
     private RingThread? CompletionOwner => _rings.Length == 1 ? _rings[0] : null;
-
-    ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
-
-    void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        _core.OnCompleted(CompletionOwner, _carrier, continuation, state, token, flags);
-
-    void IValueTaskSource.GetResult(short token)
-    {
-        _core.Validate(token);
-        _core.ThrowIfFailed();
-    }
 }

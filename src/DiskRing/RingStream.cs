@@ -182,7 +182,7 @@ public sealed class RingStream : Stream
                 if (_position >= length)
                     return false;
                 long start = _position & ~_file.AlignmentMask;
-                _blocks = _file.ScanAsync(start, length - start, _chunkSize).GetAsyncEnumerator();
+                _blocks = _file.OpenScan(start, length, _chunkSize);
             }
 
             _block = default;
