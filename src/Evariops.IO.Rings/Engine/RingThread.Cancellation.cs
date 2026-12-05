@@ -22,7 +22,7 @@ internal sealed partial class RingThread
                 watch.Token = token;
                 _watches[token] = watch;
                 // The callback gets the token itself, not the watch (recycled for other tokens). It may run at once.
-                watch.Registration = token.UnsafeRegister(static (s, t) => { var ring = (RingThread)s!; ring.Post(new WatchedCancel(ring, t)); }, this);
+                watch.Registration = token.UnsafeRegister(static (s, t) => { var ring = (RingThread)s!; ring.TryPost(new WatchedCancel(ring, t)); }, this); // a stopped ring has nothing left to cancel
             }
 
             _lastWatch = watch;

@@ -224,7 +224,13 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     private bool Canceled => Result == HRESULT_OPERATION_ABORTED && CancellationToken.IsCancellationRequested;
 
-    public Exception ToException() => Canceled ? new OperationCanceledException(CancellationToken) : new IoRingException(Result, Offset);
+    /// <summary>The operation did not complete because its pool was disposed (COR_E_OBJECTDISPOSED).</summary>
+    public const int StatusPoolDisposed = unchecked((int)0x80131622);
+
+    public Exception ToException() =>
+        Canceled ? new OperationCanceledException(CancellationToken)
+        : Result == StatusPoolDisposed ? new ObjectDisposedException(nameof(RingPool), "The pool was disposed before the operation completed.")
+        : new IoRingException(Result, Offset);
 
     /// <summary>Clears the operation before it goes back to a pool.</summary>
     public void Reset()

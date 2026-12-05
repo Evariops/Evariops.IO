@@ -150,6 +150,11 @@ internal sealed partial class RingThread
     private readonly int _returnedWords;             // words of the bitmap of buffers given back by other threads (_view.ReturnedBuffers)
     private const int ReturnedPad = 8;               // the bitmap starts and ends with 64 bytes that nothing uses: alone on its lines
     private volatile bool _stopping;
+    private long _stopAt;                            // when Stop was called
+    private bool _abandoned;                         // a second after Stop: the operations in flight were cancelled, those waiting failed
+
+    // Set in the inbox when the ring has stopped: posting fails from then on
+    private static readonly RingWorkItem s_closed = new NoOp();
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // counters (single writer: the ring thread)

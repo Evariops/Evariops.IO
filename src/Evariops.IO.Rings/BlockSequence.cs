@@ -202,7 +202,14 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     private ValueTask DirectDispose()
     {
         if (!_ring.IsCurrent)
-            return Interlocked.Exchange(ref _disposeQueued, 1) != 0 ? default : new ValueTask(this, HopVersion(_disposeItem ??= new DisposeItem(this)));
+        {
+            if (Interlocked.Exchange(ref _disposeQueued, 1) != 0)
+                return default;
+            _core.Reset();
+            _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
+            short version = _core.Version;
+            return _ring.TryPost(_disposeItem ??= new DisposeItem(this)) ? new ValueTask(this, version) : default; // a stopped ring: nothing left to stop
+        }
         if (TryDispose())
             return default;
         _core.Reset();
@@ -368,8 +375,9 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     /// <summary>Posts the pump unless it is posted already: once it starts, a new request posts it again.</summary>
     private void SchedulePump()
     {
-        if (Interlocked.Exchange(ref _pumpQueued, 1) == 0)
-            _ring.Post(_pump!);
+        // A ring that has stopped (its pool disposed) will never pump: the consumer gets the failure instead of a wait
+        if (Interlocked.Exchange(ref _pumpQueued, 1) == 0 && !_ring.TryPost(_pump!))
+            Interlocked.CompareExchange(ref _pumpError, new ObjectDisposedException(nameof(RingPool), "The pool was disposed."), null);
     }
 
     private sealed class PumpItem(BlockEnumerator owner) : RingWorkItem
@@ -483,8 +491,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
         _core.Reset();
         _core.RunAsynchronously = true;
         short version = _core.Version;
-        _ring.Post(_disposeItem ??= new DisposeItem(this));
-        return new ValueTask(this, version);
+        return _ring.TryPost(_disposeItem ??= new DisposeItem(this)) ? new ValueTask(this, version) : default; // a stopped ring: nothing left to stop
     }
 
     private sealed class DisposeItem(BlockEnumerator owner) : RingWorkItem

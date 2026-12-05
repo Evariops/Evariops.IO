@@ -5,7 +5,12 @@ internal sealed class RingSynchronizationContext(RingThread ring) : Synchronizat
 {
     public RingThread Ring { get; } = ring;
 
-    public override void Post(SendOrPostCallback d, object? state) => Ring.Post(new PostedCallback(d, state));
+    /// <summary>On the ring; on the thread pool once the ring has stopped (the flow goes on without its ring).</summary>
+    public override void Post(SendOrPostCallback d, object? state)
+    {
+        if (!Ring.TryPost(new PostedCallback(d, state)))
+            ThreadPool.UnsafeQueueUserWorkItem(static s => s.d(s.state), (d, state), preferLocal: false);
+    }
 
     public override void Send(SendOrPostCallback d, object? state)
     {

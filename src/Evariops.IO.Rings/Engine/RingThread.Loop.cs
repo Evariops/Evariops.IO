@@ -88,8 +88,16 @@ internal sealed partial class RingThread
                     }
                 }
 
-                if (_stopping && _engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && InboxEmpty)
-                    break;
+                if (_stopping)
+                {
+                    if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && TryCloseInbox())
+                        break;
+                    if (!_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
+                    {
+                        Abandon();
+                        continue;
+                    }
+                }
 
                 Sleep();
             }
@@ -140,6 +148,38 @@ internal sealed partial class RingThread
         // (With 0x0400, THREAD_SET_LIMITED_INFORMATION, every QueryThreadCycleTime failed: RingPool.RingCycles stayed 0.)
         nint process = GetCurrentProcess();
         return DuplicateHandle(process, GetCurrentThread(), process, out nint real, THREAD_QUERY_LIMITED_INFORMATION, 0, 0) != 0 ? real : 0;
+    }
+
+    /// <summary>How long a stopping ring waits for what it was given before it cancels it (a sleep lasts a second at most).</summary>
+    private static readonly long StopGrace = Stopwatch.Frequency;
+
+    /// <summary>
+    /// Ring thread, stopping for a second already: the operations still waiting fail (they will never get a slot or a
+    /// buffer from a device that does not answer, or a lease never given back), those in flight are cancelled, and
+    /// both end with <see cref="ObjectDisposedException"/> (<see cref="Finish"/>).
+    /// </summary>
+    private void Abandon()
+    {
+        _abandoned = true;
+        List<IoOp> ended = _cancelledWaits;
+        while (_slotWaits.Count > 0)
+            ended.Add(_slotWaits.Dequeue());
+        while (_bufferWaits.Count > 0)
+            ended.Add(_bufferWaits.Dequeue());
+        _shared.BuffersWanted = 0;
+        foreach (IoOp op in ended)
+            Finish(op, IoOp.StatusPoolDisposed, 0);
+        ended.Clear();
+
+        bool asked = false;
+        foreach (IoOp? op in _inflight)
+        {
+            if (op is not null)
+                asked |= Cancel(op);
+        }
+
+        if (asked)
+            Submit();
     }
 
     private void Submit()

@@ -25,28 +25,31 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Hands a prepared operation to this ring: issued at once on the ring thread, posted from any other. Its file
-    /// counts it until it completes. False when the file is disposed: the operation goes back to the pool unstarted.
+    /// counts it until it completes. False when the file is disposed, or the pool: the operation goes back to the pool
+    /// of operations unstarted (<see cref="RingFile.ThrowNotAccepted"/> says which).
     /// </summary>
     public bool Accept(IoOp op, bool onRing)
     {
-        if (!op.File!.TryAddUse())
+        RingFile file = op.File!;
+        if (!file.TryAddUse())
         {
             Recycle(op);
             return false;
         }
 
         if (onRing)
+        {
             Issue(op);
-        else
-            PostOperation(op);
-        return true;
-    }
+            return true;
+        }
 
-    /// <summary>Any thread: hands an operation to the ring thread.</summary>
-    private void PostOperation(IoOp op)
-    {
         Interlocked.Increment(ref _shared.PostedOps);
-        Post(op);
+        if (TryPost(op))
+            return true;
+        Interlocked.Decrement(ref _shared.PostedOps);
+        file.ReleaseUse();
+        Recycle(op);
+        return false;
     }
 
     private bool DrainInbox()
@@ -91,16 +94,26 @@ internal sealed partial class RingThread
     /// <summary>Nothing posted waits for the ring (exact on the ring thread, a hint elsewhere).</summary>
     private bool InboxEmpty => _inboxBatch is null && Volatile.Read(ref _shared.InboxHead) is null;
 
-    /// <summary>
-    /// Any thread: hands work to the ring thread (one CAS) and wakes it if it sleeps. An item is in one inbox at a
-    /// time: an item that is reused must not be posted again before it has started running.
-    /// </summary>
+    /// <summary>Any thread: hands work to the ring thread; <see cref="ObjectDisposedException"/> once the ring has stopped.</summary>
     public void Post(RingWorkItem item)
+    {
+        if (!TryPost(item))
+            ThrowStopped();
+    }
+
+    /// <summary>
+    /// Any thread: hands work to the ring thread (one CAS) and wakes it if it sleeps; false once the ring has stopped
+    /// and closed its inbox. An item is in one inbox at a time: an item that is reused must not be posted again before
+    /// it has started running.
+    /// </summary>
+    public bool TryPost(RingWorkItem item)
     {
         Debug.Assert(item.NextInInbox is null && Volatile.Read(ref _shared.InboxHead) != item, "A work item was posted twice.");
         RingWorkItem? head = Volatile.Read(ref _shared.InboxHead);
         while (true)
         {
+            if (head == s_closed)
+                return false;
             item.NextInInbox = head;
             RingWorkItem? seen = Interlocked.CompareExchange(ref _shared.InboxHead, item, head);
             if (seen == head)
@@ -109,7 +122,15 @@ internal sealed partial class RingThread
         }
 
         Wake();
+        return true;
     }
+
+    /// <summary>Ring thread, about to leave its loop: closes the inbox, unless something was posted meanwhile.</summary>
+    private bool TryCloseInbox() =>
+        _inboxBatch is null && Interlocked.CompareExchange(ref _shared.InboxHead, s_closed, null) is null;
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowStopped() => throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Wake()
@@ -129,10 +150,15 @@ internal sealed partial class RingThread
             _engine.Wake();
     }
 
+    /// <summary>
+    /// Any thread: the ring stops once what it was given has ended. What is still in flight a second later is
+    /// cancelled, and what still waits fails (<see cref="Abandon"/>): a device that does not answer cannot hold it.
+    /// </summary>
     public void Stop()
     {
+        Volatile.Write(ref _stopAt, Stopwatch.GetTimestamp());
         _stopping = true;
-        Post(new NoOp());
+        TryPost(new NoOp()); // wakes the ring
     }
 
     private sealed class NoOp : RingWorkItem

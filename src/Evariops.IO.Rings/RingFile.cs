@@ -325,6 +325,15 @@ public sealed class RingFile : IDisposable
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     internal void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingFile), $"The file '{Path}' is disposed.");
 
+    /// <summary>A ring did not accept an operation of this file (RingThread.Accept): the file or its pool is disposed.</summary>
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    internal void ThrowNotAccepted()
+    {
+        if ((Volatile.Read(ref _uses) & Closed) != 0)
+            ThrowDisposed();
+        throw new ObjectDisposedException(nameof(RingPool), $"The pool of '{Path}' is disposed.");
+    }
+
     /// <summary>
     /// Closes the file. Operations issued from then on throw <see cref="ObjectDisposedException"/>; the handles are
     /// closed once the operations still in flight have completed (closing a file with operations in flight is a bug of
@@ -739,7 +748,7 @@ public sealed class RingFile : IDisposable
         short version = op.Core.Version;
         op.Note(IoOp.Ev.Post);
         if (!ring.Accept(op, onRing))
-            ThrowDisposed();
+            ThrowNotAccepted();
         return version;
     }
 

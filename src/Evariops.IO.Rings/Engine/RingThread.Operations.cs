@@ -60,6 +60,8 @@ internal sealed partial class RingThread
     /// </summary>
     private void Finish(IoOp op, int status, int bytes)
     {
+        if (_abandoned && status == HRESULT_OPERATION_ABORTED && !op.CancellationToken.IsCancellationRequested)
+            status = IoOp.StatusPoolDisposed; // cancelled by the stop of its pool, not by its token
         if (op.Watch is not null)
             Unwatch(op);
         if (op.CancelWanted)

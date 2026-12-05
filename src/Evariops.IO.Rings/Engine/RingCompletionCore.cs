@@ -134,7 +134,11 @@ internal struct RingCompletionCore
             // does not depend on timing.
             if (!RunAsynchronously && owner is not null && _scheduler is null && _executionContext is null
                 && (_pinned || owner.ExternalMode == ExternalContinuations.Inline))
-                owner.Post(new Invocation(continuation, state));
+            {
+                var invocation = new Invocation(continuation, state);
+                if (!owner.TryPost(invocation)) // the ring has stopped: the thread pool, rather than never
+                    ThreadPool.UnsafeQueueUserWorkItem(static i => i.Invoke(), invocation, preferLocal: false);
+            }
             else
                 Dispatch(continuation, state, forceAsync: true, carrier); // through the carrier: the pool's high-priority queue, no allocation
         }

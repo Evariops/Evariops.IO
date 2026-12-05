@@ -370,7 +370,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         {
             Interlocked.Decrement(ref _inFlight);
             ReturnBuffer(buffer);
-            _file.ThrowDisposed();
+            _file.ThrowNotAccepted();
         }
     }
 

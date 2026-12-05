@@ -232,6 +232,75 @@ public sealed class EdgeTests : IAsyncLifetime
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
     }
 
+    // ---- R5: an operation issued on a disposed pool ------------------------------------------------------
+
+    // Nothing looked at whether the pool was disposed: the operation was posted to the inbox of a thread that had
+    // ended, and its task never completed, with no exception.
+    [Fact]
+    public async Task Operations_issued_on_a_disposed_pool_are_refused()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        Assert.Equal(4096, await file.ReadAsync(0, memory.Memory));
+        await pool.DisposeAsync();
+
+        Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, memory.Memory); });
+        Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, 4096); });
+        Assert.Throws<ObjectDisposedException>(() => { _ = pool.Run(() => new ValueTask<int>(1)); });
+    }
+
+    // ---- R8: disposing a pool whose device does not answer ---------------------------------------------
+
+    // DisposeAsync waited for every operation in flight, and nothing cancelled them: one read on a device that does not
+    // answer held it for ever. It now waits a second, then cancels what is in flight and fails what waits.
+    [Fact]
+    public async Task Disposing_a_pool_ends_a_read_on_a_hung_device()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        Task<int> read = device.File.ReadAsync(0, memory.Memory).AsTask();
+        await Task.Delay(100);
+        Assert.False(read.IsCompleted);
+
+        Task disposed = pool.DisposeAsync().AsTask();
+        bool done = await Task.WhenAny(disposed, Task.Delay(5_000)) == disposed;
+        if (!done)
+            device.Break(); // let the read end, so that the test host does not keep a ring for ever
+        await disposed;
+        Assert.True(done, "DisposeAsync waited for a read that never completes");
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => read);
+        device.Dispose();
+    }
+
+    [Fact]
+    public async Task Disposing_a_pool_fails_the_operations_waiting_for_a_buffer()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 1, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        IoLease held = await file.ReadAsync(0, 4096); // never given back before the pool is disposed
+        Task<IoLease> waiting = file.ReadAsync(4096, 4096).AsTask();
+        await Task.Delay(100);
+
+        Task disposed = pool.DisposeAsync().AsTask();
+        bool done = await Task.WhenAny(disposed, Task.Delay(5_000)) == disposed;
+        if (!done)
+            held.Dispose(); // the buffer comes back: the read starts and the pool can stop
+        await disposed;
+        Assert.True(done, "DisposeAsync waited for a read that waits for a buffer nobody gives back");
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => waiting);
+        if (done)
+            held.Dispose();
+        file.Dispose();
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
