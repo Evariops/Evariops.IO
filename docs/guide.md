@@ -261,15 +261,19 @@ nothing for them.
 | `evariops.io.rings.operations` | Operations completed, by the rings or by callers that made their direct calls themselves. |
 | `evariops.io.rings.operations.in_flight`, `evariops.io.rings.operations.waiting` | Operations in the kernel, and waiting for a ring, right now. |
 | `evariops.io.rings.operations.refused` | Operations refused by `QueueLimit`. |
-| `evariops.io.rings.continuations.handed_over` | Continuations a ring handed to the thread pool: those of ordinary code. |
+| `evariops.io.rings.continuations.inline`, `evariops.io.rings.continuations.handed_over` | Continuations of ordinary code that a ring ran itself (short ones, in the default mode), and those it handed to the thread pool. |
+| `evariops.io.rings.continuations.overruns`, `evariops.io.rings.continuations.overrun_time` | Continuations of ordinary code that held their ring for more than 400 µs, and for how long: blocking or CPU-heavy code after an await. That ring's other callers waited for it. |
+| `evariops.io.rings.service_rings.held` | Rings serving ordinary callers that the code they resumed holds right now, for more than 25 ms. New operations go to the other rings meanwhile. |
 | `evariops.io.rings.ring_code.holds`, `evariops.io.rings.ring_code.held_time` | Pieces of code on a ring that held their ring for more than 400 µs, and for how long. A steady growth points at blocking or CPU-heavy code started with `pool.Run`: its ring's other code waited for it. |
 | `evariops.io.rings.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `Evariops.IO continuations` in a dump mean it lasted 100 ms or more. |
 | `evariops.io.rings.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
 
 The event source `Evariops-IO-Rings` reports code on a ring that holds its ring for more than 25 ms (event
 `RingCodeHeld`: the ring, how long, whether it still holds it, and the async method or delegate), once per hold, at a
-rate bounded by the holds themselves. Collect it with `dotnet-trace collect --providers Evariops-IO-Rings` or an
-`EventListener`.
+rate bounded by the holds themselves. It reports ordinary code the same way (event `ServiceRingHeld`): while the hold
+lasts, without the code's name (another ring sees it), with a hint when that code issued operations on the ring it holds
+(a synchronous wait for one of them never ends); then with the async method or delegate, when it returns. Collect them
+with `dotnet-trace collect --providers Evariops-IO-Rings` or an `EventListener`.
 
 `RingPool.Backend` names the engine: `IoRing`, `io_uring (...)`, or `threads (io_uring unavailable: <why>)`.
 

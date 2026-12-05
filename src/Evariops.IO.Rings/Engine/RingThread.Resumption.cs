@@ -187,6 +187,7 @@ internal sealed partial class RingThread
         }
 
         InlineOverruns++;
+        OverrunTicks += burst;
         _noInlineUntil = now + burst * InlineBackoff;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again

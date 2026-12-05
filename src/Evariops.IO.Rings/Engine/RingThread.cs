@@ -188,7 +188,8 @@ internal sealed partial class RingThread
     internal long Inlined;
     internal long Shed;
     internal long InlineOverruns;
-    internal long InlinePauses;           // long inline continuations that sat through a garbage collection: not charged
+    internal long OverrunTicks;           // the time those overruns held the ring
+    internal long InlinePauses;          // long inline continuations that sat through a garbage collection: not charged
     internal long PoolStalls;
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)

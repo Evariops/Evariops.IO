@@ -64,7 +64,8 @@ public sealed class MetricsTests : IAsyncLifetime
         foreach (string name in new[]
         {
             "evariops.io.rings.operations.in_flight", "evariops.io.rings.operations.waiting", "evariops.io.rings.operations.refused", "evariops.io.rings.continuations.inline",
-            "evariops.io.rings.continuations.handed_over", "evariops.io.rings.continuations.overruns", "evariops.io.rings.thread_pool.stalls", "evariops.io.rings.wait_timeouts",
+            "evariops.io.rings.continuations.handed_over", "evariops.io.rings.continuations.overruns", "evariops.io.rings.continuations.overrun_time",
+            "evariops.io.rings.service_rings.held", "evariops.io.rings.thread_pool.stalls", "evariops.io.rings.wait_timeouts",
         })
         {
             Assert.True(seen.ContainsKey(name), name);
