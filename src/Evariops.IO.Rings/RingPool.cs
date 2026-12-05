@@ -346,9 +346,34 @@ public sealed class RingPool : IAsyncDisposable
             throw;
         }
 
-        foreach (RingThread ring in _rings)
-            ring.Start();
+        Start();
         Id = RingMetrics.Register(this);
+    }
+
+    /// <summary>
+    /// Starts the rings' threads. One that cannot start (the process at its limit of threads or of memory) fails the
+    /// constructor: the rings started stop, and release their engines as they end; the others release theirs now.
+    /// </summary>
+    private void Start()
+    {
+        int started = 0;
+        try
+        {
+            for (; started < _rings.Length; started++)
+                _rings[started].Start();
+        }
+        catch
+        {
+            for (int i = 0; i < _rings.Length; i++)
+            {
+                if (i < started)
+                    _rings[i].Stop();
+                else
+                    _rings[i].DisposeUnstarted();
+            }
+
+            throw;
+        }
     }
 
     /// <summary>The number of this pool in the process (the <c>evariops.io.rings.pool</c> tag of its metrics).</summary>

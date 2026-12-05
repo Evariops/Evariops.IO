@@ -43,8 +43,19 @@ internal sealed partial class RingThread
     }
 
     /// <summary>Without the creator's ExecutionContext: a ring serves every caller, it must not carry one's AsyncLocals.</summary>
-    public void Start() => _thread.UnsafeStart();
+    public void Start()
+    {
+        RaceWindow.At(RaceWindow.RingStarting);
+        _thread.UnsafeStart();
+    }
 
+    /// <summary>
+    /// The ring thread. An exception that escapes it ends the process, as one that escapes a work item of the thread
+    /// pool does: a broken invariant of the library, a system call that failed in a way it cannot handle (attaching
+    /// the engine to the thread included: the pool's constructor does not wait for its threads), or the caller's code
+    /// (a delegate posted to the ring's <see cref="SynchronizationContext"/> that throws, such as the exception of an
+    /// async void method). It goes up wrapped in one that says which ring stopped and in what state.
+    /// </summary>
     private void Loop()
     {
         t_current = this;
@@ -102,6 +113,10 @@ internal sealed partial class RingThread
 
                 Sleep();
             }
+        }
+        catch (Exception e)
+        {
+            throw new InvalidOperationException($"An exception escaped the thread of Evariops.IO.Rings {DebugState}.", e);
         }
         finally
         {

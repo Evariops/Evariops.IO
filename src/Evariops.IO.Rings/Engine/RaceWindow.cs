@@ -19,6 +19,7 @@ internal static class RaceWindow
     public const int PoolRingCreated = 12, UringCreating = 13; // failures injected while a pool is built
     public const int WakeTaken = 14;                            // a thread took the right to wake a sleeping ring, before it does
     public const int WorkerStarting = 15;                       // a worker of the fallback engine is about to start (failures injected)
+    public const int RingStarting = 16;                         // the pool is about to start a ring's thread (failures injected)
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
 

@@ -534,6 +534,35 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Equal(before, RingEngine.LiveSlabs);
     }
 
+    // ---- R15: a ring whose thread cannot start -----------------------------------------------------------
+
+    // The pool starts its rings' threads at the end of its constructor. One that could not start (the process at its
+    // limit of threads or of memory) failed the constructor, but the rings started before ran on with no pool to stop
+    // them, and the others never released their engines: kernel rings, events and slabs for the life of the process.
+    [Fact]
+    public async Task A_pool_whose_ring_thread_cannot_start_throws_and_leaks_nothing()
+    {
+        int slabs = RingEngine.LiveSlabs;
+        int starting = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.RingStarting && Interlocked.Increment(ref starting) == 3)
+                throw new OutOfMemoryException("Injected: no thread."); // the third ring
+        };
+        try
+        {
+            Assert.Throws<OutOfMemoryException>(() => new RingPool(new RingPoolOptions { Rings = 4, Depth = 8, Buffers = 2, BufferSize = 4096 }));
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        for (int wait = 0; wait < 100 && RingEngine.LiveSlabs != slabs; wait++)
+            await Task.Delay(20);
+        Assert.Equal(slabs, RingEngine.LiveSlabs); // every ring stopped and released its engine and its slab
+    }
+
     // ---- R26: one engine for every ring of a pool --------------------------------------------------------
 
     // When io_uring could not be set up for one ring (the locked-memory limit, reached at the twentieth ring), that
