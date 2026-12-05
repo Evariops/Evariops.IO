@@ -56,7 +56,6 @@ internal sealed class UringEngine : RingEngine
     private nint _wakeValue;              // what a wake-up read writes into (read mode only)
     private bool _wakeArmed;
     private int _closing;
-    private int _eventFdRefs = 1;         // the engine's reference and those of the threads inside Wake: the last one closes the eventfd
 
     private const uint IORING_SQ_CQ_OVERFLOW = 1u << 1;
 
@@ -457,32 +456,12 @@ internal sealed class UringEngine : RingEngine
         Submitted(r);
     }
 
-    public override void Wake()
+    protected override void SendWake() => SignalEventFd(_eventFd);
+
+    protected override void FreeWake()
     {
-        if (Volatile.Read(ref _closing) != 0)
-            return;
-
-        // A reference on the eventfd (unless the count already reached 0: closed), so that it is not closed under us
-        int refs = Volatile.Read(ref _eventFdRefs);
-        while (true)
-        {
-            if (refs <= 0)
-                return;
-            int seen = Interlocked.CompareExchange(ref _eventFdRefs, refs + 1, refs);
-            if (seen == refs)
-                break;
-            refs = seen;
-        }
-
-        SignalEventFd(_eventFd);
-        Interlocked.Increment(ref WakesSent);
-        ReleaseEventFd();
-    }
-
-    private void ReleaseEventFd()
-    {
-        if (Interlocked.Decrement(ref _eventFdRefs) == 0 && _eventFd >= 0)
-            close(_eventFd); // the last one out
+        if (_eventFd >= 0)
+            close(_eventFd);
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -537,7 +516,7 @@ internal sealed class UringEngine : RingEngine
         _rings = 0;
         close(_fd);
         _fd = -1;
-        ReleaseEventFd(); // the engine's reference: closed now, or by the last thread still inside Wake
+        ReleaseWake(); // the engine's reference: the eventfd is closed now, or by the last thread still inside Wake
         SlabReleasable = idle;
         if (idle)
         {

@@ -570,6 +570,88 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // ---- R18, R20, R21: the platform --------------------------------------------------------------------
+
+    // Every 64-bit Linux was accepted, but the futex system call number was right for x64 and arm64 only (on RISC-V or
+    // LoongArch, 202 is another call) and O_DIRECT differs on POWER: the fallback engine would have called something else.
+    [Fact]
+    public void Linux_is_supported_on_the_architectures_the_bindings_were_written_for()
+    {
+        Assert.True(RingEngine.SupportsLinuxArchitecture(System.Runtime.InteropServices.Architecture.X64));
+        Assert.True(RingEngine.SupportsLinuxArchitecture(System.Runtime.InteropServices.Architecture.Arm64));
+        foreach (var other in new[] { System.Runtime.InteropServices.Architecture.X86, System.Runtime.InteropServices.Architecture.Arm, System.Runtime.InteropServices.Architecture.S390x, System.Runtime.InteropServices.Architecture.Ppc64le, System.Runtime.InteropServices.Architecture.LoongArch64, System.Runtime.InteropServices.Architecture.RiscV64 })
+            Assert.False(RingEngine.SupportsLinuxArchitecture(other), other.ToString());
+    }
+
+    // The high-priority queue of the thread pool is reached by reflection: renamed by a runtime, the library would fall
+    // back to the ordinary queue without a word, and lose its standing next to a busy pool.
+    [Fact]
+    public void The_thread_pool_high_priority_queue_is_found_on_this_runtime()
+    {
+        Assert.True(ThreadPoolHighPriority.IsAvailable);
+    }
+
+    // The ring was created at the highest version the system offered: a later Windows may change what a caller of
+    // version 4 relies on (a structure, the meaning of a flag) for a caller that asks for its new version. It is created
+    // at the version its bindings were written for.
+    [WindowsFact]
+    public void A_Windows_ring_is_created_at_the_version_its_bindings_were_written_for()
+    {
+        var engine = (IoRingEngine)RingEngine.Create(8, new RingPoolOptions { Buffers = 1, BufferSize = 4096 });
+        try
+        {
+            Assert.Equal(400, engine.Version);
+        }
+        finally
+        {
+            engine.Dispose();
+            engine.FreeSlab();
+        }
+    }
+
+    // A thread that took the right to wake a sleeping ring could be preempted before SetEvent while the ring, woken by
+    // something else, stopped and closed its events: the late SetEvent then hit a closed handle, or one given since to
+    // another object. The Linux engines counted references for this; the Windows engine did not.
+    [WindowsFact]
+    public async Task A_wake_up_late_for_a_ring_that_has_stopped_touches_nothing()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingThread ring = pool.Rings[0];
+        await Task.Delay(100); // the ring sleeps
+        using var held = new ManualResetEventSlim();
+        using var inside = new ManualResetEventSlim();
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.WakeTaken && !inside.IsSet)
+            {
+                inside.Set();
+                held.Wait(); // the waker stays here, the wake-up taken and not sent
+            }
+        };
+        var waker = new Thread(() => ring.TryPost(new NoOpItem()));
+        try
+        {
+            waker.Start();
+            Assert.True(inside.Wait(5000));
+            await pool.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)); // its sleep ends within a second: it stops
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+            held.Set();
+            waker.Join();
+        }
+
+        Assert.Equal(0, ring.WakesSent); // the late wake-up was not sent to the closed event
+    }
+
+    private sealed class NoOpItem : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation

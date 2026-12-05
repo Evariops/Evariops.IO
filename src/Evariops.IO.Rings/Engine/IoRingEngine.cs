@@ -71,7 +71,9 @@ internal sealed class IoRingEngine : RingEngine
             if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
                 throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
 
-            ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
+            // At the version the bindings were written for, not the highest the system offers: a later version may
+            // change what its callers see, and the library would get it without having been written for it.
+            ThrowIfFailed(CreateIoRing(RequiredVersion, default, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
             _handle = handle;
             _wakeEvent = CreateEventW(0, 0, 0, 0);
             _completionEvent = CreateEventW(0, 1, 0, 0); // manual reset: see PrepareSleep
@@ -88,6 +90,16 @@ internal sealed class IoRingEngine : RingEngine
     }
 
     public override string Description => "IoRing";
+
+    /// <summary>The version the ring was created at (tests).</summary>
+    internal int Version
+    {
+        get
+        {
+            ThrowIfFailed(GetIoRingInfo(_handle, out IORING_INFO info));
+            return info.IoRingVersion;
+        }
+    }
 
     // ---- Building -------------------------------------------------------------------------------
 
@@ -178,10 +190,15 @@ internal sealed class IoRingEngine : RingEngine
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowLastError() => throw new IoRingException(unchecked((int)0x80070000) | System.Runtime.InteropServices.Marshal.GetLastSystemError(), -1); // the wait keeps no last error: best effort
 
-    public override void Wake()
+    protected override void SendWake() => SetEvent(_wakeEvent);
+
+    /// <summary>The events go together, when no thread signals the wake-up event any more.</summary>
+    protected override void FreeWake()
     {
-        Interlocked.Increment(ref WakesSent);
-        SetEvent(_wakeEvent);
+        if (_wakeEvent != 0)
+            CloseHandle(_wakeEvent);
+        if (_completionEvent != 0)
+            CloseHandle(_completionEvent);
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -207,10 +224,7 @@ internal sealed class IoRingEngine : RingEngine
 
         CloseIoRing(_handle);
         _handle = 0;
-        if (_wakeEvent != 0)
-            CloseHandle(_wakeEvent);
-        if (_completionEvent != 0)
-            CloseHandle(_completionEvent);
+        ReleaseWake(); // the engine's reference: the events are closed now, or by the last thread still inside Wake
         SlabReleasable = idle;
     }
 

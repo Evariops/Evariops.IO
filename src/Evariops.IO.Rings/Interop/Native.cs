@@ -33,6 +33,15 @@ internal struct IORING_CREATE_FLAGS
     public int Advisory;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct IORING_INFO
+{
+    public int IoRingVersion;
+    public IORING_CREATE_FLAGS Flags;
+    public uint SubmissionQueueSize;
+    public uint CompletionQueueSize;
+}
+
 [StructLayout(LayoutKind.Explicit, Size = 16)]
 internal struct IORING_HANDLE_REF
 {
@@ -101,6 +110,9 @@ internal static class Native
 
     [DllImport(IoRingApi, ExactSpelling = true)]
     public static extern int CreateIoRing(int ioringVersion, IORING_CREATE_FLAGS flags, uint submissionQueueSize, uint completionQueueSize, out nint handle);
+
+    [DllImport(IoRingApi, ExactSpelling = true)]
+    public static extern int GetIoRingInfo(nint ioRing, out IORING_INFO info);
 
     [DllImport(IoRingApi, ExactSpelling = true)]
     public static extern int CloseIoRing(nint ioRing);

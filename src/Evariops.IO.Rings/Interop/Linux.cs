@@ -244,7 +244,7 @@ internal static class Linux
     public const int O_DSYNC = 0x1000;
     public const int O_CLOEXEC = 0x80000;
 
-    public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 or Architecture.Arm ? 0x10000 : 0x4000;
+    public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 0x10000 : 0x4000; // x64 or arm64 (RingEngine.SupportsLinuxArchitecture)
 
     public const int POSIX_FADV_DONTNEED = 4;
     public const int FALLOC_FL_KEEP_SIZE = 1;
@@ -348,7 +348,7 @@ internal static class Linux
 
     // ---- futex ------------------------------------------------------------------------------------
 
-    private static long SYS_futex => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 98 : 202;
+    private static long SYS_futex => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 98 : 202; // x64 or arm64
     private const int FUTEX_WAIT_PRIVATE = 128 | 0;
     private const int FUTEX_WAKE_PRIVATE = 128 | 1;
 

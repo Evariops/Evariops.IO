@@ -147,7 +147,10 @@ internal sealed partial class RingThread
     private void WakeSleeping()
     {
         if (Interlocked.Exchange(ref _shared.Sleeping, 0) == 1)
+        {
+            RaceWindow.At(RaceWindow.WakeTaken);
             _engine.Wake();
+        }
     }
 
     /// <summary>

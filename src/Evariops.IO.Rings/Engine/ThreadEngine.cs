@@ -18,7 +18,7 @@ internal sealed partial class ThreadEngine : RingEngine
     private Work? _done;                                // ring thread: what is left of the stack taken last
     private readonly Queue<RingCompletion> _cancels = new(); // ring thread: completions of cancellations
     private readonly nint _signal;                      // futex word: 1 when completions or a wake-up are pending (native: its address never moves)
-    private int _signalRefs = 1;                        // the engine's reference and those of the threads signaling right now: the last one frees the word
+
     private int _closing;
     private readonly string _reason;
 
@@ -160,14 +160,9 @@ internal sealed partial class ThreadEngine : RingEngine
             FutexWake(_signal, 1);
     }
 
-    public override void Wake()
-    {
-        if (Volatile.Read(ref _closing) != 0 || !TryReferenceSignal())
-            return;
-        Interlocked.Increment(ref WakesSent);
-        Signal();
-        ReleaseSignal();
-    }
+    protected override void SendWake() => Signal();
+
+    protected override void FreeWake() => RawMemory.AlignedFree(_signal); // nobody signals any more
 
     /// <summary>Worker thread: an operation finished (a lock-free push, then the futex).</summary>
     private void Complete(Work work, int status, int bytes)
@@ -175,7 +170,7 @@ internal sealed partial class ThreadEngine : RingEngine
         Workers.Released(); // first: the ring, woken below, may queue its next operation before this thread is back
         work.Status = status;
         work.Bytes = bytes;
-        bool referenced = TryReferenceSignal(); // always, in practice: the engine waits for its work before it closes
+        bool referenced = TryReferenceWake(); // always, in practice: the engine waits for its work before it closes
         Work? head = Volatile.Read(ref _doneHead);
         while (true)
         {
@@ -189,29 +184,8 @@ internal sealed partial class ThreadEngine : RingEngine
         if (referenced)
         {
             Signal();
-            ReleaseSignal();
+            ReleaseWake();
         }
-    }
-
-    /// <summary>Takes a reference on the futex word, unless it is freed already (the count reached 0).</summary>
-    private bool TryReferenceSignal()
-    {
-        int refs = Volatile.Read(ref _signalRefs);
-        while (refs > 0)
-        {
-            int seen = Interlocked.CompareExchange(ref _signalRefs, refs + 1, refs);
-            if (seen == refs)
-                return true;
-            refs = seen;
-        }
-
-        return false;
-    }
-
-    private void ReleaseSignal()
-    {
-        if (Interlocked.Decrement(ref _signalRefs) == 0)
-            RawMemory.AlignedFree(_signal); // the last one out: nobody signals any more
     }
 
     // ---- Lifetime -------------------------------------------------------------------------------
@@ -232,7 +206,7 @@ internal sealed partial class ThreadEngine : RingEngine
 
         Workers.Unregister(_submissions); // nothing of ours is queued any more
         SlabReleasable = true;
-        ReleaseSignal(); // the engine's reference: the word goes when the last thread signaling lets it go
+        ReleaseWake(); // the engine's reference: the word goes when the last thread signaling lets it go
     }
 
     // ---- Work and workers -----------------------------------------------------------------------

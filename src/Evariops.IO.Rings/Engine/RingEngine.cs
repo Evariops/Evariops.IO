@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings;
@@ -51,10 +52,20 @@ internal abstract class RingEngine : IDisposable
 
     // ---- Platform -----------------------------------------------------------------------------------
 
-    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux.";
+    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux on x64 or arm64.";
 
-    /// <summary>Whether this machine can run a pool: a 64-bit process on Linux, or on a Windows with I/O rings of version 4.</summary>
-    public static bool IsSupported => Environment.Is64BitProcess && (OperatingSystem.IsLinux() || IoRingEngine.IsAvailable);
+    /// <summary>
+    /// Whether this machine can run a pool: a 64-bit process on Linux (x64 or arm64), or on a Windows with I/O rings of
+    /// version 4.
+    /// </summary>
+    public static bool IsSupported =>
+        Environment.Is64BitProcess && (OperatingSystem.IsLinux() ? SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture) : IoRingEngine.IsAvailable);
+
+    /// <summary>
+    /// Whether the library's Linux bindings hold for this architecture: the io_uring system calls have the same numbers
+    /// everywhere, but futex and O_DIRECT do not (on RISC-V or LoongArch, the futex number of x64 is another call).
+    /// </summary>
+    internal static bool SupportsLinuxArchitecture(Architecture architecture) => architecture is Architecture.X64 or Architecture.Arm64;
 
     public static void ThrowIfUnsupported()
     {
@@ -62,6 +73,8 @@ internal abstract class RingEngine : IDisposable
             throw new PlatformNotSupportedException("Evariops.IO.Rings requires a 64-bit process.");
         if (!OperatingSystem.IsLinux())
             IoRingEngine.ThrowIfUnavailable();
+        else if (!SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture))
+            throw new PlatformNotSupportedException($"{Requirement} This process runs on {RuntimeInformation.ProcessArchitecture}.");
     }
 
     /// <summary>What this machine offers the rings (the benchmark records it).</summary>
@@ -193,8 +206,47 @@ internal abstract class RingEngine : IDisposable
     /// <summary>A brief sleep ends after about this long at the latest (the caller has something to look at again).</summary>
     protected const int BriefMilliseconds = 2;
 
-    /// <summary>Any thread: ends the current or next <see cref="Sleep"/>.</summary>
-    public abstract void Wake();
+    // What a wake-up signals (an event, an eventfd, a futex word) is used by other threads: counted, so that it is
+    // freed by the last one out, never under a thread that took the right to wake the ring and is about to signal it.
+    private int _wakeRefs = 1; // the engine's reference (let go by Dispose) and those of the threads signaling right now
+
+    /// <summary>Any thread: ends the current or next <see cref="Sleep"/>; nothing once the engine is disposed.</summary>
+    public void Wake()
+    {
+        if (!TryReferenceWake())
+            return;
+        Interlocked.Increment(ref WakesSent);
+        SendWake();
+        ReleaseWake();
+    }
+
+    /// <summary>Signals what <see cref="Sleep"/> waits for (a reference is held).</summary>
+    protected abstract void SendWake();
+
+    /// <summary>Frees what a wake-up signals: the last reference is gone.</summary>
+    protected abstract void FreeWake();
+
+    /// <summary>Takes a reference on what a wake-up signals, unless it is freed already (the count reached 0).</summary>
+    protected bool TryReferenceWake()
+    {
+        int refs = Volatile.Read(ref _wakeRefs);
+        while (refs > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _wakeRefs, refs + 1, refs);
+            if (seen == refs)
+                return true;
+            refs = seen;
+        }
+
+        return false;
+    }
+
+    /// <summary>Lets a reference go; <see cref="Dispose"/> lets go the engine's own, once.</summary>
+    protected void ReleaseWake()
+    {
+        if (Interlocked.Decrement(ref _wakeRefs) == 0)
+            FreeWake();
+    }
 
     // ---- Lifetime ------------------------------------------------------------------------------------
 

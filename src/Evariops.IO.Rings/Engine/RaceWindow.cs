@@ -17,6 +17,7 @@ internal static class RaceWindow
     public const int PumpWaitPublished = 4, PumpWake = 5, PumpWoken = 6;
     public const int LogRetiring = 7, LogDisposing = 8, LogSlotFreed = 9, LogDrainCheck = 10, LogBatchTaken = 11;
     public const int PoolRingCreated = 12, UringCreating = 13; // failures injected while a pool is built
+    public const int WakeTaken = 14;                            // a thread took the right to wake a sleeping ring, before it does
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
 
