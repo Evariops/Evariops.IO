@@ -46,11 +46,15 @@ internal sealed partial class RingThread
                 inflight[id] = null;
                 _freeIds[_freeIdCount++] = id;
                 op.InflightId = -1;
+                if (op.Kind == OpKind.Flush)
+                    _flushesInFlight--;
                 Finish(op, LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
         }
 
         Completions += reaped;
+        if (reaped > 0 && _lazyWake)
+            _lastReap = Stopwatch.GetTimestamp();
         return reaped;
     }
 
@@ -228,6 +232,8 @@ internal sealed partial class RingThread
 
         _inflight[id] = op;
         op.InflightId = id;
+        if (op.Kind == OpKind.Flush)
+            _flushesInFlight++;
         _inflightFiles[id] = handle; // what a cancellation names (the ring's handle for the file may change meanwhile)
         op.Note(IoOp.Ev.Start);
         if (op.CancellationToken.CanBeCanceled && op.Watch is null)

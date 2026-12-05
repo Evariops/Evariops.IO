@@ -146,7 +146,8 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Wake()
     {
-        if (Volatile.Read(ref _shared.Sleeping) == 1)
+        // LazyOk is written before Sleeping (RingThread.WaitForWork): read after it, it belongs to this sleep or a later one
+        if (Volatile.Read(ref _shared.Sleeping) == 1 && Volatile.Read(ref _shared.LazyOk) == 0)
             WakeSleeping();
     }
 

@@ -119,6 +119,13 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool CallerDirect { get; init; } = true;
 
+    /// <summary>
+    /// A ring that sleeps while it is completing operations (some in flight, none of them a flush, one reaped in the last
+    /// 200 µs) is not woken by what other threads post: its next completion wakes it, or a brief sleep's end. Posts then
+    /// share a wake-up and a submission. Off by default: measured, not decided (docs/spec-ring-code.md).
+    /// </summary>
+    internal bool LazyWake { get; init; }
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 
