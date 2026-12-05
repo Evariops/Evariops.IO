@@ -85,6 +85,82 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, 4096); });
         file.Dispose(); // twice: nothing
     }
+
+    // ---- R2: a lease disposed twice ----------------------------------------------------------------------
+
+    // An IoLease is a struct: a copy disposed after the original freed the buffer, once the ring had lent it to another
+    // read, gave that buffer back while the other lease still used it. Two readers then shared one buffer, silently.
+    [Fact]
+    public async Task A_lease_disposed_twice_throws_and_leaves_the_buffer_to_its_new_reader()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        await pool.Run(async () =>
+        {
+            IoLease a = await file.ReadAsync(1 * 4096L, 4096);
+            IoLease copy = a;
+            a.Dispose();
+            IoLease b = await file.ReadAsync(2 * 4096L, 4096); // the buffer a gave back
+            Assert.Throws<InvalidOperationException>(() => copy.Dispose());
+            using IoLease c = await file.ReadAsync(3 * 4096L, 4096);
+            Assert.Equal(2, b.Span[0]); // still block 2: c did not get b's buffer
+            Assert.Equal(3, c.Span[0]);
+            b.Dispose();
+            return true;
+        });
+    }
+
+    // From another thread the second Dispose was accepted, and the ring found the buffer freed twice at its next turn:
+    // the exception left on the ring thread and ended the process.
+    [Fact]
+    public async Task A_lease_disposed_twice_off_the_ring_throws_on_the_caller()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        IoLease lease = await file.ReadAsync(0, 4096);
+        lease.Dispose();
+        await file.ReadAsync(4096, memory.Memory); // a turn of the ring: the buffer is back in its free list
+        Assert.Throws<InvalidOperationException>(() => lease.Dispose());
+        for (int i = 0; i < 4; i++)
+        {
+            using IoLease next = await file.ReadAsync(i * 4096L, 4096); // the ring is alive and lends its buffers
+            Assert.Equal(i, next.Span[0]);
+        }
+    }
+
+    [Fact]
+    public async Task A_disposed_lease_refuses_its_bytes()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        IoLease lease = await file.ReadAsync(4096, 4096);
+        Assert.Equal(1, lease.Span[0]);
+        IoLease copy = lease;
+        lease.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => copy.Span.Length);
+        Assert.Throws<ObjectDisposedException>(() => copy.Memory.Length);
+    }
+
+    // ---- R3: a lease still out when the pool is disposed -------------------------------------------------
+
+    // DisposeAsync freed the slab of every ring, and a lease still out pointed into freed memory: an access violation.
+    [Fact]
+    public async Task A_lease_still_out_when_its_pool_is_disposed_keeps_its_bytes_until_disposed()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        IoLease lease = await file.ReadAsync(5 * 4096L, 4096);
+        file.Dispose();
+        await pool.DisposeAsync();
+
+        Assert.False(pool.Rings[0].SlabFreed); // before the read below: freed, it would end the process
+        for (int i = 0; i < 32; i++)
+            GC.KeepAlive(new byte[1 << 20]); // other allocations, that could reuse freed memory
+        Assert.Equal(5, lease.Span[0]);
+        lease.Dispose();                     // the last one out frees the slab
+        Assert.True(pool.Rings[0].SlabFreed);
+    }
 }
 
 /// <summary>

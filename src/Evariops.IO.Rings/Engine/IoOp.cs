@@ -310,7 +310,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
                 throw ToException();
             }
 
-            return new IoLease(Ring, buffer, Bytes);
+            return new IoLease(Ring, Ring.LeaseOf(buffer), Bytes);
         }
         finally
         {

@@ -184,14 +184,24 @@ internal abstract class RingEngine : IDisposable
 
     // ---- Lifetime ------------------------------------------------------------------------------------
 
-    /// <summary>Waits for every operation still in flight (their completions are discarded), then frees everything.</summary>
+    /// <summary>
+    /// Waits for every operation still in flight (their completions are discarded), then frees everything but the
+    /// slab: leases may still read it (<see cref="SlabReleasable"/>, <see cref="FreeSlab"/>).
+    /// </summary>
     public abstract void Dispose();
 
-    /// <summary>Frees the slab: only once the kernel can no longer write into it.</summary>
-    protected void FreeSlab()
+    /// <summary>Set by <see cref="Dispose"/>: the kernel can no longer write into the slab (false: it is never freed).</summary>
+    public bool SlabReleasable { get; protected set; }
+
+    /// <summary>Whether the slab was freed (tests).</summary>
+    internal bool SlabFreed => _bufferCount > 0 && Volatile.Read(ref _slab) == 0;
+
+    /// <summary>Frees the slab, once: when the kernel can no longer write into it, and no lease reads it any more.</summary>
+    public void FreeSlab()
     {
-        RawMemory.AlignedFree(_slab);
-        _slab = 0;
+        nint slab = Interlocked.Exchange(ref _slab, 0);
+        if (slab != 0)
+            RawMemory.AlignedFree(slab);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

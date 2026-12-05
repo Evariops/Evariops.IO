@@ -524,9 +524,9 @@ internal sealed class UringEngine : RingEngine
         close(_fd);
         _fd = -1;
         ReleaseEventFd(); // the engine's reference: closed now, or by the last thread still inside Wake
+        SlabReleasable = idle;
         if (idle)
         {
-            FreeSlab();
             RawMemory.AlignedFree(_wakeValue);
             _wakeValue = 0;
         }

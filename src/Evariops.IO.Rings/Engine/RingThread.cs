@@ -83,6 +83,7 @@ internal sealed partial class RingThread
         [FieldOffset(104)] public int BufferSize;
         [FieldOffset(108)] public int QueueLimit;
         [FieldOffset(112)] public int Index;
+        [FieldOffset(120)] public int[] BufferStates;      // per buffer: generation, Lent, Orphaned (RingThread.Buffers)
     }
 
     // (Grouping these by writer, 128 bytes apart, made no difference at 16 or 256 callers.)
@@ -121,7 +122,7 @@ internal sealed partial class RingThread
     // slab buffers
     private readonly int[] _freeBuffers;
     private int _freeBufferCount;
-    private readonly byte[] _bufferLent;
+    private int _orphans;                                  // buffers still lent when the ring stopped (RingThread.Buffers)
 
     // operations waiting for an in-flight slot or a buffer (FIFO; the size is a power of 2)
     private IoOp[] _pending = new IoOp[64];
@@ -201,7 +202,7 @@ internal sealed partial class RingThread
         for (int i = _depth - 1; i >= 0; i--)
             _freeIds[_freeIdCount++] = i;
         _freeBuffers = new int[options.Buffers];
-        _bufferLent = new byte[options.Buffers];
+        _view.BufferStates = new int[options.Buffers];
         for (int i = options.Buffers - 1; i >= 0; i--)
             _freeBuffers[_freeBufferCount++] = i;
 
@@ -240,6 +241,9 @@ internal sealed partial class RingThread
     internal long WakesSent => Volatile.Read(ref _engine.WakesSent);
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
+
+    /// <summary>Whether the ring's slab was freed (tests).</summary>
+    internal bool SlabFreed => _engine.SlabFreed;
 
     /// <summary>Where awaiters that are not bound to this ring resume.</summary>
     public ExternalContinuations ExternalMode { get; }

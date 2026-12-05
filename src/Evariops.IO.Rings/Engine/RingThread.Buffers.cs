@@ -6,8 +6,24 @@ namespace Evariops.IO.Rings;
 
 // The ring's slab buffers: lent to leases and to reads of many blocks, given back on the ring or, from other
 // threads, through a bitmap the ring drains at each turn.
+//
+// Each buffer has a state word that any thread may read (_view.BufferStates): the count of its lendings (the
+// generation, from bit 2), Lent while it is out, Orphaned when it was still out as its ring stopped. A lease carries
+// the generation it was lent with, in the bits of its buffer index that the index does not use: it can give back only
+// that lending, once (one CAS from Lent to free), and reads its bytes only while that lending lasts. A stray second
+// Dispose, or a Span read after Dispose, throws on the caller instead of freeing or reading a buffer lent to someone
+// else since.
 internal sealed partial class RingThread
 {
+    private const int Lent = 1, Orphaned = 2, GenerationShift = 2;
+    private const int LeaseIndexBits = 20;                       // Buffers x BufferSize fits an int: at most 524,287 buffers
+    private const int LeaseIndexMask = (1 << LeaseIndexBits) - 1;
+    private const int LeaseGenerationMask = (1 << (31 - LeaseIndexBits)) - 1; // 2,048 lendings before a generation repeats
+
+    // Buffers still lent when the ring stopped, plus OrphanBias while the ring counts them: the last lease given back
+    // after the ring stopped frees the slab (RingThread.Loop keeps it for them).
+    private const int OrphanBias = 1 << 30;
+
     private bool ReturnedBuffersEmpty
     {
         get
@@ -43,44 +59,114 @@ internal sealed partial class RingThread
         return any;
     }
 
-    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ThrowReleasedTwice() =>
-        throw new InvalidOperationException("A buffer was released twice (an IoLease disposed twice?).");
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int TakeBuffer()
     {
         int buffer = _freeBuffers[--_freeBufferCount];
-        _bufferLent[buffer] = 1;
+        ref int state = ref _view.BufferStates[buffer];
+        Volatile.Write(ref state, (((state >> GenerationShift) + 1) << GenerationShift) | Lent); // a new lending
         return buffer;
     }
 
-    private void FreeBuffer(int buffer)
-    {
-        if (_bufferLent[buffer] == 0)
-            ThrowReleasedTwice();
-        _bufferLent[buffer] = 0;
-        _freeBuffers[_freeBufferCount++] = buffer;
-    }
+    private void FreeBuffer(int buffer) => _freeBuffers[_freeBufferCount++] = buffer;
 
-    /// <summary>Gives a slab buffer back, from any thread.</summary>
-    public void ReleaseBuffer(int buffer)
+    /// <summary>The lease of a buffer that this operation was lent: its index and the generation of that lending.</summary>
+    public int LeaseOf(int buffer) => buffer | ((Volatile.Read(ref _view.BufferStates[buffer]) >> GenerationShift & LeaseGenerationMask) << LeaseIndexBits);
+
+    /// <summary>Any thread: gives back the buffer of a lease, once.</summary>
+    public void ReleaseLease(int lease) => Release(lease & LeaseIndexMask, lease >> LeaseIndexBits);
+
+    /// <summary>Any thread: gives back a buffer the library lent itself (a block of a read of many, a failed read).</summary>
+    public void ReleaseBuffer(int buffer) =>
+        Release(buffer, Volatile.Read(ref _view.BufferStates[buffer]) >> GenerationShift & LeaseGenerationMask);
+
+    private void Release(int buffer, int generation)
     {
+        ref int state = ref _view.BufferStates[buffer];
+        int s = Volatile.Read(ref state);
+        while (true)
+        {
+            if ((s & Lent) == 0 || (s >> GenerationShift & LeaseGenerationMask) != generation)
+                ThrowLeaseReleased();
+            int seen = Interlocked.CompareExchange(ref state, s & ~(Lent | Orphaned), s);
+            if (seen == s)
+                break;
+            s = seen;
+        }
+
+        if ((s & Orphaned) != 0)
+        {
+            // The ring has stopped and kept its slab for the leases still out: the last one frees it
+            if (Interlocked.Decrement(ref _orphans) == 0)
+                _engine.FreeSlab();
+            return;
+        }
+
         if (IsCurrent)
         {
             FreeBuffer(buffer);
+            return;
         }
-        else
+
+        // The ring picks returned buffers up at its next turn. Waking it is only worth a syscall (and a context switch)
+        // when operations are waiting for a buffer. The bit is set with a full fence before BuffersWanted is read; the
+        // ring sets BuffersWanted before it looks at the bits behind a fence.
+        Interlocked.Or(ref _view.ReturnedBuffers[ReturnedPad + (buffer >> 6)], 1L << (buffer & 63));
+        if (Volatile.Read(ref _shared.BuffersWanted) != 0)
+            Wake();
+    }
+
+    /// <summary>
+    /// Ring thread, stopping: the buffers still lent become orphans, and the slab is kept for them unless there are
+    /// none. Returns whether the slab can be freed now.
+    /// </summary>
+    private bool OrphanLentBuffers()
+    {
+        int[] states = _view.BufferStates;
+        Volatile.Write(ref _orphans, OrphanBias);
+        for (int b = 0; b < states.Length; b++)
         {
-            // The ring picks returned buffers up at its next turn. Waking it is only worth a syscall (and a
-            // context switch) when operations are waiting for a buffer. The bit is set with a full fence before
-            // BuffersWanted is read; the ring sets BuffersWanted before it looks at the bits behind a fence.
-            long bit = 1L << (buffer & 63);
-            if ((Interlocked.Or(ref _view.ReturnedBuffers[ReturnedPad + (buffer >> 6)], bit) & bit) != 0)
-                ThrowReleasedTwice();
-            if (Volatile.Read(ref _shared.BuffersWanted) != 0)
-                Wake();
+            int s = Volatile.Read(ref states[b]);
+            while ((s & Lent) != 0)
+            {
+                int seen = Interlocked.CompareExchange(ref states[b], s | Orphaned, s);
+                if (seen == s)
+                {
+                    Interlocked.Increment(ref _orphans);
+                    break;
+                }
+
+                s = seen;
+            }
         }
+
+        return Interlocked.Add(ref _orphans, -OrphanBias) == 0;
+    }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowLeaseReleased() =>
+        throw new InvalidOperationException("This lease was already disposed: its buffer is back with its ring (an IoLease disposed twice, or a copy of it disposed after the original).");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowLeaseDisposed() =>
+        throw new ObjectDisposedException(nameof(IoLease), "The lease was disposed: its buffer is back with its ring.");
+
+    /// <summary>Any thread: the address of a lease's bytes, while the lending lasts.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public nint LeaseAddress(int lease)
+    {
+        int buffer = lease & LeaseIndexMask;
+        int s = Volatile.Read(ref _view.BufferStates[buffer]);
+        if ((s & Lent) == 0 || (s >> GenerationShift & LeaseGenerationMask) != lease >> LeaseIndexBits)
+            ThrowLeaseDisposed();
+        return BufferAddress(buffer);
+    }
+
+    /// <summary>Any thread: a lease's bytes as memory, while the lending lasts.</summary>
+    public Memory<byte> LeaseMemory(int lease)
+    {
+        LeaseAddress(lease); // checks the lending
+        return BufferMemory(lease & LeaseIndexMask);
     }
 
     /// <summary>Any thread: the address of a slab buffer (read from the callers' view, not from the engine the ring works on).</summary>

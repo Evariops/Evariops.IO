@@ -205,7 +205,7 @@ internal sealed partial class ThreadEngine : RingEngine
         }
 
         Workers.Unregister(_submissions); // nothing of ours is queued any more
-        FreeSlab();
+        SlabReleasable = true;
         ReleaseSignal(); // the engine's reference: the word goes when the last thread signaling lets it go
     }
 

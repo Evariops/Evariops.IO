@@ -194,8 +194,7 @@ internal sealed class IoRingEngine : RingEngine
             CloseHandle(_wakeEvent);
         if (_completionEvent != 0)
             CloseHandle(_completionEvent);
-        if (idle)
-            FreeSlab();
+        SlabReleasable = idle;
     }
 
     /// <summary>Waits for every operation still in flight; their completions are discarded.</summary>

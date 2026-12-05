@@ -97,6 +97,8 @@ internal sealed partial class RingThread
         finally
         {
             _engine.Dispose();
+            if (_engine.SlabReleasable && OrphanLentBuffers())
+                _engine.FreeSlab(); // otherwise the last lease given back frees it
             if (_threadHandle != 0)
                 CloseHandle(_threadHandle);
             _threadHandle = 0;

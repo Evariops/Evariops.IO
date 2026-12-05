@@ -9,26 +9,29 @@ namespace Evariops.IO.Rings;
 public readonly struct IoLease : IDisposable
 {
     private readonly RingThread? _ring;
-    private readonly int _buffer;
+    private readonly int _lease; // the buffer and the generation of its lending (RingThread.LeaseOf)
 
-    internal IoLease(RingThread ring, int buffer, int length)
+    internal IoLease(RingThread ring, int lease, int length)
     {
         _ring = ring;
-        _buffer = buffer;
+        _lease = lease;
         Length = length;
     }
 
     /// <summary>Bytes read (less than requested at end of file).</summary>
     public int Length { get; }
 
-    /// <summary>The bytes read, in ring memory. Valid until the lease is disposed.</summary>
-    public Span<byte> Span => _ring is null ? default : RawMemory.Span(_ring.BufferAddress(_buffer), Length);
+    /// <summary>The bytes read, in ring memory. Valid until the lease is disposed: then <see cref="ObjectDisposedException"/>.</summary>
+    public Span<byte> Span => _ring is null ? default : RawMemory.Span(_ring.LeaseAddress(_lease), Length);
 
     /// <summary>The same bytes as <see cref="Memory{T}"/>: already pinned, so it can be written back with <see cref="RingFile.WriteAsync"/> without copy.</summary>
-    public Memory<byte> Memory => _ring is null ? default : _ring.BufferMemory(_buffer)[..Length];
+    public Memory<byte> Memory => _ring is null ? default : _ring.LeaseMemory(_lease)[..Length];
 
-    /// <summary>Gives the buffer back to its ring. Dispose every lease exactly once.</summary>
-    public void Dispose() => _ring?.ReleaseBuffer(_buffer);
+    /// <summary>
+    /// Gives the buffer back to its ring. Dispose every lease exactly once: a second Dispose (of the lease or of a copy)
+    /// throws <see cref="InvalidOperationException"/> and leaves the buffer to whoever has it now.
+    /// </summary>
+    public void Dispose() => _ring?.ReleaseLease(_lease);
 }
 
 /// <summary>One block of <see cref="RingFile.ScanAsync(long, long)"/> or <see cref="RingFile.ReadManyAsync"/>, borrowed until the enumeration moves on.</summary>
