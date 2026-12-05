@@ -649,6 +649,9 @@ public sealed class RingPool : IAsyncDisposable
     /// </summary>
     internal bool HasSpareRings => Volatile.Read(ref _active) < _rings.Length && Volatile.Read(ref _contended) == 0;
 
+    /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
+    internal bool HasIdleRings => Volatile.Read(ref _active) < _rings.Length;
+
     /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
     internal bool Contended => Volatile.Read(ref _contended) != 0;
 

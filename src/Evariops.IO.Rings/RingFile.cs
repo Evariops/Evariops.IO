@@ -802,18 +802,42 @@ public sealed class RingFile : IDisposable
     /// the ring. A leased read takes a buffer given back to the ring and not picked up yet, or goes through the ring when
     /// there is none.
     /// </summary>
+    private const int DirectProbes = 4; // service rings a caller looks at for an idle one, after its last
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private IoOp? CallDirect(RingThread ring, OpKind kind, long offset, int length, nint memory, bool lease = false, bool writeThrough = false, int flushMode = 0)
     {
-        // Flows that each issue one operation at a time meet on the rings the round robin gives them: when another caller
-        // is in a direct call of that ring, the next ones may be idle (4 such flows on 4 rings: 39.8K reads/s without
-        // this, against 43.9K for code that lives on the rings)
-        nint handle;
-        RingThread.CallerDirectStart start;
-        for (int attempt = 0; (start = ring.TryBeginCallerDirect(this, writeThrough, out handle)) == RingThread.CallerDirectStart.Taken && attempt < 2; attempt++)
-            ring = Pool.NextRing();
+        // The ring of this thread's last direct call first (DirectGuard.LastRing): flows that each issue one operation at a
+        // time would otherwise meet on the rings of the round robin (4 such flows on 4 rings: 39.8K reads/s, against 43.9K
+        // for code that lives on the rings)
+        nint handle = 0;
+        RingThread.CallerDirectStart start = RingThread.CallerDirectStart.Refused;
+        bool dependent = DirectGuard.LastRing is not null; // this thread's last operation was a direct call
+        if (DirectGuard.LastRing is { } last && last != ring && last.Pool == Pool)
+        {
+            start = last.TryBeginCallerDirect(this, writeThrough, out handle);
+            if (start == RingThread.CallerDirectStart.Begun)
+                ring = last;
+            else
+                DirectGuard.LastRing = null; // busy now: under load, not worth a look per operation
+        }
+
+        // Then the round robin's ring, and the next ones when they are likely idle: the load leaves rings aside (Linux,
+        // adaptive rings: nobody routes to them), or this thread is a flow of direct calls looking for a ring of its own.
+        // Not for every operation under load: each look at a busy ring is a line another processor writes.
+        RingThread[] rings = Pool.Rings;
+        int probes = dependent || Pool.HasIdleRings ? DirectProbes : 1;
+        for (int attempt = 0; start != RingThread.CallerDirectStart.Begun && attempt < probes; attempt++)
+        {
+            RingThread probe = attempt == 0 ? ring : rings[(ring.Index + attempt) % rings.Length];
+            start = probe.TryBeginCallerDirect(this, writeThrough, out handle);
+            if (start == RingThread.CallerDirectStart.Begun)
+                ring = probe;
+        }
+
         if (start != RingThread.CallerDirectStart.Begun)
             return null;
+        DirectGuard.LastRing = ring;
         int buffer = lease ? ring.TryTakeReturnedBuffer() : -1;
         if ((lease && buffer < 0) || !TryAddUse()) // counted until the operation completes, as RingThread.Accept counts the others
         {

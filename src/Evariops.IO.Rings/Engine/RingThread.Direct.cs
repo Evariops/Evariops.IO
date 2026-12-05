@@ -59,17 +59,23 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// A thread that is no ring's (ordinary code, <see cref="RingPoolOptions.CallerDirect"/>): may it run its single
-    /// operation as a synchronous call on its own thread, the call this ring would make on its thread? Yes when the ring
-    /// would (nothing in flight, nothing waiting, its last operations came one at a time) and no other thread is in a
-    /// direct call of this ring: the caller then holds the ring's direct handles until <see cref="EndCallerDirect"/>.
+    /// A thread that is no ring's (ordinary code, <see cref="RingPoolOptions.CallerDirect"/>), whose operations come one at
+    /// a time (<see cref="DirectGuard"/>): may it run its single operation as a synchronous call on its own thread? Yes
+    /// when this ring has nothing to batch it with (nothing in flight, nothing waiting, nothing posted) and no other
+    /// thread is in a direct call of it: the caller then holds the ring's direct handles until <see cref="EndCallerDirect"/>.
     /// Reads of the ring's state from another thread: approximate, and harmless when stale (the worst is a synchronous
     /// call next to an operation in flight, or the I/O ring instead).
     /// </summary>
+    /// <remarks>
+    /// The ring's own run of solo operations, which decides its direct calls (code rings), is not asked: callers that
+    /// pass through the ring meet there and break every run, and no ring found its run again (16 flows on 16 rings, Linux:
+    /// 5 % of direct calls). Whether the flow is dependent is the caller's to say.
+    /// </remarks>
     internal CallerDirectStart TryBeginCallerDirect(RingFile file, bool writeThrough, out nint handle)
     {
         handle = 0;
-        if (!_callerDirect || _stopping || Volatile.Read(ref _soloStreak) <= DirectAfter || _engine.InFlight != 0 || Waiting != 0
+        // What fails first under load, first: one line of a busy ring read, not four (256 callers: -8 % the other way round)
+        if (_engine.InFlight != 0 || !_callerDirect || _stopping || Waiting != 0
             || Volatile.Read(ref _shared.InboxHead) is not null || Volatile.Read(ref _shared.UnconsumedDirect) != 0)
             return CallerDirectStart.Refused;
         long offUntil = Volatile.Read(ref _shared.DirectOffUntil);
@@ -215,10 +221,48 @@ internal sealed class DirectGuard
     [ThreadStatic]
     private static DirectGuard? t_current;
 
-    private int _unconsumed;
+    [ThreadStatic]
+    private static RingThread? t_ring;
 
-    /// <summary>No direct result of this thread waits to be read.</summary>
-    public static bool Clear => t_current is not { } guard || Volatile.Read(ref guard._unconsumed) == 0;
+    private const int TogetherPenalty = 16; // operations without a direct call after some were issued together
+
+    private int _unconsumed;
+    private int _penalty; // this thread only
+
+    /// <summary>
+    /// The ring of this thread's last direct call: its next one tries that ring first. A flow that makes direct calls
+    /// keeps its thread (its awaits complete at once), so the flows end up on rings of their own instead of meeting on
+    /// the ones the round robin gives them, and a leased read finds there the buffer its previous lease gave back.
+    /// </summary>
+    public static RingThread? LastRing
+    {
+        get => t_ring;
+        set => t_ring = value;
+    }
+
+    /// <summary>
+    /// Whether this thread's next operation may be a direct call. No: while one of its direct results waits to be read
+    /// (the operation is issued together with it), and for the 16 operations after that (a thread that issues operations
+    /// together pays the first one's synchronous call once per 16 of them, not once per batch).
+    /// </summary>
+    public static bool Clear
+    {
+        get
+        {
+            if (t_current is not { } guard)
+                return true;
+            if (Volatile.Read(ref guard._unconsumed) != 0)
+            {
+                guard._penalty = TogetherPenalty;
+                return false;
+            }
+
+            if (guard._penalty == 0)
+                return true;
+            guard._penalty--;
+            return false;
+        }
+    }
 
     /// <summary>A direct call of this thread completed <paramref name="op"/>: counted until its result is read (RingThread.Recycle).</summary>
     public static void Issued(IoOp op)
