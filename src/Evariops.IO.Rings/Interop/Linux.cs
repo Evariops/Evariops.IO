@@ -277,6 +277,12 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int fdatasync(int fd);
 
+    /// <summary>lseek(fd, 0, SEEK_CUR): fails with ESPIPE on a pipe, a FIFO or a socket, where pread has no meaning.</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern long lseek(int fd, long offset, int whence);
+
+    public const int SEEK_CUR = 1;
+
     [DllImport(Libc, SetLastError = true)]
     public static extern int fsync(int fd);
 

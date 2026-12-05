@@ -217,6 +217,12 @@ internal static class Native
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int GetFileInformationByHandleEx(SafeFileHandle handle, int fileInformationClass, out FILE_STORAGE_INFO info, uint size);
 
+    /// <summary>FILE_TYPE_DISK for a file or a volume; a pipe or a character device is not one (positional I/O has no meaning there).</summary>
+    [DllImport(Kernel32, ExactSpelling = true)]
+    public static extern uint GetFileType(SafeFileHandle handle);
+
+    public const uint FILE_TYPE_DISK = 1;
+
     /// <summary>FILE_ALLOCATION_INFO: one 64-bit size.</summary>
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int SetFileInformationByHandle(SafeFileHandle handle, int fileInformationClass, in long info, uint size);

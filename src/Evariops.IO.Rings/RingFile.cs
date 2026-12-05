@@ -86,7 +86,18 @@ public sealed class RingFile : IDisposable
         _share = share;
         _flags = flags;
         _readOnly = OperatingSystem.IsLinux() ? access == (uint)FileAccess.Read : (access & GENERIC_WRITE) == 0;
+        _positional = IsPositional(handle);
     }
+
+    // Direct calls are positional (pread, ReadFile at an offset): a pipe, a FIFO or a device without a position always
+    // goes through the I/O ring, which reads it as it comes (found by a FIFO on Linux: pread fails with ESPIPE)
+    private readonly bool _positional;
+
+    private static bool IsPositional(SafeFileHandle handle) =>
+        OperatingSystem.IsLinux() ? LinuxPositional(handle) : GetFileType(handle) == FILE_TYPE_DISK;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool LinuxPositional(SafeFileHandle handle) => Linux.lseek((int)handle.DangerousGetHandle(), 0, Linux.SEEK_CUR) >= 0;
 
     /// <summary>The handle a ring uses for this file: its own file object when possible (ring thread only).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -140,6 +151,8 @@ public sealed class RingFile : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal nint DirectHandleFor(RingThread ring, bool writeThrough)
     {
+        if (!_positional)
+            return 0;
         if (OperatingSystem.IsLinux())
             return HandleFor(ring); // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
         // A direct call saves about 15 µs per operation; the file object it needs costs an open (hundreds of µs behind
@@ -164,6 +177,8 @@ public sealed class RingFile : IDisposable
     /// </summary>
     internal nint CallerDirectHandleFor(RingThread ring, bool writeThrough)
     {
+        if (!_positional)
+            return 0;
         if (OperatingSystem.IsLinux())
             return _access == 0 || ring.Pool != Pool ? 0 : _handle; // positional calls on any descriptor, from any thread
         if (Volatile.Read(ref _operationsBeforeOwnHandles) < OwnHandlesAfter)

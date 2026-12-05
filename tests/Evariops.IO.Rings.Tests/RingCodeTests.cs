@@ -481,6 +481,8 @@ public sealed class RingCodeTests : IAsyncLifetime
                 }
             });
             callers = pool.Rings[0].CallerDirectOps;
+            if (callers < 50)
+                await Task.Delay(1100); // a direct call slower than 1 ms (a loaded machine) suspends them for a second
         }
 
         Assert.True(callers >= 50, $"only {callers} direct calls made by the caller");
