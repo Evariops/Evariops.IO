@@ -1,9 +1,10 @@
 # Ring code by contract: a ring never waits for code it did not admit
 
-Status: proposal, 5 December 2026. Not implemented. It replaces "Rings and drivers", whose implementation is kept
-at the tag `prototype-ring-drivers` and whose measurements are in the [appendix](#appendix-what-the-prototype-measured).
-The figures quoted here come from `main` and from that prototype. What this design costs is measured before it is
-written (see [Measurements that come first](#measurements-that-come-first)).
+Status: implemented on the branch `ring-code-contract` (5 December 2026), steps 0 to 3 and 6 of the
+[order of work](#order-of-work); the API (step 4) waits for its review, prepared resources (step 5) for a campaign of
+their own. It replaces "Rings and drivers", whose implementation is kept at the tag `prototype-ring-drivers` and whose
+measurements are in the [appendix](#appendix-what-the-prototype-measured). What the implementation measured is in
+[Results](#results); where it changed the proposal, the text says so.
 
 - [Summary](#summary)
 - [The problem](#the-problem)
@@ -16,6 +17,7 @@ written (see [Measurements that come first](#measurements-that-come-first)).
 - [What an application does to go fast](#what-an-application-does-to-go-fast)
 - [Measurements that come first](#measurements-that-come-first)
 - [Order of work](#order-of-work)
+- [Results](#results)
 - [Alternatives considered and dropped](#alternatives-considered-and-dropped)
 - [Appendix: what the prototype measured](#appendix-what-the-prototype-measured)
 - [Sources](#sources)
@@ -277,12 +279,27 @@ A direct call is a synchronous `ReadFile`, `pread` or flush made by a ring's thr
 nothing else is in flight. It stays where the thread that waits is the thread of the code that asked: on code
 rings. The code that issued the operation would wait for it in any case.
 
-On service rings it goes (rule 2). Whether an ordinary caller that issues single operations one after the other
-should make that call *on its own thread* is one of the variants measured first: it would serve a dependent flow
-with no hop at all, by blocking the caller's thread, not a ring.
+On service rings it goes (rule 2), and the caller makes it on its own thread (variant H3, retained): a dependent flow
+of ordinary code gets no hop at all, and blocks its own thread, never a ring. As built:
 
-A direct call that does not return holds its code ring. The existing guard stays: a call slower than a
-millisecond sends the ring back to its kernel ring for a second.
+- a service ring lends its direct handles to one caller at a time (a compare-and-swap) when it has nothing to batch
+  the operation with: nothing in flight, waiting or posted;
+- the operation completes before `ReadAsync` returns, through a pooled operation already completed, so that its
+  awaiter does not suspend; a leased read takes a buffer that was given back to that ring and not picked up yet;
+- a caller tries the ring of its thread's last direct call first (a flow of direct calls keeps its thread, and its
+  returned buffer waits there), then the round robin's ring, then a few more when it is such a flow or when the
+  routing leaves rings idle (Linux, adaptive rings);
+- an operation issued while one of the thread's direct results is not read yet goes through the ring, and so do the
+  thread's next 16: operations issued together stay concurrent;
+- files without a position (pipes, FIFOs) never use direct calls.
+
+The ring's own run of solo operations, which decides a code ring's direct calls, was first used for callers too. It
+failed under moderate concurrency: callers that passed through a ring broke its run, and no ring found it again
+(16 callers on Linux: no direct call). Counting the operations of the caller's thread failed as well: the thread pool
+runs many flows on one thread.
+
+A direct call that does not return holds its code ring, or its caller's thread. The existing guard stays: a call
+slower than a millisecond sends the ring back to its kernel ring for a second.
 
 ### A held ring says so
 
@@ -292,31 +309,37 @@ unnoticed, and that the culprit has a name.
 **The clock.** One word per code ring says "in application code since". The ring writes into it, before it runs
 a piece of ring code, the time it read after the previous piece; it reads the clock again when the piece returns,
 and clears the word. The cost is two stores and one clock read per piece: the accounting `main` does for ordinary
-code in the adaptive mode, and does not do for ring code. It is measured against ring code without it.
+code in the adaptive mode, and does not do for ring code. Measured: two clock reads per piece cost 5 % on a null
+device; one is within the noise on Windows (−4 %), −6 % on Linux, and invisible on real reads. The library's own
+work inside a piece (opening a ring's handle of a file, a direct call that completed) and the collector's pauses are
+not counted.
 
 **Who reports**, in the order of what they cover:
 
 - *The ring itself, when the piece returns.* Always available, covers every case that ends.
 - *Whoever has business with that ring while it lasts*, and finds the stamp old: another ring at its regulation
-  pass (every 64 turns and after each sleep), a thread that posts to the held ring, `DisposeAsync`. No thread is
-  created to watch. In a pool that is otherwise idle, nobody may pass: the report then comes with the return.
-- *The thread itself, as it starts to wait*, for managed waits (cases 2 and 4). A ring's
-  `SynchronizationContext` asks to be told of waits. It performs the wait as asked, in two steps: up to the
-  threshold, then, if the wait has not ended, a report and the rest of the wait. This needs no observer and names
-  a deadlock on the ring's own operation while it happens. It sees managed waits only (measured on .NET 8, 10 and
-  11): `Thread.Sleep`, system calls and native code are covered by the clock.
+  pass (every 64 turns and after each sleep; one of them every 10 ms), a thread that posts to the held ring,
+  `DisposeAsync`. No thread is created to watch, and an idle ring passes there at least once a second: its wait ends
+  after a second at most.
 
-**What a report says.** The ring; how long; whether the thread computed or waited (its cycle time); and the code:
-the `async` method whose state machine was resumed (the box given to `OnCompleted` names it), or the delegate that
-was posted. It names the first link of an `await` chain, which is not always the one that blocks.
+The proposal had a third reporter, the thread itself as it starts a managed wait (the ring's
+`SynchronizationContext` asking to be told of waits). It was not written: since an idle ring passes at its regulation
+at least once a second, the peers see every hold while it lasts, and that reporter would only have been faster for
+managed waits, at the price of a wait relayed by the library.
+
+**What a report says.** The ring; how long; whether it still holds it; and the code: the `async` method whose state
+machine was resumed (the box given to `OnCompleted` names it), the local function or the method a lambda is in, or
+the delegate that was posted. It names the first link of an `await` chain, which is not always the one that blocks.
+Whether the thread computed or waited is not said (it would need a system call per piece).
 
 **Where it goes.** An `EventSource` event, with a bounded rate, and two instruments of the existing meter: the
 number of holds and the time held. The pool's statistics show, on request, the rings that are held at that
 moment. No logging abstraction is needed.
 
 **At compile time.** `EVA1001` already rejects a synchronous wait on an operation of the library, which is case 4
-in its direct form. A new diagnostic reports the blocking calls written in ring code: `Thread.Sleep`, `Wait` and
-`Result` on any task, synchronous I/O. It reads the source it is given; no guarantee depends on it.
+in its direct form. `EVA1003` (a warning) reports the blocking calls written in a lambda or a local function given to
+`RingPool.Run`: `Thread.Sleep`, waits on tasks, wait handles and slim primitives, the result of a task not awaited,
+synchronous file calls. It reads the source it is given; no guarantee depends on it.
 
 Thresholds: one for counting a hold, one for reporting it. First values: 400 µs, which is what `main` already
 counts as an overrun, and 25 ms, the default of Seastar's reactor-stall detector. Both are set from measurements
@@ -353,8 +376,8 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 3. The continuations of the ring code of one ring never run in parallel with each other, and always run on the
    same thread.
 4. The path does not depend on how the neighbours behave: there is no regime to fall into under stress.
-5. Ring code that holds its thread is reported with its name: always when it returns, and while it lasts when it
-   is a managed wait or when anything else passes by that ring.
+5. Ring code that holds its thread for more than 25 ms is reported once with its name: while it lasts (seen by the
+   other rings within a second at most), or when it returns.
 
 **Limits, stated rather than hidden**
 
@@ -368,9 +391,10 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 6. Ordinary code that blocks is the thread pool's business. The pool replaces a blocked worker slowly (0.4 to 1 s
    measured, then one or two threads per second); the library's own threads keep completions flowing meanwhile,
    as today.
-7. A report names the first link of an `await` chain. A hold that is neither a managed wait nor observed by
-   anybody is reported when it ends, and never if it never ends: the pool's statistics still show the ring as
-   held to whoever asks.
+7. A report names the first link of an `await` chain.
+8. Under heavy concurrency the hand-off costs more than .NET's own asynchronous file I/O on Windows (256 callers:
+   about 700K reads per second against 890K for `RandomAccess.ReadAsync`): a completion port wakes the worker that
+   runs the continuation, where a service ring hands it over and must then be woken for the next operation.
 
 ## What it costs
 
@@ -392,15 +416,13 @@ good consumers read 239K to 249K per second instead of 303K to 318K, the same 22
 that price always, and never more: the worst wait of a good consumer no longer includes anybody's sleep (61 ms
 today in that case, 126 ms next to ring code that sleeps).
 
-**Not measured yet**, and measured first:
-
-- the hop at low concurrency, where it weighs most on latency; in particular the dependent flow that `main`
-  serves with direct calls on the ring (40.9K reads per second);
-- a hand-off in batches: today each continuation is one entry in the pool's global queue;
-- the cost on Linux.
+**Measured since** (see [Results](#results)): with 1 to 16 callers the hop is gone, thanks to the direct calls of
+callers; with 256 callers it costs 30 % on Windows and 9 % on Linux; next to a thread pool busy with CPU work, 39 %
+on Windows. A hand-off in batches gains nothing: the cost is not the pool's queue but the wake-up of the ring that the
+next operation needs.
 
 **Ring code: what it costs on `main`, plus a stamp.** No control word, no queue between the completion and the
-continuation. Two stores and a clock read per piece of ring code; to be confirmed as lost in the noise.
+continuation. Two stores and a clock read per piece of ring code: within the noise on real I/O.
 
 **Threads.** Up to N more, asleep unless ring code runs.
 
@@ -448,17 +470,64 @@ After the roles are in place, the consumer family is the acceptance test:
 
 0. **Freeze the prototype.** Done: tag `prototype-ring-drivers`. The implementation of this spec starts from
    `main`; the prototype is not merged.
-1. **Measure** (previous section). Output: the hand-off to implement, and the price of the default.
-2. **Roles.** Code rings, the routing of rule 1, the hand-off of rule 2 (including contexts and schedulers), no
-   direct call on service rings. The consumer benchmarks and the hold tests come over from the prototype.
-3. **A held ring says so.** The stamp, the reports, the event and the instruments, the wait notification, the
-   analyzer diagnostic.
-4. **API.** With its own review: a return type that declares ring code (an `async` method builder), the new units,
-   the number of code rings as an option. Nothing public changes before this step.
-5. **Prepared resources.** Registered buffers for the memory callers bring, `min_wait`, each behind an A/B on
-   Linux.
-6. **Documents.** The guide ("Where your code runs"), the design notes, the performance and benchmark pages,
-   re-based on the new default.
+1. **Measure** (previous section). Done: H0 and H3 retained, H1 dropped (no gain), H2 not needed for the decision.
+2. **Roles.** Done: code rings, the routing of rule 1, the hand-off of rule 2 (including contexts and schedulers), no
+   direct call made by a service ring, direct calls made by callers. The consumer benchmarks and the hold tests came
+   over from the prototype.
+3. **A held ring says so.** Done: the stamp, the reports, the event and the instruments, the placement of `Run`, the
+   analyzer diagnostic. Not the wait notification (see above).
+4. **API.** Not started, with its own review: a return type that declares ring code (an `async` method builder),
+   the new units, the number of code rings as an option. Nothing public changed.
+5. **Prepared resources.** Not started: registered buffers for the memory callers bring, `min_wait`, each behind an
+   A/B on Linux.
+6. **Documents.** Done for the guide, the design notes and the benchmark page. The performance tables say they were
+   measured before the code rings, with the new figures beside them, until the next campaign measures them again.
+
+## Results
+
+All on 5 December 2026, a shared machine (one to three busy cores besides the benchmark): orders of magnitude, a few
+alternated passes each. Windows: NVMe, .NET 10. Linux: WSL 2, 16 cores, a RAM-backed device with a 50 µs latency.
+
+**Random 4 KiB reads, ordinary code against code on a ring and the engine before the code rings:**
+
+| Callers | `main` (adaptive inline) | Ordinary code | Code on a ring | `RandomAccess.ReadAsync` |
+|---|---|---|---|---|
+| Windows, 1 | 11.0K | 10.8K (98 % direct calls) | 11.0K | 9.9K |
+| Windows, 16 | 172K | 176K (100 %) | 175K | 158K |
+| Windows, 256 | 990K | 690K | 1.05M | 888K |
+| Linux, 1 | 12.9K | 12.6K (100 %) | 12.7K | |
+| Linux, 16 | 215K | 180K (99 %) | 178K | |
+| Linux, 256 | 1.10M | 1.01M | 1.16M | |
+
+**Consumers, good next to bad** (Windows, 4 rings, 64 good consumers, 4 bad ones holding their thread 50 ms after
+each read; reads per second of the good ones, and their longest read):
+
+| Case | `main` | Ring code by contract |
+|---|---:|---:|
+| Good consumers alone, ordinary code | 348K, 4 ms | 259K, 3 ms |
+| Good consumers alone, ring code | 341K | 355K |
+| + bad ring code that sleeps | 1.2K, 126 ms | 267K, 3 ms |
+| + bad ring code that computes | 1.4K, 102 ms | 251K, 3 ms |
+| + bad ring code that waits on an event | 1.1K, 126 ms | 261K, 3 ms |
+| + bad ring code in synchronous reads | 0.9K, 128 ms | 249K, 3 ms |
+| + bad ordinary code that sleeps | 237K, 61 ms | 250K, 4 ms |
+| + bad ordinary code that waits for its own pool | (deadlock, not measured) | 254K, 2 ms |
+| + 16 bad ring consumers that sleep 5 ms | 1.1K, 126 ms | 257K, 3 ms |
+| Good and bad ring code on the same rings | 1.3K, 126 ms | 1.3K, 126 ms (limit 2) |
+
+The good consumers read 250K to 267K per second whatever their neighbours do: the constant work the design aimed at.
+
+**Other workloads** (Windows, against `main`): scans, writers (1 and 16), durable commits from the thread pool and ring
+code unchanged; 256 callers with 5 µs of CPU per block −30 % (502K, ring code 938K); next to a thread pool busy with
+CPU work −39 % (355K, ring code 573K, .NET 54K); next to a starved pool, at the level of the hand-off measured before
+(about 500K, .NET 220 per second).
+
+**Tests**: 200 on each runtime (8, 10, 11), Windows and Linux, io_uring and worker threads, including 28 for the
+contract (seven ways to hold a thread, from ordinary code and from ring code; code rings; held rings and their
+reports) and the analyzer's.
+
+**Found on the way**: a direct call on a file without a position (a FIFO) failed with `ESPIPE`; it was hidden in
+`main` by the five solo operations a ring waits for before calling directly.
 
 ## Alternatives considered and dropped
 
@@ -466,6 +535,9 @@ After the roles are in place, the consumer family is the acceptance test:
 |---|---|
 | Take the ring over when its thread is held (the prototype) | See [What the prototype taught](#what-the-prototype-taught). |
 | Keep the adaptive mode as the default on service rings | Unknown code is still admitted: one continuation still holds a shared ring for as long as it lasts, once per hundred times its length; and the mode changes regime under stress. It stays as an internal option: if the price of the hand-off is refused once measured, going back is one line, and rules 1 and 3 stand without it. |
+| Hand continuations over in batches (H1) | No gain with 256 callers (700K with and without): the cost is not the pool's queue. |
+| A service ring that spins for the operations coming back after a hand-off | Nothing with 1 and 16 callers (they come back after more than 30 µs), 7 % fewer reads with 256. |
+| Post to a sleeping ring with operations in flight without waking it | +15 % with 256 callers on Windows, but the delay of a posted operation is bounded only by the ring's next completion (a long flush in flight), and Windows has no wait short enough to bound it otherwise. To reopen on Linux, where a wait can be bounded to the microsecond. |
 | Admit the flows that proved short (a probation per call site) | What a flow did a thousand times says nothing of the next time. A table per site, and the same incident, later. |
 | Pump the ring from inside a managed wait | Covers cases 2 and 4 only, and runs continuations nested in a wait. The notification is kept to report, not to repair. |
 | Throw when ring code enters a wait | Sees managed waits only, and cannot know whether the wait will be long. Possible later as a development switch. |
