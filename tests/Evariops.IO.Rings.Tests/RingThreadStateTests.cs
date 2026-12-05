@@ -1,0 +1,130 @@
+using System.Globalization;
+
+namespace Evariops.IO.Rings.Tests;
+
+/// <summary>
+/// Ordinary code that resumes inline on a service ring (the adaptive mode) runs on the ring's thread: what it changes on
+/// that thread must not reach the next caller's code there. One continuation changes something, the next one on the same
+/// ring looks.
+/// </summary>
+[Collection("Alone")]
+public sealed class RingThreadStateTests : IAsyncLifetime
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-threadstate-" + Guid.NewGuid().ToString("N"));
+    private string _path = "";
+    private static readonly AsyncLocal<string?> s_local = new();
+
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_dir);
+        _path = Path.Combine(_dir, "blocks.bin");
+        File.WriteAllBytes(_path, new byte[16 * 4096]);
+        return Task.CompletedTask;
+    }
+
+    public Task DisposeAsync()
+    {
+        Directory.Delete(_dir, recursive: true);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>What the second continuation sees on the ring, before and after the first one changed it.</summary>
+    private async Task<(T Before, T After)> SeenAfterAnother<T>(Action change, Func<T> observe)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ExternalContinuations = ExternalContinuations.Adaptive });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+
+        // A continuation that is not resumed inline (the ring's first pieces are compiled on the way and count as an
+        // overrun, which suspends inline resumption for a while) acts nowhere and is tried again
+        async Task<T> OnTheRing(Action? act)
+        {
+            for (int attempt = 0; attempt < 300; attempt++)
+            {
+                (bool inline, T seen) = await Task.Run(async () =>
+                {
+                    using (IoLease lease = await file.ReadAsync((attempt % 16) * 4096L, 4096))
+                    {
+                    }
+
+                    if (RingThread.Current?.Index != 0)
+                        return (false, default(T)!);
+                    act?.Invoke();
+                    return (true, observe());
+                });
+                if (inline)
+                    return seen;
+                await Task.Delay(10);
+            }
+
+            throw new Xunit.Sdk.XunitException("never resumed inline on the ring");
+        }
+
+        T before = await OnTheRing(null);
+        await OnTheRing(change);
+        T after = await OnTheRing(null);
+        return (before, after);
+    }
+
+    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    public async Task Thread_priority_set_by_ordinary_code_does_not_reach_the_next_caller()
+    {
+        (ThreadPriority before, ThreadPriority after) = await SeenAfterAnother(() => Thread.CurrentThread.Priority = ThreadPriority.Lowest, () => Thread.CurrentThread.Priority);
+        Assert.Equal(before, after);
+    }
+
+    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    public async Task A_ring_thread_made_foreground_by_ordinary_code_is_background_again_for_the_next_caller()
+    {
+        (bool before, bool after) = await SeenAfterAnother(() => Thread.CurrentThread.IsBackground = false, () => Thread.CurrentThread.IsBackground);
+        Assert.True(before);
+        Assert.Equal(before, after);
+    }
+
+    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    public async Task A_ring_thread_renamed_by_ordinary_code_keeps_its_name_for_the_next_caller()
+    {
+        (string? before, string? after) = await SeenAfterAnother(
+            () =>
+            {
+                try
+                {
+                    Thread.CurrentThread.Name = "renamed by a caller";
+                }
+                catch (InvalidOperationException)
+                {
+                    // the runtime refuses a second name: nothing can leak
+                }
+            },
+            () => Thread.CurrentThread.Name);
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task A_culture_set_by_ordinary_code_does_not_reach_the_next_caller()
+    {
+        (string before, string after) = await SeenAfterAnother(() => CultureInfo.CurrentCulture = new CultureInfo("fr-FR"), () => CultureInfo.CurrentCulture.Name);
+        Assert.Equal(before, after);
+    }
+
+    [Fact]
+    public async Task An_async_local_set_by_ordinary_code_does_not_reach_the_next_caller()
+    {
+        (string? before, string? after) = await SeenAfterAnother(() => s_local.Value = "left by a caller", () => s_local.Value);
+        Assert.Null(before);
+        Assert.Null(after);
+    }
+
+    [Fact]
+    public async Task A_flow_suppressed_by_ordinary_code_does_not_reach_the_next_caller()
+    {
+        (bool before, bool after) = await SeenAfterAnother(
+            () =>
+            {
+                ExecutionContext.SuppressFlow(); // never restored: the caller's bug
+                s_local.Value = "left by a caller";
+            },
+            () => ExecutionContext.IsFlowSuppressed() || s_local.Value is not null);
+        Assert.False(before);
+        Assert.False(after);
+    }
+}

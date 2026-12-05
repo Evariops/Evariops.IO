@@ -137,6 +137,12 @@ internal static partial class Quick
             foreach (Api api in modes)
                 yield return new($"i.work.w{work}.{Id(api)}", $"256 callers, {work} µs of CPU per block · {Name(api)}", () => Callers(api, 256, work));
 
+        // The same heavy work at low concurrency, where a hop per block is not hidden by the queue
+        foreach (int callers in new[] { 1, 16 })
+            foreach (int work in new[] { 50, 500 })
+                foreach (Api api in modes)
+                    yield return new($"i.work.c{callers}.w{work}.{Id(api)}", $"{callers} caller{(callers == 1 ? "" : "s")}, {work} µs of CPU per block · {Name(api)}", () => Callers(api, callers, work));
+
         // The rest of the application starves the thread pool while 64 callers read
         foreach (Api api in modes)
             yield return new($"i.starved.{Id(api)}", $"64 callers, thread pool starved · {Name(api)}", () => Callers(api, 64, pressure: Pressure.Starved));
