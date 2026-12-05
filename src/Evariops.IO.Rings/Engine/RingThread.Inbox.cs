@@ -69,7 +69,16 @@ internal sealed partial class RingThread
             _inboxBatch = item.NextInInbox;
             item.NextInInbox = null; // before it runs: it may be posted again
             any = true;
-            item.Execute();
+            if (item.IsApplicationCode)
+            {
+                long since = EnterCode(item); // a code ring times the application's code (RingThread.Held)
+                item.Execute();
+                LeaveCode(since);
+            }
+            else
+            {
+                item.Execute();
+            }
         }
 
         return any;
@@ -122,6 +131,8 @@ internal sealed partial class RingThread
         }
 
         Wake();
+        if (_codeRing)
+            ReportIfHeld(); // what is posted waits behind the code that holds the ring: said while it lasts
         return true;
     }
 

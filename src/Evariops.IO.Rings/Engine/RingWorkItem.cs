@@ -7,6 +7,12 @@ internal abstract class RingWorkItem
     internal RingWorkItem? NextInInbox;
 
     public abstract void Execute();
+
+    /// <summary>Whether the item runs the application's code (a body of RingPool.Run, a posted callback): a code ring times it.</summary>
+    internal virtual bool IsApplicationCode => false;
+
+    /// <summary>The code it runs, for a report (RingEvents).</summary>
+    internal virtual string Describe() => GetType().Name;
 }
 
 /// <summary>Receives the completion of operations it issued (enumerators, writers) instead of an awaiter.</summary>
@@ -32,6 +38,10 @@ internal sealed class RunItem<T>(Func<ValueTask<T>> body) : RingWorkItem
     private readonly ExecutionContext? _context = ExecutionContext.Capture();
 
     public Task<T> Task => _completion.Task;
+
+    internal override bool IsApplicationCode => true;
+
+    internal override string Describe() => RingEvents.Describe(body) + " (started by RingPool.Run)";
 
     public override void Execute()
     {

@@ -23,6 +23,11 @@ internal sealed class RingSynchronizationContext(RingThread ring) : Synchronizat
 
     private sealed class PostedCallback(SendOrPostCallback callback, object? state) : RingWorkItem
     {
+        internal override bool IsApplicationCode => true;
+
+        // A continuation posted back to the ring (an await of a timer, a socket...): its state names the async method
+        internal override string Describe() => RingEvents.Describe(state is not null ? state : callback) + " (posted to the ring's context)";
+
         public override void Execute() => callback(state);
     }
 }

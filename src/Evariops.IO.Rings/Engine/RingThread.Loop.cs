@@ -17,6 +17,8 @@ internal sealed partial class RingThread
     private void Regulate(long now)
     {
         _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
+        if (_codeRing)
+            _pausedAtRegulate = GC.GetTotalPauseDuration(); // the same for a piece of ring code (RingThread.Held)
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
         {
             _nextContentionSample = now + Stopwatch.Frequency / 100;
@@ -25,6 +27,7 @@ internal sealed partial class RingThread
 
         if (!_codeRing)
             Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
+        Pool.WatchCodeRings(now);           // a code ring held by its code is reported while it lasts (RingThread.Held)
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -74,6 +77,7 @@ internal sealed partial class RingThread
                 if ((++Turns & 63) == 0)
                     Regulate(Stopwatch.GetTimestamp()); // a ring that never sleeps still lets the pool adapt
                 _inlineStamp = 0; // a new turn: a new inline budget
+                _codeStamp = 0;   // and the next piece of ring code reads the clock (it may follow a submission, a sleep)
                 bool progress = DrainInbox();
                 progress |= DrainReturnedBuffers();
                 if (_slotWaits.Count + _bufferWaits.Count > 0)

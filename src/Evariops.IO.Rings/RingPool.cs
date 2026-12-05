@@ -191,8 +191,13 @@ public sealed record RingPoolOptions
 internal readonly struct RingPoolStatistics
 {
     internal RingPoolStatistics(long operations, long direct, long inline, long handedOver, long overruns, long stalls, long submissions, long sleeps,
-        long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings)
+        long refused, int inFlight, int waiting, long kernelCalls, long wakeups, long waitTimeouts, int activeRings,
+        long holds = 0, double heldMilliseconds = 0, long holdReports = 0, int heldRings = 0)
     {
+        RingCodeHolds = holds;
+        RingCodeHeldMilliseconds = heldMilliseconds;
+        RingCodeHoldReports = holdReports;
+        HeldCodeRings = heldRings;
         KernelCalls = kernelCalls;
         Wakeups = wakeups;
         WaitTimeouts = waitTimeouts;
@@ -257,6 +262,18 @@ internal readonly struct RingPoolStatistics
 
     /// <summary>Rings that callers outside the pool are routed to right now: fewer than the pool's rings under light load (a gauge).</summary>
     public int ActiveRings { get; }
+
+    /// <summary>Pieces of code that lives on a ring that held their ring for more than 400 µs (they blocked or computed): the ring's other code waited.</summary>
+    public long RingCodeHolds { get; }
+
+    /// <summary>The time those pieces held their rings.</summary>
+    public double RingCodeHeldMilliseconds { get; }
+
+    /// <summary>Holds of more than 25 ms reported (the event RingCodeHeld of the event source Evariops-IO-Rings), while they lasted or when they ended.</summary>
+    public long RingCodeHoldReports { get; }
+
+    /// <summary>Code rings that their code holds right now, for more than 400 µs (a gauge).</summary>
+    public int HeldCodeRings { get; }
 }
 
 /// <summary>
@@ -517,9 +534,49 @@ public sealed class RingPool : IAsyncDisposable
         return Task.WhenAll(tasks);
     }
 
-    /// <summary>The next code ring, round robin (created the first time it is needed).</summary>
-    internal RingThread NextCodeRing() =>
-        CodeRing((int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)_codeRings.Length));
+    /// <summary>
+    /// The next code ring, round robin (created the first time it is needed), passing over the rings that their code holds
+    /// now: new code does not wait behind it. If every one is held, the next one all the same.
+    /// </summary>
+    internal RingThread NextCodeRing()
+    {
+        int count = _codeRings.Length;
+        int first = (int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)count);
+        RingThread ring = CodeRing(first);
+        for (int k = 1; k < count && ring.IsHeld; k++)
+        {
+            RingThread other = CodeRing((first + k) % count);
+            if (!other.IsHeld)
+                return other;
+        }
+
+        return ring;
+    }
+
+    // The watch of the code rings (RingThread.Held): one ring at a time looks at them, once per period
+    private static readonly long s_watchPeriod = Stopwatch.Frequency / 100;
+    private long _nextWatch;
+    private int _watchCollections;
+
+    /// <summary>
+    /// Any ring, at its regulation (every 64 turns, and after each sleep: at least once a second): every 10 ms one of them
+    /// reports the code rings that their code holds for long. Not right after a collection, which stopped them all.
+    /// </summary>
+    internal void WatchCodeRings(long now)
+    {
+        long next = Volatile.Read(ref _nextWatch);
+        if (now < next || Interlocked.CompareExchange(ref _nextWatch, now + s_watchPeriod, next) != next)
+            return;
+        int collections = GC.CollectionCount(0);
+        if (collections != Volatile.Read(ref _watchCollections))
+        {
+            Volatile.Write(ref _watchCollections, collections);
+            return;
+        }
+
+        for (int i = 0; i < _codeRings.Length; i++)
+            Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
+    }
 
     /// <summary>
     /// Code ring <paramref name="index"/>, created and started if it does not exist yet. Lock-free: whoever installs its
@@ -781,10 +838,14 @@ public sealed class RingPool : IAsyncDisposable
     internal RingPoolStatistics GetStatistics()
     {
         long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, refused = 0;
-        long kernelCalls = 0, wakeups = 0, timeouts = 0;
-        int inFlight = 0, waiting = 0;
+        long kernelCalls = 0, wakeups = 0, timeouts = 0, holds = 0, heldTicks = 0, reports = 0;
+        int inFlight = 0, waiting = 0, held = 0;
         foreach (RingThread ring in AllRings)
         {
+            holds += Volatile.Read(ref ring.Holds);
+            heldTicks += Volatile.Read(ref ring.HeldTicks);
+            reports += ring.HoldReports;
+            held += ring.IsHeld ? 1 : 0;
             long callers = ring.CallerDirectOps; // completed on the callers' threads, not by the ring
             operations += Volatile.Read(ref ring.Completions) + callers;
             direct += Volatile.Read(ref ring.DirectOps) + callers;
@@ -803,7 +864,7 @@ public sealed class RingPool : IAsyncDisposable
         }
 
         return new RingPoolStatistics(operations, direct, inline, handedOver, overruns, stalls, submissions, sleeps, refused, inFlight, waiting,
-            kernelCalls, wakeups, timeouts, Volatile.Read(ref _active));
+            kernelCalls, wakeups, timeouts, Volatile.Read(ref _active), holds, heldTicks * 1000.0 / Stopwatch.Frequency, reports, held);
     }
 
     /// <summary>Total cycles consumed by the ring threads (kernel time on their behalf included). Linux: nanoseconds of CPU time.</summary>
@@ -834,7 +895,11 @@ public sealed class RingPool : IAsyncDisposable
         foreach (RingThread ring in rings)
             ring.Stop();
         foreach (RingThread ring in rings)
+        {
+            if (ring.IsCodeRing)
+                ring.ReportIfHeld(); // the disposal waits for code that holds its ring: said, not hidden
             await ring.Exited.ConfigureAwait(false);
+        }
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
         if (s_shared == this)

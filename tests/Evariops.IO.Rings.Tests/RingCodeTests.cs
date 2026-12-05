@@ -519,3 +519,156 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(ringReads >= 40, $"only {ringReads} reads through the ring for 40 pairs");
     }
 }
+
+/// <summary>A held ring says so (docs/spec-ring-code.md): counted when the code returns, reported with its name while it lasts.</summary>
+[Collection("Alone")]
+public sealed class HeldRingTests : IAsyncLifetime
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-held-" + Guid.NewGuid().ToString("N"));
+    private string _path = "";
+
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_dir);
+        _path = Path.Combine(_dir, "blocks.bin");
+        File.WriteAllBytes(_path, new byte[64 * 4096]);
+        return Task.CompletedTask;
+    }
+
+    public Task DisposeAsync()
+    {
+        Directory.Delete(_dir, recursive: true);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Collects the events of the library while it lives.</summary>
+    private sealed class Listener : System.Diagnostics.Tracing.EventListener
+    {
+        public readonly List<string> Held = [];
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Warning);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName == "RingCodeHeld")
+            {
+                lock (Held)
+                    Held.Add($"{e.Payload![3]}|{e.Payload[4]}|{e.Payload[2]:F0}");
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Ring_code_that_holds_its_ring_is_reported_with_its_name_while_it_lasts()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+
+        async ValueTask HoldsItsRing()
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            Thread.Sleep(1200); // longer than the second an idle ring sleeps: its peers look at it meanwhile
+        }
+
+        await pool.Run(HoldsItsRing);
+
+        RingPoolStatistics statistics = pool.GetStatistics();
+        Assert.True(statistics.RingCodeHolds >= 1);
+        Assert.True(statistics.RingCodeHeldMilliseconds >= 1000, $"held {statistics.RingCodeHeldMilliseconds:N0} ms");
+        Assert.Equal(1, statistics.RingCodeHoldReports); // once per hold: while it lasted, not again when it ended
+        lock (listener.Held)
+        {
+            string report = Assert.Single(listener.Held);
+            Assert.StartsWith("True|", report); // still holding it when reported
+            Assert.Contains("HoldsItsRing", report);
+        }
+    }
+
+    [Fact]
+    public async Task A_hold_too_short_to_report_is_still_counted_when_the_code_returns()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        async ValueTask Piece(int sleep)
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            Thread.Sleep(sleep); // 10 ms: above the 400 µs that count, below the 25 ms that are reported
+        }
+
+        await pool.Run(() => Piece(0)); // compiled on the way, with the ring's first pieces: not what is measured
+        RingPoolStatistics before = pool.GetStatistics();
+        await pool.Run(() => Piece(10));
+
+        RingPoolStatistics after = pool.GetStatistics();
+        Assert.True(after.RingCodeHolds > before.RingCodeHolds);
+        Assert.Equal(before.RingCodeHoldReports, after.RingCodeHoldReports);
+    }
+
+    [Fact]
+    public async Task Healthy_ring_code_is_never_reported()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        Task Reads() => pool.ForEachRing(async ring =>
+        {
+            for (int i = 0; i < 2000; i++)
+            {
+                using IoLease lease = await file.ReadAsync((i % 64) * 4096L, 4096);
+            }
+        });
+
+        await Reads(); // the first pieces of a new ring and of new code are compiled on the way: a hold or two each
+        long warmUp = pool.GetStatistics().RingCodeHolds;
+        await Reads();
+
+        RingPoolStatistics statistics = pool.GetStatistics();
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held);
+        Assert.True(statistics.RingCodeHoldReports == 0, $"reported: {reports}");
+        Assert.True(warmUp <= 2 * 2, $"{warmUp} holds while two rings warmed up");
+        Assert.True(statistics.RingCodeHolds - warmUp <= 4, $"{statistics.RingCodeHolds - warmUp} holds of 4,000 pieces of warm code that never blocks (a preemption or an interrupt may count a few)");
+        Assert.Equal(0, statistics.HeldCodeRings);
+    }
+
+    [Fact]
+    public async Task Run_places_new_code_on_a_ring_that_its_code_does_not_hold()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        var holding = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim();
+        Task holder = pool.Run(async () =>
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            holding.SetResult(RingThread.Current!.Index);
+            release.Wait();
+        });
+        int held = await holding.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(5); // past the 400 µs from which a ring counts as held
+
+        var placed = new List<int>();
+        for (int i = 0; i < 4; i++)
+            placed.Add(await pool.Run(() => ValueTask.FromResult(RingThread.Current!.Index)).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, pool.GetStatistics().HeldCodeRings);
+        release.Set();
+        await holder;
+
+        Assert.DoesNotContain(held, placed);
+    }
+}

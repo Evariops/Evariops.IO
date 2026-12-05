@@ -32,6 +32,8 @@ internal static class RingMetrics
         Counter("evariops.io.rings.continuations.overruns", "{continuation}", "Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code after an await.", r => Volatile.Read(ref r.InlineOverruns));
         Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", r => Volatile.Read(ref r.PoolStalls));
         Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", r => r.WaitTimeouts);
+        Counter("evariops.io.rings.ring_code.holds", "{hold}", "Pieces of code that lives on a ring that held their ring for more than 400 µs: blocking or CPU-heavy code started with RingPool.Run.", r => Volatile.Read(ref r.Holds));
+        Counter("evariops.io.rings.ring_code.held_time", "ms", "The time code that lives on a ring held its ring, in pieces of more than 400 µs.", r => Volatile.Read(ref r.HeldTicks) * 1000 / System.Diagnostics.Stopwatch.Frequency);
     }
 
     /// <summary>Adds a pool that has started; returns its number, the value of its <see cref="PoolTag"/>.</summary>

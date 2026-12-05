@@ -90,7 +90,7 @@ internal sealed partial class RingThread
     }
 
     // (Grouping these by writer, 128 bytes apart, made no difference at 16 or 256 callers.)
-    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    [StructLayout(LayoutKind.Explicit, Size = 320)]
     private struct Shared
     {
         [FieldOffset(64)] public long PostedOps;       // by the threads that post
@@ -111,6 +111,12 @@ internal sealed partial class RingThread
         [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
         [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
         [FieldOffset(208)] public long CallerDirectOps; // single operations callers ran on their own threads
+
+        // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
+        [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
+        [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report
+        [FieldOffset(272)] public long ReportedSince;   // the start of the last piece reported while it lasted (once per piece)
+        [FieldOffset(280)] public long HoldReports;     // holds reported, by whoever saw them
     }
 
     private long _nextContentionSample;

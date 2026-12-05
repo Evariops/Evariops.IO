@@ -37,6 +37,7 @@ internal sealed partial class RingThread
         ReleaseDirectClaim(); // before the completion: the awaiter it resumes may issue the next direct call
 
         long t1 = Stopwatch.GetTimestamp();
+        ExcludeFromCode(t1); // waiting for its own operation, alone on the ring, is not holding the ring (one that never returns shows)
         if (t1 - t0 > _directSlowTicks)
             _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0)); // the ring waited for the device, it did not work

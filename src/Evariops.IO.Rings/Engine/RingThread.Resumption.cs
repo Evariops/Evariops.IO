@@ -143,9 +143,12 @@ internal sealed partial class RingThread
     /// </summary>
     internal void ExcludeFromInline()
     {
-        if (_inlineStamp == 0)
+        if (_inlineStamp == 0 && _codeDepth == 0)
             return;
         long now = Stopwatch.GetTimestamp();
+        ExcludeFromCode(now); // nor of the piece of ring code that issued it (RingThread.Held)
+        if (_inlineStamp == 0)
+            return;
         _inlineStamp = now;
         _inlineTurnStart = now;
     }

@@ -243,10 +243,12 @@ internal struct RingCompletionCore
         ExternalContinuations mode = _pinned || ownRing ? ExternalContinuations.Inline : ring.ExternalMode;
         if (mode == ExternalContinuations.Inline)
         {
+            long since = ring.EnterCode(state); // a code ring times its code (RingThread.Held); nothing on a service ring
             if (_executionContext is null)
                 continuation(state);
             else
                 new Invocation(continuation, state, _executionContext).Invoke();
+            ring.LeaveCode(since);
         }
         else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
         {
@@ -279,11 +281,19 @@ internal struct RingCompletionCore
         }
 
         if (forceAsync)
+        {
             Hand(carrier, continuation, state); // through the carrier, the context restored by RunQueued
-        else if (_executionContext is null)
+            return;
+        }
+
+        // Inline: the awaiter lives on the ring that completes it (a scan, a log, a writer completing code of its ring)
+        RingThread? current = RingThread.Current;
+        long since = current?.EnterCode(state) ?? 0;
+        if (_executionContext is null)
             continuation(state);
         else
             new Invocation(continuation, state, _executionContext).Invoke();
+        current?.LeaveCode(since);
     }
 
     /// <summary>The continuation goes to the awaiter's context or task scheduler.</summary>
@@ -317,5 +327,10 @@ internal struct RingCompletionCore
         private void InvokeHere() => continuation(state);
 
         public override void Execute() => Invoke();
+
+        // Posted to its ring (an awaiter that lives there, completed before it registered): the awaiter's code
+        internal override bool IsApplicationCode => true;
+
+        internal override string Describe() => RingEvents.Describe(state ?? continuation);
     }
 }
