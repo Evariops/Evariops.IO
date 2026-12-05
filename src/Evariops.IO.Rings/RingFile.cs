@@ -789,7 +789,7 @@ public sealed class RingFile : IDisposable
     /// <summary>
     /// Not on a ring (code there makes its direct calls on its ring), nothing to cancel, and the last direct result of
     /// this thread was read: operations issued before reading the results of the previous ones are issued together,
-    /// and must stay concurrent.
+    /// and must stay concurrent (<see cref="DirectGuard"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool MayCallDirect(RingThread ring, CancellationToken cancellationToken) =>
@@ -798,14 +798,21 @@ public sealed class RingFile : IDisposable
     /// <summary>
     /// The synchronous call of a single operation, made on the caller's thread when the ring would have made it on its
     /// own (<see cref="RingThread.TryBeginCallerDirect"/>). Returns the operation, completed before it is returned: its
-    /// awaiter does not suspend, and reading its result releases this thread's guard (<see cref="DirectGuard"/>). Null:
-    /// the operation goes through the ring. A leased read takes a buffer given back to the ring and not picked up yet,
-    /// or goes through the ring when there is none.
+    /// awaiter does not suspend, and reading its result releases this thread's guard. Null: the operation goes through
+    /// the ring. A leased read takes a buffer given back to the ring and not picked up yet, or goes through the ring when
+    /// there is none.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private IoOp? CallDirect(RingThread ring, OpKind kind, long offset, int length, nint memory, bool lease = false, bool writeThrough = false, int flushMode = 0)
     {
-        if (!ring.TryBeginCallerDirect(this, writeThrough, out nint handle))
+        // Flows that each issue one operation at a time meet on the rings the round robin gives them: when another caller
+        // is in a direct call of that ring, the next ones may be idle (4 such flows on 4 rings: 39.8K reads/s without
+        // this, against 43.9K for code that lives on the rings)
+        nint handle;
+        RingThread.CallerDirectStart start;
+        for (int attempt = 0; (start = ring.TryBeginCallerDirect(this, writeThrough, out handle)) == RingThread.CallerDirectStart.Taken && attempt < 2; attempt++)
+            ring = Pool.NextRing();
+        if (start != RingThread.CallerDirectStart.Begun)
             return null;
         int buffer = lease ? ring.TryTakeReturnedBuffer() : -1;
         if ((lease && buffer < 0) || !TryAddUse()) // counted until the operation completes, as RingThread.Accept counts the others
@@ -830,6 +837,7 @@ public sealed class RingFile : IDisposable
 
         (int status, int bytes) = ring.CallerDirect(kind, handle, memory, offset, length, writeThrough, flushMode);
         ring.EndCallerDirect();
+        DirectGuard.Issued(op);
         op.CompleteForCaller(status, bytes);
         return op;
     }

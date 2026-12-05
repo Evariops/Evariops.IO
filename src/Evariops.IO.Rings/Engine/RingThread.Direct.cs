@@ -60,27 +60,40 @@ internal sealed partial class RingThread
     /// <summary>
     /// A thread that is no ring's (ordinary code, <see cref="RingPoolOptions.CallerDirect"/>): may it run its single
     /// operation as a synchronous call on its own thread, the call this ring would make on its thread? Yes when the ring
-    /// would (nothing in flight, nothing waiting, its last operations came one at a time and their results were read),
-    /// and no other thread is in a direct call of this ring: the caller then holds the ring's direct handles until
-    /// <see cref="EndCallerDirect"/>. Reads of the ring's state from another thread: approximate, and harmless when
-    /// stale (the worst is a synchronous call next to an operation in flight, or the I/O ring instead).
+    /// would (nothing in flight, nothing waiting, its last operations came one at a time) and no other thread is in a
+    /// direct call of this ring: the caller then holds the ring's direct handles until <see cref="EndCallerDirect"/>.
+    /// Reads of the ring's state from another thread: approximate, and harmless when stale (the worst is a synchronous
+    /// call next to an operation in flight, or the I/O ring instead).
     /// </summary>
-    internal bool TryBeginCallerDirect(RingFile file, bool writeThrough, out nint handle)
+    internal CallerDirectStart TryBeginCallerDirect(RingFile file, bool writeThrough, out nint handle)
     {
         handle = 0;
         if (!_callerDirect || _stopping || Volatile.Read(ref _soloStreak) <= DirectAfter || _engine.InFlight != 0 || Waiting != 0
             || Volatile.Read(ref _shared.InboxHead) is not null || Volatile.Read(ref _shared.UnconsumedDirect) != 0)
-            return false;
+            return CallerDirectStart.Refused;
         long offUntil = Volatile.Read(ref _shared.DirectOffUntil);
         if (offUntil != 0 && Stopwatch.GetTimestamp() < offUntil)
-            return false;
+            return CallerDirectStart.Refused;
         if (Volatile.Read(ref _shared.DirectClaim) != 0 || Interlocked.CompareExchange(ref _shared.DirectClaim, 1, 0) != 0)
-            return false;
+            return CallerDirectStart.Taken;
         handle = file.CallerDirectHandleFor(this, writeThrough);
         if (handle != 0)
-            return true;
+            return CallerDirectStart.Begun;
         Volatile.Write(ref _shared.DirectClaim, 0);
-        return false;
+        return CallerDirectStart.Refused;
+    }
+
+    /// <summary>What <see cref="TryBeginCallerDirect"/> found.</summary>
+    internal enum CallerDirectStart : byte
+    {
+        /// <summary>The caller holds the ring's direct calls.</summary>
+        Begun,
+
+        /// <summary>The ring would not call directly (it has work, its streak is short, its device is slow, no handle).</summary>
+        Refused,
+
+        /// <summary>Another caller is in a direct call of this ring: another idle ring may do.</summary>
+        Taken,
     }
 
     /// <summary>The call itself, on the caller's thread, between <see cref="TryBeginCallerDirect"/> and <see cref="EndCallerDirect"/>.</summary>
@@ -186,19 +199,34 @@ internal sealed partial class RingThread
 }
 
 /// <summary>
-/// The direct results of a thread that are not read yet (RingFile.CallDirect). While one is out, that thread's
-/// operations go through the ring: issued before reading the result of the previous one, they are issued together, and
-/// a synchronous call would run them one after the other. The count follows the operation, wherever its result is read.
+/// The direct results of a thread that are not read yet (RingFile.CallDirect), as a ring counts its own
+/// (RingThread.UnconsumedDirect). While one is out, that thread's operations go through the ring: issued before
+/// reading the result of the previous one, they are issued together, and a synchronous call would run them one after
+/// the other. The count follows the operation, wherever its result is read.
 /// </summary>
+/// <remarks>
+/// Counting every operation of the thread instead, to recognize a dependent flow by the thread's own run, was measured
+/// and dropped: the thread pool runs the continuations of many flows on one thread, and the operations of the others
+/// broke every run (16 callers: no direct call at all).
+/// </remarks>
 internal sealed class DirectGuard
 {
     [ThreadStatic]
     private static DirectGuard? t_current;
 
-    public int Unconsumed;
-
-    public static DirectGuard Current => t_current ??= new DirectGuard();
+    private int _unconsumed;
 
     /// <summary>No direct result of this thread waits to be read.</summary>
-    public static bool Clear => t_current is not { } guard || Volatile.Read(ref guard.Unconsumed) == 0;
+    public static bool Clear => t_current is not { } guard || Volatile.Read(ref guard._unconsumed) == 0;
+
+    /// <summary>A direct call of this thread completed <paramref name="op"/>: counted until its result is read (RingThread.Recycle).</summary>
+    public static void Issued(IoOp op)
+    {
+        DirectGuard guard = t_current ??= new DirectGuard();
+        Interlocked.Increment(ref guard._unconsumed);
+        op.CallerGuard = guard;
+    }
+
+    /// <summary>The result of a direct call of this guard's thread was read.</summary>
+    public void Consumed() => Interlocked.Decrement(ref _unconsumed);
 }

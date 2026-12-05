@@ -129,8 +129,8 @@ internal sealed partial class RingThread
             ThrowRecycledTwice(op);
         if (op.Direct)
             Interlocked.Decrement(ref _shared.UnconsumedDirect);
-        else if (op.CallerGuard is { } guard)
-            Interlocked.Decrement(ref guard.Unconsumed); // its caller's result is read: that thread may call directly again
+        else
+            op.CallerGuard?.Consumed(); // its caller's direct result is read: that thread may call directly again
         op.Reset();
         if (IsCurrent)
         {

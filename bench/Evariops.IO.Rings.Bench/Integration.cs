@@ -18,7 +18,7 @@ internal static partial class Quick
         /// <summary>RandomAccess.ReadAsync on an asynchronous NoBuffering handle, caller memory.</summary>
         Net,
 
-        /// <summary>Evariops.IO.Rings from the thread pool, leases (default options: adaptive resumption).</summary>
+        /// <summary>Evariops.IO.Rings from the thread pool, leases (default options).</summary>
         Ring,
 
         /// <summary>Evariops.IO.Rings from the thread pool, leases, continuations always on the thread pool.</summary>
@@ -268,15 +268,14 @@ internal static partial class Quick
                 return new Client(null, null, Handles.Open(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
             }
 
-            // What an application gets without tuning anything: the options of RingPool.Shared.
-            var options = new RingPoolOptions
+            // What an application gets without tuning anything: the options of RingPool.Shared. The modes named by a
+            // case (.tp, .resume) are set; the others take the library's default (EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS
+            // replaces it for a whole run: Adaptive measures the engine as it was before the code rings).
+            var options = api switch
             {
-                ExternalContinuations = api switch
-                {
-                    Api.RingResume => ExternalContinuations.Inline,
-                    Api.RingTp => ExternalContinuations.ThreadPool,
-                    _ => ExternalContinuations.Adaptive,
-                },
+                Api.RingResume => new RingPoolOptions { ExternalContinuations = ExternalContinuations.Inline },
+                Api.RingTp => new RingPoolOptions { ExternalContinuations = ExternalContinuations.ThreadPool },
+                _ => new RingPoolOptions(),
             };
             RingPool pool = NewPool(tweak is null ? options : tweak(options));
             return new Client(pool, RingFile.Open(path, FileMode.Open, access, share, pool: pool), null);
