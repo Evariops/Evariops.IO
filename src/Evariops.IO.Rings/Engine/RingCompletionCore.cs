@@ -130,18 +130,15 @@ internal struct RingCompletionCore
             if (!ReferenceEquals(previous, s_completed))
                 ThrowMisuse(); // a second awaiter
 
-            // Never run inline here, that would recurse into the awaiter's MoveNext while it is still on
-            // the stack. An awaiter that asked to resume on the ring still goes to the ring, so the behavior
-            // does not depend on timing.
-            if (!RunAsynchronously && owner is not null && _scheduler is null && _executionContext is null
-                && (_pinned || owner.ExternalMode == ExternalContinuations.Inline))
-            {
-                var invocation = new Invocation(continuation, state);
-                if (!owner.TryPost(invocation)) // the ring has stopped: the thread pool, rather than never
-                    ThreadPool.UnsafeQueueUserWorkItem(static i => i.Invoke(), invocation, preferLocal: false);
-            }
-            else
-                Dispatch(continuation, state, forceAsync: true, carrier); // through the carrier: the pool's high-priority queue, no allocation
+            // Never run inline here, that would recurse into the awaiter's MoveNext while it is still on the stack. The
+            // completion goes to the ring that completed the operation, as if it came now: the ring resumes it by its mode
+            // (inline, or handed over), so the behavior does not depend on timing, and a continuation it hands over is
+            // counted (it sees a starved pool, a drainer takes it). Handed over from here, by a thread outside the pool,
+            // it was known to no ring and waited for the pool's next new thread.
+            if (owner is not null && _scheduler is null
+                && owner.TryPost(new LateContinuation(owner, continuation, state, _executionContext, RunAsynchronously, _pinned)))
+                return;
+            Dispatch(continuation, state, forceAsync: true, carrier); // no ring, or it stopped: through the carrier to the pool
         }
     }
 
@@ -329,6 +326,62 @@ internal struct RingCompletionCore
         public override void Execute() => Invoke();
 
         // Posted to its ring (an awaiter that lives there, completed before it registered): the awaiter's code
+        internal override bool IsApplicationCode => true;
+
+        internal override string Describe() => RingEvents.Describe(state ?? continuation);
+    }
+
+    /// <summary>
+    /// The continuation of an operation that completed before it was registered, posted to the operation's ring: the
+    /// ring resumes it by its mode, or hands it over counted, through this item, which belongs to whoever takes it first
+    /// (the thread pool or a drainer). Allocated, on this race only.
+    /// </summary>
+    private sealed class LateContinuation(RingThread ring, Action<object?> continuation, object? state, ExecutionContext? context, bool handOff, bool pinned)
+        : RingWorkItem, IPoolCarrier
+    {
+        private IPoolCarrier? _nextCaptive;
+        private int _taken;
+
+        ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
+
+        /// <summary>On the ring: inline as the ring's mode allows, handed over otherwise.</summary>
+        public override void Execute()
+        {
+            ExternalContinuations mode = pinned ? ExternalContinuations.Inline : ring.ExternalMode;
+            if (!handOff && mode == ExternalContinuations.Inline)
+            {
+                Invoke();
+            }
+            else if (!handOff && mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
+            {
+                ring.RunInline(static s => ((LateContinuation)s!).Invoke(), this);
+            }
+            else
+            {
+                ring.NoteHandedOver(this);
+                PoolContinuations.Queue(this);
+            }
+        }
+
+        /// <summary>The thread pool or a drainer, whichever comes first.</summary>
+        void IThreadPoolWorkItem.Execute()
+        {
+            if (Interlocked.Exchange(ref _taken, 1) != 0)
+                return;
+            ring.NoteStarted();
+            Invoke();
+        }
+
+        private void Invoke()
+        {
+            if (context is null)
+                continuation(state);
+            else
+                ExecutionContext.Run(context, static s => ((LateContinuation)s!).InvokeHere(), this);
+        }
+
+        private void InvokeHere() => continuation(state);
+
         internal override bool IsApplicationCode => true;
 
         internal override string Describe() => RingEvents.Describe(state ?? continuation);

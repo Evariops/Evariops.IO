@@ -347,12 +347,18 @@ public sealed class EdgeTests : IAsyncLifetime
         int onTheRing = await pool.Run(() => new ValueTask<int>(StackDepth()));
         Assert.True(onTheRing >= onThePool * 9 / 10, $"a ring thread: {onTheRing} frames, a thread-pool worker: {onThePool}");
 
+        // With the pool starved, the drainer stays (a pool that starts its probe at once lets it leave within
+        // microseconds, and the probe then went to the pool as well: whoever came last named the thread)
         var probe = new StackProbe();
-        PoolContinuations.Capture(another: false);       // a drainer, as when the thread pool is starved
-        PoolContinuations.Queue(probe);                  // kept for it while it runs
-        int onADrainer = await probe.Depth.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        using (new StarvedThreadPool())
+        {
+            PoolContinuations.Capture(another: false);   // a drainer, as when the thread pool is starved
+            PoolContinuations.Queue(probe);              // kept for it while it runs
+            Assert.True(probe.Ran.Wait(TimeSpan.FromSeconds(10)), "never run");
+        }
+
         Assert.Equal("Evariops.IO continuations", probe.Thread);
-        Assert.True(onADrainer >= onThePool * 9 / 10, $"a drainer: {onADrainer} frames, a thread-pool worker: {onThePool}");
+        Assert.True(probe.Depth >= onThePool * 9 / 10, $"a drainer: {probe.Depth} frames, a thread-pool worker: {onThePool}");
     }
 
     /// <summary>How deep a small recursion goes on this thread before RuntimeHelpers.TryEnsureSufficientExecutionStack refuses.</summary>
@@ -368,18 +374,24 @@ public sealed class EdgeTests : IAsyncLifetime
         return Recurse(depth + 1) + (int)(frame[0] & 0);
     }
 
+    /// <summary>Runs once, for whoever takes it first, as the library's carriers do.</summary>
     private sealed class StackProbe : IPoolCarrier
     {
         private IPoolCarrier? _next;
-        public readonly TaskCompletionSource<int> Depth = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _taken;
+        public readonly ManualResetEventSlim Ran = new();
         public string? Thread;
+        public int Depth;
 
         public ref IPoolCarrier? NextCaptive => ref _next;
 
         public void Execute()
         {
+            if (Interlocked.Exchange(ref _taken, 1) != 0)
+                return;
             Thread = System.Threading.Thread.CurrentThread.Name;
-            Depth.TrySetResult(StackDepth());
+            Depth = StackDepth();
+            Ran.Set();
         }
     }
 
@@ -820,6 +832,47 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(after < 50, $"resumed {after:N0} ms after a drainer started");
         device.Dispose();
         await pool.DisposeAsync();
+    }
+
+    // An operation that completed between the await's look and the registration of its continuation: the awaiting thread
+    // itself handed the continuation over, to the thread pool. No ring counted it, so none could see that the pool started
+    // nothing, and no drainer knew it: from a thread outside the pool, it waited for the pool's next new thread.
+    [Theory]
+    [InlineData(true)]  // the hand-off
+    [InlineData(false)] // the adaptive mode
+    public async Task A_continuation_registered_after_its_operation_completed_resumes_while_the_thread_pool_is_starved(bool handOff)
+    {
+        ExternalContinuations mode = handOff ? ExternalContinuations.ThreadPool : ExternalContinuations.Adaptive;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = mode });
+        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var never = new CancellationTokenSource(); // a cancellable token: through the ring, no direct call
+        using var resumed = new ManualResetEventSlim();
+        double after = 0;
+        int bytes = 0;
+
+        using (new StarvedThreadPool())
+        {
+            var thread = new Thread(() =>
+            {
+                ValueTaskAwaiter<int> awaiter = file.ReadAsync(0, memory.Memory, never.Token).GetAwaiter();
+                while (!awaiter.IsCompleted)
+                    Thread.Sleep(1); // completed before its continuation is registered: the race, made certain
+                long registered = System.Diagnostics.Stopwatch.GetTimestamp();
+                awaiter.UnsafeOnCompleted(() =>
+                {
+                    bytes = awaiter.GetResult();
+                    after = System.Diagnostics.Stopwatch.GetElapsedTime(registered).TotalMilliseconds;
+                    resumed.Set();
+                });
+            });
+            thread.Start();
+            thread.Join();
+            Assert.True(resumed.Wait(TimeSpan.FromSeconds(10)), "never resumed");
+        }
+
+        Assert.Equal(4096, bytes);
+        Assert.True(after < 300, $"resumed {after:N0} ms after its registration ({mode})");
     }
 
     /// <summary>
