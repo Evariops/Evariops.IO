@@ -286,8 +286,8 @@ internal sealed class UringEngine : RingEngine
             io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits);
         }
 
-        if (_registerBuffers && BufferCount > 0)
-            RegisterSlab();
+        if (_registerBuffers)
+            RegisterBuffers();
 
         ArmWake();
         Submit();
@@ -296,26 +296,82 @@ internal sealed class UringEngine : RingEngine
     /// <summary>A registered region spans at most 1 GiB (the kernel's limit).</summary>
     private const long MaxRegisteredRegion = 1L << 30;
 
+    /// <summary>Places for caller memory in each ring's table of registered buffers (RingMemory blocks; the kernel allows 16,384 entries).</summary>
+    private const int CallerSlots = 1024;
+
+    private int[]? _callerFree;   // free places for caller memory (a stack); null while the ring registers none
+    private int _callerFreeCount;
+
+    public override bool RegistersCallerBuffers => _callerFree is not null;
+
     /// <summary>
-    /// Ring thread (SINGLE_ISSUER: the submitter registers): the slab, in regions of at most 1 GiB made of whole
-    /// buffers. Its pages are pinned once, here, instead of for every operation that reads or writes into a buffer
-    /// (with O_DIRECT, about a quarter of the kernel's work on a 4 KiB read). Refused (locked memory, RLIMIT_MEMLOCK
-    /// without CAP_IPC_LOCK): the ring reads into its buffers as before.
+    /// Ring thread (SINGLE_ISSUER: the submitter registers): one table of registered buffers, the slab first, in regions of
+    /// at most 1 GiB made of whole buffers, then <see cref="CallerSlots"/> empty places for caller memory
+    /// (<see cref="RegisterCallerBuffer"/>). Pages are pinned once instead of for every operation that reads or writes
+    /// into them (with O_DIRECT, about a quarter of the kernel's work on a 4 KiB read). The slab refused (locked memory,
+    /// RLIMIT_MEMLOCK without CAP_IPC_LOCK): the table holds the places alone, and the ring reads into its buffers as before.
     /// </summary>
-    private void RegisterSlab()
+    private void RegisterBuffers()
     {
-        int perChunk = (int)Math.Min(BufferCount, MaxRegisteredRegion / BufferSize);
-        int chunks = (BufferCount + perChunk - 1) / perChunk;
-        Span<IoVec> regions = chunks <= 16 ? stackalloc IoVec[chunks] : new IoVec[chunks];
+        int perChunk = BufferCount > 0 ? (int)Math.Min(BufferCount, MaxRegisteredRegion / BufferSize) : 0;
+        int chunks = perChunk > 0 ? (BufferCount + perChunk - 1) / perChunk : 0;
+        var table = new IoVec[chunks + CallerSlots]; // the places after the slab: empty entries (null base, length 0)
         for (int c = 0; c < chunks; c++)
         {
             int first = c * perChunk;
             int count = Math.Min(perChunk, BufferCount - first);
-            regions[c] = new IoVec { iov_base = Buffer(first), iov_len = (nuint)count * (nuint)BufferSize };
+            table[c] = new IoVec { iov_base = Buffer(first), iov_len = (nuint)count * (nuint)BufferSize };
         }
 
-        if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, regions) == 0)
-            _buffersPerChunk = perChunk;
+        int slabRegions = chunks;
+        if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
+        {
+            slabRegions = 0;
+            if (chunks == 0 || io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan(chunks)) != 0)
+                return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
+        }
+
+        _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
+        int[] free = new int[CallerSlots];
+        for (int i = 0; i < CallerSlots; i++)
+            free[i] = slabRegions + CallerSlots - 1 - i; // the lowest index on top
+        _callerFreeCount = CallerSlots;
+        _callerFree = free;
+    }
+
+    /// <summary>
+    /// Ring thread: puts a block of caller memory in a free place of the table (its pages pinned now, for as long as it
+    /// stays). -1: no place left, a block over 1 GiB, or the kernel refused (locked memory).
+    /// </summary>
+    public override int RegisterCallerBuffer(nint address, int length)
+    {
+        if (_callerFree is null || _callerFreeCount == 0 || length <= 0)
+            return -1;
+        int index = _callerFree[--_callerFreeCount];
+        if (UpdateBuffer(index, address, length) == 1)
+            return index;
+        _callerFree[_callerFreeCount++] = index;
+        return -1;
+    }
+
+    public override void UnregisterCallerBuffer(int index)
+    {
+        if (_callerFree is null || _fd < 0)
+            return; // the ring closed: its table went with it
+        UpdateBuffer(index, 0, 0); // an empty entry again: the kernel lets the pages go once no operation uses them
+        _callerFree[_callerFreeCount++] = index;
+    }
+
+    /// <summary>Replaces entry <paramref name="index"/> of the table: the count of entries updated (1), or -errno.</summary>
+    private int UpdateBuffer(int index, nint address, int length)
+    {
+        IoVec entry = new() { iov_base = address, iov_len = (nuint)length };
+        unsafe
+        {
+            io_uring_rsrc_update2 update = new() { offset = (uint)index, data = (ulong)(&entry), nr = 1 };
+            int r = io_uring_register_struct(_fd, IORING_REGISTER_BUFFERS_UPDATE, ref update);
+            return r >= 0 ? r : -Marshal.GetLastPInvokeError();
+        }
     }
 
     // ---- Building -------------------------------------------------------------------------------
@@ -343,19 +399,34 @@ internal sealed class UringEngine : RingEngine
 
     /// <summary>
     /// Scatter/gather: <see cref="IoOp.Segments"/> iovecs. A read or write into a slab buffer names its registered region
-    /// (READ_FIXED, WRITE_FIXED) once the slab is registered.
+    /// (READ_FIXED, WRITE_FIXED) once the slab is registered, and one into registered caller memory names its entry.
     /// </summary>
     protected override int Build(IoOp op, nint file, nuint userData)
     {
         int fd = (int)file;
         uint dsync = op.WriteThrough ? RWF_DSYNC : 0;
-        int perChunk = _buffersPerChunk;
-        if (op.Buffer >= 0 && perChunk > 0 && op.Kind is OpKind.Read or OpKind.Write)
+        if (op.Kind is OpKind.Read or OpKind.Write)
         {
-            ushort region = perChunk == BufferCount ? (ushort)0 : (ushort)(op.Buffer / perChunk); // one region: no division
-            return op.Kind == OpKind.Read
-                ? Prep(IORING_OP_READ_FIXED, fd, (ulong)Buffer(op.Buffer), (uint)op.Length, (ulong)op.Offset, 0, userData, region)
-                : Prep(IORING_OP_WRITE_FIXED, fd, (ulong)Buffer(op.Buffer), (uint)op.Length, (ulong)op.Offset, dsync, userData, region);
+            int perChunk = _buffersPerChunk;
+            ulong address;
+            int registered;
+            if (op.Buffer >= 0)
+            {
+                address = (ulong)Buffer(op.Buffer);
+                registered = perChunk == 0 ? -1 : perChunk == BufferCount ? 0 : op.Buffer / perChunk; // one region: no division
+            }
+            else
+            {
+                address = (ulong)op.Address;
+                registered = op.RegisteredIndex;
+            }
+
+            if (registered >= 0)
+            {
+                return op.Kind == OpKind.Read
+                    ? Prep(IORING_OP_READ_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, 0, userData, (ushort)registered)
+                    : Prep(IORING_OP_WRITE_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, dsync, userData, (ushort)registered);
+            }
         }
 
         return op.Kind switch

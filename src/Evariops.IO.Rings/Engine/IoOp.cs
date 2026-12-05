@@ -42,6 +42,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public DirectGuard? CallerGuard;  // issued by ordinary code: counted against its thread until its result is read (DirectGuard)
     public nint Address;              // caller memory when Buffer == -1 (scatter/gather: the segment list)
     public MemoryHandle Pin;
+    public RingMemory? CallerMemory;  // the caller memory is a RingMemory: the ring may register it (RingMemory.RegisteredIndex)
+    public int RegisteredIndex = -1;  // that memory among the ring's registered buffers, set as the operation starts
     public bool WriteThrough;
     public int FlushMode;
     public IOpTarget? Target;
@@ -251,6 +253,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Direct = false;
         CallerGuard = null;
         Address = 0;
+        CallerMemory = null;
+        RegisteredIndex = -1;
         WantsBuffer = false;
         WriteThrough = false;
         FlushLeader = false;

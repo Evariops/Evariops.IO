@@ -114,13 +114,73 @@ public sealed class RingMemory : MemoryManager<byte>
     {
     }
 
-    /// <summary>Frees the native memory.</summary>
+    /// <summary>
+    /// Frees the native memory. The rings it was registered with forget it (the kernel keeps its own reference to the
+    /// pages until then: freeing them first is safe).
+    /// </summary>
     protected override void Dispose(bool disposing)
     {
+        MemoryRegistration[]? registrations = Interlocked.Exchange(ref _registrations, s_disposed);
+        if (registrations is not null && registrations != s_disposed)
+        {
+            foreach (MemoryRegistration registration in registrations)
+            {
+                if (registration.Index >= 0)
+                    registration.Ring.ForgetMemory(registration.Index);
+            }
+        }
+
         if (_address != 0)
         {
             RawMemory.AlignedFree(_address);
             _address = 0;
         }
     }
+
+    // ---- Registration with the rings (Linux: READ_FIXED and WRITE_FIXED, RingThread.RegisterMemory) ----
+
+    /// <summary>The rings this memory is registered with: an array replaced at each change (once per ring at most).</summary>
+    private MemoryRegistration[]? _registrations;
+    private static readonly MemoryRegistration[] s_disposed = [];
+
+    /// <summary>
+    /// Ring thread: the index of this memory in <paramref name="ring"/>'s registered buffers, registering it the first
+    /// time; -1 when the ring cannot register it (that answer is kept too: a ring asks once).
+    /// </summary>
+    internal int RegisteredIndex(RingThread ring)
+    {
+        MemoryRegistration[]? registrations = Volatile.Read(ref _registrations);
+        if (registrations is not null)
+        {
+            foreach (MemoryRegistration registration in registrations)
+            {
+                if (registration.Ring == ring)
+                    return registration.Index;
+            }
+        }
+
+        return Register(ring);
+    }
+
+    private int Register(RingThread ring)
+    {
+        int index = _address != 0 ? ring.RegisterMemory(_address, _length) : -1;
+        while (true)
+        {
+            MemoryRegistration[]? registrations = Volatile.Read(ref _registrations);
+            if (registrations == s_disposed)
+            {
+                if (index >= 0)
+                    ring.ForgetMemory(index); // disposed meanwhile (while in use: the caller's bug)
+                return -1;
+            }
+
+            MemoryRegistration[] grown = registrations is null ? [new(ring, index)] : [.. registrations, new(ring, index)];
+            if (Interlocked.CompareExchange(ref _registrations, grown, registrations) == registrations)
+                return index;
+        }
+    }
 }
+
+/// <summary>A <see cref="RingMemory"/>'s index among one ring's registered buffers (-1: refused).</summary>
+internal readonly record struct MemoryRegistration(RingThread Ring, int Index);

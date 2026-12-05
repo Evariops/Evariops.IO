@@ -269,7 +269,9 @@ internal static partial class Quick
         yield return new("f0.async", "F0 null device, 4 KiB writes QD128 · async on the ring, 128 tasks", () => AsyncNul(One(Depth, 0, Small)));
         yield return new("s1.async.tasks", "S1 random 4 KiB reads QD128 · async on the ring, 128 tasks", () => AsyncRandomTasks(external: false, s1));
         foreach (int rings in new[] { 1, 2, 4, 8, 16 })
-            yield return new($"s1.rings.{rings}", $"S1 random 4 KiB reads QD128 per ring · {rings} code ring(s), 128 tasks each", () => AsyncRandomRings(rings));
+            yield return new($"s1.rings.{rings}", $"S1 random 4 KiB reads QD128 per ring · {rings} code ring(s), 128 tasks each", () => AsyncRandomRings(rings, lease: true));
+        foreach (int rings in new[] { 1, 4, 8 })
+            yield return new($"s1.memrings.{rings}", $"S1 random 4 KiB reads QD128 per ring into RingMemory · {rings} code ring(s), 128 tasks each", () => AsyncRandomRings(rings, lease: false));
         yield return new("s1.async.many", "S1 random 4 KiB reads QD128 · ReadManyAsync on the ring", () => AsyncReadMany(onRing: true));
         yield return new("s1.async.many.ext", "S1 random 4 KiB reads QD128 · ReadManyAsync off the ring", () => AsyncReadMany(onRing: false));
         yield return new("s1.async.ext", "S1 random 4 KiB reads QD128 · 128 tasks off the ring (thread pool)", () => AsyncRandomTasks(external: true, s1));
@@ -499,7 +501,7 @@ internal static partial class Quick
     /// S1 on several rings: the throughput ceiling of the library, each code ring running 128 readers of leased 4 KiB
     /// blocks (the shape of fio's jobs at QD128, one per ring).
     /// </summary>
-    private static Setup AsyncRandomRings(int rings)
+    private static Setup AsyncRandomRings(int rings, bool lease)
     {
         RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = Depth, Buffers = Depth, BufferSize = Small });
         RingFile file = RingFile.Open(s_data, pool: pool);
@@ -530,14 +532,23 @@ internal static partial class Quick
                 int stride = offsets.Length / (Depth * rings);
                 int start = w * stride, i = 0;
                 long count = 0;
+                using RingMemory? memory = lease ? null : RingMemory.Allocate(Small);
                 while (!Expired)
                 {
                     for (int k = 0; k < 16; k++)
                     {
                         long offset = offsets[start + i];
                         i = i + 1 == stride ? 0 : i + 1;
-                        using IoLease lease = await file.ReadAsync(offset, Small);
-                        Verify(lease.Span, offset);
+                        if (memory is null)
+                        {
+                            using IoLease block = await file.ReadAsync(offset, Small);
+                            Verify(block.Span, offset);
+                        }
+                        else
+                        {
+                            await file.ReadAsync(offset, memory.Memory);
+                            Verify(memory.Memory.Span, offset);
+                        }
                     }
 
                     count += 16;

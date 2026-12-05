@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -183,5 +184,31 @@ internal sealed partial class RingThread
     {
         Interlocked.CompareExchange(ref _view.BufferMemory, new NativeMemoryManager?[_engine.BufferCount], null);
         return _view.BufferMemory!;
+    }
+
+    // ---- Caller memory registered with the kernel (RingMemory.RegisteredIndex) ----
+
+    /// <summary>Whether operations on a <see cref="RingMemory"/> should carry it (any thread).</summary>
+    internal bool RegistersMemory => _engine.RegistersCallerBuffers;
+
+    /// <summary>Ring thread: registers a block of caller memory with the engine; its index among the registered buffers, or -1.</summary>
+    internal int RegisterMemory(nint address, int length)
+    {
+        Debug.Assert(IsCurrent);
+        return _engine.RegisterCallerBuffer(address, length);
+    }
+
+    /// <summary>Any thread: the memory registered as <paramref name="index"/> is freed: the ring forgets it (on its thread).</summary>
+    internal void ForgetMemory(int index)
+    {
+        if (IsCurrent)
+            _engine.UnregisterCallerBuffer(index);
+        else
+            TryPost(new ForgetMemoryItem(this, index)); // a stopped ring has no registered buffers left
+    }
+
+    private sealed class ForgetMemoryItem(RingThread ring, int index) : RingWorkItem
+    {
+        public override void Execute() => ring._engine.UnregisterCallerBuffer(index);
     }
 }

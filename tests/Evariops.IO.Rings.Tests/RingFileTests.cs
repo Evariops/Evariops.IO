@@ -136,6 +136,61 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.Equal(Expected(12288 + 4095), memory.GetSpan()[4095]);
     }
 
+    // Linux: a ring registers each RingMemory it reads into or writes from (1,024 places per ring). More blocks than
+    // places, places freed by Dispose (on the ring and from another thread) and taken again, slices inside a block, and
+    // writes: every byte must be where it belongs.
+    [Fact]
+    public async Task Caller_memory_reads_and_writes_right_through_registered_places_and_beyond()
+    {
+        using RingFile file = Open(NewContentFile(1 << 20));
+        string written = NewPath();
+        File.WriteAllBytes(written, new byte[1 << 20]);
+        using RingFile output = Open(written, FileAccess.ReadWrite);
+        var kept = new List<RingMemory>();
+
+        await _pool.Run(async () =>
+        {
+            var blocks = new List<RingMemory>();
+            for (int i = 0; i < 1100; i++)
+            {
+                RingMemory block = RingMemory.Allocate(4096);
+                blocks.Add(block);
+                long offset = (i % 256) * 4096L;
+                Assert.Equal(4096, await file.ReadAsync(offset, block.Memory));
+                Assert.Equal(Expected(offset), block.GetSpan()[0]);
+                Assert.Equal(Expected(offset + 4095), block.GetSpan()[4095]);
+            }
+
+            for (int i = 0; i < 600; i++)
+                ((IDisposable)blocks[i]).Dispose(); // on the ring: its places are free at once
+            for (int i = 0; i < 600; i++)
+            {
+                using RingMemory again = RingMemory.Allocate(8192);
+                long offset = (i % 128) * 8192L;
+                Assert.Equal(4096, await file.ReadAsync(offset + 4096, again.Memory.Slice(4096))); // inside the block
+                Assert.Equal(Expected(offset + 4096), again.GetSpan()[4096]);
+                again.GetSpan()[4096..].Fill((byte)i);
+                Assert.Equal(4096, await output.WriteAsync(offset, again.Memory.Slice(4096)));
+            }
+
+            kept.AddRange(blocks.Skip(600));
+        });
+
+        foreach (RingMemory block in kept)
+            ((IDisposable)block).Dispose(); // off the ring: posted to it
+
+        for (int j = 0; j < 128; j += 13)
+        {
+            int lastWriter = j + 128 * ((599 - j) / 128); // the writes of i and i + 128 go to the same place
+            using IoLease check = await output.ReadAsync(j * 8192L, 4096);
+            Assert.True(check.Span.IndexOfAnyExcept((byte)lastWriter) < 0);
+        }
+
+        using RingMemory last = RingMemory.Allocate(4096);
+        Assert.Equal(4096, await _pool.Run(async () => await file.ReadAsync(65536, last.Memory)));
+        Assert.Equal(Expected(65536 + 17), last.GetSpan()[17]);
+    }
+
     [Fact]
     public async Task Write_then_flush_then_read_back()
     {

@@ -93,6 +93,18 @@ internal struct statx_t
     [FieldOffset(156)] public uint stx_dio_offset_align;
 }
 
+/// <summary>struct io_uring_rsrc_update2 (IORING_REGISTER_BUFFERS_UPDATE), 32 bytes.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_rsrc_update2
+{
+    public uint offset;
+    public uint resv;
+    public ulong data;
+    public ulong tags;
+    public uint nr;
+    public uint resv2;
+}
+
 /// <summary>struct io_uring_rsrc_update (IORING_REGISTER_RING_FDS).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct io_uring_rsrc_update
@@ -161,6 +173,7 @@ internal static class Linux
 
     public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
+    public const uint IORING_REGISTER_BUFFERS_UPDATE = 16;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
@@ -185,6 +198,16 @@ internal static class Linux
         {
             fixed (T* arg = args)
                 return (int)syscall(SYS_io_uring_register, fd, opcode, (long)arg, args.Length, 0, 0);
+        }
+    }
+
+    /// <summary>An io_uring_register call whose argument is one structure, its size as the count (the *_UPDATE opcodes).</summary>
+    public static int io_uring_register_struct<T>(int fd, uint opcode, ref T arg) where T : unmanaged
+    {
+        unsafe
+        {
+            fixed (T* pointer = &arg)
+                return (int)syscall(SYS_io_uring_register, fd, opcode, (long)pointer, sizeof(T), 0, 0);
         }
     }
 

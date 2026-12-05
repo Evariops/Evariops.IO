@@ -220,6 +220,9 @@ internal sealed partial class RingThread
             op.Buffer = TakeBuffer();
         }
 
+        if (op.CallerMemory is { } memory)
+            op.RegisteredIndex = memory.RegisteredIndex(this); // registered with this ring the first time it brings it
+
         int id = _freeIds[--_freeIdCount];
         nint handle = op.File!.HandleFor(this);
         int hr = _engine.TryBuild(op, handle, (nuint)id);

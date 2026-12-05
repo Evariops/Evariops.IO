@@ -170,6 +170,21 @@ internal abstract class RingEngine : IDisposable
 
     protected abstract int BuildCancel(nint file, nuint target, nuint userData);
 
+    /// <summary>
+    /// Ring thread: registers a block of caller memory with the kernel, so that operations on it name it
+    /// (<see cref="IoOp.RegisteredIndex"/>) instead of having its pages pinned each time. Its index, or -1 when the
+    /// engine does not register memory or the kernel refused.
+    /// </summary>
+    public virtual int RegisterCallerBuffer(nint address, int length) => -1;
+
+    /// <summary>Whether this engine registers caller memory (any thread: set once, as the ring starts).</summary>
+    public virtual bool RegistersCallerBuffers => false;
+
+    /// <summary>Ring thread: the memory registered as <paramref name="index"/> was freed (no operation uses it any more).</summary>
+    public virtual void UnregisterCallerBuffer(int index)
+    {
+    }
+
     // ---- Submitting and popping ---------------------------------------------------------------------
 
     /// <summary>Hands every built operation to the kernel (one syscall), without waiting.</summary>

@@ -592,6 +592,8 @@ public sealed class RingFile : IDisposable
         IoOp op = Prepare(ring, OpKind.Read, offset, destination.Length, cancellationToken, out bool onRing);
         op.Pin = pin;
         op.Address = RawMemory.Address(ref pin); // read again rather than kept in a register across the calls above
+        if (ring.RegistersMemory && MemoryMarshal.TryGetMemoryManager<byte, RingMemory>(destination, out RingMemory? memory))
+            op.CallerMemory = memory;
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 #pragma warning restore RS0026
@@ -621,6 +623,8 @@ public sealed class RingFile : IDisposable
         op.Pin = pin;
         op.Address = RawMemory.Address(ref pin);
         op.WriteThrough = writeThrough;
+        if (ring.RegistersMemory && MemoryMarshal.TryGetMemoryManager<byte, RingMemory>(source, out RingMemory? memory))
+            op.CallerMemory = memory;
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 
