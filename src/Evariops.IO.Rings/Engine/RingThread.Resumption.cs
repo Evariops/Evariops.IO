@@ -36,6 +36,19 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
+    /// Ring thread, after <see cref="TryBeginInline"/> said yes: whether the continuation's async method is in its backoff
+    /// after an overrun (<see cref="FaultyCode"/>), in which case it goes to the thread pool.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsFaulty(object? state)
+    {
+        if (!_faultyByMethod || !FaultyCode.Holds(state, _inlineStamp))
+            return false;
+        FaultyHandOffs++;
+        return true;
+    }
+
+    /// <summary>
     /// Once per turn, and after a sleep that left continuations with the pool: is the thread pool starting what
     /// this ring handed to it? Every continuation handed over on this thread counts, whatever carries it (an
     /// operation, a log record, the consumer of a scan, a writer), and each start is counted back.
@@ -188,7 +201,16 @@ internal sealed partial class RingThread
 
         InlineOverruns++;
         OverrunTicks += burst;
-        _noInlineUntil = now + burst * InlineBackoff;
+        MaxOverrunTicks = Math.Max(MaxOverrunTicks, burst);
+
+        // Held beyond the report mark (blocking code): its async method is handed over by every ring for as long as this
+        // ring would have backed off, and this ring goes on running the others' code inline. Shorter, or code without a
+        // key (not an async method): this ring backs off. Under a healthy load, preemptions and compilations make overruns
+        // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
+        // device read 3.5M blocks per second instead of 10M.
+        long until = now + burst * InlineBackoff;
+        if (!_faultyByMethod || burst < ReportTicks || !FaultyCode.TryAdd(state, now, until))
+            _noInlineUntil = until;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again
         if (burst > ReportTicks && !_codeRing)

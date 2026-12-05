@@ -247,7 +247,7 @@ internal struct RingCompletionCore
                 new Invocation(continuation, state, _executionContext).Invoke();
             ring.LeaveCode(since);
         }
-        else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
+        else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
         {
             if (_executionContext is null)
                 ring.RunInline(continuation, state);
@@ -329,6 +329,8 @@ internal struct RingCompletionCore
         internal override bool IsApplicationCode => true;
 
         internal override string Describe() => RingEvents.Describe(state ?? continuation);
+
+        internal override object? ContinuationState => state;
     }
 
     /// <summary>
@@ -352,7 +354,7 @@ internal struct RingCompletionCore
             {
                 Invoke();
             }
-            else if (!handOff && mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
+            else if (!handOff && mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
             {
                 ring.RunInline(static s => ((LateContinuation)s!).Invoke(), this);
             }
@@ -385,5 +387,7 @@ internal struct RingCompletionCore
         internal override bool IsApplicationCode => true;
 
         internal override string Describe() => RingEvents.Describe(state ?? continuation);
+
+        internal override object? ContinuationState => state;
     }
 }

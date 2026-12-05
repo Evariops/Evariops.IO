@@ -42,6 +42,7 @@ internal sealed partial class RingThread
     private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
     private const int OverrunFactor = 4;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
+    private readonly bool _faultyByMethod; // the backoff after an overrun is the async method's, on every ring (FaultyCode)
     private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
@@ -190,6 +191,8 @@ internal sealed partial class RingThread
     internal long Shed;
     internal long InlineOverruns;
     internal long OverrunTicks;           // the time those overruns held the ring
+    internal long MaxOverrunTicks;        // the longest of them (diagnostics)
+    internal long FaultyHandOffs;         // continuations handed over because their async method overran (FaultyCode)
     internal long InlinePauses;          // long inline continuations that sat through a garbage collection: not charged
     internal long PoolStalls;
     internal long DirectOps;
@@ -221,6 +224,7 @@ internal sealed partial class RingThread
         _adaptiveSpinLimit = OperatingSystem.IsLinux() ? (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency) : 0; // the Windows ring cannot be peeked at
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
+        _faultyByMethod = options.HandOffFaultyCode;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         // A service ring runs no code it did not admit, and makes no synchronous call for one caller (it would hold every
         // other operation of the ring behind one device): callers make their own. In the inline modes (measurements),

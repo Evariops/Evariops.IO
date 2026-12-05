@@ -215,14 +215,15 @@ public sealed class RingCodeTests : IAsyncLifetime
     }
 
     // The default mode: ordinary code that holds its thread after an await, on the service ring that resumed it, holds that
-    // ring once. The others of the ring wait that long at most, once; the ring then hands continuations over for a hundred
-    // times as long, so the same code holding again delays nobody. The bound is per ring (docs/spec-ring-code.md).
+    // ring once. The others of the ring wait that long at most, once; its async method is then handed over for a hundred
+    // times as long (FaultyCode), so the same code holding again delays nobody (docs/spec-ring-code.md).
     [Theory]
     [InlineData(Hold.Sleeps)]
     [InlineData(Hold.Computes)]
     [InlineData(Hold.WaitsForATask)]
     public async Task Ordinary_code_that_holds_its_thread_after_an_await_delays_the_others_of_its_ring_once(Hold hold)
     {
+        FaultyCode.Clear(); // the same misbehaving method, from the previous row, would still be in its backoff
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(_path, pool: pool);
         Action holder = Holder(hold);
@@ -280,6 +281,66 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(worstOfAll < Held + Tolerated, $"{hold}: a read waited {worstOfAll.TotalMilliseconds:N0} ms, more than one hold");
         Assert.True(slowReads <= 4, $"{hold}: {slowReads} reads waited more than half a hold: the second hold held the ring again");
         Assert.True(flows.Sum(f => f.Reads) > 100, $"{hold}: only {flows.Sum(f => f.Reads)} reads in two holds");
+    }
+
+    // The backoff after an overrun is the async method's, on every ring: handed over, the misbehaving flow comes back
+    // through the round robin to another ring, which hands it over too (before, each ring it reached held it once more:
+    // with the default number of rings, some ring was held several times a second). The other code of the rings still
+    // resumes inline meanwhile (before, the ring that was held handed everyone's code over during its backoff).
+    [Fact]
+    public async Task A_method_that_held_a_ring_is_handed_over_by_every_ring_and_the_others_stay_inline()
+    {
+        FaultyCode.Clear();
+        // Every ring active, and no direct call of a ring: each read of the others is a continuation, inline or handed over
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        int goodReads = 0;
+        async Task Reads(int f, Task until)
+        {
+            var random = new Random(50 + f);
+            while (!until.IsCompleted)
+            {
+                using IoLease lease = await file.ReadAsync(random.Next(Blocks) * 4096L, 4096);
+                Interlocked.Increment(ref goodReads);
+            }
+        }
+
+        // Warm: compiled now, not during the measure (a compilation in a continuation is an overrun too, which hands its
+        // method over for a hundred times as long), then forgotten
+        Task warm = Task.Delay(300);
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, warm))));
+        await Task.Delay(200);
+        FaultyCode.Clear();
+        goodReads = 0;
+
+        int holdsOnRing = 0, attempts = 0;
+        Task bad = Task.Run(async () =>
+        {
+            for (int k = 0; k < 12; k++)
+            {
+                using (IoLease lease = await file.ReadAsync((k % Blocks) * 4096L, 4096))
+                {
+                    if (OnRingThread)
+                    {
+                        holdsOnRing++;
+                        Thread.Sleep(30); // beyond the report mark (25 ms): a backoff of 3 s, past the end of the test
+                    }
+                }
+
+                attempts++;
+                await Task.Yield(); // its next read starts from the thread pool: the round robin, another ring
+            }
+        });
+
+        long handedBefore = pool.GetStatistics().HandedOverContinuations;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, bad))));
+        await bad;
+        long handed = pool.GetStatistics().HandedOverContinuations - handedBefore - attempts; // the misbehaving flow's own
+
+        Assert.True(holdsOnRing >= 1, "the misbehaving code never resumed on a ring: nothing measured");
+        Assert.True(holdsOnRing == 1, $"the misbehaving method held a ring {holdsOnRing} times in {attempts} reads, on 4 rings");
+        // A ring that backed off for everyone would have handed over about a quarter of them
+        Assert.True(handed < goodReads / 10, $"{handed} of {goodReads} reads of the others were handed to the thread pool");
     }
 
     // ---- Code rings ---------------------------------------------------------------------------------------

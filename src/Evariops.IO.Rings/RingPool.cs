@@ -133,6 +133,12 @@ public sealed record RingPoolOptions
     /// <summary>Time a ring spends per turn in inline continuations of callers that are not bound to it (Adaptive).</summary>
     internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(100);
 
+    /// <summary>
+    /// Adaptive: the backoff after an overrun is the faulty async method's, on every ring (<see cref="FaultyCode"/>), rather
+    /// than the ring's for everyone's code. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool HandOffFaultyCode { get; init; } = true;
+
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 
