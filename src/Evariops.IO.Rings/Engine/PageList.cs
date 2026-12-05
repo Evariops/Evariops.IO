@@ -77,7 +77,15 @@ internal sealed class PageList
 
         _pinned = 0;
         Count = 0;
+        if (_pins.Length > KeptPages)
+        {
+            _segments = []; // after an unusually large scatter/gather: the next one allocates again
+            _pins = [];
+        }
     }
+
+    /// <summary>Pages of segment list kept between operations (1 MiB of pages).</summary>
+    private const int KeptPages = 256;
 
     private static void ThrowBadPage(int index) =>
         throw new ArgumentException($"Page {index} must be exactly 4096 bytes and 4 KiB-aligned (use RingMemory).");

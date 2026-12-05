@@ -67,10 +67,12 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     private PageList? _pages;                                              // scatter/gather: made at the first one, kept
     private readonly OpTrace? _trace = TraceResets ? new OpTrace() : null; // EVARIOPS_IO_RINGS_TRACE_OPS=1
 
-    public IoOp(RingThread ring)
+    /// <param name="ring">The ring it belongs to.</param>
+    /// <param name="registered">Registered with the ring for good (its shared stack links it by index), or -1: collected once dropped.</param>
+    public IoOp(RingThread ring, bool registered = true)
     {
         Ring = ring;
-        PoolIndex = ring.OpRegistry.Register(this);
+        PoolIndex = registered ? ring.OpRegistry.Register(this) : -1;
     }
 
     public bool Succeeded => Result >= 0;

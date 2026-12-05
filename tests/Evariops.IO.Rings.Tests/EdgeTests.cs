@@ -434,6 +434,32 @@ public sealed class EdgeTests : IAsyncLifetime
         await pool.DisposeAsync();
     }
 
+    // ---- R12: operations were never collected -------------------------------------------------------------
+
+    // Every operation was registered with its ring for good (the index that links it in the ring's lock-free stack):
+    // a burst of 20,000 concurrent reads left 20,000 operations for the life of the pool, and a ValueTask dropped
+    // without being awaited kept its operation (and its file) for ever. A ring now registers a working set; the
+    // operations beyond it are ordinary objects, collected once dropped.
+    [Fact]
+    public async Task A_burst_of_operations_does_not_stay_registered_with_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        RingThread ring = pool.Rings[0];
+
+        Task<int>[] burst = Enumerable.Range(0, 20_000).Select(i => file.ReadAsync((i & 15) * 4096L, memory.Memory).AsTask()).ToArray();
+        await Task.WhenAll(burst);
+        long before = pool.GetStatistics().Operations;
+        for (int i = 0; i < 20_000; i++)
+            _ = file.ReadAsync((i & 15) * 4096L, memory.Memory); // dropped: the caller's bug
+        for (int wait = 0; wait < 500 && pool.GetStatistics().Operations - before < 20_000; wait++)
+            await Task.Delay(10);
+
+        Assert.InRange(ring.OpRegistry.Count, 1, RingThread.RegisteredOps(16) + 64); // a working set, not the bursts
+        Assert.InRange(ring.WaitCapacity, 1, 2048);                                   // its queues back to their first size
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation

@@ -140,7 +140,15 @@ internal sealed partial class RingThread
     private readonly IoOp[] _ops;                    // idle operations of the ring thread (a stack)
     private int _opsCount;
     private readonly int _opsCap;                    // beyond this, operations recycled on the ring go to the shared stack
+    private readonly int _maxRegistered;             // RegisteredOps
     private IndexStack _sharedOps;                   // idle operations of this home, rented and returned from any thread
+
+    /// <summary>
+    /// How many operations a ring registers: its working set (4,096 at the default depth). Beyond it, operations are
+    /// ordinary objects, collected once dropped: a burst does not stay for the life of the pool, and a ValueTask
+    /// dropped without being awaited does not keep its operation for ever.
+    /// </summary>
+    internal static int RegisteredOps(int depth) => 64 * depth;
 
     /// <summary>Operations created for this ring (their home).</summary>
     internal IndexRegistry<IoOp> OpRegistry => _view.OpRegistry;
@@ -197,6 +205,7 @@ internal sealed partial class RingThread
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;
         _opsCap = 4 * _depth + 64;
+        _maxRegistered = RegisteredOps(_depth);
         _ops = new IoOp[_opsCap];
 
         _engine = RingEngine.Create(_depth + CancelReserve, options);
@@ -249,6 +258,9 @@ internal sealed partial class RingThread
     internal long WakesSent => Volatile.Read(ref _engine.WakesSent);
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
+
+    /// <summary>Room in the ring's queues of waiting operations (tests).</summary>
+    internal int WaitCapacity => _slotWaits.Capacity + _bufferWaits.Capacity;
 
     /// <summary>Whether the ring's slab was freed (tests).</summary>
     internal bool SlabFreed => _engine.SlabFreed;

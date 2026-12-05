@@ -115,7 +115,10 @@ internal sealed partial class RingThread
     }
 
     /// <summary>Rents an operation from any thread: from the ring's shared stack (lock-free).</summary>
-    public IoOp RentSharedOp() => _sharedOps.TryPop(OpRegistry, out int index) ? OpRegistry[index] : new IoOp(this);
+    public IoOp RentSharedOp() => _sharedOps.TryPop(OpRegistry, out int index) ? OpRegistry[index] : NewOp();
+
+    /// <summary>A new operation, registered while the ring has fewer than its working set (RegisteredOps).</summary>
+    private IoOp NewOp() => new(this, registered: OpRegistry.Count < _maxRegistered);
 
     /// <summary>Returns an operation of this ring to its pools, from any thread.</summary>
     public void Recycle(IoOp op)
@@ -140,7 +143,9 @@ internal sealed partial class RingThread
             }
         }
 
-        _sharedOps.Push(OpRegistry, op.PoolIndex);
+        if (op.PoolIndex >= 0)
+            _sharedOps.Push(OpRegistry, op.PoolIndex);
+        // otherwise an operation beyond the working set: dropped, the collector takes it
     }
 
     /// <summary>Ring thread: starts the operation, or makes it wait (in order) for what it lacks.</summary>
@@ -275,7 +280,8 @@ internal sealed partial class RingThread
     /// </summary>
     private struct OpQueue(int capacity)
     {
-        private IoOp?[] _items = new IoOp?[capacity]; // a power of 2
+        private const int KeptCapacity = 1024;         // emptied after a burst, a larger queue goes back to its first size
+        private IoOp?[] _items = new IoOp?[capacity];  // a power of 2
         private int _head;
         public int Count;
 
@@ -303,9 +309,17 @@ internal sealed partial class RingThread
             IoOp op = _items[_head]!;
             _items[_head] = null;
             _head = (_head + 1) & (_items.Length - 1);
-            Count--;
+            if (--Count == 0 && _items.Length > KeptCapacity)
+            {
+                _items = new IoOp?[capacity];
+                _head = 0;
+            }
+
             return op;
         }
+
+        /// <summary>Room for operations (tests).</summary>
+        public readonly int Capacity => _items.Length;
 
         /// <summary>Takes the operation at <paramref name="index"/> out; the ones after it move up.</summary>
         public void RemoveAt(int index)
