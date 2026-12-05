@@ -127,9 +127,9 @@ public sealed record RingPoolOptions
     internal bool LazyWake { get; init; }
 
     /// <summary>
-    /// Linux: each ring registers its buffers with the kernel when it starts (pinned once, instead of for every
-    /// operation that reads into them). A ring whose registration is refused (locked memory) does without. Internal:
-    /// on by default, off for A/B measurements.
+    /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
+    /// reads into them), and on Linux the RingMemory blocks its operations use. A ring whose registration is refused
+    /// (locked memory) does without. Internal: on by default, off for A/B measurements.
     /// </summary>
     internal bool RegisteredBuffers { get; init; } = true;
 

@@ -60,6 +60,13 @@ internal struct IORING_BUFFER_REF
 }
 
 [StructLayout(LayoutKind.Sequential)]
+internal struct IORING_BUFFER_INFO
+{
+    public nint Address;
+    public uint Length;
+}
+
+[StructLayout(LayoutKind.Sequential)]
 internal struct IORING_CQE
 {
     public nuint UserData;
@@ -88,6 +95,7 @@ internal static class Native
     public const uint INFINITE = 0xFFFFFFFF;
 
     public const int IORING_REF_RAW = 0;
+    public const int IORING_REF_REGISTERED = 1;
 
     public const int FILE_WRITE_FLAGS_WRITE_THROUGH = 1;
 
@@ -174,6 +182,10 @@ internal static class Native
 
     [DllImport(IoRingApi, ExactSpelling = true), SuppressGCTransition]
     public static extern int BuildIoRingCancelRequest(nint ioRing, IORING_HANDLE_REF file, nuint opToCancel, nuint userData);
+
+    /// <summary>Registers buffers with the ring (replacing those registered before); the array is read until the operation completes. Once per ring.</summary>
+    [DllImport(IoRingApi, ExactSpelling = true)]
+    public static extern unsafe int BuildIoRingRegisterBuffers(nint ioRing, uint count, IORING_BUFFER_INFO* buffers, nuint userData);
 
     // ---- Files ----------------------------------------------------------------------------------
 

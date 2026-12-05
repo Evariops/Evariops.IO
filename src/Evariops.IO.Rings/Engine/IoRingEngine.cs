@@ -60,10 +60,13 @@ internal sealed class IoRingEngine : RingEngine
     private nint _handle;
     private readonly nint _wakeEvent;
     private readonly nint _completionEvent;
+    private readonly bool _registerBuffers;
+    private bool _slabRegistered;
 
     public IoRingEngine(int submissionQueueSize, RingPoolOptions options)
         : base(options.Buffers, options.BufferSize)
     {
+        _registerBuffers = options.RegisteredBuffers;
         try
         {
             ThrowIfUnavailable();
@@ -89,7 +92,47 @@ internal sealed class IoRingEngine : RingEngine
         }
     }
 
-    public override string Description => "IoRing";
+    public override string Description => _slabRegistered ? "IoRing (registered buffers)" : "IoRing";
+
+    /// <summary>The id of the registration's completion: above any in-flight id, and not the cancellations' (RingThread).</summary>
+    private const nuint RegisterUserData = 0xFFFF_FFFD;
+
+    public override void Attach()
+    {
+        if (_registerBuffers && BufferCount > 0)
+            RegisterSlab();
+    }
+
+    /// <summary>
+    /// Ring thread, before its first operation: the slab as one registered buffer (operations on a buffer name it with an
+    /// offset), its pages locked once instead of for every operation. Refused: the ring passes addresses as before. The
+    /// registration counts as in flight until its completion is popped, here or, late, by the ring (which ignores it).
+    /// </summary>
+    private unsafe void RegisterSlab()
+    {
+        long bytes = (long)BufferCount * BufferSize;
+        if (bytes > uint.MaxValue)
+            return;
+        IORING_BUFFER_INFO slab = new() { Address = Buffer(0), Length = (uint)bytes };
+        if (BuildIoRingRegisterBuffers(_handle, 1, &slab, RegisterUserData) < 0)
+            return;
+
+        _inFlight++;
+        uint submitted = 0;
+        KernelCalls++;
+        if (SubmitIoRing(_handle, 1, 1000, ref submitted) < 0 || submitted == 0)
+        {
+            _unsubmitted++; // still queued: it goes with the next submission
+            return;
+        }
+
+        while (PopIoRingCompletion(_handle, out IORING_CQE cqe) == S_OK)
+        {
+            _inFlight--;
+            if (cqe.UserData == RegisterUserData)
+                _slabRegistered = cqe.ResultCode >= 0;
+        }
+    }
 
     /// <summary>The version the ring was created at (tests).</summary>
     internal int Version
@@ -106,12 +149,11 @@ internal sealed class IoRingEngine : RingEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static IORING_HANDLE_REF FileRef(nint file) => new() { Kind = IORING_REF_RAW, Handle = file };
 
-    /// <summary>
-    /// Buffers are passed by address. Registering them with the kernel made no measurable difference and would pin
-    /// every page up front.
-    /// </summary>
+    /// <summary>A slab buffer by its offset in the registered slab, once registered; any other memory by address.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static IORING_BUFFER_REF BufferRef(nint address) => new() { Kind = IORING_REF_RAW, Address = address };
+    private IORING_BUFFER_REF BufferRef(IoOp op) => op.Buffer >= 0 && _slabRegistered
+        ? new() { Kind = IORING_REF_REGISTERED, BufferIndex = 0, Offset = (uint)((long)op.Buffer * BufferSize) }
+        : new() { Kind = IORING_REF_RAW, Address = MemoryOf(op) };
 
     /// <summary>Scatter/gather: one address per page (FILE_SEGMENT_ELEMENT).</summary>
     protected override int Build(IoOp op, nint file, nuint userData)
@@ -119,8 +161,8 @@ internal sealed class IoRingEngine : RingEngine
         int writeFlags = op.WriteThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0;
         return op.Kind switch
         {
-            OpKind.Read => BuildIoRingReadFile(_handle, FileRef(file), BufferRef(MemoryOf(op)), (uint)op.Length, (ulong)op.Offset, userData, 0),
-            OpKind.Write => BuildIoRingWriteFile(_handle, FileRef(file), BufferRef(MemoryOf(op)), (uint)op.Length, (ulong)op.Offset, writeFlags, userData, 0),
+            OpKind.Read => BuildIoRingReadFile(_handle, FileRef(file), BufferRef(op), (uint)op.Length, (ulong)op.Offset, userData, 0),
+            OpKind.Write => BuildIoRingWriteFile(_handle, FileRef(file), BufferRef(op), (uint)op.Length, (ulong)op.Offset, writeFlags, userData, 0),
             OpKind.ReadScatter => BuildIoRingReadFileScatter(_handle, FileRef(file), (uint)op.Segments, op.Address, (uint)op.Length, (ulong)op.Offset, userData, 0),
             OpKind.WriteGather => BuildIoRingWriteFileGather(_handle, FileRef(file), (uint)op.Segments, op.Address, (uint)op.Length, (ulong)op.Offset, writeFlags, userData, 0),
             _ => BuildIoRingFlushFile(_handle, FileRef(file), op.FlushMode, userData, 0),
