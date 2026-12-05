@@ -6,16 +6,17 @@ using static Evariops.IO.Rings.Interop.Native;
 namespace Evariops.IO.Rings;
 
 /// <summary>
-/// One executor: a dedicated thread that owns one I/O ring. Code running on it (continuations of its
-/// own operations, bodies passed to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>) issues operations
-/// directly into the ring; any other thread goes through the inbox.
+/// One executor: a dedicated thread that owns one I/O ring, for life. A service ring carries the operations of
+/// ordinary code and runs none of it: it hands each completion to the thread pool. A code ring hosts the bodies passed
+/// to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: their awaits resume on it inline, and the operations they
+/// issue go directly into it. Any other thread goes through the inbox.
 /// </summary>
 /// <remarks>
-/// One turn of the loop: drain the inbox, reap completions (which resumes awaiters inline, and they
-/// issue new operations), submit everything built during the turn in one syscall, then sleep on
+/// One turn of the loop: drain the inbox, reap completions (which resumes the awaiters of code that lives on the ring
+/// inline, and they issue new operations), submit everything built during the turn in one syscall, then sleep on
 /// "completion OR inbox" when there is nothing left to do (on Linux the sleep is the submission).
 /// The ring's state belongs to its thread alone; other threads reach it only through lock-free structures
-/// (the inbox, the bitmap of returned buffers, the shared stack of operations).
+/// (the inbox, the bitmap of returned buffers, the shared stack of operations, the claim of its direct calls).
 /// </remarks>
 internal sealed partial class RingThread
 {
@@ -55,7 +56,9 @@ internal sealed partial class RingThread
 
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
     private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
-    private readonly bool _directIo;
+    private readonly bool _directIo;       // this ring's thread makes direct calls (code rings; service rings in the inline modes)
+    private readonly bool _callerDirect;   // ordinary callers make the direct calls of this ring themselves (RingThread.Direct)
+    private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
     private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
     private int _soloStreak;
@@ -103,6 +106,11 @@ internal sealed partial class RingThread
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
         [FieldOffset(128)] public RingWorkItem? InboxHead;
+
+        // Direct calls of callers (RingThread.Direct, CallerDirect): written by the thread in such a call
+        [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
+        [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
+        [FieldOffset(208)] public long CallerDirectOps; // single operations callers ran on their own threads
     }
 
     private long _nextContentionSample;
@@ -192,8 +200,10 @@ internal sealed partial class RingThread
     /// <param name="index">The ring's number in the pool.</param>
     /// <param name="options">The pool's options.</param>
     /// <param name="threadsReason">Linux: why the ring must run on worker threads (see RingEngine.Create), or null.</param>
-    public RingThread(RingPool pool, int index, RingPoolOptions options, string? threadsReason = null)
+    /// <param name="codeRing">A code ring (it hosts code started with RingPool.Run), or a service ring.</param>
+    public RingThread(RingPool pool, int index, RingPoolOptions options, string? threadsReason = null, bool codeRing = false)
     {
+        _codeRing = codeRing;
         _view.Pool = pool;
         _view.Index = index;
         _view.QueueLimit = options.QueueLimit;
@@ -204,7 +214,11 @@ internal sealed partial class RingThread
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
-        _directIo = options.DirectIo;
+        // A service ring runs no code it did not admit, and makes no synchronous call for one caller (it would hold every
+        // other operation of the ring behind one device): callers make their own. In the inline modes (measurements),
+        // the code that resumes on a service ring is already there, and the ring calls as it did before the code rings.
+        _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
+        _callerDirect = options.DirectIo && options.CallerDirect && !codeRing;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;
@@ -228,13 +242,16 @@ internal sealed partial class RingThread
             _freeBuffers[_freeBufferCount++] = i;
 
         _context = new RingSynchronizationContext(this);
-        _thread = new Thread(Loop) // the default stack: callers' continuations run here, as on a thread-pool worker
+        _thread = new Thread(Loop) // the default stack: code started with RingPool.Run runs here, as on a thread-pool worker
         {
             IsBackground = true,
-            Name = $"Evariops.IO ring {index}",
+            Name = codeRing ? $"Evariops.IO ring {index} (code)" : $"Evariops.IO ring {index}",
             Priority = options.Priority,
         };
     }
+
+    /// <summary>Whether this ring hosts code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> (a code ring) rather than serving ordinary callers.</summary>
+    public bool IsCodeRing => _codeRing;
 
     public RingPool Pool => _view.Pool;
 

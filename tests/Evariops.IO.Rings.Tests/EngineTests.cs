@@ -334,7 +334,7 @@ public sealed class EngineTests : IAsyncLifetime
         }).WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.All(commits, n => Assert.Equal(4 * 50, n));
-        long shared = pool.Rings.Sum(r => r.SharedFlushes);
+        long shared = pool.AllRings.Sum(r => r.SharedFlushes);
         Assert.True(shared > 0, "16 committers on 4 rings never shared a flush");
     }
 
@@ -365,7 +365,7 @@ public sealed class EngineTests : IAsyncLifetime
                 for (int i = 0; i < 100; i++)
                     await file.FlushAsync(cancellationToken: cancellable ? cts.Token : default);
             }).WaitAsync(TimeSpan.FromSeconds(60));
-            Assert.Equal(0, pool.Rings.Sum(r => r.SharedFlushes));
+            Assert.Equal(0, pool.AllRings.Sum(r => r.SharedFlushes));
         }
     }
 

@@ -23,12 +23,12 @@ internal static class RingMetrics
     static RingMetrics()
     {
         // Each instrument sums its own counter over the rings, rather than taking a snapshot of all of them
-        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings.", r => Volatile.Read(ref r.Completions));
+        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings, or by the callers that made their direct calls themselves.", r => Volatile.Read(ref r.Completions) + r.CallerDirectOps);
         Gauge("evariops.io.rings.operations.in_flight", "{operation}", "Operations in the kernel right now.", r => r.InFlight);
         Gauge("evariops.io.rings.operations.waiting", "{operation}", "Operations waiting for a ring right now: the load beyond what the rings keep in the kernel.", r => r.Waiting);
         Counter("evariops.io.rings.operations.refused", "{operation}", "Operations refused by RingPoolOptions.QueueLimit.", r => r.Refused);
         Counter("evariops.io.rings.continuations.inline", "{continuation}", "Continuations of callers outside the pool that a ring ran itself (no thread hop).", r => Volatile.Read(ref r.Inlined));
-        Counter("evariops.io.rings.continuations.handed_over", "{continuation}", "Continuations of such callers that a ring handed to the thread pool instead.", r => Volatile.Read(ref r.Shed));
+        Counter("evariops.io.rings.continuations.handed_over", "{continuation}", "Continuations that a ring handed to the thread pool instead of running them.", r => r.HandedOver);
         Counter("evariops.io.rings.continuations.overruns", "{continuation}", "Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code after an await.", r => Volatile.Read(ref r.InlineOverruns));
         Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", r => Volatile.Read(ref r.PoolStalls));
         Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", r => r.WaitTimeouts);
@@ -78,7 +78,7 @@ internal static class RingMetrics
         for (int i = 0; i < pools.Length; i++)
         {
             long sum = 0;
-            foreach (RingThread ring in pools[i].Rings)
+            foreach (RingThread ring in pools[i].AllRings)
                 sum += value(ring);
             measurements[i] = new Measurement<long>(sum, new KeyValuePair<string, object?>(PoolTag, pools[i].Id));
         }

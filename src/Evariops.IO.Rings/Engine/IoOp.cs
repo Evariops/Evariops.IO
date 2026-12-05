@@ -39,6 +39,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
     public int Slot = -1;             // chunk of a scan window (the memory is then Address)
     public bool Direct;               // completed by a synchronous call on the ring thread (see RingThread.TryDirect)
+    public DirectGuard? CallerGuard;  // completed by a synchronous call on its caller's thread, counted against it until read (RingFile.CallDirect)
     public nint Address;              // caller memory when Buffer == -1 (scatter/gather: the segment list)
     public MemoryHandle Pin;
     public bool WriteThrough;
@@ -207,6 +208,18 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
             Core.SetResult(Ring, this);
     }
 
+    /// <summary>
+    /// Caller's thread: a direct call it made itself (RingFile.CallDirect) completes the operation before its ValueTask is
+    /// returned. No awaiter is registered yet: the signal only publishes the result.
+    /// </summary>
+    public void CompleteForCaller(int hr, int bytes)
+    {
+        DirectGuard guard = DirectGuard.Current;
+        Interlocked.Increment(ref guard.Unconsumed);
+        CallerGuard = guard;
+        Complete(hr, bytes);
+    }
+
     /// <summary>The signal with the operation's history added to a failure (EVARIOPS_IO_RINGS_TRACE_OPS=1): no exception handler on the usual path.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SignalTraced()
@@ -242,6 +255,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Buffer = -1;
         Slot = -1;
         Direct = false;
+        CallerGuard = null;
         Address = 0;
         WantsBuffer = false;
         WriteThrough = false;

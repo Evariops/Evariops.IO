@@ -27,9 +27,10 @@ internal enum FlushMode
 
 /// <summary>
 /// A file driven by a <see cref="RingPool"/>. Every data operation is asynchronous and allocation-free in
-/// steady state. Called from a ring thread (see <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>), an
-/// operation is built directly into that ring and its awaiter resumes inline on completion; called from
-/// any other thread, it is handed to a ring and resumes on the thread pool.
+/// steady state. Called from code that lives on a ring (see <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>), an
+/// operation is built directly into that ring and its awaiter resumes inline on completion; called from any other
+/// thread, it is handed to a ring and resumes on the thread pool, or, alone on an idle ring, it is a synchronous
+/// call on the calling thread that completes before it returns.
 /// </summary>
 /// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
 public sealed class RingFile : IDisposable
@@ -107,7 +108,7 @@ public sealed class RingFile : IDisposable
             return _handle;
         }
 
-        nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingCount);
+        nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingSlots);
         if (OperatingSystem.IsLinux())
         {
             // One descriptor shared by every ring did as well as a descriptor per ring (256 readers 991K vs 862K
@@ -156,31 +157,54 @@ public sealed class RingFile : IDisposable
         return handle > 0 ? handle : 0;
     }
 
+    /// <summary>
+    /// The synchronous handle of a ring for this file, for a caller that holds the ring's direct calls
+    /// (<see cref="RingThread.TryBeginCallerDirect"/>): the ring's slots are that caller's alone meanwhile. 0 when there
+    /// is none (a file that has seen few operations, as for the ring's own direct calls).
+    /// </summary>
+    internal nint CallerDirectHandleFor(RingThread ring, bool writeThrough)
+    {
+        if (OperatingSystem.IsLinux())
+            return _access == 0 || ring.Pool != Pool ? 0 : _handle; // positional calls on any descriptor, from any thread
+        if (Volatile.Read(ref _operationsBeforeOwnHandles) < OwnHandlesAfter)
+            return 0;
+        nint[]? handles = Volatile.Read(ref _directHandles);
+        int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
+        nint handle = handles is not null && slot < handles.Length ? Volatile.Read(ref handles[slot]) : 0;
+        if (handle == 0)
+            handle = OpenDirectHandle(ring, slot, writeThrough, onRing: false);
+        return handle > 0 ? handle : 0;
+    }
+
     /// <summary>Handles opened for the rings beyond the file's own (tests).</summary>
     internal int OpenedHandles;
 
-    private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough)
+    private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough, bool onRing = true)
     {
         if (_access == 0 || ring.Pool != Pool)
             return -1;
         // Each ring fills its own slots; the tables are created once, by whichever ring comes first (CAS).
         // The safe handles first: whoever sees the raw table sees them.
-        int count = ring.Pool.RingCount * 2;
+        int count = ring.Pool.RingSlots * 2;
         SafeFileHandle?[] safeHandles = Volatile.Read(ref _directSafeHandles) ?? Interlocked.CompareExchange(ref _directSafeHandles, new SafeFileHandle?[count], null) ?? _directSafeHandles!;
         nint[] handles = Volatile.Read(ref _directHandles) ?? Interlocked.CompareExchange(ref _directHandles, new nint[count], null) ?? _directHandles!;
 
         uint flags = (_flags & 0xFFFF0000 & ~FILE_FLAG_OVERLAPPED) | (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0);
         SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, flags);
-        ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
+        if (onRing)
+            ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
-            return handles[slot] = -1; // the share mode does not allow another file object
+            Volatile.Write(ref handles[slot], -1); // the share mode does not allow another file object
+            return -1;
         }
 
         safeHandles[slot] = reopened;
         Interlocked.Increment(ref OpenedHandles);
-        return handles[slot] = reopened.DangerousGetHandle();
+        nint value = reopened.DangerousGetHandle();
+        Volatile.Write(ref handles[slot], value); // after the safe handle: whoever sees the value sees it
+        return value;
     }
 
     private nint[] InitRingHandles(int count)
@@ -510,6 +534,8 @@ public sealed class RingFile : IDisposable
             ThrowLeaseTooLong(length, ring.BufferSize);
         CheckAligned(offset, length);
 
+        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Read, offset, length, 0, lease: true) is { } direct)
+            return new ValueTask<IoLease>(direct, direct.Core.Version);
         IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
         op.WantsBuffer = true;
         return new ValueTask<IoLease>(op, Start(ring, op, onRing));
@@ -524,6 +550,12 @@ public sealed class RingFile : IDisposable
         {
             pin.Dispose();
             ThrowMisaligned(offset, destination.Length);
+        }
+
+        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Read, offset, destination.Length, RawMemory.Address(ref pin)) is { } direct)
+        {
+            pin.Dispose();
+            return new ValueTask<int>(direct, direct.Core.Version);
         }
 
         IoOp op = Prepare(ring, OpKind.Read, offset, destination.Length, cancellationToken, out bool onRing);
@@ -546,6 +578,12 @@ public sealed class RingFile : IDisposable
         {
             pin.Dispose();
             ThrowMisaligned(offset, source.Length);
+        }
+
+        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Write, offset, source.Length, RawMemory.Address(ref pin), writeThrough: writeThrough) is { } direct)
+        {
+            pin.Dispose();
+            return new ValueTask<int>(direct, direct.Core.Version);
         }
 
         IoOp op = Prepare(ring, OpKind.Write, offset, source.Length, cancellationToken, out bool onRing);
@@ -581,6 +619,10 @@ public sealed class RingFile : IDisposable
     internal ValueTask FlushAsync(FlushMode mode, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
+        // A flush through the I/O ring is the synchronous call already on Windows (the kernel runs it on a worker): only
+        // Linux makes it direct, as a ring does for its own code
+        if (OperatingSystem.IsLinux() && MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Flush, 0, 0, 0, flushMode: (int)mode) is { } direct)
+            return new ValueTask(direct, direct.Core.Version);
         IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
         op.FlushMode = (int)mode;
         return new ValueTask(op, Start(ring, op, onRing));
@@ -739,6 +781,56 @@ public sealed class RingFile : IDisposable
         op.Note(IoOp.Ev.Rent);
         op.Bind(this, kind, offset, length);
         op.CancellationToken = cancellationToken;
+        return op;
+    }
+
+    // ---- Direct calls of ordinary code (RingPoolOptions.CallerDirect): the synchronous call on the caller's thread ----
+
+    /// <summary>
+    /// Not on a ring (code there makes its direct calls on its ring), nothing to cancel, and the last direct result of
+    /// this thread was read: operations issued before reading the results of the previous ones are issued together,
+    /// and must stay concurrent.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MayCallDirect(RingThread ring, CancellationToken cancellationToken) =>
+        ring.CallerDirectEnabled && !cancellationToken.CanBeCanceled && RingThread.Current is null && DirectGuard.Clear;
+
+    /// <summary>
+    /// The synchronous call of a single operation, made on the caller's thread when the ring would have made it on its
+    /// own (<see cref="RingThread.TryBeginCallerDirect"/>). Returns the operation, completed before it is returned: its
+    /// awaiter does not suspend, and reading its result releases this thread's guard (<see cref="DirectGuard"/>). Null:
+    /// the operation goes through the ring. A leased read takes a buffer given back to the ring and not picked up yet,
+    /// or goes through the ring when there is none.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private IoOp? CallDirect(RingThread ring, OpKind kind, long offset, int length, nint memory, bool lease = false, bool writeThrough = false, int flushMode = 0)
+    {
+        if (!ring.TryBeginCallerDirect(this, writeThrough, out nint handle))
+            return null;
+        int buffer = lease ? ring.TryTakeReturnedBuffer() : -1;
+        if ((lease && buffer < 0) || !TryAddUse()) // counted until the operation completes, as RingThread.Accept counts the others
+        {
+            if (buffer >= 0)
+                ring.ReleaseBuffer(buffer);
+            ring.EndCallerDirect();
+            return null;
+        }
+
+        IoOp op = ring.RentSharedOp();
+        op.Note(IoOp.Ev.Rent);
+        op.Bind(this, kind, offset, length);
+        op.WriteThrough = writeThrough;
+        op.FlushMode = flushMode;
+        if (lease)
+        {
+            op.WantsBuffer = true;
+            op.Buffer = buffer;
+            memory = ring.BufferAddress(buffer);
+        }
+
+        (int status, int bytes) = ring.CallerDirect(kind, handle, memory, offset, length, writeThrough, flushMode);
+        ring.EndCallerDirect();
+        op.CompleteForCaller(status, bytes);
         return op;
     }
 

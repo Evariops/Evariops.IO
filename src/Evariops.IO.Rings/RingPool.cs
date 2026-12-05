@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings;
@@ -18,18 +19,20 @@ internal enum ExternalContinuations
 {
     /// <summary>
     /// Always on the thread pool (its high-priority queue, like the I/O completions of .NET); on a thread of the
-    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring.
+    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring (default:
+    /// a ring never waits for code it did not admit, docs/spec-ring-code.md).
     /// </summary>
     ThreadPool,
 
     /// <summary>
     /// Always inline on the ring thread, under the ring's context: the async flow moves onto the ring and
-    /// stays there. Fastest, but that code must never block.
+    /// stays there. Fastest, but that code must never block. For measurements only.
     /// </summary>
     Inline,
 
     /// <summary>
-    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (default).
+    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (the default before the
+    /// code rings; kept for measurements).
     /// A turn of the ring runs continuations inline for at most <see cref="RingPoolOptions.InlineBudget"/>
     /// (100 µs; the rest of the turn goes to the thread pool); a continuation that runs longer than 4 budgets
     /// suspends inlining on that ring for 100 times its duration. Short continuations (a lookup, a parse of
@@ -91,14 +94,14 @@ public sealed record RingPoolOptions
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
     /// <summary>
-    /// Where awaiters without a ring context resume (default: <see cref="ExternalContinuations.Adaptive"/>).
-    /// <see cref="ExternalContinuations.Inline"/>: code outside the pool (thread pool, ASP.NET...) that awaits an
-    /// operation moves onto the ring and stays there, its next operations skipping the inbox. With 256 callers:
-    /// 1.05-1.09M random reads/s against 0.94-0.98M in the adaptive mode, the same as code started with
-    /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>; no difference with 16. The price: no code of the process
-    /// may ever block after awaiting this pool, or it freezes a ring.
+    /// Where awaiters without a ring context resume (default: <see cref="ExternalContinuations.ThreadPool"/>): a ring
+    /// runs no code it did not admit. Measured on Windows against the adaptive mode that was the default before: the
+    /// same throughput and processor time per read with 1 and 16 callers (their single operations are direct calls made
+    /// on their own threads, <see cref="CallerDirect"/>), 30 % fewer reads with 256 callers (700K against 990K per
+    /// second; code that lives on a ring keeps 1.06M). The other modes stay for measurements: in them, one
+    /// continuation that blocks holds the ring it resumed on, and every operation of that ring with it.
     /// </summary>
-    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.Adaptive;
+    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.ThreadPool;
 
     /// <summary>
     /// Direct I/O: a ring that has nothing in flight and receives single operations one after the other (a commit
@@ -106,6 +109,15 @@ public sealed record RingPoolOptions
     /// the thread is woken by the kernel inside the call, like a thread blocked in WriteFile.
     /// </summary>
     internal bool DirectIo { get; init; } = true;
+
+    /// <summary>
+    /// Direct calls of ordinary code (<see cref="DirectIo"/>): a caller that is not on a ring makes the synchronous call
+    /// on its own thread; service rings make none. The ring is never held by a device, and the result needs no thread
+    /// hop: with 1 and 16 callers, 10.8-11.0K and 171-174K reads/s at 26-30 and 18-20 µs per read, against 9.1-9.4K
+    /// and 137-141K at 68-72 and 40-44 µs when the ring makes the call and hands the continuation over. Code that lives
+    /// on a ring makes the call on its ring's thread.
+    /// </summary>
+    internal bool CallerDirect { get; init; } = true;
 
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
@@ -207,7 +219,7 @@ internal readonly struct RingPoolStatistics
     /// <summary>Continuations of callers without a ring context that a ring ran inline (no thread hop).</summary>
     public long InlineContinuations { get; }
 
-    /// <summary>Continuations of such callers that a ring handed to the thread pool instead (its turn budget was spent, or it was paying for an overrun).</summary>
+    /// <summary>Continuations that a ring handed to the thread pool instead of running them (by default every continuation of code that does not live on a ring).</summary>
     public long HandedOverContinuations { get; }
 
     /// <summary>Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code. Each one suspends inlining on its ring for 100 times its duration.</summary>
@@ -249,14 +261,22 @@ internal readonly struct RingPoolStatistics
 
 /// <summary>
 /// The executor behind every <see cref="RingFile"/>: a few dedicated threads, each owning one kernel
-/// I/O ring (the Windows I/O ring, or io_uring on Linux). Code that runs on a ring thread (<see cref="Run{T}(Func{ValueTask{T}})"/>) issues its I/O
-/// straight into the ring and resumes inline when it completes: no thread hop, no allocation.
+/// I/O ring (the Windows I/O ring, or io_uring on Linux). Service rings carry the operations of ordinary code and hand
+/// each completion to the thread pool: nothing a caller does after an await can delay another caller. Code started
+/// with <see cref="Run{T}(Func{ValueTask{T}})"/> lives on a ring of its own, issues its I/O straight into it and
+/// resumes inline when it completes: no thread hop, no allocation, and the duty never to block.
 /// </summary>
 public sealed class RingPool : IAsyncDisposable
 {
     private static RingPool? s_shared;
 
+    // A ring serves callers or hosts code, never both (docs/spec-ring-code.md). Service rings carry the operations of
+    // ordinary code and run none of it. Code rings host the code started with Run, and carry only its operations; one
+    // is created the first time Run needs it, up to as many as there are service rings.
     private readonly RingThread[] _rings;
+    private readonly RingThread?[] _codeRings;
+    private readonly string? _threadsReason; // Linux: why every ring runs on worker threads, or null
+    private Cursor _nextCodeRing;
     private int _disposed;
 
     // Callers outside the pool are routed to the first _active rings; the rings themselves adjust it every 20 ms,
@@ -306,7 +326,9 @@ public sealed class RingPool : IAsyncDisposable
         RingEngine.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
         _nextRing.Value = -1;
+        _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
+        _codeRings = new RingThread?[Options.Rings];
         _scanWindows = new ScanWindow?[Math.Max(2, Options.Rings)];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
@@ -336,6 +358,12 @@ public sealed class RingPool : IAsyncDisposable
                     _rings[i] = null!;
                     _rings[i] = new RingThread(this, i, Options, reason);
                 }
+
+                _threadsReason = reason;
+            }
+            else if (_rings[0].OnThreads)
+            {
+                _threadsReason = "the service rings of the pool run on worker threads"; // code rings run where they run
             }
         }
         catch
@@ -408,8 +436,11 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>The options, defaults resolved.</summary>
     internal RingPoolOptions Options { get; }
 
-    /// <summary>Number of rings (and of ring threads).</summary>
+    /// <summary>Number of rings that serve ordinary callers (and of their threads). Code started with <see cref="Run{T}(Func{ValueTask{T}})"/> gets rings of its own, up to as many.</summary>
     public int RingCount => _rings.Length;
+
+    /// <summary>Indexes a ring can have: service rings from 0, code rings from <see cref="RingCount"/> (tables per ring).</summary>
+    internal int RingSlots => _rings.Length * 2;
 
     /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit.</summary>
     public static bool IsSupported => RingEngine.IsSupported;
@@ -420,16 +451,38 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>True when the calling code runs on a ring thread (of any pool).</summary>
     internal static bool IsOnRingThread => RingThread.Current is not null;
 
+    /// <summary>The service rings.</summary>
     internal RingThread[] Rings => _rings;
 
-    internal string DebugState => string.Join(Environment.NewLine, _rings.Select(r => r.DebugState));
+    /// <summary>Every ring: the service rings, then the code rings created so far (allocates: diagnostics and tests).</summary>
+    internal IEnumerable<RingThread> AllRings
+    {
+        get
+        {
+            foreach (RingThread ring in _rings)
+                yield return ring;
+            for (int i = 0; i < _codeRings.Length; i++)
+            {
+                if (Volatile.Read(ref _codeRings[i]) is { } created)
+                    yield return created;
+            }
+        }
+    }
 
-    /// <summary>Runs <paramref name="body"/> on a ring thread: its I/O is issued directly and resumes inline.</summary>
+    /// <summary>The code rings created so far (diagnostics and tests).</summary>
+    internal IEnumerable<RingThread> CodeRings => AllRings.Where(r => r.IsCodeRing);
+
+    internal string DebugState => string.Join(Environment.NewLine, AllRings.Select(r => r.DebugState));
+
+    /// <summary>
+    /// Runs <paramref name="body"/> on a ring of its own: a code ring, which hosts code started this way and carries
+    /// only its operations. The body's I/O is issued straight into that ring, and its awaits resume there inline.
+    /// </summary>
     public Task<T> Run<T>(Func<ValueTask<T>> body)
     {
         ArgumentNullException.ThrowIfNull(body);
         var item = new RunItem<T>(body);
-        NextRing().Post(item);
+        NextCodeRing().Post(item);
         return item.Task;
     }
 
@@ -444,12 +497,12 @@ public sealed class RingPool : IAsyncDisposable
         });
     }
 
-    /// <summary>Runs one body per ring, concurrently, each on its own ring thread (index = ring number).</summary>
+    /// <summary>Runs one body per code ring, concurrently, each on its own ring (index = the code ring's number).</summary>
     internal Task ForEachRing(Func<int, ValueTask> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var tasks = new Task[_rings.Length];
-        for (int i = 0; i < _rings.Length; i++)
+        var tasks = new Task[_codeRings.Length];
+        for (int i = 0; i < _codeRings.Length; i++)
         {
             int index = i;
             var item = new RunItem<bool>(async () =>
@@ -457,25 +510,78 @@ public sealed class RingPool : IAsyncDisposable
                 await body(index);
                 return true;
             });
-            _rings[i].Post(item);
+            CodeRing(i).Post(item);
             tasks[i] = item.Task;
         }
 
         return Task.WhenAll(tasks);
     }
 
+    /// <summary>The next code ring, round robin (created the first time it is needed).</summary>
+    internal RingThread NextCodeRing() =>
+        CodeRing((int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)_codeRings.Length));
+
     /// <summary>
-    /// The ring an operation goes to: the current ring when called from one, otherwise the next active ring, round
-    /// robin. Thread-pool continuations land unevenly on threads, so binding each calling thread to a ring (or to the
-    /// ring of its processor) loaded the rings unequally: round robin had 1.7 to 3.7 times their throughput.
-    /// A flow that resumed inline on a ring the pool no longer routes to (no ring context: an external flow, not
-    /// code that lives on that ring) moves to an active ring with its next operation.
+    /// Code ring <paramref name="index"/>, created and started if it does not exist yet. Lock-free: whoever installs its
+    /// ring first wins; a ring that lost, or that was installed after the pool was disposed, is stopped (it ends on
+    /// its own). <see cref="ObjectDisposedException"/> once the pool is disposed.
+    /// </summary>
+    internal RingThread CodeRing(int index)
+    {
+        RingThread? ring = Volatile.Read(ref _codeRings[index]);
+        return ring ?? CreateCodeRing(index);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingThread CreateCodeRing(int index)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            ThrowDisposed();
+        var ring = new RingThread(this, _rings.Length + index, Options, _threadsReason, codeRing: true);
+        try
+        {
+            ring.Start();
+        }
+        catch
+        {
+            ring.DisposeUnstarted();
+            throw;
+        }
+
+        RingThread? installed = Interlocked.CompareExchange(ref _codeRings[index], ring, null);
+        if (installed is not null)
+        {
+            ring.Stop(); // another thread created this one first
+            return installed;
+        }
+
+        // Against DisposeAsync taking the rings out meanwhile: it marks the pool disposed (a full fence) before it takes
+        // them, and the ring was installed (a full fence) before this reads the mark. One of the two sees the other.
+        if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref _codeRings[index], null, ring) == ring)
+        {
+            ring.Stop();
+            ThrowDisposed();
+        }
+
+        return ring;
+    }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");
+
+    /// <summary>
+    /// The ring an operation goes to: the current ring when called from one (code that lives on a code ring, or the
+    /// library's own work on a service ring), otherwise the next active service ring, round robin. Thread-pool
+    /// continuations land unevenly on threads, so binding each calling thread to a ring (or to the ring of its processor)
+    /// loaded the rings unequally: round robin had 1.7 to 3.7 times their throughput. A flow that resumed inline on a
+    /// service ring the pool no longer routes to (the internal inline modes: no ring context) moves to an active ring
+    /// with its next operation.
     /// </summary>
     internal RingThread RingForCaller()
     {
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this
-            && (current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
+            && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
             return current;
         return NextRing();
     }
@@ -662,6 +768,8 @@ public sealed class RingPool : IAsyncDisposable
             int waiting = 0;
             foreach (RingThread ring in _rings)
                 waiting += ring.Waiting;
+            for (int i = 0; i < _codeRings.Length; i++)
+                waiting += Volatile.Read(ref _codeRings[i])?.Waiting ?? 0;
             return waiting;
         }
     }
@@ -675,12 +783,13 @@ public sealed class RingPool : IAsyncDisposable
         long operations = 0, direct = 0, inline = 0, handedOver = 0, overruns = 0, stalls = 0, submissions = 0, sleeps = 0, refused = 0;
         long kernelCalls = 0, wakeups = 0, timeouts = 0;
         int inFlight = 0, waiting = 0;
-        foreach (RingThread ring in _rings)
+        foreach (RingThread ring in AllRings)
         {
-            operations += Volatile.Read(ref ring.Completions);
-            direct += Volatile.Read(ref ring.DirectOps);
+            long callers = ring.CallerDirectOps; // completed on the callers' threads, not by the ring
+            operations += Volatile.Read(ref ring.Completions) + callers;
+            direct += Volatile.Read(ref ring.DirectOps) + callers;
             inline += Volatile.Read(ref ring.Inlined);
-            handedOver += Volatile.Read(ref ring.Shed);
+            handedOver += ring.HandedOver;
             overruns += Volatile.Read(ref ring.InlineOverruns);
             stalls += Volatile.Read(ref ring.PoolStalls);
             submissions += Volatile.Read(ref ring.Submits);
@@ -703,7 +812,7 @@ public sealed class RingPool : IAsyncDisposable
         get
         {
             ulong total = 0;
-            foreach (RingThread ring in _rings)
+            foreach (RingThread ring in AllRings)
                 total += ring.CycleTime;
             return total;
         }
@@ -715,9 +824,16 @@ public sealed class RingPool : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
         RingMetrics.Unregister(this);
-        foreach (RingThread ring in _rings)
+        var rings = new List<RingThread>(_rings);
+        for (int i = 0; i < _codeRings.Length; i++)
+        {
+            if (Interlocked.Exchange(ref _codeRings[i], null) is { } code) // one being created now sees the mark (CreateCodeRing)
+                rings.Add(code);
+        }
+
+        foreach (RingThread ring in rings)
             ring.Stop();
-        foreach (RingThread ring in _rings)
+        foreach (RingThread ring in rings)
             await ring.Exited.ConfigureAwait(false);
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();

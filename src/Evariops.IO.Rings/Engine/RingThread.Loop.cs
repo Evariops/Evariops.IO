@@ -23,7 +23,8 @@ internal sealed partial class RingThread
             SampleContention();
         }
 
-        Pool.MaybeRegulate(now, Index);
+        if (!_codeRing)
+            Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

@@ -105,6 +105,9 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void NoteStarted() => Interlocked.Increment(ref _shared.ShedRun);
 
+    /// <summary>Continuations this ring handed to the thread pool (any thread: approximate while the ring works).</summary>
+    internal long HandedOver => Volatile.Read(ref _handedOver);
+
     /// <summary>Continuations this ring handed to the thread pool that have not started yet (any thread: approximate while the ring works).</summary>
     internal long HandedOverNotStarted => Volatile.Read(ref _handedOver) - Volatile.Read(ref _shared.ShedRun);
 

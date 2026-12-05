@@ -30,9 +30,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
     private static bool OnRingThread => Thread.CurrentThread.Name?.StartsWith("Evariops.IO ring", StringComparison.Ordinal) == true;
 
     [Fact]
-    public async Task Thread_pool_callers_with_short_continuations_resume_on_the_ring()
+    public async Task In_the_adaptive_mode_thread_pool_callers_with_short_continuations_resume_on_the_ring()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         int onRing = await Task.Run(async () =>
@@ -57,9 +57,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_continuation_that_blocks_a_ring_sends_the_next_ones_to_the_thread_pool()
+    public async Task In_the_adaptive_mode_a_continuation_that_blocks_a_ring_sends_the_next_ones_to_the_thread_pool()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         (bool blockedOnRing, int onRingAfterwards) = await Task.Run(async () =>
@@ -117,9 +117,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Awaiting_something_else_after_an_inline_resume_does_not_come_back_to_the_ring()
+    public async Task In_the_adaptive_mode_awaiting_something_else_after_an_inline_resume_does_not_come_back_to_the_ring()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         (bool onRingAfterRead, bool onRingAfterDelay) = await Task.Run(async () =>
@@ -463,9 +463,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
     // A garbage collection stops every thread: the continuation that was running on a ring did not hold it for that
     // long. Charged to it, the ring stopped running continuations inline for 100 times the pause.
     [Fact]
-    public async Task A_collection_during_an_inline_continuation_is_not_charged_to_it()
+    public async Task In_the_adaptive_mode_a_collection_during_an_inline_continuation_is_not_charged_to_it()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         int onRing = 0;

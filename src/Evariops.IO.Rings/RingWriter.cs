@@ -81,8 +81,9 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         RingThread first = pool.RingForCaller();
         parallelism = Math.Min(parallelism, pool.RingCount);
         _rings = new RingThread[parallelism];
-        for (int i = 0; i < parallelism; i++)
-            _rings[i] = pool.Rings[(first.Index + i) % pool.RingCount];
+        int start = first.Index % pool.RingCount; // code rings are numbered after the service rings
+        for (int i = 0; i < parallelism; i++) // the rings of the caller's group: code that lives on a ring writes through code rings
+            _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.Rings[(start + i) % pool.RingCount];
 
         _start = offset;
         if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)

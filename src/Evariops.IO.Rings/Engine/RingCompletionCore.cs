@@ -10,8 +10,9 @@ namespace Evariops.IO.Rings;
 /// Continuation machinery shared by every awaitable of the executor (a ring-aware
 /// <see cref="ManualResetValueTaskSourceCore{TResult}"/>). The rule that makes the executor cheap:
 /// a completion signaled on a ring thread resumes an awaiter of that same ring <b>inline</b>, with no
-/// allocation, no queue and no thread hop. An awaiter without a context (thread-pool code) resumes inline too
-/// while the ring has time for it, and on the thread pool otherwise (see <see cref="ExternalContinuations"/>).
+/// allocation, no queue and no thread hop. Any other awaiter resumes on the thread pool: a ring runs no code it did
+/// not admit, not even the Post of a context the awaiter captured (the internal modes of
+/// <see cref="ExternalContinuations"/> that resume ordinary code inline stay for measurements).
 /// </summary>
 internal struct RingCompletionCore
 {
@@ -199,7 +200,9 @@ internal struct RingCompletionCore
         RingThread? handedBy = _queuedBy;
         _queuedBy = null;
         handedBy?.NoteStarted();
-        if (_executionContext is { } context)
+        if (_scheduler is { } scheduler)
+            Schedule(scheduler, continuation, state); // handed over so that the application's scheduler is called off the ring (Dispatch)
+        else if (_executionContext is { } context)
             new Invocation(continuation, state, context).Invoke(); // may recycle this core: nothing is touched afterwards
         else
             continuation(state);
@@ -264,14 +267,15 @@ internal struct RingCompletionCore
     {
         if (s_checkDispatches && Interlocked.Increment(ref _dispatches) > 1)
             ThrowDispatchedTwice(Version, forceAsync);
-        switch (_scheduler)
+        if (_scheduler is { } scheduler)
         {
-            case SynchronizationContext context:
-                context.Post(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state));
-                return;
-            case TaskScheduler scheduler:
-                Task.Factory.StartNew(continuation, state, CancellationToken.None, TaskCreationOptions.DenyChildAttach, scheduler);
-                return;
+            // Another ring's context: the library's own post (one CAS into that ring's inbox). Any other context or
+            // scheduler is the application's code, and a ring runs none: its Post goes through the thread pool (RunQueued).
+            if (scheduler is RingSynchronizationContext || RingThread.Current is null)
+                Schedule(scheduler, continuation, state);
+            else
+                Hand(carrier, continuation, state);
+            return;
         }
 
         if (forceAsync)
@@ -280,6 +284,15 @@ internal struct RingCompletionCore
             continuation(state);
         else
             new Invocation(continuation, state, _executionContext).Invoke();
+    }
+
+    /// <summary>The continuation goes to the awaiter's context or task scheduler.</summary>
+    private static void Schedule(object scheduler, Action<object?> continuation, object? state)
+    {
+        if (scheduler is SynchronizationContext context)
+            context.Post(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state));
+        else
+            Task.Factory.StartNew(continuation, state, CancellationToken.None, TaskCreationOptions.DenyChildAttach, (TaskScheduler)scheduler);
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]

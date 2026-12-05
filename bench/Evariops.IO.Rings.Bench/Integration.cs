@@ -346,7 +346,7 @@ internal static partial class Quick
                 Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
                 RingPoolStatistics s = current.GetStatistics();
                 double ops = Math.Max(1, s.Operations);
-                long preemptions = current.Rings.Sum(r => r.Preemptions);
+                long preemptions = current.AllRings.Sum(r => r.Preemptions);
                 double continuations = Math.Max(1, s.InlineContinuations + s.HandedOverContinuations);
                 RecordCounters(new()
                 {
@@ -359,7 +359,7 @@ internal static partial class Quick
                     ["HandedOverShare"] = s.HandedOverContinuations / continuations,
                     ["InlineOverruns"] = s.InlineOverruns,
                     ["ThreadPoolStalls"] = s.ThreadPoolStalls,
-                    ["InlinePauses"] = current.Rings.Sum(r => r.InlinePauses),
+                    ["InlinePauses"] = current.AllRings.Sum(r => r.InlinePauses),
                     ["Drainers"] = PoolContinuations.Captures,
                     ["Drained"] = PoolContinuations.Drained,
                     ["ActiveRings"] = s.ActiveRings,
@@ -367,7 +367,7 @@ internal static partial class Quick
                     ["ActiveRingChanges"] = current.ActiveRingChanges,
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
-                    ["SharedFlushesPerOp"] = current.Rings.Sum(r => r.SharedFlushes) / ops,
+                    ["SharedFlushesPerOp"] = current.AllRings.Sum(r => r.SharedFlushes) / ops,
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
                     $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");

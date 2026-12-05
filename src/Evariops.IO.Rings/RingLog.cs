@@ -494,7 +494,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
         }
     }
 
-    /// <summary>The awaitable of one record: resumes its writer with the ring's usual policy (inline when it can).</summary>
+    /// <summary>The awaitable of one record: resumes its writer inline when it lives on the ring that completes it, on the thread pool otherwise.</summary>
     private sealed class LogRecord(RingLog log) : IValueTaskSource<long>, IPoolCarrier
     {
         public RingCompletionCore Core;

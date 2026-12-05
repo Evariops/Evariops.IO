@@ -320,10 +320,46 @@ internal static partial class Quick
 
     private static RingPool NewPool(RingPoolOptions options)
     {
+        if (s_continuations is { } forced && options.ExternalContinuations == new RingPoolOptions().ExternalContinuations)
+            options = options with { ExternalContinuations = forced }; // cases that name a mode (.tp, .resume) keep it
+        options = WithForcedOptions(options);
         var pool = new RingPool(options);
         s_currentPool = pool;
         return pool;
     }
+
+    /// <summary>
+    /// EVARIOPS_IO_RINGS_BENCH_OPTIONS="Name=value;Name=value": internal options of the pool set for every case (the
+    /// same build measures several variants of an option in alternation). Unknown names fail the run.
+    /// </summary>
+    private static RingPoolOptions WithForcedOptions(RingPoolOptions options)
+    {
+        string? forced = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_OPTIONS");
+        if (string.IsNullOrWhiteSpace(forced))
+            return options;
+        RingPoolOptions copy = options with { };
+        foreach (string pair in forced.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] parts = pair.Split('=', 2, StringSplitOptions.TrimEntries);
+            System.Reflection.PropertyInfo property = typeof(RingPoolOptions).GetProperty(parts[0],
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                ?? throw new ArgumentException($"EVARIOPS_IO_RINGS_BENCH_OPTIONS: no option {parts[0]}");
+            Type type = property.PropertyType;
+            object value = type.IsEnum ? Enum.Parse(type, parts[1], ignoreCase: true)
+                : type == typeof(TimeSpan) ? TimeSpan.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture)
+                : Convert.ChangeType(parts[1], type, System.Globalization.CultureInfo.InvariantCulture);
+            property.SetValue(copy, value);
+        }
+
+        return copy;
+    }
+
+    /// <summary>
+    /// EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline: where awaiters without a ring context resume,
+    /// for every case that leaves it to the default. The same build then measures the cases under another default.
+    /// </summary>
+    private static readonly ExternalContinuations? s_continuations =
+        Enum.TryParse(Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS"), ignoreCase: true, out ExternalContinuations mode) ? mode : null;
 
     private static RingPool NewPool(int depth, int buffers, int bufferSize) => NewPool(One(depth, buffers, bufferSize));
 

@@ -165,7 +165,7 @@ internal static class PoolContinuations
         // the thread pool is the process's): it would wait there for the next thread the pool creates
         foreach (RingPool pool in RingMetrics.LivePools)
         {
-            foreach (RingThread ring in pool.Rings)
+            foreach (RingThread ring in pool.AllRings)
             {
                 foreach (IPoolCarrier? carrier in ring.RecentlyHandedOver)
                     carrier?.Execute(); // runs it only if it still waits
