@@ -189,11 +189,14 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(reads > 100, $"{hold}: only {reads} reads while ring code held its thread");
     }
 
+    /// <summary>The strict isolation (the hand-off, an option): a service ring runs no application code.</summary>
+    private static RingPoolOptions Strict(RingPoolOptions options) => options with { ExternalContinuations = ExternalContinuations.ThreadPool };
+
     [Theory]
     [MemberData(nameof(Holds))]
-    public async Task Ordinary_code_that_holds_its_thread_after_an_await_does_not_delay_other_callers(Hold hold)
+    public async Task Under_strict_isolation_ordinary_code_that_holds_its_thread_after_an_await_does_not_delay_other_callers(Hold hold)
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1 }));
         using RingFile file = RingFile.Open(_path, pool: pool);
         Action holder = Holder(hold);
         bool heldOnRing = false;
@@ -209,6 +212,74 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.False(heldOnRing, "an ordinary caller resumed on a ring thread");
         Assert.True(worst < Tolerated, $"{hold}: a read of another caller waited {worst.TotalMilliseconds:N0} ms ({reads} reads)");
         Assert.True(reads > 100, $"{hold}: only {reads} reads while a caller held its thread");
+    }
+
+    // The default mode: ordinary code that holds its thread after an await, on the service ring that resumed it, holds that
+    // ring once. The others of the ring wait that long at most, once; the ring then hands continuations over for a hundred
+    // times as long, so the same code holding again delays nobody. The bound is per ring (docs/spec-ring-code.md).
+    [Theory]
+    [InlineData(Hold.Sleeps)]
+    [InlineData(Hold.Computes)]
+    [InlineData(Hold.WaitsForATask)]
+    public async Task Ordinary_code_that_holds_its_thread_after_an_await_delays_the_others_of_its_ring_once(Hold hold)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        Action holder = Holder(hold);
+        await Task.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++) // warm: the ring's first pieces are compiled now, not during the measure
+            {
+                using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096);
+            }
+        });
+        await Task.Delay(200); // past the suspension a compilation may have caused
+
+        int holdsOnRing = 0;
+        Task bad = Task.Run(async () =>
+        {
+            for (int k = 0; k < 2; k++)
+            {
+                using (IoLease lease = await file.ReadAsync(k * 4096L, 4096))
+                {
+                    if (OnRingThread)
+                        holdsOnRing++;
+                }
+
+                holder();
+            }
+        });
+
+        long slowTicks = Stopwatch.Frequency * (long)Held.TotalMilliseconds / 2000; // half a hold
+        int slowReads = 0;
+        (int Reads, TimeSpan Worst)[] flows = await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(async () =>
+        {
+            await Task.Yield();
+            int reads = 0;
+            long worst = 0;
+            var random = new Random(30 + f);
+            while (!bad.IsCompleted)
+            {
+                int block = random.Next(Blocks);
+                long t0 = Stopwatch.GetTimestamp();
+                using (IoLease lease = await file.ReadAsync(block * 4096L, 4096))
+                    Assert.Equal((byte)block, lease.Span[0]);
+                long took = Stopwatch.GetTimestamp() - t0;
+                worst = Math.Max(worst, took);
+                if (took > slowTicks)
+                    Interlocked.Increment(ref slowReads);
+                reads++;
+            }
+
+            return (reads, Stopwatch.GetElapsedTime(0, worst));
+        })));
+        await bad;
+
+        TimeSpan worstOfAll = flows.Max(f => f.Worst);
+        Assert.True(holdsOnRing >= 1, "the misbehaving code never resumed on the ring: nothing measured");
+        Assert.True(worstOfAll < Held + Tolerated, $"{hold}: a read waited {worstOfAll.TotalMilliseconds:N0} ms, more than one hold");
+        Assert.True(slowReads <= 4, $"{hold}: {slowReads} reads waited more than half a hold: the second hold held the ring again");
+        Assert.True(flows.Sum(f => f.Reads) > 100, $"{hold}: only {flows.Sum(f => f.Reads)} reads in two holds");
     }
 
     // ---- Code rings ---------------------------------------------------------------------------------------
@@ -251,7 +322,7 @@ public sealed class RingCodeTests : IAsyncLifetime
             for (int i = 0; i < Reads; i++)
             {
                 using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096);
-                Assert.False(OnRingThread);
+                Assert.False(RingThread.Current is { IsCodeRing: true }); // ordinary code: a service ring at most, never a code ring
             }
         })));
         await Task.WhenAll(ringCode, ordinary);
@@ -259,7 +330,6 @@ public sealed class RingCodeTests : IAsyncLifetime
         RingThread code = Assert.Single(pool.CodeRings);
         Assert.Equal(Reads, Volatile.Read(ref code.Completions)); // the ring code's reads, nobody else's
         Assert.Equal(0, code.HandedOver);
-        Assert.All(pool.Rings, service => Assert.Equal(0, Volatile.Read(ref service.Inlined)));
     }
 
     [Fact]
@@ -388,9 +458,32 @@ public sealed class RingCodeTests : IAsyncLifetime
     // ---- Service rings run no application code -----------------------------------------------------------
 
     [Fact]
-    public async Task Thread_pool_callers_never_resume_on_a_ring()
+    public async Task In_the_default_mode_thread_pool_callers_resume_on_the_service_ring_that_completed_their_read()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        int[] onServiceRing = await Task.WhenAll(Enumerable.Range(0, 8).Select(f => Task.Run(async () =>
+        {
+            int count = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                using IoLease lease = await file.ReadAsync(((f + i) % Blocks) * 4096L, 4096);
+                if (RingThread.Current is { IsCodeRing: false })
+                    count++;
+            }
+
+            return count;
+        })));
+
+        Assert.True(onServiceRing.Sum() > 0, "no continuation resumed inline on a service ring");
+        Assert.True(pool.GetStatistics().InlineContinuations > 0);
+        Assert.Empty(pool.CodeRings);
+    }
+
+    [Fact]
+    public async Task Under_strict_isolation_thread_pool_callers_never_resume_on_a_ring()
+    {
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }));
         using RingFile file = RingFile.Open(_path, pool: pool);
         int[] onRing = await Task.WhenAll(Enumerable.Range(0, 8).Select(f => Task.Run(async () =>
         {
@@ -451,9 +544,9 @@ public sealed class RingCodeTests : IAsyncLifetime
     // ---- Direct calls of ordinary code ---------------------------------------------------------------------
 
     [Fact]
-    public async Task A_solo_flow_of_ordinary_code_makes_its_direct_calls_on_its_own_thread()
+    public async Task Under_strict_isolation_a_solo_flow_of_ordinary_code_makes_its_direct_calls_on_its_own_thread()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }));
         using RingFile file = RingFile.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
 
@@ -494,9 +587,9 @@ public sealed class RingCodeTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Operations_that_ordinary_code_issues_together_are_not_run_one_after_the_other()
+    public async Task Under_strict_isolation_operations_that_ordinary_code_issues_together_are_not_run_one_after_the_other()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }));
         using RingFile file = RingFile.Open(_path, pool: pool);
         (long before, long after, long ringReads) = await Task.Run(async () =>
         {

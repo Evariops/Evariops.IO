@@ -94,14 +94,15 @@ public sealed record RingPoolOptions
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
     /// <summary>
-    /// Where awaiters without a ring context resume (default: <see cref="ExternalContinuations.ThreadPool"/>): a ring
-    /// runs no code it did not admit. Measured on Windows against the adaptive mode that was the default before: the
-    /// same throughput and processor time per read with 1 and 16 callers (their single operations are direct calls made
-    /// on their own threads, <see cref="CallerDirect"/>), 30 % fewer reads with 256 callers (700K against 990K per
-    /// second; code that lives on a ring keeps 1.06M). The other modes stay for measurements: in them, one
-    /// continuation that blocks holds the ring it resumed on, and every operation of that ring with it.
+    /// Where awaiters without a ring context resume. Default <see cref="ExternalContinuations.Adaptive"/>: on the service
+    /// ring that completed the operation while the continuation is short (100 µs of the ring's time per turn), on the
+    /// thread pool after one held the ring longer. Measured against <see cref="ExternalContinuations.ThreadPool"/> (the
+    /// hand-off, a ring that runs no code it did not admit): the same with 1 to 16 callers on a real disk, 1.01M against
+    /// 725K reads/s with 256 callers (Windows), 12.7M against 4M on a device that answers at once (Linux). The hand-off
+    /// stays as the strict isolation: no caller can delay another, and ordinary code that waits synchronously for its own
+    /// pool cannot deadlock a ring (docs/spec-ring-code.md).
     /// </summary>
-    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.ThreadPool;
+    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.Adaptive;
 
     /// <summary>
     /// Direct I/O: a ring that has nothing in flight and receives single operations one after the other (a commit
