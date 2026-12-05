@@ -2,8 +2,9 @@
 
 Status: implemented on the branch `ring-code-contract` (5 December 2026), steps 0 to 3 and 6 of the
 [order of work](#order-of-work), and step 5 in part (registered buffers, `O_NOATIME`); the API (step 4) waits for its
-review, and the default of ordinary code (the hand-off of rule 2, or the adaptive mode) for a decision on the
-measurements of [Results](#results), which include a fast device since. It replaces "Rings and drivers", whose
+review. Five options were measured on both systems ([Results](#results)), and the default of ordinary code is decided:
+the adaptive mode on service rings (option D) instead of the hand-off of rule 2 (option C), which the text below still
+describes until the change is made. It replaces "Rings and drivers", whose
 implementation is kept at the tag `prototype-ring-drivers` and whose measurements are in the
 [appendix](#appendix-what-the-prototype-measured). Where the measurements changed the proposal, the text says so.
 
@@ -51,11 +52,11 @@ work (`SINGLE_ISSUER | DEFER_TASKRUN`). There is no control word, no spare threa
 `main`, the engine gains a second group of rings and a clock around ring code; it loses the inline resumption of
 code it does not know.
 
-The price is known in part. Ordinary code pays a hop per completion: at 256 callers on a real disk, 620K to 644K
-reads per second where the adaptive mode of `main` gives 817K to 992K. That advantage of the adaptive mode already
-disappears as soon as one caller misbehaves (see [What it costs](#what-it-costs)). Ring code keeps the best figures
-of the library (963K to 972K on the same runs). What is not known is measured first: the hop at low concurrency,
-and what a cheaper hand-off gives back.
+The price, measured on both systems against four other options ([Results](#five-options-one-campaign)): ordinary
+code pays a hop per completion. At 256 callers it reads 725K blocks per second on a real disk where the adaptive mode
+gives 1.01M to 1.02M (Windows), 940K against 1.09M to 1.15M on Linux, and about 4M against 12.7M on a device that
+answers at once. That advantage of the adaptive mode disappears when a caller misbehaves (see
+[What it costs](#what-it-costs)). Ring code keeps the best figures of the library (1.05M, 1.18M and 14.8M).
 
 ## The problem
 
@@ -119,15 +120,18 @@ tables are in the appendix.
 3. *It leaves the kernel's main road.* A ring that changes thread cannot be created with `SINGLE_ISSUER` nor
    `DEFER_TASKRUN`. That is the mode the author of io_uring uses in his own peak benchmark, the one its recent
    optimizations assume, and the one the measured literature recommends (see [Sources](#sources)). The prototype
-   switched to `COOP_TASKRUN` without measuring what that costs.
+   switched to `COOP_TASKRUN` without measuring what that costs. (Measured since: nothing measurable on the WSL bed,
+   215K and 1,099K reads per second at 16 and 256 callers against 215K and 1,092K.)
 4. *Its detector is a timeout.* A driver that the scheduler leaves aside for two periods looks exactly like one
    that is held. On a machine short of processors that means takeovers for nothing, each followed by the
-   100-times rule: a system that slows down under load because it is under load. This was not measured.
+   100-times rule: a system that slows down under load because it is under load. (Measured since: under healthy load,
+   no takeover on Windows, 0 to 5 a second on Linux, with no visible cost; the bed never ran short of processors.)
 5. *Its best result is on code that broke a written rule.* `pool.Run` code "must never block". For ordinary code
    the existing rule already protected the throughput of the others: next to four ordinary consumers that sleep,
-   the 64 good ones read 239K to 249K per second before and after, against 303K to 318K alone.
+   the 64 good ones read 239K to 249K per second before and after, against 303K to 318K alone (263K and 285K
+   against 339K and 377K in the five-option campaign).
 6. *It could not help the last case.* Well-behaved and misbehaving code that live on the same ring are tied by
-   the promise "never in parallel": 1,300 reads per second before, 1,500 after.
+   the promise "never in parallel": 1,300 reads per second before, 1,500 after (worst wait 65 ms instead of 126).
 
 **What is kept.** The facts it established about the kernels, the consumer benchmarks, the tests that hold a
 thread in seven ways, and one finding that matters below: the adaptive mode has two regimes, and it changes
@@ -394,7 +398,7 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
    as today.
 7. A report names the first link of an `await` chain.
 8. Under heavy concurrency the hand-off costs more than .NET's own asynchronous file I/O on Windows (256 callers:
-   about 700K reads per second against 890K for `RandomAccess.ReadAsync`): a completion port wakes the worker that
+   725K reads per second against 888K for `RandomAccess.ReadAsync`): a completion port wakes the worker that
    runs the continuation, where a service ring hands it over and must then be woken for the next operation. The
    faster the device, the larger its share: on a device that answers at once, ordinary code reads about 4M blocks
    per second at 256 callers against 12.7M in the adaptive mode and 14.8M as ring code (see
@@ -402,29 +406,26 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 
 ## What it costs
 
-**Ordinary code: a hop per awaited completion.** Measured on `main` with the existing internal option, 256
-callers, random reads on a real disk, Windows:
+**Ordinary code: a hop per awaited completion.** 256 callers, random 4 KiB reads, reads per second and processor time
+per read ([Results](#results)):
 
-| Mode | Reads per second | Processor time per read |
-|---|---:|---:|
-| Thread pool (the hand-off of today) | 620K to 644K | 36.5 µs |
-| Adaptive inline (default of `main`) | 817K to 992K | 24.6 µs |
-| Ring code (`pool.Run`) | 963K to 972K | |
+| Mode | Windows, NVMe | Linux, RAM disk at 50 µs | Linux, a device that answers at once |
+|---|---:|---:|---:|
+| Hand-off (C) | 725K · 33.8 µs | 940K · 15.9 µs | 3.6M to 4.2M · about 4 µs |
+| Adaptive inline (A, and D on service rings) | 1,012K to 1,020K · 21.3 to 21.9 µs | 1,092K to 1,145K · 12.8 to 13.1 µs | 12.3M to 13.0M · 1.15 µs |
+| Ring code (`pool.Run`) | 1,051K · 21.4 µs | 1,175K · 13.6 µs | 14.8M · 1.1 µs |
 
-The ranges cover two campaigns on a shared machine; within one campaign the hand-off is 24 % to 35 % below the
-adaptive mode at that concurrency.
+The hand-off is 29 % below the adaptive mode on Windows, 14 % to 18 % on Linux, 70 % on the fast device; next to a
+thread pool busy with CPU work, 41 % (Windows) and 77 % (Linux). With 1 to 16 callers it costs little on Windows
+(the direct calls of callers), 17 % at 16 callers on Linux. A hand-off in batches gains nothing: the cost is two
+thread crossings per operation, the wake-up of a worker and of the ring that the next operation needs.
 
 **That advantage of the adaptive mode is conditional.** It holds while every caller behaves. With 4 consumers out
 of 68 that sleep after their reads, the ring-wide suspension sends everybody's continuations to the pool: the 64
-good consumers read 239K to 249K per second instead of 303K to 318K, the same 22 % to 24 %. The hand-off pays
-that price always, and never more: the worst wait of a good consumer no longer includes anybody's sleep (61 ms
-today in that case, 126 ms next to ring code that sleeps).
-
-**Measured since** (see [Results](#results)): with 1 to 16 callers the hop is gone, thanks to the direct calls of
-callers; with 256 callers it costs 30 % on Windows and 9 % on Linux; next to a thread pool busy with CPU work, 39 %
-on Windows. A hand-off in batches gains nothing: the cost is not the pool's queue but the wake-up of the ring that the
-next operation needs. On a fast device the hop dominates: about 4 µs of processor time per read against 1.15 µs in
-the adaptive mode, a third of the throughput at 256 callers ([Results](#on-a-fast-device)).
+good consumers read 263K per second instead of 339K alone on Windows (451K instead of 562K on Linux), the level of
+the hand-off (273K to 289K, 497K to 509K). The hand-off pays that price always, and never more: the worst wait of a
+good consumer stays at 2 to 5 ms whatever its neighbours do, where the adaptive mode lets one sleep cost the others
+50 to 63 ms.
 
 **Ring code: what it costs on `main`, plus a stamp.** No control word, no queue between the completion and the
 continuation. Two stores and a clock read per piece of ring code: within the noise on real I/O.
@@ -495,64 +496,100 @@ After the roles are in place, the consumer family is the acceptance test:
 All on 5 December 2026, a shared machine (one to three busy cores besides the benchmark): orders of magnitude, a few
 alternated passes each. Windows: NVMe, .NET 10. Linux: WSL 2, 16 cores, a RAM-backed device with a 50 µs latency.
 
-**Random 4 KiB reads, ordinary code against code on a ring and the engine before the code rings:**
+### Five options, one campaign
 
-| Callers | `main` (adaptive inline) | Ordinary code | Code on a ring | `RandomAccess.ReadAsync` |
-|---|---|---|---|---|
-| Windows, 1 | 11.0K | 10.8K (98 % direct calls) | 11.0K | 9.9K |
-| Windows, 16 | 172K | 176K (100 %) | 175K | 158K |
-| Windows, 256 | 990K | 690K | 1.05M | 888K |
-| Linux, 1 | 12.9K | 12.6K (100 %) | 12.7K | |
-| Linux, 16 | 215K | 180K (99 %) | 178K | |
-| Linux, 256 | 1.10M | 1.01M | 1.16M | |
+Both systems, alternated passes of a second, medians of two or three, one filter for every option:
 
-**Consumers, good next to bad** (Windows, 4 rings, 64 good consumers, 4 bad ones holding their thread 50 ms after
-each read; reads per second of the good ones, and their longest read):
+- **A**: `main`, the adaptive inline resumption on every ring (no code rings).
+- **B**: the prototype (tag `prototype-ring-drivers`): A, plus a held ring taken over by a spare thread; Linux in
+  `COOP_TASKRUN`.
+- **C**: this design, with the hand-off of rule 2.
+- **D**: this design with the adaptive mode on service rings (`ExternalContinuations = Adaptive`): the code rings,
+  the reports and `EVA1003` kept; ordinary code resumes inline on its service ring while it is short.
+- **E**: C, where a post does not wake a ring that is completing operations (the internal option `LazyWake`).
 
-| Case | `main` | Ring code by contract |
-|---|---:|---:|
-| Good consumers alone, ordinary code | 348K, 4 ms | 259K, 3 ms |
-| Good consumers alone, ring code | 341K | 355K |
-| + bad ring code that sleeps | 1.2K, 126 ms | 267K, 3 ms |
-| + bad ring code that computes | 1.4K, 102 ms | 251K, 3 ms |
-| + bad ring code that waits on an event | 1.1K, 126 ms | 261K, 3 ms |
-| + bad ring code in synchronous reads | 0.9K, 128 ms | 249K, 3 ms |
-| + bad ordinary code that sleeps | 237K, 61 ms | 250K, 4 ms |
-| + bad ordinary code that waits for its own pool | (deadlock, not measured) | 254K, 2 ms |
-| + 16 bad ring consumers that sleep 5 ms | 1.1K, 126 ms | 257K, 3 ms |
-| Good and bad ring code on the same rings | 1.3K, 126 ms | 1.3K, 126 ms (limit 2) |
+"Ring code" is code started with `pool.Run`, measured under C (it runs the same way under D and E).
+`RandomAccess.ReadAsync` comes from an earlier campaign of the same day.
 
-The good consumers read 250K to 267K per second whatever their neighbours do: the constant work the design aimed at.
+**Random 4 KiB reads, Windows** (reads per second, processor time per read):
 
-**Other workloads** (Windows, against `main`): scans, writers (1 and 16), durable commits from the thread pool and ring
-code unchanged; 256 callers with 5 µs of CPU per block −30 % (502K, ring code 938K); next to a thread pool busy with
-CPU work −39 % (355K, ring code 573K, .NET 54K); next to a starved pool, at the level of the hand-off measured before
-(about 500K, .NET 220 per second).
+| Case | A | B | C | D | E | Ring code | .NET |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 caller | 12K · 25 µs | 11K · 34 µs | 11K · 34 µs | 11K · 28 µs | 12K · 27 µs | 12K · 25 µs | 9.9K |
+| 16 callers | 176K · 17.6 µs | 168K · 20.7 µs | 173K · 18.0 µs | 173K · 16.7 µs | 181K · 14.9 µs | 176K · 17.9 µs | 158K |
+| 256 callers | 1,020K · 21.9 µs | 1,025K · 21.9 µs | 725K · 33.8 µs | 1,012K · 21.3 µs | 816K · 27.2 µs | 1,051K · 21.4 µs | 888K |
+| 256 callers, their own memory | 1,018K | 1,032K | 707K | 1,022K | 785K | | |
+| 256 callers, 5 µs of CPU per block | 879K | 859K | 626K | 869K | 726K | 953K | |
+| 64 readers, thread pool busy with CPU work | 580K | 582K | 340K | 584K | 185K | 580K | 54K |
+| 256 callers, garbage collections | 1,023K | 1,006K | 742K | 1,017K | 838K | | |
+| 16 write-through committers, thread pool starved | 227K | 230K | 225K | 231K | 210K | | |
 
-**Five options, one campaign** (both systems, alternated passes, medians of two or three): A `main`; B the prototype
-(tag `prototype-ring-drivers`, Linux in `COOP_TASKRUN`); C this design (hand-off); D this design with the adaptive
-mode on service rings (`ExternalContinuations = Adaptive`); E this design where a post does not wake a ring that is
-completing operations (the internal option `LazyWake`). Reads per second; for consumers, the good ones' reads per
-second and their longest read.
+**Random 4 KiB reads, Linux** (RAM-backed device, 50 µs):
 
-| Case | A | B | C | D | E |
+| Case | A | B | C | D | E | Ring code |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 caller | 13K · 16.0 µs | 13K · 19.3 µs | 13K · 18.3 µs | 13K · 16.9 µs | 13K · 18.0 µs | 13K · 16.8 µs |
+| 16 callers | 215K · 13.2 µs | 215K · 13.2 µs | 178K · 23.3 µs | 213K · 13.6 µs | 177K · 23.7 µs | 177K · 23.8 µs |
+| 256 callers | 1,092K · 13.1 µs | 1,099K · 13.4 µs | 940K · 15.9 µs | 1,145K · 12.8 µs | 993K · 14.1 µs | 1,175K · 13.6 µs |
+| 256 callers, their own memory | 1,201K | 1,217K | 846K | 1,090K | 867K | |
+| 256 callers, 5 µs of CPU per block | 1,036K | 1,025K | 792K | 999K | 863K | 1,084K |
+| 64 readers, thread pool busy with CPU work | 639K | 645K | 150K | 643K | 84K | 603K |
+
+**Consumers, good next to bad.** Four rings; 64 good consumers; 4 bad ones that hold their thread 50 ms after each
+read (16 that sleep 5 ms in the storm rows). Reads per second of the good consumers, and their longest read.
+
+| Windows | A | B | C | D | E |
 |---|---:|---:|---:|---:|---:|
-| Windows, 256 callers | 1,020K | 1,025K | 725K | 1,012K | 816K |
-| Windows, pool busy with CPU work | 580K | 582K | 340K | 584K | 185K |
-| Linux, 16 callers | 215K | 215K | 178K | 213K | 177K |
-| Linux, 256 callers | 1,092K | 1,099K | 940K | 1,145K | 993K |
-| Linux, pool busy with CPU work | 639K | 645K | 150K | 643K | 84K |
-| Windows, good consumers alone | 339K, 8 ms | 377K, 4 ms | 273K, 3 ms | 361K, 8 ms | 266K, 12 ms |
+| Dependent flow, alone | 45K, 1 ms | 46K, 3 ms | 46K, 2 ms | 45K, 3 ms | 46K, 1 ms |
+| Good consumers alone, ordinary code | 339K, 8 ms | 377K, 4 ms | 273K, 3 ms | 361K, 8 ms | 266K, 12 ms |
+| Good consumers alone, ring code | 388K, 4 ms | 420K, 4 ms | 420K, 4 ms | 417K, 4 ms | 390K, 4 ms |
 | + bad ring code that sleeps | 1K, 126 ms | 388K, 8 ms | 281K, 3 ms | 386K, 4 ms | 287K, 3 ms |
+| + bad ring code that computes | 1K, 101 ms | 303K, 8 ms | 255K, 3 ms | 322K, 3 ms | 262K, 2 ms |
+| + bad ring code that waits on an event | 1K, 126 ms | 399K, 8 ms | 293K, 4 ms | 419K, 4 ms | 286K, 4 ms |
+| + bad ring code in synchronous reads | 1K, 106 ms | 396K, 8 ms | 283K, 3 ms | 350K, 4 ms | 274K, 4 ms |
+| + 16 bad ring consumers that sleep 5 ms | 1K, 126 ms | 406K, 8 ms | 294K, 4 ms | 358K, 5 ms | 287K, 4 ms |
 | + bad ordinary code that sleeps | 263K, 61 ms | 285K, 8 ms | 289K, 3 ms | 268K, 63 ms | 286K, 4 ms |
+| + bad ordinary code that computes | 236K, 50 ms | 265K, 8 ms | 265K, 2 ms | 247K, 50 ms | 260K, 3 ms |
+| + bad ordinary code that waits on an event | 271K, 63 ms | 287K, 7 ms | 291K, 3 ms | 274K, 63 ms | 292K, 4 ms |
+| + bad ordinary code in synchronous reads | 276K, 51 ms | 289K, 8 ms | 283K, 3 ms | 272K, 51 ms | 290K, 4 ms |
+| + 16 bad ordinary consumers that sleep 5 ms | 287K, 16 ms | 287K, 7 ms | 289K, 2 ms | 287K, 16 ms | 282K, 3 ms |
 | + bad ordinary code that waits for its own pool | deadlock | 268K, 7 ms | 265K, 4 ms | deadlock | |
-| Linux, good consumers alone | 562K, 1 ms | 556K, 1 ms | 509K, 1 ms | 554K, 1 ms | 344K, 1 ms |
-| + bad ring code that sleeps | 73K, 199 ms | 545K, 5 ms | 517K, 1 ms | 541K, 1 ms | 357K, 1 ms |
-| + bad ordinary code that sleeps | 451K, 51 ms | 511K, 5 ms | 497K, 2 ms | 459K, 51 ms | 358K, 1 ms |
+| Good and bad ring code on the same rings | 1K, 126 ms | 1K, 65 ms | 1K, 126 ms | 1K, 126 ms | 1K, 126 ms |
 
-`COOP_TASKRUN` cost nothing measurable for B on this Linux bed; B took a ring over 0 to 5 times a second under healthy
-load. E loses where a ring has few operations in flight: a posted operation waits for the next completion. The
-default is not decided yet: these figures, and those of the fast device below, are the basis of that decision.
+| Linux | A | B | C | D | E |
+|---|---:|---:|---:|---:|---:|
+| Dependent flow, alone | 50K, <1 ms | 49K, <1 ms | 50K, <1 ms | 50K, <1 ms | 50K, <1 ms |
+| Good consumers alone, ordinary code | 562K, 1 ms | 556K, 1 ms | 509K, 1 ms | 554K, 1 ms | 344K, 1 ms |
+| Good consumers alone, ring code | 592K, 1 ms | 595K, <1 ms | 599K, <1 ms | 606K, <1 ms | 575K, 1 ms |
+| + bad ring code that sleeps | 73K, 199 ms | 545K, 5 ms | 517K, 1 ms | 541K, 1 ms | 357K, 1 ms |
+| + bad ring code that computes | 204K, 199 ms | 519K, 4 ms | 523K, 3 ms | 519K, 1 ms | 329K, 1 ms |
+| + bad ring code in synchronous reads | 1K, 100 ms | 511K, 5 ms | 527K, 1 ms | 514K, 3 ms | 329K, 1 ms |
+| + 16 bad ring consumers that sleep 5 ms | 2K, 31 ms | 542K, 5 ms | 503K, 1 ms | 559K, <1 ms | 352K, 1 ms |
+| + bad ordinary code that sleeps | 451K, 51 ms | 511K, 5 ms | 497K, 2 ms | 459K, 51 ms | 358K, 1 ms |
+| + bad ordinary code that computes | 498K, 50 ms | 563K, 5 ms | 519K, 3 ms | 502K, 50 ms | 333K, 1 ms |
+| + bad ordinary code in synchronous reads | 460K, 51 ms | 543K, 4 ms | 525K, 1 ms | 461K, 51 ms | 330K, 1 ms |
+| + 16 bad ordinary consumers that sleep 5 ms | 237K, 6 ms | 263K, 4 ms | 338K, 5 ms | 257K, 6 ms | 214K, 5 ms |
+
+**What the campaign says.**
+
+- **Throughput**: B and D keep A's figures everywhere. C pays 29 % (Windows) and 14 % (Linux) at 256 callers, 41 % and
+  77 % next to a busy thread pool, 19 % and 9 % for good consumers alone. E gains on C at 256 callers and loses the
+  most next to a busy pool: a posted operation waits for the ring's next completion.
+- **Bad ring code**: A collapses (1K to 204K reads per second, 100 to 200 ms); B, C and D hold, D best on Windows
+  (322K to 419K, 3 to 5 ms).
+- **Bad ordinary code**: B and C hold (5 to 8 ms and 2 to 4 ms at worst); A and D let it cost the others 50 to 63 ms,
+  then 1 % of a ring's time (the hundred-times rule). Both deadlock when ordinary code waits synchronously for an
+  operation of its own pool: the benchmark had to be killed, and the row was measured for B and C only.
+- **Good and bad ring code on the same rings**: limit 2, for every option (B: 65 ms instead of 126).
+- **The prototype's two unknowns**: `COOP_TASKRUN` cost nothing measurable on this bed (Linux 215K and 1,099K
+  against A's 215K and 1,092K); B took a ring over 0 times a second under healthy load on Windows, 0 to 5 on Linux,
+  4 to 12 next to bad code, with no visible cost.
+- Measured only in the first campaign of the evening (C against `main`): scans, writers (1 and 16) and durable commits
+  unchanged; next to a starved thread pool, about 500K reads per second (.NET 220).
+
+**Decided on 5 December**: D, on these figures and on those of the fast device below, where C's hop divides the
+throughput of ordinary code by three. The text of this spec still describes C (rules 2 and the limits) until that
+change is made.
 
 ### On a fast device
 
