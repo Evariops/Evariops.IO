@@ -1,3 +1,6 @@
+// These tests write code that lives on a ring and blocks, on purpose: that is what they measure
+#pragma warning disable EVA1003
+
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -580,7 +583,14 @@ public sealed class HeldRingTests : IAsyncLifetime
 
         await pool.Run(HoldsItsRing);
 
+        // Run completes as the body returns: the ring counts the hold a moment later, as it leaves the piece
         RingPoolStatistics statistics = pool.GetStatistics();
+        for (int wait = 0; wait < 200 && statistics.RingCodeHeldMilliseconds < 1000; wait++)
+        {
+            await Task.Delay(10);
+            statistics = pool.GetStatistics();
+        }
+
         Assert.True(statistics.RingCodeHolds >= 1);
         Assert.True(statistics.RingCodeHeldMilliseconds >= 1000, $"held {statistics.RingCodeHeldMilliseconds:N0} ms");
         Assert.Equal(1, statistics.RingCodeHoldReports); // once per hold: while it lasted, not again when it ended
@@ -611,6 +621,12 @@ public sealed class HeldRingTests : IAsyncLifetime
         await pool.Run(() => Piece(10));
 
         RingPoolStatistics after = pool.GetStatistics();
+        for (int wait = 0; wait < 200 && after.RingCodeHolds == before.RingCodeHolds; wait++) // counted as the ring leaves the piece
+        {
+            await Task.Delay(10);
+            after = pool.GetStatistics();
+        }
+
         Assert.True(after.RingCodeHolds > before.RingCodeHolds);
         Assert.Equal(before.RingCodeHoldReports, after.RingCodeHoldReports);
     }

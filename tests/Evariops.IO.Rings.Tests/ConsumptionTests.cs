@@ -106,7 +106,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
             {
                 using (IoLease page = await file.ReadAsync(i * 4096L, 4096))
                     same &= Environment.CurrentManagedThreadId == thread;
-                Thread.Sleep(2); // slow on purpose: code that asked for a ring keeps it
+#pragma warning disable EVA1003 // slow on purpose: code that asked for a ring keeps it
+                Thread.Sleep(2);
+#pragma warning restore EVA1003
             }
 
             return same;

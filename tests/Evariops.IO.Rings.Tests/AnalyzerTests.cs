@@ -74,6 +74,39 @@ public class AnalyzerTests
         Assert.Contains($"'{member}'", diagnostic.GetMessage());
     }
 
+    [Theory]
+    [InlineData("await pool.Run(async () => { System.Threading.Thread.Sleep(10); await file.FlushAsync(); });", "Sleep")]
+    [InlineData("await pool.Run(async () => { await file.FlushAsync(); Task.Delay(10).Wait(); });", "Wait")]
+    [InlineData("await pool.Run(async () => { int n = Task.Run(() => 1).Result; await file.FlushAsync(); });", "Result")]
+    [InlineData("await pool.Run(async () => { Task.Delay(1).GetAwaiter().GetResult(); await file.FlushAsync(); });", "GetResult")]
+    [InlineData("await pool.Run(async () => { byte[] data = File.ReadAllBytes(\"x\"); await file.FlushAsync(); });", "ReadAllBytes")]
+    [InlineData("using var gate = new System.Threading.ManualResetEventSlim(); await pool.Run(async () => { gate.Wait(); await file.FlushAsync(); });", "Wait")]
+    [InlineData("async ValueTask Body() { await file.FlushAsync(); System.Threading.Thread.Sleep(1); } await pool.Run(Body);", "Sleep")]
+    [InlineData("async ValueTask Body() { await file.FlushAsync(); System.Threading.Thread.Sleep(1); } await pool.Run(() => Body());", "Sleep")]
+    public async Task A_blocking_call_in_code_that_lives_on_a_ring_is_reported(string statements, string member)
+    {
+        Diagnostic diagnostic = Assert.Single(await Analyze(statements));
+        Assert.Equal(AsyncOnlyAnalyzer.BlockingRingCodeId, diagnostic.Id);
+        Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
+        Assert.Contains($"'{member}'", diagnostic.GetMessage());
+    }
+
+    [Theory]
+    [InlineData("await pool.Run(async () => { await Task.Delay(10); await file.FlushAsync(); });")]
+    [InlineData("System.Threading.Thread.Sleep(1); await pool.Run(async () => { await file.FlushAsync(); });")] // outside the ring code
+    [InlineData("await pool.Run(async () => { _ = Task.Run(() => System.Threading.Thread.Sleep(10)); await file.FlushAsync(); });")] // runs elsewhere
+    [InlineData("await pool.Run(async () => { var pending = Task.Run(() => 1); await pending; int n = pending.Result; });")] // awaited first
+    [InlineData("async ValueTask Elsewhere() { System.Threading.Thread.Sleep(1); await Task.Yield(); } await Elsewhere();")] // not given to Run
+    public async Task Code_that_does_not_block_a_ring_is_not_reported(string statements) =>
+        Assert.Empty(await Analyze(statements));
+
+    [Fact]
+    public async Task Blocking_on_an_operation_in_ring_code_is_reported_once_as_a_blocked_operation()
+    {
+        Diagnostic diagnostic = Assert.Single(await Analyze("await pool.Run(async () => { file.FlushAsync().AsTask().Wait(); await Task.Yield(); });"));
+        Assert.Equal(AsyncOnlyAnalyzer.BlockingId, diagnostic.Id);
+    }
+
     [Fact]
     public async Task A_compilation_without_the_library_is_left_alone()
     {

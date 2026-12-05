@@ -7,3 +7,4 @@ Rule ID | Category | Severity | Notes
 --------|----------|----------|-------
 EVA1001 | Usage | Error | AsyncOnlyAnalyzer
 EVA1002 | Usage | Error | AsyncOnlyAnalyzer
+EVA1003 | Usage | Warning | AsyncOnlyAnalyzer

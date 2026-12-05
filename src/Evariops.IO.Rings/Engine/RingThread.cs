@@ -224,7 +224,7 @@ internal sealed partial class RingThread
         // other operation of the ring behind one device): callers make their own. In the inline modes (measurements),
         // the code that resumes on a service ring is already there, and the ring calls as it did before the code rings.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
-        _callerDirect = options.DirectIo && options.CallerDirect && !codeRing;
+        _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;

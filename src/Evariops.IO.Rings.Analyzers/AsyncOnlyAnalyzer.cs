@@ -11,7 +11,9 @@ namespace Evariops.IO.Rings.Analyzers;
 /// <summary>
 /// Evariops.IO.Rings is asynchronous only, and this analyzer says so at compile time. EVA1001 reports a thread blocked on
 /// one of its operations (<c>Result</c>, <c>Wait</c>, <c>GetAwaiter().GetResult()</c>); EVA1002 reports a
-/// synchronous use of a <c>RingStream</c> (<c>using</c>, <c>Dispose</c>, <c>Read</c>...), which throws at run time.
+/// synchronous use of a <c>RingStream</c> (<c>using</c>, <c>Dispose</c>, <c>Read</c>...), which throws at run time;
+/// EVA1003 reports a blocking call written in code that lives on a ring (a lambda or a local function given to
+/// <c>RingPool.Run</c>), which holds that ring's thread.
 /// </summary>
 /// <remarks>
 /// The rules follow the operations of Evariops.IO.Rings itself: a call into the library, possibly wrapped
@@ -24,6 +26,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
 {
     public const string BlockingId = "EVA1001";
     public const string SynchronousStreamId = "EVA1002";
+    public const string BlockingRingCodeId = "EVA1003";
 
     private const string Library = "Evariops.IO.Rings";
     private const string Tasks = "System.Threading.Tasks";
@@ -46,7 +49,16 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         isEnabledByDefault: true,
         description: "A RingStream throws NotSupportedException on synchronous reads, writes and copies, and on Dispose or Close while it is open: closing waits for operations in flight.");
 
-    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(s_blocking, s_synchronousStream);
+    private static readonly DiagnosticDescriptor s_blockingRingCode = new(
+        id: BlockingRingCodeId,
+        title: "Code that lives on a ring must not block",
+        messageFormat: "'{0}' blocks the thread of the ring this code lives on (RingPool.Run): the other code of that ring waits for it",
+        category: "Usage",
+        defaultSeverity: DiagnosticSeverity.Warning,
+        isEnabledByDefault: true,
+        description: "Code started with RingPool.Run resumes on its ring's thread, without a thread hop, on the condition that it never blocks nor computes for long: while it does, the ring's other code and its operations wait. Await an asynchronous API instead, or move the work outside RingPool.Run.");
+
+    public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(s_blocking, s_synchronousStream, s_blockingRingCode);
 
     public override void Initialize(AnalysisContext context)
     {
@@ -83,6 +95,8 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
 
         if (BlocksOnLibrary(reference.Instance, reference, context.CancellationToken))
             context.ReportDiagnostic(Diagnostic.Create(s_blocking, reference.Syntax.GetLocation(), "Result"));
+        else if (InRingCode(reference, context.CancellationToken) && !Observed(reference.Instance, reference, context.CancellationToken))
+            context.ReportDiagnostic(Diagnostic.Create(s_blockingRingCode, reference.Syntax.GetLocation(), "Result"));
     }
 
     private static void AnalyzeInvocation(OperationAnalysisContext context, INamedTypeSymbol? ringStream)
@@ -111,7 +125,133 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         };
         if (blocks)
             context.ReportDiagnostic(Diagnostic.Create(s_blocking, invocation.Syntax.GetLocation(), method.Name));
+        else if (BlocksTheThread(invocation, cancellationToken) && InRingCode(invocation, cancellationToken))
+            context.ReportDiagnostic(Diagnostic.Create(s_blockingRingCode, invocation.Syntax.GetLocation(), method.Name));
     }
+
+    // =============================================================================================
+    // EVA1003: a blocking call in code that lives on a ring
+    // =============================================================================================
+
+    /// <summary>Calls that block the calling thread: a sleep, a wait, a synchronous system call of the BCL.</summary>
+    private static bool BlocksTheThread(IInvocationOperation invocation, CancellationToken cancellationToken)
+    {
+        IMethodSymbol method = invocation.TargetMethod;
+        INamedTypeSymbol type = method.ContainingType;
+        string name = method.Name;
+        string? ns = type.ContainingNamespace?.ToDisplayString();
+        switch (ns)
+        {
+            case "System.Threading":
+                return type.Name switch
+                {
+                    "Thread" => name is "Sleep" or "Join",
+                    "WaitHandle" or "EventWaitHandle" or "ManualResetEvent" or "AutoResetEvent" or "Mutex" or "Semaphore" => name is "WaitOne" or "WaitAll" or "WaitAny" or "SignalAndWait",
+                    "ManualResetEventSlim" or "SemaphoreSlim" or "CountdownEvent" => name == "Wait",
+                    "Monitor" => name is "Enter" or "Wait" || (name == "TryEnter" && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Int32 || p.Type.Name == "TimeSpan")),
+                    "Barrier" => name == "SignalAndWait",
+                    "SpinWait" => name == "SpinUntil",
+                    _ => false,
+                };
+            case Tasks:
+                return name switch
+                {
+                    "Wait" => IsType(type, Tasks, "Task") && invocation.Instance is { } instance && !Observed(instance, invocation, cancellationToken),
+                    "WaitAll" or "WaitAny" => method.IsStatic && IsType(type, Tasks, "Task"),
+                    _ => false,
+                };
+            case "System.Runtime.CompilerServices":
+                return name == "GetResult" && IsAwaiter(type) && invocation.Instance is { } awaiter && !Observed(awaiter, invocation, cancellationToken);
+            case "System.IO":
+                return type.Name switch
+                {
+                    "File" => name.StartsWith("ReadAll", StringComparison.Ordinal) || name.StartsWith("WriteAll", StringComparison.Ordinal)
+                        || name.StartsWith("AppendAll", StringComparison.Ordinal) || name is "Copy" or "Move" or "Replace" or "Delete",
+                    "RandomAccess" => name is "Read" or "Write",
+                    _ => IsStream(type) && name is "Read" or "ReadByte" or "ReadExactly" or "ReadAtLeast" or "Write" or "WriteByte" or "CopyTo" or "Flush",
+                };
+            default:
+                return false;
+        }
+    }
+
+    private static bool IsStream(ITypeSymbol? type)
+    {
+        for (ITypeSymbol? current = type; current is not null; current = current.BaseType)
+        {
+            if (current.Name == "Stream" && current.ContainingNamespace?.ToDisplayString() == "System.IO")
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// The task behind <paramref name="receiver"/> was awaited or tested for completion by the enclosing method: reading
+    /// its result is not a wait. Only tasks kept in a local variable can be seen so; any other is taken as a wait.
+    /// </summary>
+    private static bool Observed(IOperation receiver, IOperation site, CancellationToken cancellationToken)
+    {
+        IOperation? current = receiver;
+        while (current is IConversionOperation or IParenthesizedOperation || current is IInvocationOperation { Instance: not null } wrapper && IsWrapper(wrapper.TargetMethod))
+        {
+            current = current switch
+            {
+                IConversionOperation conversion => conversion.Operand,
+                IParenthesizedOperation parenthesized => parenthesized.Operand,
+                IInvocationOperation invocation => invocation.Instance,
+                _ => null,
+            };
+        }
+
+        return current is ILocalReferenceOperation local && CompletionObserved(Root(site), local.Local, cancellationToken);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="operation"/> is written in code that lives on a ring: the body of a lambda given to
+    /// <c>RingPool.Run</c>, or of a local function the enclosing method gives to it. Code in a lambda nested in that body
+    /// runs wherever that lambda is run, and is not reported.
+    /// </summary>
+    private static bool InRingCode(IOperation operation, CancellationToken cancellationToken)
+    {
+        for (IOperation? current = operation.Parent; current is not null; current = current.Parent)
+        {
+            switch (current)
+            {
+                case IAnonymousFunctionOperation lambda:
+                    return GivenToRun(lambda.Parent);
+                case ILocalFunctionOperation local:
+                    return LocalFunctionGivenToRun(local.Symbol, Root(local), cancellationToken);
+            }
+        }
+
+        return false;
+    }
+
+    private static bool GivenToRun(IOperation? operation)
+    {
+        while (operation is IDelegateCreationOperation or IConversionOperation)
+            operation = operation.Parent;
+        return operation is IArgumentOperation { Parent: IInvocationOperation invocation } && IsRun(invocation.TargetMethod);
+    }
+
+    private static bool LocalFunctionGivenToRun(IMethodSymbol function, IOperation root, CancellationToken cancellationToken)
+    {
+        foreach (IOperation operation in root.Descendants())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (operation is IMethodReferenceOperation reference && SymbolEqualityComparer.Default.Equals(reference.Method, function) && GivenToRun(reference.Parent))
+                return true;
+            if (operation is IInvocationOperation call && SymbolEqualityComparer.Default.Equals(call.TargetMethod, function)
+                && call.Parent is IReturnOperation { Parent: IBlockOperation { Parent: IAnonymousFunctionOperation lambda } } && GivenToRun(lambda.Parent))
+                return true; // pool.Run(() => Body())
+        }
+
+        return false;
+    }
+
+    private static bool IsRun(IMethodSymbol method) =>
+        method.Name == "Run" && method.ContainingType.Name == "RingPool" && FromLibrary(method);
 
     /// <summary>
     /// Whether <paramref name="receiver"/> is an operation of Evariops.IO.Rings, possibly wrapped or kept in a local

@@ -72,6 +72,7 @@ internal sealed partial class RingThread
         try
         {
             _engine.Attach();
+            _pausedAtRegulate = GC.GetTotalPauseDuration(); // before the first piece of ring code, which may come before any regulation
             while (true)
             {
                 if ((++Turns & 63) == 0)
