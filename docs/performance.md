@@ -22,6 +22,11 @@ option at its default. Throughput is per second; CPU is per operation and includ
 >
 > Linux (WSL 2, RAM-backed device): 1, 16 and 256 callers read 12.6K, 180K and 1.01M blocks per second as ordinary
 > code, 12.7K, 178K and 1.16M on rings. The tables below will be measured again with the next campaign.
+>
+> The ceiling on Linux, on a device that answers at once (a `null_blk` that keeps no data, read raw), with the rings'
+> buffers registered: code on rings reads 1.42M blocks per second on one ring, 5.5M on 4, 10.4M on 8 and 15.1M on 16,
+> where fio, with registered files and buffers, reads 1.42M, 5.17M and 10.7M with 1, 4 and 8 jobs. Ordinary code reads
+> about 4M at 256 callers (see [spec-ring-code.md](spec-ring-code.md#on-a-fast-device)).
 
 - [At a glance](#at-a-glance)
 - [Every .NET file API](#every-net-file-api) · [Reading](#reading) · [Writing](#writing) · [Durable commits](#durable-commits)

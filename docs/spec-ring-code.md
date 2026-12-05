@@ -1,10 +1,11 @@
 # Ring code by contract: a ring never waits for code it did not admit
 
 Status: implemented on the branch `ring-code-contract` (5 December 2026), steps 0 to 3 and 6 of the
-[order of work](#order-of-work); the API (step 4) waits for its review, prepared resources (step 5) for a campaign of
-their own. It replaces "Rings and drivers", whose implementation is kept at the tag `prototype-ring-drivers` and whose
-measurements are in the [appendix](#appendix-what-the-prototype-measured). What the implementation measured is in
-[Results](#results); where it changed the proposal, the text says so.
+[order of work](#order-of-work), and step 5 in part (registered buffers, `O_NOATIME`); the API (step 4) waits for its
+review, and the default of ordinary code (the hand-off of rule 2, or the adaptive mode) for a decision on the
+measurements of [Results](#results), which include a fast device since. It replaces "Rings and drivers", whose
+implementation is kept at the tag `prototype-ring-drivers` and whose measurements are in the
+[appendix](#appendix-what-the-prototype-measured). Where the measurements changed the proposal, the text says so.
 
 - [Summary](#summary)
 - [The problem](#the-problem)
@@ -394,7 +395,10 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 7. A report names the first link of an `await` chain.
 8. Under heavy concurrency the hand-off costs more than .NET's own asynchronous file I/O on Windows (256 callers:
    about 700K reads per second against 890K for `RandomAccess.ReadAsync`): a completion port wakes the worker that
-   runs the continuation, where a service ring hands it over and must then be woken for the next operation.
+   runs the continuation, where a service ring hands it over and must then be woken for the next operation. The
+   faster the device, the larger its share: on a device that answers at once, ordinary code reads about 4M blocks
+   per second at 256 callers against 12.7M in the adaptive mode and 14.8M as ring code (see
+   [Results](#on-a-fast-device)).
 
 ## What it costs
 
@@ -419,7 +423,8 @@ today in that case, 126 ms next to ring code that sleeps).
 **Measured since** (see [Results](#results)): with 1 to 16 callers the hop is gone, thanks to the direct calls of
 callers; with 256 callers it costs 30 % on Windows and 9 % on Linux; next to a thread pool busy with CPU work, 39 %
 on Windows. A hand-off in batches gains nothing: the cost is not the pool's queue but the wake-up of the ring that the
-next operation needs.
+next operation needs. On a fast device the hop dominates: about 4 µs of processor time per read against 1.15 µs in
+the adaptive mode, a third of the throughput at 256 callers ([Results](#on-a-fast-device)).
 
 **Ring code: what it costs on `main`, plus a stamp.** No control word, no queue between the completion and the
 continuation. Two stores and a clock read per piece of ring code: within the noise on real I/O.
@@ -433,10 +438,10 @@ The order below is the order of the gains, from the state of the art of io_uring
 
 | | What the application does | What it saves |
 |---|---|---|
-| 1 | Lives on the ring: its hot path is ring code | The hop: about 12 µs of processor time per read, tens of thousands of cycles. The raw cost of an I/O through io_uring is about 300 cycles (12.5M per second on one core), and this library's own path about 2,000 on a null device |
+| 1 | Lives on the ring: its hot path is ring code | The hop: 3 to 12 µs of processor time per read, tens of thousands of cycles. The raw cost of an I/O through io_uring is about 300 cycles (12.5M per second on one core); this library's own path, on the ring, about 300 cycles under Linux (65 ns per operation on a null device, against 105 ns for fio) and the whole operation about 2,000 cycles under Windows, three quarters of them in the kernel |
 | 2 | Keeps its ring busy: many flows per code ring, not one ring per flow | System calls and wake-ups, shared by a batch. Measured elsewhere: 15,900 to 11,100 cycles per I/O with adaptive batching |
 | 3 | Awaits units, not operations, where it stays ordinary code | A hop per batch instead of per operation |
-| 4 | Brings prepared memory (`RingMemory`, leases) | Copies and page pinning; registered buffers measured elsewhere at +11 % |
+| 4 | Brings prepared memory (`RingMemory`, leases) | Page pinning: the rings register their buffers and the `RingMemory` blocks they use (Linux), +24 to +29 % on a fast device; other memory is pinned for each operation |
 | 5 | Leaves the file system (raw device, passthrough, polling) | +20 % and +21 % measured elsewhere. Outside the library's scope today |
 
 A library cannot do the first two for an application; it can make them the obvious thing to write. That is what
@@ -478,8 +483,10 @@ After the roles are in place, the consumer family is the acceptance test:
    analyzer diagnostic. Not the wait notification (see above).
 4. **API.** Not started, with its own review: a return type that declares ring code (an `async` method builder),
    the new units, the number of code rings as an option. Nothing public changed.
-5. **Prepared resources.** Not started: registered buffers for the memory callers bring, `min_wait`, each behind an
-   A/B on Linux.
+5. **Prepared resources.** Done in part, each behind an A/B: the rings' buffers registered (Linux and Windows), the
+   `RingMemory` blocks registered with the rings that use them (Linux), unbuffered files opened with `O_NOATIME`.
+   Not done: registered files (about 2 % of an operation), a use count of a file per ring instead of one shared (+16 %
+   at 16 rings on one file, nothing up to 8), `min_wait`.
 6. **Documents.** Done for the guide, the design notes and the benchmark page. The performance tables say they were
    measured before the code rings, with the new figures beside them, until the next campaign measures them again.
 
@@ -545,11 +552,61 @@ second and their longest read.
 
 `COOP_TASKRUN` cost nothing measurable for B on this Linux bed; B took a ring over 0 to 5 times a second under healthy
 load. E loses where a ring has few operations in flight: a posted operation waits for the next completion. The
-default is not decided yet: these figures are the basis of that decision.
+default is not decided yet: these figures, and those of the fast device below, are the basis of that decision.
 
-**Tests**: 200 on each runtime (8, 10, 11), Windows and Linux, io_uring and worker threads, including 28 for the
-contract (seven ways to hold a thread, from ordinary code and from ring code; code rings; held rings and their
-reports) and the analyzer's.
+### On a fast device
+
+The bed above hides the library's cost: the RAM-backed device with a 50 µs latency costs 12 to 15 µs of processor time
+per read, to fio as to this library, and its memory-backed mode serializes requests under one lock (fio stops at 1.64M
+reads per second with 8 jobs, 1.18M with 16). The ceiling is measured on a `null_blk` device that keeps no data
+(`memory_backed=0`, completions in softirq), read as a raw block device, 4 KiB at queue depth 128 per ring or job.
+
+**Where an operation's cycles go** (one ring, `perf` profiles and process times): writes to the null device cost 245 ns
+under Linux, 180 ns of them in the kernel and about 65 ns in the library, the runtime and the benchmark's loop
+(fio with the same recipe: 297 ns, 109 in user mode); 450 ns under Windows, 76 % in the kernel. A 4 KiB read with
+`O_DIRECT` from XFS is 95 % kernel.
+
+**Prepared resources** (alternated passes, each against its absence):
+
+| Change | Gain |
+|---|---:|
+| The ring's buffers registered (Linux): no page pinning per read | +29 % raw device, +8 to +12 % XFS |
+| Unbuffered files opened with `O_NOATIME`, as fio does (no access-time check per read) | +5 to +6 % |
+| `RingMemory` registered with the rings that use it (Linux) | +24 % |
+| The ring's buffers registered (Windows, NVMe) | +3 to +4 %, 0.4 to 0.8 µs less processor time per read |
+
+**Ring code, leased reads** (reads per second; fio with registered files and buffers, `O_NOATIME`):
+
+| Rings or jobs | Before | After | fio |
+|---|---:|---:|---:|
+| 1 | 1.02M | 1.42M | 1.42M |
+| 4 | 4.0M | 5.5M | 5.17M |
+| 8 | 7.3M | 10.4M | 10.7M |
+| 16 | 11.9M | 15.1M | |
+
+Into a `RingMemory`: 1.40M, 5.42M, 9.8M at 1, 4 and 8 rings (1.12M and 4.35M unregistered). At 16 rings the file's
+shared use count costs 16 % (an experiment without it: 17.5M).
+
+**Ordinary code** (callers on the thread pool, reads per second and processor time per read):
+
+| | 16 callers | 256 callers |
+|---|---:|---:|
+| .NET, blocking `pread` (it never blocks on this device) | 5.7M | 5.8M to 6.4M |
+| Hand-off (C, the default of this branch) | 3.6M to 5.2M, 2.5 to 3.8 µs | 3.6M to 4.2M, about 4 µs |
+| Adaptive mode (D) | 1.8M to 2.7M, 1.0 µs | 12.3M to 13.0M, 1.15 µs |
+| Ring code | 8.0M to 8.4M | 14.8M |
+
+A profile of the hand-off at 256 callers: half the processor time in the rings, half in the pool's workers; waking
+threads about 13 % (`try_to_wake_up` and the scheduler's locks), the pool's high-priority queue about 7 %. Two thread
+crossings per operation, which the 50 µs bed hid behind the device. The adaptive mode at 16 callers reads less for a
+quarter of the processor time: the adaptive rings gather the flows on fewer rings, a policy tuned on the 50 µs bed.
+
+**Tests**: 203 on each runtime: Windows 191 passed, 12 skipped (Linux only), on .NET 8, 10 and 11; Linux 199 passed, 4
+skipped, on io_uring and on the fallback engine. They include 28 for the contract (seven ways to hold a thread, from
+ordinary code and from ring code; code rings; held rings and their reports), the analyzer's, and one for registered
+caller memory (more blocks than places, places freed and taken again, slices, writes). One time-sensitive test
+(`HeldRingTests`, a held ring reported while it lasts) failed once on .NET 8 in a full run, and passed in five runs
+alone and two full runs since.
 
 **Found on the way**: a direct call on a file without a position (a FIFO) failed with `ESPIPE`; it was hidden in
 `main` by the five solo operations a ring waits for before calling directly.

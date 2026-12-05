@@ -28,7 +28,9 @@ using RingFile index = RingFile.Open("index.bin", pool: pool);
 `RingFile.Open` opens files **unbuffered** by default: the OS file cache is bypassed, which is what makes the I/O
 cheap and predictable. Offsets, lengths and memory must then be multiples of `file.Alignment` (the sector size,
 usually 4 KiB). Leases and `RingMemory` are aligned for you. Pass `buffered: true` to use the file cache,
-for files that are small or read again and again.
+for files that are small or read again and again. On Linux, an unbuffered file you own is opened with `O_NOATIME`, as
+fio opens its files: reads through it do not update its access time (and do not check whether to, about 5 % of a
+fast read).
 
 Do not mix buffered and unbuffered access to the same file. On Windows, once a file has been read through the
 cache, unbuffered reads of it can fall from 390K to 8K per second, and the slowdown can outlast the cached handles.
@@ -56,7 +58,7 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 | You need | Call | Notes |
 |---|---|---|
 | One block, then decide what to read next | `using IoLease page = await file.ReadAsync(offset, length)` | The bytes land in a buffer owned by the ring: no copy, no allocation. Dispose the lease once the bytes are consumed. |
-| A block in your own memory (a cache, a page frame) | `await file.ReadAsync(offset, memory)` | Use `RingMemory.Allocate` for aligned memory. |
+| A block in your own memory (a cache, a page frame) | `await file.ReadAsync(offset, memory)` | Use `RingMemory.Allocate` for aligned memory. On Linux a ring registers each `RingMemory` it reads into with the kernel, the first time (up to 1,024 blocks per ring): its pages are no longer pinned for every read (+24 % on a fast device). Allocate few large blocks and reuse them, rather than one per read. |
 | Many independent blocks | `await foreach (IoBlock b in file.ReadManyAsync(offsets, length))` | Blocks arrive as they complete, not in order: `b.Index` says which offset. |
 | A whole file or a large range, in order | `await foreach (IoBlock chunk in file.ScanAsync())` | The read-ahead follows the consumer (below). |
 | A contiguous range into separate pages | `await file.ReadScatterAsync(offset, pages)` | One request for contiguous 4 KiB pages held in separate buffers: 16 pages cost about 6 times less CPU per page than 16 reads. |
@@ -284,3 +286,7 @@ rate bounded by the holds themselves. Collect it with `dotnet-trace collect --pr
   `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
   to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,
   `io_uring_enter` and `io_uring_register` to get the rings.
+- Linux, locked memory: each ring pins its buffers (`Buffers` × `BufferSize`, 2 MiB by default) and the `RingMemory`
+  blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
+  without registration (`RingPool.Backend` says "registered buffers" when it has them), and its reads cost a little
+  more. Raise the limit (`LimitMEMLOCK=` in systemd, `--ulimit memlock=` in Docker) for many rings.
