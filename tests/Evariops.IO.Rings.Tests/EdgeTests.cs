@@ -1,4 +1,5 @@
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings.Tests;
@@ -299,6 +300,138 @@ public sealed class EdgeTests : IAsyncLifetime
         if (done)
             held.Dispose();
         file.Dispose();
+    }
+
+    // ---- R9: ring threads kept the execution context of the code that created the pool ---------------------
+
+    // Thread.Start captures its caller's ExecutionContext: the 32 ring threads lived in the context of whoever created the
+    // pool (for RingPool.Shared, the first request that touched a file). pool.Run saw that request's AsyncLocals, its
+    // Activity, its culture, instead of its own caller's, and kept them alive as long as the pool.
+    [Fact]
+    public async Task Code_run_on_a_ring_sees_the_context_of_its_caller_not_of_the_pool_creator()
+    {
+        var ambient = new AsyncLocal<string?>();
+        RingPool pool = await Task.Run(() =>
+        {
+            ambient.Value = "the creator of the pool";
+            return new RingPool(new RingPoolOptions { Rings = 2, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        });
+        try
+        {
+            string? seen = await Task.Run(async () =>
+            {
+                ambient.Value = "the caller";
+                return await pool.Run(() => new ValueTask<string?>(ambient.Value));
+            });
+            Assert.Equal("the caller", seen); // pool.Run flows its caller's context, as Task.Run does
+
+            string? none = await Task.Run(async () => await pool.Run(() => new ValueTask<string?>(ambient.Value)));
+            Assert.Null(none);
+        }
+        finally
+        {
+            await pool.DisposeAsync();
+        }
+    }
+
+    // ---- R10: code of the callers ran on smaller stacks than the thread pool's -------------------------
+
+    // Ring threads had 1 MiB of stack and drainers 256 KiB, against 1.5 MiB for a worker of the thread pool, and both
+    // run the callers' continuations: a recursion that passes on the pool overflowed there, or met
+    // InsufficientExecutionStackException, only when a ring or a drainer happened to run it.
+    [Fact]
+    public async Task Continuations_on_rings_and_drainers_get_the_stack_of_a_thread_pool_worker()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        int onThePool = await Task.Run(StackDepth);
+        int onTheRing = await pool.Run(() => new ValueTask<int>(StackDepth()));
+        Assert.True(onTheRing >= onThePool * 9 / 10, $"a ring thread: {onTheRing} frames, a thread-pool worker: {onThePool}");
+
+        var probe = new StackProbe();
+        PoolContinuations.Capture(pool, another: false); // a drainer, as when the thread pool is starved
+        PoolContinuations.Queue(probe);                  // kept for it while it runs
+        int onADrainer = await probe.Depth.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("Evariops.IO continuations", probe.Thread);
+        Assert.True(onADrainer >= onThePool * 9 / 10, $"a drainer: {onADrainer} frames, a thread-pool worker: {onThePool}");
+    }
+
+    /// <summary>How deep a small recursion goes on this thread before RuntimeHelpers.TryEnsureSufficientExecutionStack refuses.</summary>
+    private static int StackDepth() => Recurse(0);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static int Recurse(int depth)
+    {
+        Span<long> frame = stackalloc long[8];
+        frame[depth & 7] = depth;
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            return depth;
+        return Recurse(depth + 1) + (int)(frame[0] & 0);
+    }
+
+    private sealed class StackProbe : IPoolCarrier
+    {
+        private IPoolCarrier? _next;
+        public readonly TaskCompletionSource<int> Depth = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public string? Thread;
+
+        public ref IPoolCarrier? NextCaptive => ref _next;
+
+        public void Execute()
+        {
+            Thread = System.Threading.Thread.CurrentThread.Name;
+            Depth.TrySetResult(StackDepth());
+        }
+    }
+
+    // ---- R11: an awaiter that flows its execution context escaped the resumption policy -----------------
+
+    // With an ExecutionContext to restore (OnCompleted instead of UnsafeOnCompleted), the signal went straight to the
+    // dispatch, which ran the continuation where it was: on the ring, even in the mode "always on the thread pool", and
+    // in the adaptive mode without the budget or the overrun count seeing it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_continuation_that_flows_its_context_follows_the_resumption_policy(bool alwaysOnThePool)
+    {
+        ExternalContinuations mode = alwaysOnThePool ? ExternalContinuations.ThreadPool : ExternalContinuations.Adaptive;
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, ExternalContinuations = mode });
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        var ran = new TaskCompletionSource<(bool OnRing, string Thread)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        ValueTaskAwaiter<int> awaiter = device.File.ReadAsync(0, memory.Memory).GetAwaiter();
+        await Task.Run(() => awaiter.OnCompleted(() => // flows the ExecutionContext, unlike await; no SynchronizationContext to go back to
+        {
+            bool onRing = RingThread.Current is not null;
+            string thread = Thread.CurrentThread.IsThreadPoolThread ? "thread pool" : Thread.CurrentThread.Name ?? "?";
+#pragma warning disable EVA1001 // the continuation: the read has completed
+            awaiter.GetResult();
+#pragma warning restore EVA1001
+            ran.SetResult((onRing, thread));
+        }));
+        await Task.Delay(100);
+        long inlinedBefore = pool.GetStatistics().InlineContinuations;
+        device.Feed(4096);
+        (bool onRing, string where) = await ran.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        if (mode == ExternalContinuations.ThreadPool)
+        {
+            // The thread pool, or a drainer if one is running (the pool seemed starved): never the ring
+            Assert.False(onRing, "the mode 'always on the thread pool' ran a continuation on the ring");
+            Assert.Contains(where, new[] { "thread pool", "Evariops.IO continuations" });
+        }
+        else if (onRing)
+        {
+            Assert.Equal(inlinedBefore + 1, pool.GetStatistics().InlineContinuations); // run inline, and counted as such
+        }
+
+        device.Dispose();
+        await pool.DisposeAsync();
     }
 
     // ---- Cancellation, the same on every engine ----------------------------------------------------------

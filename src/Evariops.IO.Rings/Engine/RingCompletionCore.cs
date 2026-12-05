@@ -199,7 +199,10 @@ internal struct RingCompletionCore
         RingThread? handedBy = _queuedBy;
         _queuedBy = null;
         handedBy?.NoteStarted();
-        continuation(state); // may recycle this core: nothing is touched afterwards
+        if (_executionContext is { } context)
+            new Invocation(continuation, state, context).Invoke(); // may recycle this core: nothing is touched afterwards
+        else
+            continuation(state);
     }
 
     // One atomic exchange claims the continuation slot and publishes completion. Once an awaiter can observe the
@@ -217,7 +220,7 @@ internal struct RingCompletionCore
         // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
         object? state = _state;
         bool runAsynchronously = RunAsynchronously;
-        if (ring is null || runAsynchronously || _executionContext is not null)
+        if (ring is null || runAsynchronously)
         {
             Dispatch(continuation, state, runAsynchronously, carrier);
             return;
@@ -232,14 +235,22 @@ internal struct RingCompletionCore
             return;
         }
 
+        // The awaiter's ExecutionContext, when it flows one, wraps the continuation wherever the mode sends it (inline,
+        // counted against the turn's budget, or to the thread pool through RunQueued)
         ExternalContinuations mode = _pinned || ownRing ? ExternalContinuations.Inline : ring.ExternalMode;
         if (mode == ExternalContinuations.Inline)
         {
-            continuation(state);
+            if (_executionContext is null)
+                continuation(state);
+            else
+                new Invocation(continuation, state, _executionContext).Invoke();
         }
         else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline())
         {
-            ring.RunInline(continuation, state);
+            if (_executionContext is null)
+                ring.RunInline(continuation, state);
+            else
+                ring.RunInline(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state, _executionContext));
         }
         else
         {
@@ -263,20 +274,12 @@ internal struct RingCompletionCore
                 return;
         }
 
-        if (_executionContext is { } executionContext)
-        {
-            var invocation = new Invocation(continuation, state);
-            if (forceAsync)
-                ThreadPool.UnsafeQueueUserWorkItem(static s => s.Run(), new ContextInvocation(executionContext, invocation), preferLocal: false);
-            else
-                ExecutionContext.Run(executionContext, static s => ((Invocation)s!).Invoke(), invocation);
-            return;
-        }
-
-        if (!forceAsync)
+        if (forceAsync)
+            Hand(carrier, continuation, state); // through the carrier, the context restored by RunQueued
+        else if (_executionContext is null)
             continuation(state);
         else
-            Hand(carrier, continuation, state);
+            new Invocation(continuation, state, _executionContext).Invoke();
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
@@ -287,15 +290,19 @@ internal struct RingCompletionCore
     private static void ThrowMisuse() =>
         throw new InvalidOperationException("The operation was awaited twice, or its result was read before it completed.");
 
-    private sealed class Invocation(Action<object?> continuation, object? state) : RingWorkItem
+    /// <summary>A continuation and its state, and the ExecutionContext it runs in when its awaiter flows one.</summary>
+    private sealed class Invocation(Action<object?> continuation, object? state, ExecutionContext? context = null) : RingWorkItem
     {
-        public void Invoke() => continuation(state);
+        public void Invoke()
+        {
+            if (context is null)
+                continuation(state);
+            else
+                ExecutionContext.Run(context, static s => ((Invocation)s!).InvokeHere(), this);
+        }
 
-        public override void Execute() => continuation(state);
-    }
+        private void InvokeHere() => continuation(state);
 
-    private sealed class ContextInvocation(ExecutionContext context, Invocation invocation)
-    {
-        public void Run() => ExecutionContext.Run(context, static s => ((Invocation)s!).Invoke(), invocation);
+        public override void Execute() => Invoke();
     }
 }

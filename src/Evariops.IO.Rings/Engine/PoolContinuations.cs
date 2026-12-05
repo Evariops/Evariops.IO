@@ -135,7 +135,8 @@ internal static class PoolContinuations
                 if (drainers == 0)
                     Volatile.Write(ref s_probeLatency, long.MaxValue); // a new episode: no verdict from an older one
                 Interlocked.Increment(ref Captures);
-                new Thread(() => Drain(pool), 256 * 1024) { IsBackground = true, Name = "Evariops.IO continuations" }.Start();
+                // The default stack and no ExecutionContext: it runs callers' continuations, as a thread-pool worker does
+                new Thread(() => Drain(pool)) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
                 return;
             }
 

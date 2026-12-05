@@ -215,7 +215,7 @@ internal sealed partial class RingThread
             _freeBuffers[_freeBufferCount++] = i;
 
         _context = new RingSynchronizationContext(this);
-        _thread = new Thread(Loop, maxStackSize: 1 << 20)
+        _thread = new Thread(Loop) // the default stack: callers' continuations run here, as on a thread-pool worker
         {
             IsBackground = true,
             Name = $"Evariops.IO ring {index}",

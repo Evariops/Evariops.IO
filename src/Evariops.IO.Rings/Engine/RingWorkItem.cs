@@ -25,13 +25,21 @@ internal interface IPoolCarrier : IThreadPoolWorkItem
     ref IPoolCarrier? NextCaptive { get; }
 }
 
+/// <summary>A body given to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: it runs on the ring in its caller's ExecutionContext, as Task.Run runs in its caller's.</summary>
 internal sealed class RunItem<T>(Func<ValueTask<T>> body) : RingWorkItem
 {
     private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ExecutionContext? _context = ExecutionContext.Capture();
 
     public Task<T> Task => _completion.Task;
 
-    public override void Execute() => _ = DriveAsync();
+    public override void Execute()
+    {
+        if (_context is null)
+            _ = DriveAsync();
+        else
+            ExecutionContext.Run(_context, static s => _ = ((RunItem<T>)s!).DriveAsync(), this);
+    }
 
     private async Task DriveAsync()
     {

@@ -42,7 +42,8 @@ internal sealed partial class RingThread
         return since != 0 && now > since ? idle + (now - since) : idle;
     }
 
-    public void Start() => _thread.Start();
+    /// <summary>Without the creator's ExecutionContext: a ring serves every caller, it must not carry one's AsyncLocals.</summary>
+    public void Start() => _thread.UnsafeStart();
 
     private void Loop()
     {

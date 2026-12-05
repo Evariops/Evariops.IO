@@ -203,7 +203,7 @@ internal sealed partial class ThreadEngine
             }
 
             Interlocked.Add(ref State, OneFree); // free from now on: the items queued next count on it
-            new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "Evariops.IO worker" }.Start();
+            new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "Evariops.IO worker" }.UnsafeStart(); // system calls only: a small stack
         }
 
         private static void Loop()
