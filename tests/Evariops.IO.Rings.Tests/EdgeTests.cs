@@ -142,6 +142,135 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => copy.Memory.Length);
     }
 
+    // ---- R4: a read waiting for a buffer held back every operation issued after it -------------------------
+
+    // Three flows "lease = read; write the lease's bytes elsewhere; dispose" on a ring of two buffers: the third read
+    // waited for a buffer, and the two writes that would have given the buffers back waited behind it, for ever.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Reads_waiting_for_a_buffer_do_not_hold_back_the_writes_that_free_one(bool onRing)
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        string path = NewBlockFile(128);
+        RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, buffered: true, pool: pool);
+
+        async Task Flow(int i)
+        {
+            using IoLease lease = await file.ReadAsync(i * 4096L, 4096);
+            await file.WriteAsync((64 + i) * 4096L, lease.Memory);
+        }
+
+        Task all = onRing
+            ? pool.Run(async () => await Task.WhenAll(Enumerable.Range(0, 3).Select(Flow)))
+            : Task.WhenAll(Enumerable.Range(0, 3).Select(i => Task.Run(() => Flow(i))));
+        bool completed = await Task.WhenAny(all, Task.Delay(10_000)) == all;
+        Assert.True(completed, "the flows are stuck: " + pool.DebugState); // the pool is left undisposed then: its ring cannot stop
+        await all;
+        file.Dispose();
+        await pool.DisposeAsync();
+        byte[] content = File.ReadAllBytes(path);
+        for (int i = 0; i < 3; i++)
+            Assert.Equal(i, content[(64 + i) * 4096]);
+    }
+
+    // ---- R6: more operations cancelled at once than the ring keeps cancellations in flight ----------------
+
+    // Beyond 8 cancellations in flight, the ring posted the cancellation again to itself, a new object each time: its
+    // inbox was never empty, so its turns never reached the point where they submit fewer than Depth / 2 built
+    // operations, and the 8 cancellations it had built were never submitted. 20 reads on a device that does not
+    // answer, one token cancelled: none ended, a whole processor spent and 3 GiB/s allocated.
+    [Fact]
+    public async Task Twenty_reads_in_flight_on_a_hung_device_end_when_their_token_is_cancelled()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 }); // the default depth
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        using RingMemory memory = RingMemory.Allocate(20 * 4096);
+        using var cts = new CancellationTokenSource();
+        Task<int>[] reads = Enumerable.Range(0, 20).Select(i => device.File.ReadAsync(0, memory.Memory.Slice(i * 4096, 4096), cts.Token).AsTask()).ToArray();
+        await Task.Delay(200);
+        Assert.All(reads, r => Assert.False(r.IsCompleted));
+
+        cts.Cancel();
+        Task ended = Task.WhenAll(reads.Select(r => r.ContinueWith(_ => { }, TaskScheduler.Default)));
+        bool completed = await Task.WhenAny(ended, Task.Delay(5_000)) == ended;
+        if (!completed)
+            device.Feed(20 * 4096); // let them end, so that the pool can be disposed
+        await ended;
+        Assert.True(completed, "the reads did not end after their token was cancelled");
+        Assert.All(reads, r => Assert.True(r.IsCanceled));
+        device.Dispose();
+        await pool.DisposeAsync();
+    }
+
+    // ---- R7: an operation waiting in its ring did not hear its token ------------------------------------
+
+    // A token is watched once its operation starts. While it waits for a buffer (or a slot), only the next turn of the
+    // ring looks at the token, and on Windows a ring sleeps until something happens: the cancellation waited for the
+    // next event, for ever if none came.
+    [Fact]
+    public async Task An_operation_waiting_for_a_buffer_ends_when_its_token_is_cancelled()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 1, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        IoLease held = await file.ReadAsync(0, 4096); // the ring's only buffer
+        using var cts = new CancellationTokenSource();
+        Task<IoLease> waiting = file.ReadAsync(4096, 4096, cts.Token).AsTask();
+        await Task.Delay(100);
+        Assert.False(waiting.IsCompleted);
+
+        cts.Cancel();
+        bool ended = await Task.WhenAny(waiting, Task.Delay(500)) == waiting;
+        held.Dispose();
+        Assert.True(ended, "the read did not end within 500 ms of its token being cancelled");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+    }
+
+    // ---- Cancellation, the same on every engine ----------------------------------------------------------
+
+    // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
+    // ran anyway, even when no worker had taken it yet. Like io_uring now: what has not started is cancelled.
+    [LinuxFact]
+    public async Task The_fallback_engine_cancels_an_operation_no_worker_has_taken()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, LinuxBackend = LinuxBackend.Threads });
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        var engine = new ThreadEngine(16, pool.Options, "test");
+
+        var op = new IoOp(pool.Rings[0]); // an operation to describe the read; the ring of the pool never sees it
+        op.Bind(file, OpKind.Read, 4096, 4096);
+        op.Address = AddressOf(memory);
+        Assert.True(engine.TryBuild(op, file.Handle.DangerousGetHandle(), 3) >= 0);
+        Assert.True(engine.TryBuildCancel(file.Handle.DangerousGetHandle(), 3, 99) >= 0); // before any worker took it
+        engine.Submit();
+        await Task.Delay(200); // a worker that took the read would have run it by now
+
+        var completions = new RingCompletion[8];
+        int n = engine.TryPopMany(completions);
+        Assert.Equal(2, n);
+        RingCompletion read = completions.Take(n).Single(c => c.UserData == 3);
+        RingCompletion cancel = completions.Take(n).Single(c => c.UserData == 99);
+        Assert.Equal(Interop.Native.HRESULT_OPERATION_ABORTED, read.Status);
+        Assert.Equal(0, cancel.Status);
+        Assert.Equal(0, memory.GetSpan()[0]); // never read: block 1 holds ones
+        Assert.Equal(0, engine.InFlight);
+        engine.Dispose();
+        engine.FreeSlab();
+    }
+
+    private static unsafe nint AddressOf(RingMemory memory)
+    {
+        using System.Buffers.MemoryHandle pin = memory.Pin();
+        return (nint)pin.Pointer;
+    }
+
     // ---- R3: a lease still out when the pool is disposed -------------------------------------------------
 
     // DisposeAsync freed the slab of every ring, and a lease still out pointed into freed memory: an access violation.

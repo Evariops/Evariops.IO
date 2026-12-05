@@ -5,8 +5,11 @@ using static Evariops.IO.Rings.Interop.Native;
 
 namespace Evariops.IO.Rings;
 
-// Operations: renting and recycling them, starting them (or queuing them until a slot or a buffer frees up), and
-// reaping their completions.
+// Operations: renting and recycling them, starting them (or making them wait in the ring until a slot or a buffer
+// frees up), and reaping their completions.
+//
+// An operation waits for one thing at a time, in the queue of what it lacks: a read that waits for a buffer does not
+// hold back the operations behind it, which need a slot only (the writes that would give buffers back, for one).
 internal sealed partial class RingThread
 {
     /// <summary>Ring thread: an operation posted by <see cref="PostOperation"/> arrives.</summary>
@@ -32,7 +35,7 @@ internal sealed partial class RingThread
                 if (userData >= (nuint)inflight.Length)
                 {
                     if (userData == CancelUserData)
-                        _cancelsInFlight--;
+                        CancelDone();
                     continue;
                 }
 
@@ -43,17 +46,31 @@ internal sealed partial class RingThread
                 inflight[id] = null;
                 _freeIds[_freeIdCount++] = id;
                 op.InflightId = -1;
-                if (op.Watch is not null)
-                    Unwatch(op);
-                int status = LinuxEndOfFile(cqe.Status, cqe.Bytes, op);
-                if (op.FlushLeader)
-                    FlushLeaderDone(op, status);
-                op.Complete(status, cqe.Bytes); // may resume an awaiter inline (and recycle op)
+                Finish(op, LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
         }
 
         Completions += reaped;
         return reaped;
+    }
+
+    /// <summary>
+    /// Ring thread: the operation ended (completed, failed, or cancelled before it started). Its token is no longer
+    /// watched for it, the flushes it served complete, then it completes.
+    /// </summary>
+    private void Finish(IoOp op, int status, int bytes)
+    {
+        if (op.Watch is not null)
+            Unwatch(op);
+        if (op.CancelWanted)
+        {
+            op.CancelWanted = false;
+            _cancelsWanted--;
+        }
+
+        if (op.FlushLeader)
+            FlushLeaderDone(op, status);
+        op.Complete(status, bytes);
     }
 
     // Failures that cannot happen unless the library is broken, thrown out of line: the interpolated messages kept
@@ -124,36 +141,55 @@ internal sealed partial class RingThread
         _sharedOps.Push(OpRegistry, op.PoolIndex);
     }
 
-    /// <summary>Ring thread: starts the operation, or queues it until a slot or a buffer frees up.</summary>
+    /// <summary>Ring thread: starts the operation, or makes it wait (in order) for what it lacks.</summary>
     public void Issue(IoOp op)
     {
         Debug.Assert(IsCurrent);
-        if (_pendingCount == 0 && TryStart(op))
-            return;
-        EnqueuePending(op);
+        if (op.WantsBuffer && op.Buffer < 0 && _bufferWaits.Count > 0)
+            WaitForBuffer(op); // behind the operations that already wait for one
+        else if (_slotWaits.Count > 0)
+            WaitForSlot(op);
+        else
+            Start(op);
     }
 
-    private bool TryStart(IoOp op)
+    private void Start(IoOp op)
+    {
+        switch (TryStart(op))
+        {
+            case Outcome.NoSlot:
+                WaitForSlot(op);
+                break;
+            case Outcome.NoBuffer:
+                WaitForBuffer(op);
+                break;
+        }
+    }
+
+    private enum Outcome : byte { Started, NoSlot, NoBuffer }
+
+    /// <summary>Starts the operation (or ends it: cancelled, failed to build), unless it lacks a slot or a buffer.</summary>
+    private Outcome TryStart(IoOp op)
     {
         if (op.InflightId >= 0 || op.Done || op.File is null)
             ThrowNotStartable(op);
         if (op.CancellationToken.IsCancellationRequested)
         {
-            op.Complete(HRESULT_OPERATION_ABORTED, 0);
-            return true;
+            Finish(op, HRESULT_OPERATION_ABORTED, 0);
+            return Outcome.Started;
         }
 
         // A flush issued while another flush of its file runs waits for the next one, which serves them all.
         if (op.Kind == OpKind.Flush && _shareFlushes && !op.FlushLeader && !op.CancellationToken.CanBeCanceled && TryShareFlush(op))
-            return true;
+            return Outcome.Started;
 
         // An operation issued while nothing else is in flight, several times in a row, each one after the
         // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
         // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
-        if (_engine.InFlight == 0 && _pendingCount == 0)
+        if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0)
         {
             if (++_soloStreak > DirectAfter && _directIo && TryDirect(op))
-                return true;
+                return Outcome.Started;
         }
         else
         {
@@ -161,65 +197,122 @@ internal sealed partial class RingThread
         }
 
         if (_freeIdCount == 0)
-            return false;
+            return Outcome.NoSlot;
         if (op.WantsBuffer && op.Buffer < 0)
         {
             if (_freeBufferCount == 0)
-            {
-                _shared.BuffersWanted = 1; // read by other threads after they enqueue a buffer; Sleep re-checks that queue behind a barrier
-                return false;
-            }
-
+                return Outcome.NoBuffer;
             op.Buffer = TakeBuffer();
         }
 
         int id = _freeIds[--_freeIdCount];
-        int hr = _engine.TryBuild(op, op.File!.HandleFor(this), (nuint)id);
+        nint handle = op.File!.HandleFor(this);
+        int hr = _engine.TryBuild(op, handle, (nuint)id);
         if (hr < 0)
         {
             _freeIds[_freeIdCount++] = id;
-            if (op.FlushLeader)
-                FlushLeaderDone(op, hr);
-            op.Complete(hr, 0);
-            return true;
+            Finish(op, hr, 0);
+            return Outcome.Started;
         }
 
         _inflight[id] = op;
         op.InflightId = id;
+        _inflightFiles[id] = handle; // what a cancellation names (the ring's handle for the file may change meanwhile)
         op.Note(IoOp.Ev.Start);
-        if (op.CancellationToken.CanBeCanceled)
+        if (op.CancellationToken.CanBeCanceled && op.Watch is null)
             Watch(op);
-        return true;
+        return Outcome.Started;
     }
 
-    private void EnqueuePending(IoOp op)
+    private void WaitForSlot(IoOp op)
     {
-        if (_pendingCount == _pending.Length)
+        _slotWaits.Enqueue(op);
+        if (op.CancellationToken.CanBeCanceled && op.Watch is null)
+            Watch(op); // a cancellation ends it where it waits
+    }
+
+    private void WaitForBuffer(IoOp op)
+    {
+        _bufferWaits.Enqueue(op);
+        if (op.CancellationToken.CanBeCanceled && op.Watch is null)
+            Watch(op);
+        _shared.BuffersWanted = 1; // read by other threads after they give a buffer back; Sleep looks at the bitmap again behind a barrier
+    }
+
+    /// <summary>Ring thread: starts what waits, as buffers and slots free up.</summary>
+    private void StartWaiting()
+    {
+        // The operations that wait for a buffer take the free ones in order, then need a slot like any other
+        while (_bufferWaits.Count > 0 && _freeBufferCount > 0)
         {
-            var bigger = new IoOp[_pending.Length * 2];
-            for (int i = 0; i < _pendingCount; i++)
-                bigger[i] = _pending[(_pendingHead + i) & (_pending.Length - 1)];
-            _pending = bigger;
-            _pendingHead = 0;
+            IoOp op = _bufferWaits.Dequeue();
+            op.Buffer = TakeBuffer();
+            if (_slotWaits.Count > 0)
+                _slotWaits.Enqueue(op);
+            else
+                Start(op);
         }
 
-        _pending[(_pendingHead + _pendingCount) & (_pending.Length - 1)] = op;
-        _pendingCount++;
-    }
-
-    private void IssuePending()
-    {
-        while (_pendingCount > 0)
+        while (_slotWaits.Count > 0)
         {
-            IoOp op = _pending[_pendingHead];
-            if (!TryStart(op))
+            Outcome outcome = TryStart(_slotWaits.Peek());
+            if (outcome == Outcome.NoSlot)
                 break;
-            _pending[_pendingHead] = null!;
-            _pendingHead = (_pendingHead + 1) & (_pending.Length - 1);
-            _pendingCount--;
+            IoOp op = _slotWaits.Dequeue();
+            if (outcome == Outcome.NoBuffer)
+                WaitForBuffer(op);
         }
 
-        if (_pendingCount == 0)
+        if (_bufferWaits.Count == 0)
             _shared.BuffersWanted = 0;
+    }
+
+    /// <summary>
+    /// Operations waiting in the ring, first in first out (ring thread; the count is read by other threads, as an
+    /// approximation). A cancellation takes an operation out of the middle.
+    /// </summary>
+    private struct OpQueue(int capacity)
+    {
+        private IoOp?[] _items = new IoOp?[capacity]; // a power of 2
+        private int _head;
+        public int Count;
+
+        public readonly IoOp this[int index] => _items[(_head + index) & (_items.Length - 1)]!;
+
+        public readonly IoOp Peek() => _items[_head]!;
+
+        public void Enqueue(IoOp op)
+        {
+            if (Count == _items.Length)
+            {
+                var bigger = new IoOp?[_items.Length * 2];
+                for (int i = 0; i < Count; i++)
+                    bigger[i] = this[i];
+                _items = bigger;
+                _head = 0;
+            }
+
+            _items[(_head + Count) & (_items.Length - 1)] = op;
+            Count++;
+        }
+
+        public IoOp Dequeue()
+        {
+            IoOp op = _items[_head]!;
+            _items[_head] = null;
+            _head = (_head + 1) & (_items.Length - 1);
+            Count--;
+            return op;
+        }
+
+        /// <summary>Takes the operation at <paramref name="index"/> out; the ones after it move up.</summary>
+        public void RemoveAt(int index)
+        {
+            int mask = _items.Length - 1;
+            for (int i = index; i < Count - 1; i++)
+                _items[(_head + i) & mask] = _items[(_head + i + 1) & mask];
+            _items[(_head + Count - 1) & mask] = null;
+            Count--;
+        }
     }
 }

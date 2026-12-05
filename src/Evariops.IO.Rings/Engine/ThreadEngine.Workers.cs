@@ -9,8 +9,11 @@ internal sealed partial class ThreadEngine
 {
     private enum Kind : byte { Read, Write, ReadV, WriteV, FSync, FDataSync, SyncRange }
 
+    private const int Queued = 0, Running = 1, Cancelled = 2;
+
     private sealed class Work(ThreadEngine engine)
     {
+        public int State;                 // Queued, then Running (a worker took it) or Cancelled (the ring did): one CAS decides
         public Kind Kind;
         public int Fd;
         public long Offset;
@@ -219,6 +222,13 @@ internal sealed partial class ThreadEngine
                     if (TakeAny() is not { } work)
                     {
                         Interlocked.Add(ref State, 1 + OneFree);
+                        continue;
+                    }
+
+                    // A work the ring cancelled before a worker took it is left: the ring has completed it already
+                    if (Interlocked.CompareExchange(ref work.State, Running, Queued) != Queued)
+                    {
+                        Released();
                         continue;
                     }
 

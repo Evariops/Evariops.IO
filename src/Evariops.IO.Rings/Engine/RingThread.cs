@@ -109,9 +109,11 @@ internal sealed partial class RingThread
 
     // in-flight table: userData = id
     private readonly IoOp?[] _inflight;
+    private readonly nint[] _inflightFiles;          // the handle each operation in flight was built with: what its cancellation names
     private readonly int[] _freeIds;
     private int _freeIdCount;
     private int _cancelsInFlight;
+    private int _cancelsWanted;                      // operations in flight marked for a cancellation that waits for a place (CancelDone)
     private int _parkedFlushes;           // flushes of this ring waiting for a shared flush (TryShareFlush)
 
     // One registration per token and ring, not one per operation (a token shared by many callers would make
@@ -125,9 +127,9 @@ internal sealed partial class RingThread
     private int _orphans;                                  // buffers still lent when the ring stopped (RingThread.Buffers)
 
     // operations waiting for an in-flight slot or a buffer (FIFO; the size is a power of 2)
-    private IoOp[] _pending = new IoOp[64];
-    private int _pendingHead;
-    private int _pendingCount;
+    private OpQueue _slotWaits = new(64);
+    private OpQueue _bufferWaits = new(16);
+    private readonly List<IoOp> _cancelledWaits = [];  // CancelWatched: the waiting operations of a cancelled token
 
     // completions popped in one batch (Reap is never re-entered: continuations it runs do not reap). A buffer of the
     // ring rather than a stackalloc: a method with a stackalloc in a loop skips tiered compilation (no PGO, the engine
@@ -169,7 +171,7 @@ internal sealed partial class RingThread
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
         $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
-        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, pending {_pendingCount}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
+        $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, waiting for a slot {_slotWaits.Count}, for a buffer {_bufferWaits.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
@@ -198,6 +200,7 @@ internal sealed partial class RingThread
         _returnedWords = (options.Buffers + 63) / 64;
         _view.ReturnedBuffers = new long[ReturnedPad + _returnedWords + ReturnedPad];
         _inflight = new IoOp?[_depth];
+        _inflightFiles = new nint[_depth];
         _freeIds = new int[_depth];
         for (int i = _depth - 1; i >= 0; i--)
             _freeIds[_freeIdCount++] = i;
@@ -227,7 +230,7 @@ internal sealed partial class RingThread
     public int InFlight => _engine.InFlight;
 
     /// <summary>Operations waiting for this ring (read from any thread: approximate).</summary>
-    public int Waiting => (int)(Volatile.Read(ref _shared.PostedOps) - Volatile.Read(ref _takenOps)) + Volatile.Read(ref _pendingCount);
+    public int Waiting => (int)(Volatile.Read(ref _shared.PostedOps) - Volatile.Read(ref _takenOps)) + Volatile.Read(ref _slotWaits.Count) + Volatile.Read(ref _bufferWaits.Count);
 
     public string Backend => _engine.Description;
 

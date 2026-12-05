@@ -42,9 +42,7 @@ internal sealed partial class RingThread
         DirectOps++;
         op.Direct = true;
         Interlocked.Increment(ref _shared.UnconsumedDirect);
-        if (op.FlushLeader)
-            FlushLeaderDone(op, hr);
-        op.Complete(hr, transferred);
+        Finish(op, hr, transferred);
         return true;
     }
 

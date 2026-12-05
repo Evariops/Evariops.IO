@@ -1,7 +1,11 @@
 namespace Evariops.IO.Rings;
 
-// Cancellation of operations in flight: the ring watches each token once, whatever the number of its operations
-// that carry it, and asks the kernel to cancel them when it is cancelled.
+// Cancellation, the same on every engine. The ring watches each token once, whatever the number of its operations
+// that carry it. When the token is cancelled:
+// - an operation that waits in the ring (for a slot or a buffer) ends at once, cancelled: nothing was started;
+// - an operation in flight is cancelled by the kernel if it has not started its transfer (the fallback engine: if no
+//   worker has taken it yet), and otherwise completes with its result.
+// A direct call is never cancellable: operations with a cancellable token do not run as direct calls.
 internal sealed partial class RingThread
 {
     /// <summary>The ring watches the operation's token: registered with it once for all the ring's operations that carry it.</summary>
@@ -44,13 +48,77 @@ internal sealed partial class RingThread
         }
     }
 
-    /// <summary>Ring thread: a watched token was cancelled: cancel the ring's operations in flight that carry it.</summary>
+    /// <summary>Ring thread: a watched token was cancelled.</summary>
     private void CancelWatched(CancellationToken token)
     {
+        // Waiting in the ring: taken out first, then ended (ending one may resume code that issues more)
+        List<IoOp> ended = _cancelledWaits;
+        TakeWaiting(ref _slotWaits, token, ended);
+        TakeWaiting(ref _bufferWaits, token, ended);
+        foreach (IoOp op in ended)
+            Finish(op, Interop.Native.HRESULT_OPERATION_ABORTED, 0);
+        ended.Clear();
+
+        // In flight: the kernel is asked, at once rather than at the end of a busy turn
+        bool asked = false;
         foreach (IoOp? op in _inflight)
         {
             if (op is not null && op.Watch is not null && op.CancellationToken.Equals(token))
-                Cancel(op, op.Core.Version);
+                asked |= Cancel(op);
+        }
+
+        if (asked)
+            Submit();
+    }
+
+    private static void TakeWaiting(ref OpQueue queue, CancellationToken token, List<IoOp> taken)
+    {
+        for (int i = queue.Count - 1; i >= 0; i--)
+        {
+            IoOp op = queue[i];
+            if (op.CancellationToken.Equals(token))
+            {
+                queue.RemoveAt(i);
+                taken.Add(op);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Ring thread: asks the kernel to cancel an operation in flight. At most <see cref="CancelReserve"/> cancellations
+    /// are in flight; beyond, the operation is marked and asked for when one of them completes (<see cref="CancelDone"/>).
+    /// </summary>
+    private bool Cancel(IoOp op)
+    {
+        if (op.InflightId < 0 || op.CancelWanted)
+            return false;
+        if (_cancelsInFlight >= CancelReserve)
+        {
+            op.CancelWanted = true;
+            _cancelsWanted++;
+            return false;
+        }
+
+        if (_engine.TryBuildCancel(_inflightFiles[op.InflightId], (nuint)op.InflightId, CancelUserData) < 0)
+            return false;
+        _cancelsInFlight++;
+        return true;
+    }
+
+    /// <summary>Ring thread: a cancellation completed: its place goes to an operation that waits for one.</summary>
+    private void CancelDone()
+    {
+        _cancelsInFlight--;
+        if (_cancelsWanted == 0)
+            return;
+        foreach (IoOp? op in _inflight)
+        {
+            if (op is null || !op.CancelWanted)
+                continue;
+            op.CancelWanted = false;
+            _cancelsWanted--;
+            if (Cancel(op) && _cancelsInFlight >= CancelReserve)
+                break;
         }
     }
 
@@ -64,29 +132,5 @@ internal sealed partial class RingThread
     private sealed class WatchedCancel(RingThread ring, CancellationToken token) : RingWorkItem
     {
         public override void Execute() => ring.CancelWatched(token);
-    }
-
-    /// <summary>Ring thread: asks the kernel to cancel an operation still in flight.</summary>
-    public void Cancel(IoOp op, short version)
-    {
-        if (op.Core.Version != version || op.Done)
-            return;
-
-        if (op.InflightId < 0)
-            return; // still pending or held: TryStart will see the token
-
-        if (_cancelsInFlight >= CancelReserve)
-        {
-            Post(new RetryCancel(op, version)); // try again next turn
-            return;
-        }
-
-        if (_engine.TryBuildCancel(op.File!.HandleFor(this), (nuint)op.InflightId, CancelUserData) >= 0)
-            _cancelsInFlight++;
-    }
-
-    private sealed class RetryCancel(IoOp op, short version) : RingWorkItem
-    {
-        public override void Execute() => op.Ring.Cancel(op, version);
     }
 }

@@ -51,6 +51,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public int InflightId = -1;
     public CancellationToken CancellationToken;
     public object? Watch;             // the ring's watch of its token (RingThread.Watch): one registration per token and ring
+    public bool CancelWanted;         // in flight, to be cancelled when a cancellation in flight completes (RingThread.CancelDone)
 
     // Concurrent flushes of a file share one flush (RingThread.TryShareFlush): the flush in flight is the leader; the
     // flushes issued meanwhile wait for the next one, whose leader serves them as its followers (linked by FlushNext)
@@ -245,6 +246,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Tag = 0;
         CancellationToken = default;
         Watch = null;
+        CancelWanted = false;
         Core.Reset();
     }
 

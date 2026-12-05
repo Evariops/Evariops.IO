@@ -63,13 +63,13 @@ internal sealed partial class RingThread
                 _inlineStamp = 0; // a new turn: a new inline budget
                 bool progress = DrainInbox();
                 progress |= DrainReturnedBuffers();
-                if (_pendingCount > 0)
-                    IssuePending();
+                if (_slotWaits.Count + _bufferWaits.Count > 0)
+                    StartWaiting();
 
                 if (Reap() > 0 || progress)
                 {
-                    if (_pendingCount > 0)
-                        IssuePending();
+                    if (_slotWaits.Count + _bufferWaits.Count > 0)
+                        StartWaiting();
                     if (_engine.Unsubmitted >= _submitBatch)
                         Submit();
                     continue;
@@ -88,7 +88,7 @@ internal sealed partial class RingThread
                     }
                 }
 
-                if (_stopping && _engine.InFlight == 0 && _pendingCount == 0 && _parkedFlushes == 0 && InboxEmpty)
+                if (_stopping && _engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && InboxEmpty)
                     break;
 
                 Sleep();

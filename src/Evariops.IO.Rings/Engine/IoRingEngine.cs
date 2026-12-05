@@ -155,11 +155,25 @@ internal sealed class IoRingEngine : RingEngine
         return true;
     }
 
+    /// <summary>
+    /// Waits for a completion or a wake-up, a second at most: a lost wake-up (ours or the system's) costs a second and
+    /// shows in WaitTimeouts, as on Linux, instead of a ring that never wakes. Brief: rounded up to the timer tick.
+    /// </summary>
     public override void Sleep(bool brief = false)
     {
         KernelCalls++;
-        WaitForEither(_completionEvent, _wakeEvent, brief ? BriefMilliseconds : INFINITE); // brief: rounded up to the system's timer tick
+        uint result = WaitForEither(_completionEvent, _wakeEvent, brief ? BriefMilliseconds : WaitTimeoutMilliseconds);
+        if (result == WAIT_TIMEOUT && !brief && _inFlight > 0)
+            WaitTimeouts++;
+        else if (result == WAIT_FAILED)
+            ThrowLastError();
     }
+
+    private const uint WaitTimeoutMilliseconds = 1000;
+    private const uint WAIT_TIMEOUT = 0x102, WAIT_FAILED = 0xFFFFFFFF;
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowLastError() => throw new IoRingException(unchecked((int)0x80070000) | System.Runtime.InteropServices.Marshal.GetLastSystemError(), -1); // the wait keeps no last error: best effort
 
     public override void Wake()
     {
