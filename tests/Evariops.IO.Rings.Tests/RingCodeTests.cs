@@ -654,7 +654,7 @@ public sealed class HeldRingTests : IAsyncLifetime
         lock (listener.Held)
             reports = string.Join(" ; ", listener.Held);
         Assert.True(statistics.RingCodeHoldReports == 0, $"reported: {reports}");
-        Assert.True(warmUp <= 2 * 2, $"{warmUp} holds while two rings warmed up");
+        Assert.True(warmUp <= 10, $"{warmUp} holds while two rings warmed up (compiling their first pieces)");
         Assert.True(statistics.RingCodeHolds - warmUp <= 4, $"{statistics.RingCodeHolds - warmUp} holds of 4,000 pieces of warm code that never blocks (a preemption or an interrupt may count a few)");
         Assert.Equal(0, statistics.HeldCodeRings);
     }
