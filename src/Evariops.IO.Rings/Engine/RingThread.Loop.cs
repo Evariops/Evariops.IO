@@ -223,8 +223,6 @@ internal sealed partial class RingThread
         Regulate(t1);
     }
 
-    private static readonly long s_lazyWindow = Stopwatch.Frequency / 5000; // 200 µs
-
     private void WaitForWork(long t0)
     {
         long spin = SpinTicks();
@@ -255,12 +253,6 @@ internal sealed partial class RingThread
 
         Sleeps++;
 
-        // LazyWake: a ring that is completing operations wakes on its next completion, a brief sleep at most: posters
-        // need not wake it. Not while a flush is in flight (it may take milliseconds) nor when nothing completed lately (a
-        // device that stopped answering): there, a post wakes the ring as always.
-        bool lazy = _lazyWake && _engine.InFlight > 0 && _flushesInFlight == 0 && t0 - _lastReap < s_lazyWindow;
-        Volatile.Write(ref _shared.LazyOk, lazy ? 1 : 0);
-
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
         // reads the inbox behind a full fence. One of the two sees the other.
         Volatile.Write(ref _shared.Sleeping, 1);
@@ -272,7 +264,7 @@ internal sealed partial class RingThread
         }
 
         // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
-        _engine.Sleep(brief: lazy || _handedOver != _shedRunSeen);
+        _engine.Sleep(brief: _handedOver != _shedRunSeen);
 
         Volatile.Write(ref _shared.Sleeping, 0);
         if (_adaptiveSpinLimit != 0 && _engine.InFlight > 0)

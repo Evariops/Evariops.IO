@@ -120,13 +120,6 @@ public sealed record RingPoolOptions
     internal bool CallerDirect { get; init; } = true;
 
     /// <summary>
-    /// A ring that sleeps while it is completing operations (some in flight, none of them a flush, one reaped in the last
-    /// 200 µs) is not woken by what other threads post: its next completion wakes it, or a brief sleep's end. Posts then
-    /// share a wake-up and a submission. Off by default: measured, not decided (docs/spec-ring-code.md).
-    /// </summary>
-    internal bool LazyWake { get; init; }
-
-    /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
     /// reads into them), and on Linux the RingMemory blocks its operations use. A ring whose registration is refused
     /// (locked memory) does without. Internal: on by default, off for A/B measurements.

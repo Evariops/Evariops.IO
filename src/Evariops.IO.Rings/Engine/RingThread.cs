@@ -59,12 +59,6 @@ internal sealed partial class RingThread
     private readonly bool _directIo;       // this ring's thread makes direct calls (code rings; service rings in the inline modes)
     private readonly bool _callerDirect;   // ordinary callers make the direct calls of this ring themselves (RingThread.Direct)
     private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
-
-    // LazyWake (internal option, measured): a ring that sleeps while it completes operations does not need posters to
-    // wake it, its next completion does; what is posted meanwhile waits for it, a brief sleep at most
-    private readonly bool _lazyWake;
-    private int _flushesInFlight;          // ring thread: flushes in the kernel (slow: a ring that waits for one is woken)
-    private long _lastReap;                // ring thread: when completions were last reaped
     private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
     private int _soloStreak;
@@ -107,7 +101,6 @@ internal sealed partial class RingThread
         [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, spinning, in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
-        [FieldOffset(116)] public int LazyOk;          // LazyWake: the sleeping ring will wake soon on its own (a completion, or a brief timeout)
         [FieldOffset(120)] public long Preemptions;    // times the ring thread was preempted (Linux, sampled every 10 ms)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
@@ -232,7 +225,6 @@ internal sealed partial class RingThread
         // the code that resumes on a service ring is already there, and the ring calls as it did before the code rings.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
         _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
-        _lazyWake = options.LazyWake;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;
