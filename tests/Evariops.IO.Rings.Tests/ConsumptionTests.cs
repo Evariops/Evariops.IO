@@ -540,15 +540,19 @@ public sealed class ConsumptionTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(path, pool: pool);
 
+        // The scan grows each time the consumer finds no chunk ready (the first time aside), from 128 KiB up to 4 MiB. A
+        // consumer this slow never waits, unless the ring thread wakes late: a wake-up later than a 5 ms consumer, twice in
+        // 32 chunks, made the scan grow to 512 KiB once on a loaded VM. 20 ms, and one late wake-up more, keep the test
+        // about the property (a fast consumer reaches 4 MiB) rather than about the scheduler.
         var lengths = new List<int>();
         await foreach (IoBlock chunk in file.ScanAsync())
         {
             lengths.Add(chunk.Length);
-            await Task.Delay(5); // the next chunk is ready long before the consumer asks for it
+            await Task.Delay(20); // the next chunk is ready long before the consumer asks for it
         }
 
         Assert.Equal(4 << 20, lengths.Sum());
-        Assert.True(lengths.Max() <= 256 << 10, $"a slow consumer got chunks of {lengths.Max()} bytes");
+        Assert.True(lengths.Max() <= 512 << 10, $"a slow consumer got chunks of {lengths.Max()} bytes");
     }
 
     [Fact]

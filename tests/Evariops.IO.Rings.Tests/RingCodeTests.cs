@@ -567,6 +567,9 @@ public sealed class HeldRingTests : IAsyncLifetime
         }
     }
 
+    // The report while the hold lasts comes from a peer, at its regulation. An idle peer regulates once a second, and a
+    // watch right after a collection is skipped: one skipped watch made the report come at the end instead (seen once in
+    // a full run). A peer kept busy by a flow of reads looks every 10 ms, so the report comes while the hold lasts.
     [Fact]
     public async Task Ring_code_that_holds_its_ring_is_reported_with_its_name_while_it_lasts()
     {
@@ -574,33 +577,43 @@ public sealed class HeldRingTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         using RingFile file = RingFile.Open(_path, pool: pool);
 
+        bool done = false;
+        Task busyPeer = pool.Run(async () => // the first code ring: the holder gets the second one
+        {
+            for (int i = 0; !Volatile.Read(ref done); i++)
+            {
+                using IoLease lease = await file.ReadAsync((i % 64) * 4096L, 4096);
+            }
+        });
+
         async ValueTask HoldsItsRing()
         {
             using (IoLease lease = await file.ReadAsync(0, 4096))
             {
             }
 
-            Thread.Sleep(1200); // longer than the second an idle ring sleeps: its peers look at it meanwhile
+            Thread.Sleep(300); // well past the 25 ms that are reported: the busy peer looks many times meanwhile
         }
 
         await pool.Run(HoldsItsRing);
+        Volatile.Write(ref done, true);
+        await busyPeer;
 
         // Run completes as the body returns: the ring counts the hold a moment later, as it leaves the piece
         RingPoolStatistics statistics = pool.GetStatistics();
-        for (int wait = 0; wait < 200 && statistics.RingCodeHeldMilliseconds < 1000; wait++)
+        for (int wait = 0; wait < 200 && statistics.RingCodeHeldMilliseconds < 250; wait++)
         {
             await Task.Delay(10);
             statistics = pool.GetStatistics();
         }
 
         Assert.True(statistics.RingCodeHolds >= 1);
-        Assert.True(statistics.RingCodeHeldMilliseconds >= 1000, $"held {statistics.RingCodeHeldMilliseconds:N0} ms");
+        Assert.True(statistics.RingCodeHeldMilliseconds >= 250, $"held {statistics.RingCodeHeldMilliseconds:N0} ms");
         Assert.Equal(1, statistics.RingCodeHoldReports); // once per hold: while it lasted, not again when it ended
         lock (listener.Held)
         {
-            string report = Assert.Single(listener.Held);
+            string report = Assert.Single(listener.Held, h => h.Contains("HoldsItsRing"));
             Assert.StartsWith("True|", report); // still holding it when reported
-            Assert.Contains("HoldsItsRing", report);
         }
     }
 

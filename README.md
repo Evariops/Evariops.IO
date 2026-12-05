@@ -104,6 +104,9 @@ dotnet test tests/Evariops.IO.Rings.Tests -c Release   # net8.0, net10.0 and net
 ```
 
 On Linux, `EVARIOPS_IO_RINGS_DISABLEIOURING=1 dotnet test ...` runs the whole suite on the worker-thread engine.
+`tools\test.ps1` (Windows) and `tools/linux/test.sh` (Linux, both engines) run every target framework and fail unless
+each run accounted for every test: `dotnet test` prints "Passed!" even when the test host died and took a class with
+it.
 
 ## License
 

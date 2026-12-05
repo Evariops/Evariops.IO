@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Runs the test suite on each target framework, with io_uring and on the worker-thread engine, and fails unless every
+# run accounted for every test. vstest prints "Passed!" even when the test host died and took a whole class with it
+# ("Test Run Aborted"): the tests are counted first (--list-tests), and each run must report that total, no failure and
+# no abort. With FILTER set, the total is not checked.
+#
+# From the copy made by sync-build.sh: tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
+#   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
+set -uo pipefail
+cd "$(dirname "$0")/../.."
+PROJECT=tests/Evariops.IO.Rings.Tests
+FRAMEWORKS=${*:-net8.0 net10.0 net11.0}
+ENGINES=${ENGINES:-uring threads}
+FILTER=${FILTER:-}
+failed=0
+
+for framework in $FRAMEWORKS; do
+  expected=-1
+  if [ -z "$FILTER" ]; then
+    expected=$(dotnet test $PROJECT -c Release --no-build -f "$framework" --list-tests 2>&1 \
+      | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
+  fi
+  for engine in $ENGINES; do
+    args=(test $PROJECT -c Release --no-build -f "$framework")
+    [ -n "$FILTER" ] && args+=(--filter "$FILTER")
+    if [ "$engine" = threads ]; then
+      output=$(EVARIOPS_IO_RINGS_DISABLEIOURING=1 timeout 1200 dotnet "${args[@]}" 2>&1)
+    else
+      output=$(timeout 1200 dotnet "${args[@]}" 2>&1)
+    fi
+    summary=$(printf '%s\n' "$output" | grep -a -E '(Passed|Failed)! +- +Failed: +[0-9]+, +Passed: +[0-9]+, +Skipped: +[0-9]+, +Total: +[0-9]+' | tail -1)
+    problems=""
+    if [ -z "$summary" ]; then
+      problems="no summary line"
+    else
+      fails=$(printf '%s' "$summary" | sed -E 's/.*Failed: +([0-9]+),.*/\1/')
+      total=$(printf '%s' "$summary" | sed -E 's/.*Total: +([0-9]+),.*/\1/')
+      [ "$fails" != 0 ] && problems="$problems $fails failed;"
+      [ "$expected" -ge 0 ] && [ "$total" != "$expected" ] && problems="$problems total $total, expected $expected;"
+    fi
+    printf '%s\n' "$output" | grep -a -q -E 'Test Run Aborted|active test run was aborted|Test host process crashed' && problems="$problems test run aborted;"
+    if [ -z "$problems" ]; then
+      echo "$framework $engine: OK ($(echo "$summary" | sed -E 's/ +- +Evariops.*//' | tr -s ' '))"
+    else
+      failed=1
+      echo "$framework $engine: FAILED ($problems )"
+      printf '%s\n' "$output" | grep -a -E '^\s+Failed |Error Message|Test Run Aborted|crashed' -A3 | head -40
+    fi
+  done
+done
+
+exit $failed
