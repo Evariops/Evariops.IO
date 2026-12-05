@@ -34,8 +34,22 @@ Do not mix buffered and unbuffered access to the same file. On Windows, once a f
 cache, unbuffered reads of it can fall from 390K to 8K per second, and the slowdown can outlast the cached handles.
 
 A file opened for writing is shared `ReadWrite` by default. That lets each ring write through its own file
-object: writes through a single one serialize in the kernel (256 writers: 484K writes/s against 237K). Pass
-`FileShare.Read` only if other processes must be kept out.
+object once the file is used a lot: writes through a single one serialize in the kernel (256 writers: 484K writes/s
+against 237K). Pass `FileShare.Read` only if other processes must be kept out.
+
+### Disposal and cancellation
+
+- `await pool.DisposeAsync()` lets the operations in flight end, for a second at most. After that, those still in
+  the kernel are cancelled and those still waiting in a ring fail, both with `ObjectDisposedException`: a device
+  that does not answer cannot hold the disposal. An operation issued on a disposed pool or file throws
+  `ObjectDisposedException`.
+- `file.Dispose()` closes the file's handles once its operations have ended. Operations issued after it throw.
+- A cancelled token ends an operation still waiting in its ring at once, and cancels one in the kernel if its
+  transfer has not started; one that has started completes with its result. The same holds on every platform and
+  engine.
+- Dispose each `IoLease` once. A second `Dispose`, of the lease or of a copy, throws `InvalidOperationException` and
+  leaves the buffer to whoever has it now; reading a disposed lease throws `ObjectDisposedException`. A lease still
+  out when its pool is disposed stays readable until it is disposed.
 
 ## Reading
 
@@ -58,9 +72,9 @@ object: writes through a single one serialize in the kernel (256 writers: 484K w
   A consumer that keeps up is served in large requests; a slow one (a download over a slow link) keeps about
   256 KiB in flight, so hundreds of them cost megabytes, not gigabytes. A range of at most 1 MiB is read in one
   request.
-- **Many small files** need nothing special: a file opened for reading costs one open, and each ring opens its own
-  handle only after 256 operations. Keep a `RingFile` open if you read the file again: the open and the close are
-  most of the cost of a small file.
+- **Many small files** need nothing special: a file costs one open, whatever its access, and each ring opens its
+  own handle only after 256 operations of the file. Keep a `RingFile` open if you use the file again: the open and
+  the close are most of the cost of a small file.
 
 ## Writing
 
@@ -118,6 +132,9 @@ What it means for your code:
   continue, not on the ring.
 - A loop that reads, looks at the block and reads the next one ends up living on a ring, where its reads no longer
   cross threads at all. That is where most of the gain comes from.
+- Ring threads and the library's other threads have the stack of a thread-pool worker, and none of the
+  `ExecutionContext` of the code that created the pool. Your `AsyncLocal` values flow with your awaits, wherever they
+  resume.
 
 ### Code that lives on a ring
 
@@ -129,6 +146,9 @@ The price: that code must never block, and should not compute for long, because 
 operation the ring owns. Waiting synchronously on a ring for an operation of that same ring is a deadlock: only
 that thread can complete it. One more trap: `ConfigureAwait(false)` on a task inside such code leaves the ring for
 the rest of the flow.
+
+An exception that escapes code on a ring (a delegate posted to its `SynchronizationContext`, the exception of an
+`async void` method) ends the process, as it does on the thread pool. The exception names the ring and its state.
 
 ## Under pressure
 
@@ -206,7 +226,7 @@ a reason.
 |---|---|---|
 | `Rings` | One per logical processor, up to 32 | The application must leave processors to other work. An idle ring costs a sleeping thread. |
 | `Depth` | 64 operations in the kernel per ring | The device's latency is a millisecond or more. On a fast NVMe drive a deeper queue adds nothing and lengthens the tail under overload. |
-| `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. Pages are committed on first use. |
+| `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
 
 Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers.
@@ -242,5 +262,6 @@ nothing for them.
 - Open loop? Set `QueueLimit`, and shed on `pool.Waiting`.
 - Watch `evariops.io.rings.continuations.overruns`, `evariops.io.rings.thread_pool.stalls` and `evariops.io.rings.operations.waiting` in production.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
-  `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads. Log `RingPool.Backend` at startup, and allow
-  `io_uring_setup`, `io_uring_enter` and `io_uring_register` to get the rings.
+  `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
+  to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,
+  `io_uring_enter` and `io_uring_register` to get the rings.

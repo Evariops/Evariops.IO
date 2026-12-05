@@ -66,7 +66,7 @@ It is not for you if:
 
 - .NET 8, 10 or 11, 64-bit.
 - Windows 11 24H2 or later, or Windows Server 2025 (I/O ring version 4).
-- Linux 6.1 or later; 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
+- Linux 6.1 or later, on x64 or arm64; 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.
 

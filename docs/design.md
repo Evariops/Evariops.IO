@@ -10,6 +10,7 @@ the library rather than change it.
 - [No lock](#no-lock)
 - [Single flows: direct calls](#single-flows-direct-calls)
 - [Scans, writers and logs](#scans-writers-and-logs)
+- [Lifetime, cancellation and failures](#lifetime-cancellation-and-failures)
 - [Windows](#windows) · [Linux](#linux)
 - [Defaults](#defaults) · [Measured and dropped](#measured-and-dropped)
 - [How the code is checked](#how-the-code-is-checked)
@@ -36,11 +37,15 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **A ring's turn**: take the work posted by other threads, reap completions and resume their awaiters, submit
   everything built during the turn in one system call, then sleep if there is nothing left to do.
 - **Operations** are pooled `IValueTaskSource` objects. A steady stream of awaits allocates nothing; tests check it.
+  A ring keeps at most 64 x `Depth` of them: the operations a burst creates beyond go to the garbage collector,
+  instead of a peak becoming the floor for the life of the pool.
 - **The inbox**: other threads post work to a ring through a lock-free stack, one atomic operation per post, and
   wake the ring if it sleeps. A ring takes the whole stack at once.
 - **Lease buffers**: each ring owns a slab of buffers (32 x 64 KiB by default). `ReadAsync(offset, length)` reads
-  into one of them and hands it out as an `IoLease`. Pages are committed on first use, so an idle ring costs a
-  sleeping thread and little memory.
+  into one of them and hands it out as an `IoLease`. The slab is allocated when the pool starts; physical pages are
+  taken on first use, so an idle ring costs a sleeping thread and little memory. On Windows the slab counts against
+  the commit limit from the start (64 MiB for 32 rings). A lease carries the generation of its buffer: disposed
+  twice, it throws instead of giving back a buffer that another reader holds now.
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
 - **The public surface** holds what an application cannot do without: ten types. Options whose default was
@@ -62,9 +67,16 @@ than the default mode, for code that never blocks. Everything else goes through 
   started for **1 ms**, the pool is stalled, and the ring keeps running continuations itself.
 - Some awaiters always resume through the pool: the consumer of a scan or a stream, a group-commit record appended
   from thread-pool code. When the pool starts nothing for **100 ms**, library threads (`Evariops.IO continuations`, one per
-  logical processor at most) take over what was bound for it, and leave once a probe shows the pool answers again.
-  At 10 ms these threads started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a
-  processor when the rings take them all.
+  logical processor at most) take over what was bound for it, starting with what the rings of every pool handed over
+  lately, and leave once a probe shows the pool answers again, or nothing came for 2 ms. At 10 ms these threads
+  started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a processor when the rings
+  take them all.
+- While the probe of the last of these threads still waits for a pool worker, the pool is still starved: the next
+  continuation handed over starts one at once. A flow on a device that answers in 5 ms paid 100 ms per operation
+  before, each completion arriving after the thread had left.
+- Ring threads and library threads start without the `ExecutionContext` of whoever created them, and with the stack
+  of a thread-pool worker: they run callers' code. An awaiter that flows its context follows the same policy as the
+  others, its context wrapped around the continuation wherever that runs.
 - A garbage collection that stops a ring in the middle of a continuation is neither an overrun nor a pool stall.
   Charged as an overrun, it suspended inlining on every ring (256 readers: 650K instead of 921K reads/s).
 
@@ -107,7 +119,8 @@ loop, a chain of dependent lookups), runs them as synchronous calls on its own f
 the kernel inside the call, as a thread blocked in `WriteFile` would be, instead of going through the ring and a
 wake-up. Durable 4 KiB commits from one writer went from 22.7K/s at a p50 of 43 µs to 25.0K/s at 33 µs, against
 26.6K/s for the synchronous .NET API. A call longer than 1 ms sends the ring back to the I/O ring for a second, and
-operations issued together always use the ring.
+operations issued together always use the ring. A direct call cannot be cancelled: operations whose token can be
+cancelled never run as direct calls.
 
 ## Scans, writers and logs
 
@@ -129,19 +142,43 @@ operations issued together always use the ring.
   from 7.0K to 9.7K commits/s with 16 of them, from 11.7K to 37K with 64. On Linux, XFS already merges concurrent fsyncs, and sharing halved the throughput, so
   it is off there.
 
+## Lifetime, cancellation and failures
+
+- **Cancellation** is the same on every engine. A ring watches each token once, whatever the number of its
+  operations that carry it. When it is cancelled, an operation still waiting in the ring (for a slot or a buffer)
+  ends at once; one in the kernel is cancelled if its transfer has not started (on the fallback engine, if no worker
+  has taken it), and otherwise completes with its result. At most 8 cancellations are in flight per ring; the others
+  wait for their turn.
+- **Disposal** is bounded. A stopping ring lets its operations end for a second, then cancels those in the kernel and
+  fails those still waiting, with `ObjectDisposedException`: a device that does not answer cannot hold it. Operations
+  issued on a disposed pool or file are refused at once. A file counts its operations and closes its handles when the
+  last one has ended, so an operation built and not yet submitted never lands on a handle reused by another file.
+- **Leases outlive their pool**: the slab of a stopped ring is freed when its last lease is disposed.
+- **Wake-ups after the end**: a thread about to wake a ring holds a reference on what it signals (the event on
+  Windows, the eventfd of io_uring, the futex word of the fallback engine); the last one out closes it.
+- **A pool that cannot start** leaks nothing: the rings created before a failure release their kernel rings, events
+  and slabs, and when a ring's thread cannot start, the rings started stop.
+- **An exception that escapes a ring thread** ends the process, as one that escapes a work item of the thread pool
+  does: a broken invariant of the library, a system call that failed in a way the ring cannot handle (attaching its
+  engine to its thread included: the pool's constructor does not wait for its threads), or the caller's code (a
+  delegate posted to the ring's `SynchronizationContext` that throws). It goes up wrapped in an exception that names
+  the ring and its state. Failing the ring's operations and going on without it is a design not taken yet.
+
 ## Windows
 
 - **I/O ring version**: Evariops.IO.Rings needs version 4 (Windows 11 24H2, Windows Server 2025), so that reads, writes,
-  flushes and scatter/gather are always available. Every earlier Windows 11 release is out of servicing.
+  flushes and scatter/gather are always available. Every earlier Windows 11 release is out of servicing. Rings are
+  created at version 4, not at the highest version the system offers: a later one may change what its callers see.
 - **Handles**: a handle opened without `FILE_FLAG_OVERLAPPED` serializes the ring (13K reads/s at any depth,
   against 117K). `RingFile` always opens overlapped handles with `CreateFileW`.
 - **One file object per ring**: writes through one file object serialize in the kernel (8 rings: 235K against
   338K writes/s). Each ring reopens the file for itself when the share mode allows it, which is why files opened
-  for writing default to `FileShare.ReadWrite`. A file opened for reading does it only after 256 operations: a
-  small file read once costs one open.
+  for writing default to `FileShare.ReadWrite`. Every file does it only after 256 operations, whatever its access:
+  a small file costs one open (100 writes from the thread pool over 8 rings cost 16 handles before).
 - **Completion event**: the ring's completion event is manual-reset and stays signaled while the ring works, so
   completions skip the kernel's event lock; the ring resets it before sleeping and looks at the queue once more.
-  A busy ring spends 9 % less CPU per read.
+  A busy ring spends 9 % less CPU per read. A sleep ends after a second at most, as on Linux: a lost wake-up costs a
+  second and shows in `wait_timeouts`.
 - **The kernel is the floor**: a 4 KiB read costs about 5 µs of CPU in the issuing thread and about 10 µs more in
   interrupts and system work (storage stack, file system filters, encryption). Throughput scales with rings, not
   with queue depth: one ring tops out around 140K reads/s.
@@ -154,6 +191,7 @@ operations issued together always use the ring.
 
 - **Raw system calls**: io_uring is driven directly, with the rings mapped into the process: no liburing, no
   native dependency. The rings are the only place of the library that dereferences pointers on the I/O path.
+  x64 and arm64 only: the io_uring calls have the same numbers everywhere, but futex and `O_DIRECT` do not.
 - **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN`, plus `NO_SQARRAY` when the kernel has it. Completions are posted only
   when the ring thread asks for them, in batches, on its own processor. The cooperative and interrupt-driven modes
   measured the same in a VM.
@@ -180,7 +218,10 @@ operations issued together always use the ring.
   `errno` values arrive as `0xA000xxxx` with the Linux message.
 - **Without io_uring** (a sysctl, a seccomp profile, an old kernel, a low `RLIMIT_MEMLOCK`, or
   `EVARIOPS_IO_RINGS_DISABLEIOURING=1`) the same rings run their operations as blocking calls on shared worker threads. Everything
-  works, at the speed of .NET's own file I/O.
+  works, at the speed of .NET's own file I/O. Workers start as operations need them, up to 8 per processor (32 to
+  512), and end after 20 s idle. A pool whose rings cannot all have io_uring (the locked-memory limit reached on the
+  way) runs every ring on worker threads, rather than letting the slowest ring set the pace of the round robin. A
+  refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again.
 
 ## Defaults
 
@@ -224,6 +265,8 @@ The `def.*` benchmark cases redo the sweeps.
 - **Allocation**: tests run a steady stream of reads, scans and appends and fail if they allocate.
 - **No lock**: the metadata test above, plus stress tests of each lock-free structure.
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
+- **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
+  a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
 - **Both engines**: the suite runs on Windows and Linux, and on Linux once more with `EVARIOPS_IO_RINGS_DISABLEIOURING=1`.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.
