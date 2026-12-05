@@ -23,8 +23,9 @@ system call; completions come back through a second queue. The submission side i
 a worker. That is a thread hop per operation, plus a queue, plus a wake-up.
 
 Resuming the awaiter directly on the thread that reaps completions removes the hop. It also means that any slow or
-blocking continuation now delays every other operation of that ring. Evariops.IO.Rings is built around that tension: run
-continuations on the ring whenever that is cheap and safe, and never let user code take the ring hostage.
+blocking continuation delays every other operation of that ring. Evariops.IO.Rings resolves that tension by contract
+([spec-ring-code.md](spec-ring-code.md)): a ring that serves many callers runs none of their code, and code that wants
+to resume on a ring says so, gets rings of its own, and answers for itself.
 
 Most of the gain comes from that execution model, not from the I/O ring itself. A benchmark-only engine with the
 same model on classic overlapped I/O and a private completion port gets within a few percent of the I/O ring on
@@ -32,8 +33,9 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 
 ## The pieces
 
-- **`RingPool`**: the executor. One dedicated thread per ring, one I/O ring per thread. By default one ring per
-  logical processor, up to 32.
+- **`RingPool`**: the executor. One dedicated thread per ring, one I/O ring per thread, for life. *Service rings*
+  (by default one per logical processor, up to 32) carry the operations of ordinary code; *code rings* host the code
+  started with `pool.Run` and carry only its operations, created when `Run` first needs them, up to as many.
 - **A ring's turn**: take the work posted by other threads, reap completions and resume their awaiters, submit
   everything built during the turn in one system call, then sleep if there is nothing left to do.
 - **Operations** are pooled `IValueTaskSource` objects. A steady stream of awaits allocates nothing; tests check it.
@@ -55,18 +57,17 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 
 ## Where continuations run
 
-Code that runs on a ring (started with `pool.Run`) always resumes on it: with 256 callers, about 10 % more reads
-than the default mode, for code that never blocks. Everything else goes through **adaptive resumption**:
+**Code that lives on a ring** (started with `pool.Run`) always resumes on its code ring, inline, without a thread hop,
+and its operations go straight into that ring. Its continuations never run in parallel with each other and keep their
+thread. It must not block nor compute for long: when it does, it holds its ring, and only the code of that ring waits.
+A held ring says so (below).
 
-- A ring runs continuations inline for at most **100 µs per turn**. The rest of the turn's continuations go to the
-  thread pool's high-priority queue. Short continuations cost no hop; CPU-heavy consumers keep the whole thread
-  pool. (Budgets from 10 to 400 µs measured alike; 100 µs is the middle of the range.)
-- A continuation that holds the ring for more than **400 µs** is an overrun: the ring stops inlining for **100 times**
-  its duration. A blocking continuation can therefore take about 1 % of a ring's time, whatever it does.
-- A ring counts every continuation it hands to the thread pool and every start. When what it handed over is not
-  started for **1 ms**, the pool is stalled, and the ring keeps running continuations itself.
-- Some awaiters always resume through the pool: the consumer of a scan or a stream, a group-commit record appended
-  from thread-pool code. When the pool starts nothing for **100 ms**, library threads (`Evariops.IO continuations`, one per
+**Everything else** is handed to the thread pool's high-priority queue by its service ring, which never runs it: not a
+continuation, not the `Post` of a context the awaiter captured. Nothing a caller does after an await can delay another
+caller's operation, and the path is the same whatever the neighbours do: there is no mode to fall into under stress.
+
+- A ring counts every continuation it hands to the thread pool and every start. When the pool starts nothing for
+  **100 ms**, library threads (`Evariops.IO continuations`, one per
   logical processor at most) take over what was bound for it, starting with what the rings of every pool handed over
   lately, and leave once a probe shows the pool answers again, or nothing came for 2 ms. At 10 ms these threads
   started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a processor when the rings
@@ -75,17 +76,35 @@ than the default mode, for code that never blocks. Everything else goes through 
   continuation handed over starts one at once. A flow on a device that answers in 5 ms paid 100 ms per operation
   before, each completion arriving after the thread had left.
 - Ring threads and library threads start without the `ExecutionContext` of whoever created them, and with the stack
-  of a thread-pool worker: they run callers' code. An awaiter that flows its context follows the same policy as the
-  others, its context wrapped around the continuation wherever that runs.
-- A garbage collection that stops a ring in the middle of a continuation is neither an overrun nor a pool stall.
-  Charged as an overrun, it suspended inlining on every ring (256 readers: 650K instead of 921K reads/s).
+  of a thread-pool worker: code rings run callers' code. An awaiter that flows its context gets it wrapped around the
+  continuation wherever that runs.
+- A garbage collection that stops a ring in the middle of a piece of ring code is not held against that code, nor
+  taken for a pool stall.
 
 Every handover to the thread pool goes through one place in the code, which is what lets the rings count handovers
 and starts. A new kind of awaitable that queued to the pool directly would stop with a starved pool again.
 
-Measured effect (Windows, 64 readers): next to a pool busy with CPU work, 673K reads/s against 46K for
-`RandomAccess.ReadAsync`; next to a starved pool, 626K against 20K. A scan consumed by thread-pool code next to a
-starved pool went from 32 MiB/s to 11.6 GB/s once the library threads existed.
+What the handover costs, measured on Windows: nothing with 1 to 16 callers (their single operations are direct calls,
+below); 30 % fewer reads with 256 callers (700K against 990K per second when continuations ran on the rings, and
+1.05M for the same work on code rings); 39 % next to a thread pool busy with CPU work (355K, against 573K on code
+rings and 54K for `RandomAccess.ReadAsync`). On Linux: 16 callers 180K against 215K, 256 callers 1.01M against 1.1M.
+The handover itself is cheap; what costs is that the next operation must wake the ring that sleeps meanwhile.
+
+**A held ring says so.** A code ring stamps the start of each piece of its code (a continuation it resumes, a body or
+a callback posted to it) and clears it after: one clock read per piece, the end of one piece being the start of the
+next in a turn (two reads cost 5 % on a null device; one is within the noise there, and invisible on real I/O). A
+piece longer than 400 µs is counted when it returns; one longer than 25 ms is reported once, with the async method or
+delegate it belongs to (event source `Evariops-IO-Rings`), while it lasts or when it ends. While it lasts, whoever
+looks at the ring reports it: the other rings at their regulation, every 10 ms (an idle ring passes there at least
+once a second), a thread that posts to it, the disposal of the pool. The library's own work inside a piece (opening a
+ring's handle of a file, a direct call that completed) and the collector's pauses are not counted. `pool.Run` places
+new code on a code ring that is not held.
+
+Before the code rings, ordinary code resumed on the ring that completed it while the ring had time for it (100 µs per
+turn), and a continuation longer than 400 µs suspended that for 100 times its duration. That mode stays as an internal
+option for measurements. It bounded the share of a ring's time bad code could take, not the time itself: one
+continuation that slept held its ring for as long, and code started with `pool.Run` was not protected at all. A
+takeover of the held ring by a spare thread was built and measured, and set aside (spec-ring-code.md says why).
 
 ## No lock
 
@@ -114,13 +133,31 @@ drained from counters read one after the other.
 
 ## Single flows: direct calls
 
-A ring with nothing in flight that receives one operation, then the next once the first result was read (a commit
-loop, a chain of dependent lookups), runs them as synchronous calls on its own file handle. The thread is woken by
-the kernel inside the call, as a thread blocked in `WriteFile` would be, instead of going through the ring and a
-wake-up. Durable 4 KiB commits from one writer went from 22.7K/s at a p50 of 43 µs to 25.0K/s at 33 µs, against
-26.6K/s for the synchronous .NET API. A call longer than 1 ms sends the ring back to the I/O ring for a second, and
-operations issued together always use the ring. A direct call cannot be cancelled: operations whose token can be
-cancelled never run as direct calls.
+A flow that issues one operation, then the next once the first result was read (a commit loop, a chain of dependent
+lookups), gets nothing from an I/O ring: there is nothing to batch it with. Such operations run as synchronous calls on
+a file handle of a ring. The thread is woken by the kernel inside the call, as a thread blocked in `WriteFile` would
+be, instead of going through the ring and two wake-ups.
+
+- **Code on a ring**: its ring makes the call on its thread, after five such operations in a row. Durable 4 KiB
+  commits from one writer went from 22.7K/s at a p50 of 43 µs to 25.0K/s at 33 µs, against 26.6K/s for the
+  synchronous .NET API.
+- **Ordinary code**: the caller makes the call on its own thread, when a service ring has nothing to batch it with
+  (nothing in flight, waiting or posted) and no other caller is in a direct call of that ring (one compare-and-swap
+  claims the ring's direct handles). The operation completes before `ReadAsync` returns: no hop at all, and a service
+  ring never waits for one caller's device. A caller first tries the ring of its thread's last direct call (the flow
+  keeps its thread, and its returned lease buffer waits there: a leased read takes a buffer given back to that ring
+  and not picked up yet), then the round robin's ring, then, for a flow of direct calls or when the routing leaves
+  rings idle, a few more. Measured on Windows, 1 and 16 callers: 10.8-11.0K and 171-176K reads/s at 26-30 and
+  17-20 µs per read, against 9.1-9.4K and 137-141K at 68-72 and 40-44 µs when the ring made the call and handed the
+  continuation over. On Linux: 12.6K and 180K.
+- Operations issued together stay concurrent: an operation issued while one of the thread's direct results waits to be
+  read goes through the ring, and so do the thread's next 16. A call longer than 1 ms sends the ring back to the I/O
+  ring for a second. A direct call cannot be cancelled: operations whose token can be cancelled never run as direct
+  calls. A file without a position (a pipe, a FIFO) never does: its reads are not positional.
+
+Deciding a caller's direct calls on the ring's own run of solo operations, as a code ring decides its own, failed:
+callers that passed through a ring broke its run, and no ring found it again (16 callers on Linux: 126K reads/s, no
+direct call).
 
 ## Scans, writers and logs
 
@@ -206,7 +243,7 @@ cancelled never run as direct calls.
   something to batch. A ring with several operations in flight on a fast device polls about as long as its next
   completion usually takes, while rings and processors are to spare. 16 callers: the same throughput as with every
   ring, at a fifth of the CPU. On Windows light load is already served by direct calls, and this brought nothing,
-  so it is on for Linux only.
+  so it is on for Linux only. The rings it leaves aside are idle: callers' direct calls look for one there.
 - **One descriptor per file**, shared by the rings: a descriptor per ring measured no faster.
 - **Priority**: .NET does not apply `Thread.Priority` on Linux, so ring threads set their own nice value (-5 for
   above normal; silently refused without `CAP_SYS_NICE`).
@@ -259,6 +296,11 @@ The `def.*` benchmark cases redo the sweeps.
 | Spinning before sleeping, whatever the ring has in flight | Dependent reads went from p50/p99 63/97 µs to 54/73 µs, at three times the CPU per read of the default (which runs them as direct calls). Removed, with its benchmark cases. |
 | Switches for each Linux mechanism (submitting in the call that sleeps, the one-second wait, the multishot wake-up, the registered ring descriptor) | Each one measured against its absence, then fixed: the switches made sixteen configurations of which one runs. Removed. |
 | Submitting in the middle of a batch of completions | Lower p50, higher p99: it only redistributes latency between callers. |
+| A spare thread that takes over a ring whose thread is held by the code it resumed | It works (good consumers next to bad ones: 1.1K to 300K reads/s), but it repairs instead of preventing, grew to some fifteen mechanisms, needs rings that change thread (no `SINGLE_ISSUER`, no `DEFER_TASKRUN`), and cannot tell a held thread from one waiting for a processor. Replaced by the code rings (spec-ring-code.md). |
+| Handing continuations over in batches (a relay item per ring) | 256 callers: 700K reads/s with and without it. The pool's queue was not the cost. |
+| A service ring that spins on its inbox after handing continuations over | Nothing with 1 and 16 callers (the next operation comes back after more than 30 µs: a pool worker must wake), 7 % fewer reads with 256. |
+| Posting to a sleeping ring with operations in flight without waking it (its next completion does) | +15 % with 256 callers on Windows, but an operation posted behind a long flush would wait for it: Windows has no wait short enough to bound it. |
+| Deciding a caller's direct calls by the operations its thread issued | The thread pool runs many flows on one thread: their operations broke every run (16 callers: no direct call). |
 
 ## How the code is checked
 

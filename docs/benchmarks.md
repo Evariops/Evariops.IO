@@ -55,6 +55,7 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 | `adaptive.` | Adaptive rings and adaptive spin, alone and together, and their sweeps. |
 | `linux.` | Thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
 | `rings.`, `iocp.`, `pages.`, `stream.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters. |
+| `cons.` | Consumers good, bad and mixed (docs/spec-ring-code.md): 64 good consumers on 4 rings next to bad ones that hold their thread 50 ms after each read (compute, sleep, wait, synchronous reads, a synchronous wait for their own pool), from ordinary code and from code on a ring. The measure is what the good consumers get: reads per second and their longest read. |
 
 ## Reading the output
 
@@ -77,6 +78,12 @@ tools\ab.ps1 -Dir <bench dir> -Base main -Filter i.load.c16,i.load.c256 -Passes 
 `-Head`). The report, in `reports\ab\<name>\ab.md`, gives each case's throughput and CPU per operation on both
 sides, and a verdict: a difference counts when it exceeds twice the combined standard deviation. `tools/linux/ab.sh`
 does the same on Linux.
+
+Two environment variables let one build measure variants of an internal option in alternation:
+`EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline` sets where ordinary code resumes for every case that
+does not name it (`Adaptive` measures the engine as it was before the code rings), and
+`EVARIOPS_IO_RINGS_BENCH_OPTIONS="Name=value;Name=value"` sets internal options of `RingPoolOptions` (for instance
+`CallerDirect=false;AdaptiveRings=true`).
 
 ## Kernel traces on Windows
 

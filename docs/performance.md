@@ -4,6 +4,25 @@ What an application gets from Evariops.IO.Rings, compared with the fastest code 
 Unless a line says otherwise, Evariops.IO.Rings is called from ordinary thread-pool code, with the default pool and every
 option at its default. Throughput is per second; CPU is per operation and includes the machine's interrupt time.
 
+> **The tables of this page predate the code rings** ([spec-ring-code.md](spec-ring-code.md)). They were measured
+> when ordinary code resumed on the ring that completed its operation, which only code started with `pool.Run` does
+> now. Code on a ring keeps these figures. Ordinary code keeps them with 1 to 16 callers (its single operations are
+> direct calls on its own thread) and for scans, writers and commits, and pays a thread hop per operation under heavy
+> concurrency. Measured on 5 December 2026 (Windows, a shared machine):
+>
+> | Scenario | Best .NET | Ordinary code | Code on a ring |
+> |---|---:|---:|---:|
+> | 1 caller reading 4 KiB blocks one after the other | 9.9K | 10.8K | 11.0K |
+> | 16 callers | 158K | 176K | 175K |
+> | 256 callers | 888K | 690K | 1.05M |
+> | 256 callers, 5 µs of CPU per block | 614K | 502K | 938K |
+> | 64 readers next to a thread pool busy with CPU work | 54K | 355K | 573K |
+> | 64 readers next to a starved thread pool | 220 | about 500K | 528K |
+> | 100,000 concurrent callers | 748K | 801K | |
+>
+> Linux (WSL 2, RAM-backed device): 1, 16 and 256 callers read 12.6K, 180K and 1.01M blocks per second as ordinary
+> code, 12.7K, 178K and 1.16M on rings. The tables below will be measured again with the next campaign.
+
 - [At a glance](#at-a-glance)
 - [Every .NET file API](#every-net-file-api) · [Reading](#reading) · [Writing](#writing) · [Durable commits](#durable-commits)
 - [Under pressure](#under-pressure)

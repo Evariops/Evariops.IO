@@ -3,9 +3,10 @@
 Asynchronous disk I/O for .NET on the kernel's I/O ring: IoRing on Windows 11, io_uring on Linux.
 
 In .NET, every asynchronous file operation ends on the thread pool: the completion is handed to a worker, and your
-code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own and resumes your code on that thread when it
-is safe to. Short continuations cost no thread hop, operations allocate nothing, and I/O keeps going when the
-thread pool is busy or starved.
+code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own. Code you start with `pool.Run` lives on a
+ring: it resumes there without a thread hop, and must never block. Ordinary code resumes on the thread pool, or on
+its own thread when a single operation completes at once: nothing it does can delay another caller. Operations
+allocate nothing, and I/O keeps going when the thread pool is busy or starved.
 
 > **Status: preview (0.3.0-preview).** The API can still change. The package is not on NuGet yet: build it from
 > this repository.
@@ -47,6 +48,13 @@ Windows: an NVMe drive (PCIe 5.0). Linux: WSL 2 on the same machine, with a RAM-
 latency, so those numbers show the software path rather than a drive. Evariops.IO.Rings does not win everywhere: sequential
 writes and durable commits are level with .NET, for less CPU. [docs/performance.md](docs/performance.md) has the
 details and the method.
+
+> **These figures predate the code rings.** They were measured when ordinary code resumed on the rings that
+> completed its operations. Since then ([docs/spec-ring-code.md](docs/spec-ring-code.md)), only code started with
+> `pool.Run` does, and it keeps these figures (256 callers on Windows: 1.05M reads/s). Ordinary code is as fast with
+> 1 to 16 callers (its single operations are direct calls on its own thread), and pays a thread hop per operation
+> under heavy concurrency: 256 callers on Windows, about 700K reads/s (`RandomAccess.ReadAsync`: 890K in the same run);
+> next to a busy thread pool, 355K (.NET: 54K). [docs/guide.md](docs/guide.md#under-pressure) has the current numbers.
 
 ## Is it for you?
 
