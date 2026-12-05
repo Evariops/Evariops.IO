@@ -481,6 +481,95 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.InRange(file.OpenedHandles, 1, 16); // a file written a lot: each ring its own, as measured best
     }
 
+    // ---- R17: a pool that fails to start leaks nothing -----------------------------------------------------
+
+    // When a ring could not be created, the pool told the rings already created to stop; their threads had never
+    // started, so nobody disposed their engines: each kept its kernel ring, its events and its slab for good. And the
+    // Windows engine allocated its slab before checking the depth, which it then leaked when it refused it.
+    [Fact]
+    public void A_pool_that_fails_to_start_releases_the_rings_it_created()
+    {
+        int before = RingEngine.LiveSlabs;
+        int created = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.PoolRingCreated && ++created == 3)
+                throw new InvalidOperationException("the fourth ring cannot be created");
+        };
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => new RingPool(new RingPoolOptions { Rings = 4, Depth = 8, Buffers = 2, BufferSize = 4096 }));
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        Assert.Equal(before, RingEngine.LiveSlabs);
+    }
+
+    // io_uring clamped a queue larger than the kernel's maximum (IORING_SETUP_CLAMP) without a word: the ring then failed
+    // operations with EBUSY once it held more than the kernel's queue.
+    [LinuxFact]
+    public async Task A_depth_beyond_the_kernel_queues_is_refused_without_a_leak()
+    {
+        if (UringEngine.Refusal() is not null)
+            return; // the fallback engine has no queue to bound
+        int before = RingEngine.LiveSlabs;
+        RingPool? pool = null;
+        try
+        {
+            pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 32768, Buffers = 2, BufferSize = 4096 });
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+        }
+
+        if (pool is not null)
+        {
+            await pool.DisposeAsync();
+            Assert.Fail("rings were created with queues the kernel clamped");
+        }
+
+        Assert.Equal(before, RingEngine.LiveSlabs);
+    }
+
+    // ---- R26: one engine for every ring of a pool --------------------------------------------------------
+
+    // When io_uring could not be set up for one ring (the locked-memory limit, reached at the twentieth ring), that
+    // ring fell back to worker threads and the others kept io_uring: the round robin sent them the same load, and the
+    // slowest ring set the pace, with nothing but the Backend string to say so.
+    [LinuxFact]
+    public async Task A_pool_whose_rings_cannot_all_have_io_uring_runs_them_all_on_threads()
+    {
+        if (UringEngine.Refusal() is not null)
+            return;
+        int creating = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.UringCreating && ++creating == 2)
+                throw new UringUnavailableException("io_uring_setup ran out of locked memory (simulated)");
+        };
+        RingPool pool;
+        try
+        {
+            pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        await using (pool)
+        {
+            Assert.StartsWith("threads", pool.Backend);
+            Assert.DoesNotContain(";", pool.Backend); // one engine for all the rings
+            using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            Assert.Equal(4096, await file.ReadAsync(4096, memory.Memory));
+        }
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation

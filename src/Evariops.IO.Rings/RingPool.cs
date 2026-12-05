@@ -321,12 +321,28 @@ public sealed class RingPool : IAsyncDisposable
             for (int i = 0; i < _rings.Length; i++)
             {
                 _rings[i] = new RingThread(this, i, Options);
+                RaceWindow.At(RaceWindow.PoolRingCreated);
+            }
+
+            // Linux: io_uring for some rings and not for others (the locked-memory limit reached on the way): the round
+            // robin would load them alike, and the slowest would set the pace. Every ring goes to worker threads.
+            if (_rings.Any(r => r.OnThreads) && !_rings.All(r => r.OnThreads))
+            {
+                RingThread fallen = _rings.First(r => r.OnThreads);
+                string reason = $"not every ring could have it (ring {fallen.Index}: {fallen.Backend})";
+                for (int i = 0; i < _rings.Length; i++)
+                {
+                    _rings[i].DisposeUnstarted();
+                    _rings[i] = null!;
+                    _rings[i] = new RingThread(this, i, Options, reason);
+                }
             }
         }
         catch
         {
+            // Their threads never started: nobody else would release their engines (kernel rings, events, slabs)
             foreach (RingThread? ring in _rings)
-                ring?.Stop();
+                ring?.DisposeUnstarted();
             throw;
         }
 

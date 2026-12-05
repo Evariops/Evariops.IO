@@ -188,7 +188,11 @@ internal sealed partial class RingThread
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
         $"sleeping {Volatile.Read(ref _shared.Sleeping)}, stopping {_stopping}";
 
-    public RingThread(RingPool pool, int index, RingPoolOptions options)
+    /// <param name="pool">The pool.</param>
+    /// <param name="index">The ring's number in the pool.</param>
+    /// <param name="options">The pool's options.</param>
+    /// <param name="threadsReason">Linux: why the ring must run on worker threads (see RingEngine.Create), or null.</param>
+    public RingThread(RingPool pool, int index, RingPoolOptions options, string? threadsReason = null)
     {
         _view.Pool = pool;
         _view.Index = index;
@@ -208,7 +212,7 @@ internal sealed partial class RingThread
         _maxRegistered = RegisteredOps(_depth);
         _ops = new IoOp[_opsCap];
 
-        _engine = RingEngine.Create(_depth + CancelReserve, options);
+        _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason);
         _view.Slab = (nint)_engine.Buffer(0);
         _view.BufferSize = _engine.BufferSize;
         _returnedWords = (options.Buffers + 63) / 64;
@@ -258,6 +262,16 @@ internal sealed partial class RingThread
     internal long WakesSent => Volatile.Read(ref _engine.WakesSent);
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
+
+    /// <summary>A ring whose thread never started (its pool could not be built): its engine and slab are released.</summary>
+    internal void DisposeUnstarted()
+    {
+        _engine.Dispose();
+        _engine.FreeSlab();
+    }
+
+    /// <summary>Whether the ring runs on the fallback engine (Linux, worker threads).</summary>
+    internal bool OnThreads => _engine is ThreadEngine;
 
     /// <summary>Room in the ring's queues of waiting operations (tests).</summary>
     internal int WaitCapacity => _slotWaits.Capacity + _bufferWaits.Capacity;

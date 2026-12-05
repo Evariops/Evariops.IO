@@ -90,6 +90,15 @@ internal sealed class UringEngine : RingEngine
         }
 
         _enterFd = _fd;
+        if (p.sq_entries < entries)
+        {
+            // IORING_SETUP_CLAMP cut the queue to the kernel's maximum: the ring could not hold its depth
+            close(_fd);
+            _fd = -1;
+            FreeSlab();
+            throw new ArgumentOutOfRangeException(nameof(submissionQueueSize), submissionQueueSize, $"The kernel's submission queues hold at most {p.sq_entries} entries.");
+        }
+
         _features = p.features;
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _ioWorkers = options.IoWorkersPerRing;
@@ -135,6 +144,7 @@ internal sealed class UringEngine : RingEngine
         catch
         {
             Dispose();
+            FreeSlab(); // the kernel never saw it
             throw;
         }
     }
@@ -151,6 +161,7 @@ internal sealed class UringEngine : RingEngine
             return known.Length == 0 ? null : known;
 
         string reason = "";
+        bool transient = false;
         // The variable follows .NET's naming of a switch (DOTNET_SYSTEM_NET_DISABLEIPV6 for System.Net.DisableIPv6)
         if (Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_DISABLEIOURING") is { } variable
                 && (variable == "1" || variable.Equals("true", StringComparison.OrdinalIgnoreCase))
@@ -169,6 +180,7 @@ internal sealed class UringEngine : RingEngine
             else
             {
                 int errno = Marshal.GetLastPInvokeError();
+                transient = errno is ENOMEM or EMFILE or EAGAIN;
                 reason = errno switch
                 {
                     ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
@@ -178,7 +190,9 @@ internal sealed class UringEngine : RingEngine
             }
         }
 
-        s_refusal = reason;
+        // A refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again
+        if (reason.Length == 0 || !transient)
+            s_refusal = reason;
         return reason.Length == 0 ? null : reason;
     }
 

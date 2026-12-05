@@ -32,7 +32,16 @@ internal sealed partial class ThreadEngine : RingEngine
         _signal = RawMemory.AlignedAlloc(64, 64);
         SignalWord = 0;
         _submissions = new Submissions((int)BitOperations.RoundUpToPowerOf2((uint)submissionQueueSize));
-        Workers.Register(_submissions);
+        try
+        {
+            Workers.Register(_submissions);
+        }
+        catch
+        {
+            RawMemory.AlignedFree(_signal);
+            FreeSlab();
+            throw;
+        }
     }
 
     /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="ReleaseSignal"/>).</summary>

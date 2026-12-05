@@ -38,8 +38,16 @@ internal abstract class RingEngine : IDisposable
         _bufferCount = bufferCount;
         _bufferSize = bufferSize;
         if (bufferCount > 0)
+        {
             _slab = RawMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
+            Interlocked.Increment(ref s_liveSlabs);
+        }
     }
+
+    private static int s_liveSlabs;
+
+    /// <summary>Slabs allocated and not freed yet, in the process (tests).</summary>
+    internal static int LiveSlabs => Volatile.Read(ref s_liveSlabs);
 
     // ---- Platform -----------------------------------------------------------------------------------
 
@@ -64,16 +72,22 @@ internal abstract class RingEngine : IDisposable
     /// The engine of one ring. Linux: io_uring, or blocking system calls on worker threads when io_uring is not
     /// available to this process (sysctl, seccomp, old kernel, locked-memory limit) or is switched off.
     /// </summary>
-    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options)
+    /// <param name="submissionQueueSize">Operations the ring keeps in the kernel at once.</param>
+    /// <param name="options">The pool's options.</param>
+    /// <param name="threadsReason">Linux: why this ring must run on worker threads (the other rings of its pool do), or null.</param>
+    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options, string? threadsReason = null)
     {
         if (!OperatingSystem.IsLinux())
             return new IoRingEngine(submissionQueueSize, options);
+        if (threadsReason is not null)
+            return new ThreadEngine(submissionQueueSize, options, threadsReason);
         if (options.LinuxBackend == LinuxBackend.Threads)
             return new ThreadEngine(submissionQueueSize, options, "threads requested by the options");
         if (UringEngine.Refusal() is { } refusal)
             return new ThreadEngine(submissionQueueSize, options, refusal);
         try
         {
+            RaceWindow.At(RaceWindow.UringCreating);
             return new UringEngine(submissionQueueSize, options);
         }
         catch (UringUnavailableException e)
@@ -201,7 +215,10 @@ internal abstract class RingEngine : IDisposable
     {
         nint slab = Interlocked.Exchange(ref _slab, 0);
         if (slab != 0)
+        {
             RawMemory.AlignedFree(slab);
+            Interlocked.Decrement(ref s_liveSlabs);
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

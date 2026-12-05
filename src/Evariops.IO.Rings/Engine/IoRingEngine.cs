@@ -64,22 +64,25 @@ internal sealed class IoRingEngine : RingEngine
     public IoRingEngine(int submissionQueueSize, RingPoolOptions options)
         : base(options.Buffers, options.BufferSize)
     {
-        ThrowIfUnavailable();
-        IORING_CAPABILITIES caps = Capabilities;
-        if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
-            throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
-
-        ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
-        _handle = handle;
         try
         {
+            ThrowIfUnavailable();
+            IORING_CAPABILITIES caps = Capabilities;
+            if (submissionQueueSize < 1 || submissionQueueSize > Math.Min(caps.MaxSubmissionQueueSize, caps.MaxCompletionQueueSize / 2))
+                throw new ArgumentOutOfRangeException(nameof(submissionQueueSize));
+
+            ThrowIfFailed(CreateIoRing(caps.MaxVersion, default, (uint)submissionQueueSize, (uint)submissionQueueSize * 2, out nint handle));
+            _handle = handle;
             _wakeEvent = CreateEventW(0, 0, 0, 0);
             _completionEvent = CreateEventW(0, 1, 0, 0); // manual reset: see PrepareSleep
+            if (_wakeEvent == 0 || _completionEvent == 0)
+                ThrowLastError();
             ThrowIfFailed(SetIoRingCompletionEvent(_handle, _completionEvent));
         }
         catch
         {
-            Dispose();
+            Dispose();  // the ring and its events, if they were created
+            FreeSlab(); // allocated by the base constructor
             throw;
         }
     }
