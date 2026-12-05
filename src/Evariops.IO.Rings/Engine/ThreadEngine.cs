@@ -44,7 +44,7 @@ internal sealed partial class ThreadEngine : RingEngine
         }
     }
 
-    /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="ReleaseSignal"/>).</summary>
+    /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="RingEngine.ReleaseWake"/>).</summary>
     private unsafe ref int SignalWord => ref *(int*)_signal;
 
     public override string Description => $"threads (io_uring unavailable: {_reason})";

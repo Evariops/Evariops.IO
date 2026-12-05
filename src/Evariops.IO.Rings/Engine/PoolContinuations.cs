@@ -53,7 +53,8 @@ internal static class ThreadPoolHighPriority
 /// starts by taking what the rings of the stalled pool handed over lately and the pool never started (each ring
 /// remembers its last ones), and the pool items left behind find nothing when a worker gets to them at last.</para>
 /// <para>A drainer leaves when nothing came for 2 ms (the I/O is idle), or when a probe item queued to the pool
-/// (every 20 ms once one started late) was started within 1 ms (the pool is fine again). More drainers come (one
+/// (every 20 ms once one started late) was started within 1 ms (the pool is fine again). While the last probe waits
+/// for a worker, the pool is still starved: the next continuation handed over starts a drainer at once. More drainers come (one
 /// per logical processor at most) while rings still see their continuations wait: heavy or blocking continuations
 /// then run in parallel. Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like
 /// the thread pool.</para>
@@ -84,7 +85,7 @@ internal static class PoolContinuations
 
     public static void Queue(IPoolCarrier carrier)
     {
-        if (Volatile.Read(ref s_drainers) == 0)
+        if (Volatile.Read(ref s_drainers) == 0 && !StillStarved)
         {
             ThreadPoolHighPriority.Queue(carrier);
             return;
@@ -93,11 +94,24 @@ internal static class PoolContinuations
         Keep(carrier);
 
         // Against the last drainer leaving: it lowers the count (a full fence) before it takes what is left, and Keep
-        // is a full fence before the count is read: one of the two sees the other. Seen gone, the pool gets it too
+        // is a full fence before the count is read: one of the two sees the other. Seen gone, a drainer starts again
+        // if the pool is still starved (one that started meanwhile takes it too); otherwise the pool gets it too
         // (whoever comes first runs it).
         if (Volatile.Read(ref s_drainers) == 0)
-            ThreadPoolHighPriority.Queue(carrier);
+        {
+            if (StillStarved)
+                Capture(pool: null, another: false);
+            else
+                ThreadPoolHighPriority.Queue(carrier);
+        }
     }
+
+    /// <summary>
+    /// The last drainer left for want of continuations, and the pool has not started the probe it sent: the pool is
+    /// still starved. A ring would take 100 ms to find out again, for each continuation of a flow sparser than a
+    /// drainer lingers (a device that answers in 5 ms paid 100 ms per operation): the next one starts a drainer at once.
+    /// </summary>
+    private static bool StillStarved => Volatile.Read(ref s_probeSent) != 0;
 
     /// <summary>
     /// Pushes a carrier, unless it is in the stack already. That happens: a carrier kept here may be served by a pool
@@ -122,9 +136,10 @@ internal static class PoolContinuations
 
     /// <summary>
     /// A ring of <paramref name="pool"/> found that the thread pool does not start what it hands over: a drainer, if
-    /// there is none (<paramref name="another"/>: one more, if there is room; they do not keep up).
+    /// there is none (<paramref name="another"/>: one more, if there is room; they do not keep up). Null: a continuation
+    /// kept while the pool is still starved, with nothing handed to the pool to take back.
     /// </summary>
-    public static void Capture(RingPool pool, bool another)
+    public static void Capture(RingPool? pool, bool another)
     {
         int drainers = Volatile.Read(ref s_drainers);
         while (drainers < (another ? s_maxDrainers : 1))
@@ -145,11 +160,11 @@ internal static class PoolContinuations
     }
 
     /// <summary>A drainer thread, for as long as the thread pool is starved and continuations come.</summary>
-    private static void Drain(RingPool pool)
+    private static void Drain(RingPool? pool)
     {
         // What the rings handed to the thread pool before they saw that it had stopped: it would wait there for
         // the next thread the pool creates
-        foreach (RingThread ring in pool.Rings)
+        foreach (RingThread ring in pool?.Rings ?? [])
         {
             foreach (IPoolCarrier? carrier in ring.RecentlyHandedOver)
                 carrier?.Execute(); // runs it only if it still waits

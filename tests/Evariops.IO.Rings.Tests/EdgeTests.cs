@@ -652,6 +652,104 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // ---- R22: a sparse flow while the thread pool is starved ---------------------------------------------
+
+    // A drainer leaves after 2 ms without a continuation, and a ring asks for one again only after 100 ms without a
+    // start. A flow that resumes through the pool, on a device that answers in 5 ms, then paid about 100 ms and a
+    // thread per operation for as long as the pool was starved: its drainer had left each time its next completion came.
+    [Fact]
+    public async Task A_sparse_flow_keeps_its_pace_while_the_thread_pool_is_starved()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        const int Reads = 40, Blockers = 2048;
+        int issued = 0, completed = 0;
+        bool stop = false;
+        Exception? failure = null;
+        using var flowDone = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        using var blockersDone = new CountdownEvent(Blockers);
+        using var never = new CancellationTokenSource(); // a cancellable token: no direct calls, which would block the ring on the pipe
+
+        // The device: each read is answered 5 ms after it was issued
+        var feeder = new Thread(() =>
+        {
+            int fed = 0;
+            while (!Volatile.Read(ref stop))
+            {
+                if (Volatile.Read(ref issued) == fed)
+                {
+                    Thread.Sleep(0);
+                    continue;
+                }
+
+                long due = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 200;
+                while (System.Diagnostics.Stopwatch.GetTimestamp() < due)
+                    Thread.Sleep(0);
+                device.Feed(4096);
+                fed++;
+            }
+        }) { IsBackground = true };
+
+        async Task Flow()
+        {
+            try
+            {
+                using RingMemory memory = RingMemory.Allocate(4096);
+                for (int i = 0; i < Reads; i++)
+                {
+                    Interlocked.Increment(ref issued);
+                    await device.File.ReadAsync(0, memory.Memory, never.Token);
+                    Interlocked.Increment(ref completed);
+                }
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+            finally
+            {
+                flowDone.Set();
+            }
+        }
+
+        var elapsed = TimeSpan.Zero;
+        try
+        {
+            feeder.Start();
+            for (int k = 0; k < Blockers; k++)
+                ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: gate, Done: blockersDone), preferLocal: false);
+            Thread.Sleep(400); // every worker has taken a blocker
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var starter = new Thread(() => _ = Flow()); // from its first await on, it goes on wherever the library resumes it
+            starter.Start();
+            starter.Join();
+            Assert.True(flowDone.Wait(TimeSpan.FromSeconds(30)), $"{completed} reads of {Reads} in 30 s");
+            elapsed = clock.Elapsed;
+        }
+        finally
+        {
+            gate.Set();
+            Assert.True(blockersDone.Wait(TimeSpan.FromSeconds(30)), "the thread pool did not recover");
+            Volatile.Write(ref stop, true);
+            feeder.Join();
+        }
+
+        Assert.Null(failure);
+
+        // About 5 ms per read, plus one detection of the starvation (100 ms); 100 ms per read before
+        Assert.True(elapsed < TimeSpan.FromMilliseconds(100 + Reads * 25), $"{Reads} reads took {elapsed.TotalMilliseconds:N0} ms; captures {PoolContinuations.Captures} drained {PoolContinuations.Drained} stalls {pool.Rings[0].PoolStalls} handed {pool.GetStatistics().HandedOverContinuations}");
+        device.Dispose();
+        await pool.DisposeAsync();
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
@@ -741,7 +839,9 @@ internal sealed class HungDevice : IDisposable
         if (OperatingSystem.IsWindows())
         {
             string name = "evariops-io-hung-" + Guid.NewGuid().ToString("N");
-            var server = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            // Synchronous: a write on an asynchronous pipe waits for a completion that a worker of the thread pool
+            // delivers, and a test that starves the pool could not feed the device
+            var server = new NamedPipeServerStream(name, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.None);
             Task connected = server.WaitForConnectionAsync();
             RingFile file = RingFile.Open(@"\\.\pipe\" + name, FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
             await connected;
