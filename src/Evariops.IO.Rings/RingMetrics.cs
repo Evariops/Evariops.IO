@@ -15,7 +15,8 @@ internal static class RingMetrics
 
     private static readonly Meter s_meter = new(MeterName, typeof(RingMetrics).Assembly.GetName().Version?.ToString());
 
-    // The live pools, replaced whole by a CAS when one starts or stops (rare); a collection reads one array.
+    // The live pools, replaced whole by a CAS when one starts or stops (rare); a collection reads one array, and so does
+    // a drainer that takes back what their rings handed to a starved thread pool (PoolContinuations).
     private static RingPool[] s_pools = [];
     private static int s_lastId;
 
@@ -45,6 +46,9 @@ internal static class RingMetrics
                 return id;
         }
     }
+
+    /// <summary>The pools started and not disposed yet.</summary>
+    public static RingPool[] LivePools => Volatile.Read(ref s_pools);
 
     /// <summary>Removes a pool that is stopping: its series ends.</summary>
     public static void Unregister(RingPool pool)

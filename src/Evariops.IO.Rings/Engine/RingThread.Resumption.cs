@@ -75,7 +75,7 @@ internal sealed partial class RingThread
             if (now - _shedProgressStamp > CaptureAfter * _poolStallTicks && now - _captureStamp > CaptureAfter * _poolStallTicks)
             {
                 _captureStamp = now;
-                PoolContinuations.Capture(Pool, another: PoolContinuations.IsCaptive);
+                PoolContinuations.Capture(another: PoolContinuations.IsCaptive);
             }
         }
     }

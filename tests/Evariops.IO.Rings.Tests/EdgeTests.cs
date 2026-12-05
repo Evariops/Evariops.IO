@@ -348,7 +348,7 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(onTheRing >= onThePool * 9 / 10, $"a ring thread: {onTheRing} frames, a thread-pool worker: {onThePool}");
 
         var probe = new StackProbe();
-        PoolContinuations.Capture(pool, another: false); // a drainer, as when the thread pool is starved
+        PoolContinuations.Capture(another: false);       // a drainer, as when the thread pool is starved
         PoolContinuations.Queue(probe);                  // kept for it while it runs
         int onADrainer = await probe.Depth.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("Evariops.IO continuations", probe.Thread);
@@ -697,13 +697,11 @@ public sealed class EdgeTests : IAsyncLifetime
         }
 
         HungDevice device = await HungDevice.OpenAsync(pool, _dir);
-        const int Reads = 40, Blockers = 2048;
+        const int Reads = 40;
         int issued = 0, completed = 0;
         bool stop = false;
         Exception? failure = null;
         using var flowDone = new ManualResetEventSlim();
-        using var gate = new ManualResetEventSlim();
-        using var blockersDone = new CountdownEvent(Blockers);
         using var never = new CancellationTokenSource(); // a cancellable token: no direct calls, which would block the ring on the pipe
 
         // The device: each read is answered 5 ms after it was issued
@@ -749,24 +747,21 @@ public sealed class EdgeTests : IAsyncLifetime
         }
 
         var elapsed = TimeSpan.Zero;
+        feeder.Start();
         try
         {
-            feeder.Start();
-            for (int k = 0; k < Blockers; k++)
-                ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: gate, Done: blockersDone), preferLocal: false);
-            Thread.Sleep(400); // every worker has taken a blocker
-
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            var starter = new Thread(() => _ = Flow()); // from its first await on, it goes on wherever the library resumes it
-            starter.Start();
-            starter.Join();
-            Assert.True(flowDone.Wait(TimeSpan.FromSeconds(30)), $"{completed} reads of {Reads} in 30 s");
-            elapsed = clock.Elapsed;
+            using (new StarvedThreadPool())
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var starter = new Thread(() => _ = Flow()); // from its first await on, it goes on wherever the library resumes it
+                starter.Start();
+                starter.Join();
+                Assert.True(flowDone.Wait(TimeSpan.FromSeconds(30)), $"{completed} reads of {Reads} in 30 s");
+                elapsed = clock.Elapsed;
+            }
         }
         finally
         {
-            gate.Set();
-            Assert.True(blockersDone.Wait(TimeSpan.FromSeconds(30)), "the thread pool did not recover");
             Volatile.Write(ref stop, true);
             feeder.Join();
         }
@@ -777,6 +772,80 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(elapsed < TimeSpan.FromMilliseconds(100 + Reads * 25), $"{Reads} reads took {elapsed.TotalMilliseconds:N0} ms; captures {PoolContinuations.Captures} drained {PoolContinuations.Drained} stalls {pool.Rings[0].PoolStalls} handed {pool.GetStatistics().HandedOverContinuations}");
         device.Dispose();
         await pool.DisposeAsync();
+    }
+
+    // A drainer took back what the rings of the pool that asked for it had just handed to the starved thread pool, and
+    // nothing of the other pools: their continuations waited there until their own rings saw the starvation, 100 ms on.
+    [Fact]
+    public async Task A_drainer_takes_back_the_continuations_of_every_pool()
+    {
+        await using var other = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        // A read that completes only when the test feeds the device: its continuation is registered by then, and the
+        // ring hands it over (one that completed before its await would be handed over by the awaiting thread itself)
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var never = new CancellationTokenSource(); // a cancellable token: no direct calls
+        using var done = new ManualResetEventSlim();
+        long resumed = 0, captured;
+
+        async Task Read()
+        {
+            await device.File.ReadAsync(0, memory.Memory, never.Token);
+            resumed = System.Diagnostics.Stopwatch.GetTimestamp();
+            done.Set();
+        }
+
+        using (new StarvedThreadPool())
+        {
+            var starter = new Thread(() => _ = Read());
+            starter.Start();
+            starter.Join();
+            device.Feed(4096);
+            for (int wait = 0; wait < 200 && pool.Rings[0].HandedOverNotStarted == 0; wait++)
+                Thread.Sleep(1);
+            Assert.Equal(1, pool.Rings[0].HandedOverNotStarted); // the continuation waits in the starved thread pool
+            captured = System.Diagnostics.Stopwatch.GetTimestamp();
+            PoolContinuations.Capture(another: false); // a drainer, as when a ring of the other pool sees the starvation
+            Assert.True(done.Wait(TimeSpan.FromSeconds(5)), "never resumed");
+        }
+
+        double after = System.Diagnostics.Stopwatch.GetElapsedTime(captured, resumed).TotalMilliseconds;
+        Assert.True(after < 50, $"resumed {after:N0} ms after a drainer started");
+        device.Dispose();
+        await pool.DisposeAsync();
+    }
+
+    /// <summary>
+    /// Blocks every worker of the thread pool until disposed (nothing the test awaits meanwhile may need the pool),
+    /// then waits until they are free again: a blocker left in the queue would start on a disposed gate.
+    /// </summary>
+    private sealed class StarvedThreadPool : IDisposable
+    {
+        private const int Blockers = 2048;
+        private readonly ManualResetEventSlim _gate = new();
+        private readonly CountdownEvent _done = new(Blockers);
+
+        public StarvedThreadPool()
+        {
+            for (int k = 0; k < Blockers; k++)
+                ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: _gate, Done: _done), preferLocal: false);
+            Thread.Sleep(400); // every worker has taken a blocker
+        }
+
+        public void Dispose()
+        {
+            _gate.Set();
+            Assert.True(_done.Wait(TimeSpan.FromSeconds(30)), "the thread pool did not recover");
+            _gate.Dispose();
+            _done.Dispose();
+        }
     }
 
     // ---- R25: the workers of the fallback engine ---------------------------------------------------------

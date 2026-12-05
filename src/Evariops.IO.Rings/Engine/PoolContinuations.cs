@@ -50,7 +50,7 @@ internal static class ThreadPoolHighPriority
 /// to run them all: without a drainer they stop with the pool. The default mode already keeps the continuations of
 /// single operations on its rings when the pool stalls; a drainer does the same without holding a ring.</para>
 /// <para>A continuation handed over belongs to whoever takes it first (RingCompletionCore.RunQueued). So a drainer
-/// starts by taking what the rings of the stalled pool handed over lately and the pool never started (each ring
+/// starts by taking what the rings of every pool handed over lately and the thread pool never started (each ring
 /// remembers its last ones), and the pool items left behind find nothing when a worker gets to them at last.</para>
 /// <para>A drainer leaves when nothing came for 2 ms (the I/O is idle), or when a probe item queued to the pool
 /// (every 20 ms once one started late) was started within 1 ms (the pool is fine again). While the last probe waits
@@ -100,7 +100,7 @@ internal static class PoolContinuations
         if (Volatile.Read(ref s_drainers) == 0)
         {
             if (StillStarved)
-                Capture(pool: null, another: false);
+                Capture(another: false);
             else
                 ThreadPoolHighPriority.Queue(carrier);
         }
@@ -135,11 +135,10 @@ internal static class PoolContinuations
     }
 
     /// <summary>
-    /// A ring of <paramref name="pool"/> found that the thread pool does not start what it hands over: a drainer, if
-    /// there is none (<paramref name="another"/>: one more, if there is room; they do not keep up). Null: a continuation
-    /// kept while the pool is still starved, with nothing handed to the pool to take back.
+    /// The thread pool does not start what the rings hand over (a ring found it, or a continuation came while it still
+    /// does not): a drainer, if there is none (<paramref name="another"/>: one more, if there is room; they do not keep up).
     /// </summary>
-    public static void Capture(RingPool? pool, bool another)
+    public static void Capture(bool another)
     {
         int drainers = Volatile.Read(ref s_drainers);
         while (drainers < (another ? s_maxDrainers : 1))
@@ -151,7 +150,7 @@ internal static class PoolContinuations
                     Volatile.Write(ref s_probeLatency, long.MaxValue); // a new episode: no verdict from an older one
                 Interlocked.Increment(ref Captures);
                 // The default stack and no ExecutionContext: it runs callers' continuations, as a thread-pool worker does
-                new Thread(() => Drain(pool)) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
+                new Thread(Drain) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
                 return;
             }
 
@@ -160,14 +159,17 @@ internal static class PoolContinuations
     }
 
     /// <summary>A drainer thread, for as long as the thread pool is starved and continuations come.</summary>
-    private static void Drain(RingPool? pool)
+    private static void Drain()
     {
-        // What the rings handed to the thread pool before they saw that it had stopped: it would wait there for
-        // the next thread the pool creates
-        foreach (RingThread ring in pool?.Rings ?? [])
+        // What the rings handed to the thread pool before one of them saw that it had stopped (the rings of every pool:
+        // the thread pool is the process's): it would wait there for the next thread the pool creates
+        foreach (RingPool pool in RingMetrics.LivePools)
         {
-            foreach (IPoolCarrier? carrier in ring.RecentlyHandedOver)
-                carrier?.Execute(); // runs it only if it still waits
+            foreach (RingThread ring in pool.Rings)
+            {
+                foreach (IPoolCarrier? carrier in ring.RecentlyHandedOver)
+                    carrier?.Execute(); // runs it only if it still waits
+            }
         }
 
         long dry = 0; // when it last found nothing (0: it just ran something)
@@ -179,7 +181,7 @@ internal static class PoolContinuations
             if (batch is not null)
             {
                 if (Run(batch) >= Backlog)
-                    Capture(pool, another: true); // that many waited for one thread: they do not keep up
+                    Capture(another: true); // that many waited for one thread: they do not keep up
                 dry = 0;
             }
 
