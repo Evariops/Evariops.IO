@@ -144,6 +144,8 @@ internal static class Linux
     public const byte IORING_OP_READV = 1;
     public const byte IORING_OP_WRITEV = 2;
     public const byte IORING_OP_FSYNC = 3;
+    public const byte IORING_OP_READ_FIXED = 4;
+    public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
     public const byte IORING_OP_SYNC_FILE_RANGE = 8;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
@@ -157,6 +159,7 @@ internal static class Linux
     public const uint SYNC_FILE_RANGE_WRITE = 2;
     public const uint RWF_DSYNC = 2;
 
+    public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
@@ -243,6 +246,7 @@ internal static class Linux
     public const int O_TRUNC = 0x200;
     public const int O_DSYNC = 0x1000;
     public const int O_CLOEXEC = 0x80000;
+    public const int O_NOATIME = 0x40000; // the same on x64 and arm64
 
     public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 0x10000 : 0x4000; // x64 or arm64 (RingEngine.SupportsLinuxArchitecture)
 

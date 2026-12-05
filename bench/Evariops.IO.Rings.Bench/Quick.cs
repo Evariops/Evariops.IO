@@ -57,10 +57,21 @@ internal static partial class Quick
         }
 
         s_seconds = seconds;
-        s_data = Path.Combine(dir, "data-uncached.bin");
-        Log("checking the data files and generating random offsets (no disk activity yet)");
-        TestData.Ensure(s_data, (long)Sizes.DataGiB << 30);
-        s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
+        if (s_rawDevice is { } raw)
+        {
+            // A block device that keeps no data (null_blk with memory_backed=0): the reads are not verified
+            s_data = raw.Path;
+            Log($"raw device {raw.Path}, {raw.Bytes >> 30} GiB: reads are not verified");
+            s_offsets = TestData.RandomBlockOffsets(raw.Bytes, 4 << 20, seed: 11);
+        }
+        else
+        {
+            s_data = Path.Combine(dir, "data-uncached.bin");
+            Log("checking the data files and generating random offsets (no disk activity yet)");
+            TestData.Ensure(s_data, (long)Sizes.DataGiB << 30);
+            s_offsets = TestData.RandomBlockOffsets(new FileInfo(s_data).Length, 4 << 20, seed: 11);
+        }
+
         s_write = Path.Combine(dir, "write-uncached.bin");
         bool Wants(params string[] prefixes) => filter is not null && filter.Split(',').Any(f => prefixes.Any(p => f.StartsWith(p)));
         if (filter is null || Wants("iocp", "def", "i.", "linux", "commit", "append", "adaptive", "starved", "gc"))
@@ -257,6 +268,8 @@ internal static partial class Quick
         RingPoolOptions s1 = One(Depth, Depth, Small);
         yield return new("f0.async", "F0 null device, 4 KiB writes QD128 · async on the ring, 128 tasks", () => AsyncNul(One(Depth, 0, Small)));
         yield return new("s1.async.tasks", "S1 random 4 KiB reads QD128 · async on the ring, 128 tasks", () => AsyncRandomTasks(external: false, s1));
+        foreach (int rings in new[] { 1, 2, 4, 8, 16 })
+            yield return new($"s1.rings.{rings}", $"S1 random 4 KiB reads QD128 per ring · {rings} code ring(s), 128 tasks each", () => AsyncRandomRings(rings));
         yield return new("s1.async.many", "S1 random 4 KiB reads QD128 · ReadManyAsync on the ring", () => AsyncReadMany(onRing: true));
         yield return new("s1.async.many.ext", "S1 random 4 KiB reads QD128 · ReadManyAsync off the ring", () => AsyncReadMany(onRing: false));
         yield return new("s1.async.ext", "S1 random 4 KiB reads QD128 · 128 tasks off the ring (thread pool)", () => AsyncRandomTasks(external: true, s1));
@@ -365,8 +378,21 @@ internal static partial class Quick
 
     private static RingPool NewPool(int depth, int buffers, int bufferSize) => NewPool(One(depth, buffers, bufferSize));
 
+    /// <summary>
+    /// EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE=/dev/name:GiB: the random reads go to that block device instead of the data
+    /// file, unverified. For a device that keeps no data, where a case measures the library and the kernel only.
+    /// </summary>
+    private static readonly (string Path, long Bytes)? s_rawDevice =
+        Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE") is { Length: > 0 } spec && spec.LastIndexOf(':') is int colon and > 0
+            ? (spec[..colon], long.Parse(spec[(colon + 1)..], System.Globalization.CultureInfo.InvariantCulture) << 30)
+            : null;
+
+    private static readonly bool s_verify = s_rawDevice is null;
+
     private static void Verify(ReadOnlySpan<byte> block, long offset)
     {
+        if (!s_verify)
+            return;
         if (MemoryMarshal.Read<long>(block) != offset)
             throw new InvalidDataException($"Unexpected data at offset {offset}");
     }
@@ -445,6 +471,63 @@ internal static partial class Quick
             {
                 long[] offsets = s_offsets;
                 int stride = offsets.Length / Depth;
+                int start = w * stride, i = 0;
+                long count = 0;
+                while (!Expired)
+                {
+                    for (int k = 0; k < 16; k++)
+                    {
+                        long offset = offsets[start + i];
+                        i = i + 1 == stride ? 0 : i + 1;
+                        using IoLease lease = await file.ReadAsync(offset, Small);
+                        Verify(lease.Span, offset);
+                    }
+
+                    count += 16;
+                }
+
+                return count;
+            }
+        }, async () =>
+        {
+            file.Dispose();
+            await pool.DisposeAsync();
+        });
+    }
+
+    /// <summary>
+    /// S1 on several rings: the throughput ceiling of the library, each code ring running 128 readers of leased 4 KiB
+    /// blocks (the shape of fio's jobs at QD128, one per ring).
+    /// </summary>
+    private static Setup AsyncRandomRings(int rings)
+    {
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings, Depth = Depth, Buffers = Depth, BufferSize = Small });
+        RingFile file = RingFile.Open(s_data, pool: pool);
+        return new Setup(() =>
+        {
+            var perRing = new Task<long>[rings];
+            for (int r = 0; r < rings; r++)
+            {
+                int ring = r;
+                perRing[r] = pool.Run(async () =>
+                {
+                    var tasks = new Task<long>[Depth];
+                    for (int w = 0; w < Depth; w++)
+                        tasks[w] = Reader(ring * Depth + w);
+                    long total = 0;
+                    foreach (Task<long> t in tasks)
+                        total += await t;
+                    return total;
+                });
+            }
+
+            long n = Harness.WaitFor(Task.WhenAll(perRing)).Sum();
+            return (n, n * Small);
+
+            async Task<long> Reader(int w)
+            {
+                long[] offsets = s_offsets;
+                int stride = offsets.Length / (Depth * rings);
                 int start = w * stride, i = 0;
                 long count = 0;
                 while (!Expired)

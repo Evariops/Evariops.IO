@@ -318,7 +318,23 @@ public sealed class RingFile : IDisposable
         if (unbuffered)
             flags |= Linux.O_DIRECT;
 
-        SafeFileHandle handle = OpenLinux(path, flags);
+        // Unbuffered reads leave the access time alone, as fio's do: otherwise each read checks whether to update it (about
+        // 4 % of the kernel's work on a 4 KiB read from a fast device). Only the file's owner (or CAP_FOWNER) may ask:
+        // anyone else opens it as before.
+        SafeFileHandle handle = OpenLinux(path, unbuffered ? flags | Linux.O_NOATIME : flags);
+        if (unbuffered)
+        {
+            if (!handle.IsInvalid)
+            {
+                flags |= Linux.O_NOATIME;
+            }
+            else if (Marshal.GetLastPInvokeError() == Linux.EPERM)
+            {
+                handle.Dispose();
+                handle = OpenLinux(path, flags); // not the owner
+            }
+        }
+
         if (handle.IsInvalid)
         {
             int errno = Marshal.GetLastPInvokeError();

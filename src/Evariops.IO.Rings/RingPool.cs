@@ -126,6 +126,13 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool LazyWake { get; init; }
 
+    /// <summary>
+    /// Linux: each ring registers its buffers with the kernel when it starts (pinned once, instead of for every
+    /// operation that reads into them). A ring whose registration is refused (locked memory) does without. Internal:
+    /// on by default, off for A/B measurements.
+    /// </summary>
+    internal bool RegisteredBuffers { get; init; } = true;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 

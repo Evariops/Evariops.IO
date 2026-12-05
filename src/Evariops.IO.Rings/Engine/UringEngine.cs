@@ -35,6 +35,8 @@ internal sealed class UringEngine : RingEngine
     private readonly uint _features;
     private readonly bool _taskrunFlag;   // the kernel tells us (IORING_SQ_TASKRUN) when completions wait for a system call
     private readonly int _ioWorkers;
+    private readonly bool _registerBuffers;
+    private int _buffersPerChunk;         // slab buffers per registered region; 0 while the slab is not registered
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
     private bool _attached;
 
@@ -101,6 +103,7 @@ internal sealed class UringEngine : RingEngine
         _features = p.features;
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _ioWorkers = options.IoWorkersPerRing;
+        _registerBuffers = options.RegisteredBuffers;
         try
         {
             if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
@@ -250,6 +253,7 @@ internal sealed class UringEngine : RingEngine
         "io_uring (SINGLE_ISSUER | DEFER_TASKRUN"
         + ((_setupFlags & IORING_SETUP_NO_SQARRAY) != 0 ? ", NO_SQARRAY" : "")
         + (_ringRegistered ? ", registered ring" : "")
+        + (_buffersPerChunk > 0 ? ", registered buffers" : "")
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
     /// <summary>The ring submits in the same system call as it sleeps: one call per cycle instead of two.</summary>
@@ -282,15 +286,43 @@ internal sealed class UringEngine : RingEngine
             io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits);
         }
 
+        if (_registerBuffers && BufferCount > 0)
+            RegisterSlab();
+
         ArmWake();
         Submit();
+    }
+
+    /// <summary>A registered region spans at most 1 GiB (the kernel's limit).</summary>
+    private const long MaxRegisteredRegion = 1L << 30;
+
+    /// <summary>
+    /// Ring thread (SINGLE_ISSUER: the submitter registers): the slab, in regions of at most 1 GiB made of whole
+    /// buffers. Its pages are pinned once, here, instead of for every operation that reads or writes into a buffer
+    /// (with O_DIRECT, about a quarter of the kernel's work on a 4 KiB read). Refused (locked memory, RLIMIT_MEMLOCK
+    /// without CAP_IPC_LOCK): the ring reads into its buffers as before.
+    /// </summary>
+    private void RegisterSlab()
+    {
+        int perChunk = (int)Math.Min(BufferCount, MaxRegisteredRegion / BufferSize);
+        int chunks = (BufferCount + perChunk - 1) / perChunk;
+        Span<IoVec> regions = chunks <= 16 ? stackalloc IoVec[chunks] : new IoVec[chunks];
+        for (int c = 0; c < chunks; c++)
+        {
+            int first = c * perChunk;
+            int count = Math.Min(perChunk, BufferCount - first);
+            regions[c] = new IoVec { iov_base = Buffer(first), iov_len = (nuint)count * (nuint)BufferSize };
+        }
+
+        if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, regions) == 0)
+            _buffersPerChunk = perChunk;
     }
 
     // ---- Building -------------------------------------------------------------------------------
 
     /// <summary>Fills the next SQE. The tail is published to the kernel only before the next system call.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData)
+    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufIndex = 0)
     {
         uint tail = _sqLocalTail;
         if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries)
@@ -304,15 +336,28 @@ internal sealed class UringEngine : RingEngine
         sqe->len = length;
         sqe->op_flags = opFlags;
         sqe->user_data = userData;
+        sqe->buf_index = bufIndex;
         _sqLocalTail = tail + 1;
         return 0;
     }
 
-    /// <summary>Scatter/gather: <see cref="IoOp.Segments"/> iovecs.</summary>
+    /// <summary>
+    /// Scatter/gather: <see cref="IoOp.Segments"/> iovecs. A read or write into a slab buffer names its registered region
+    /// (READ_FIXED, WRITE_FIXED) once the slab is registered.
+    /// </summary>
     protected override int Build(IoOp op, nint file, nuint userData)
     {
         int fd = (int)file;
         uint dsync = op.WriteThrough ? RWF_DSYNC : 0;
+        int perChunk = _buffersPerChunk;
+        if (op.Buffer >= 0 && perChunk > 0 && op.Kind is OpKind.Read or OpKind.Write)
+        {
+            ushort region = perChunk == BufferCount ? (ushort)0 : (ushort)(op.Buffer / perChunk); // one region: no division
+            return op.Kind == OpKind.Read
+                ? Prep(IORING_OP_READ_FIXED, fd, (ulong)Buffer(op.Buffer), (uint)op.Length, (ulong)op.Offset, 0, userData, region)
+                : Prep(IORING_OP_WRITE_FIXED, fd, (ulong)Buffer(op.Buffer), (uint)op.Length, (ulong)op.Offset, dsync, userData, region);
+        }
+
         return op.Kind switch
         {
             OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData),
