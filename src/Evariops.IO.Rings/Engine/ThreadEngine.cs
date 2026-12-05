@@ -49,8 +49,15 @@ internal sealed partial class ThreadEngine : RingEngine
 
     public override string Description => $"threads (io_uring unavailable: {_reason})";
 
-    /// <summary>Worker threads started so far in this process (tests).</summary>
+    /// <summary>Worker threads of this process, started and not ended (tests).</summary>
     internal static int WorkerThreads => Workers.Threads;
+
+    /// <summary>How long a worker waits for work before it ends (tests; the workers that wait look again at once).</summary>
+    internal static TimeSpan WorkerIdleTimeout
+    {
+        get => Workers.IdleTimeout;
+        set => Workers.IdleTimeout = value;
+    }
 
     /// <summary>No: submitting hands the work to the workers and costs no system call; the sleep only waits.</summary>
     public override bool SleepSubmits => false;

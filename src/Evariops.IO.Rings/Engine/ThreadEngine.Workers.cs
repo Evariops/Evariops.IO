@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using static Evariops.IO.Rings.Interop.Linux;
 
@@ -97,7 +98,7 @@ internal sealed partial class ThreadEngine
     /// Worker threads shared by every fallback ring of the process. A thread is added when the items queued and not
     /// claimed yet outnumber the threads that hold none, up to <see cref="MaxThreads"/>: blocking calls in flight at
     /// once = threads. A worker claims an item of the count, then takes work from the rings' queues, starting where
-    /// it stopped last time.
+    /// it stopped last time. A worker idle for 20 s ends, as the thread pool's do: a peak leaves no threads behind.
     /// </summary>
     /// <remarks>
     /// The two counts share one 64-bit word, changed atomically: items queued and not claimed yet in the low half (also
@@ -116,6 +117,7 @@ internal sealed partial class ThreadEngine
         private static int s_waiters;
         private static int s_threads;
         private static readonly int MaxThreads = Math.Clamp(Environment.ProcessorCount * 8, 32, 512);
+        private static long s_idleTicks = 20 * Stopwatch.Frequency;
 
         [ThreadStatic]
         private static int t_cursor;
@@ -203,16 +205,42 @@ internal sealed partial class ThreadEngine
             }
 
             Interlocked.Add(ref State, OneFree); // free from now on: the items queued next count on it
-            new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "Evariops.IO worker" }.UnsafeStart(); // system calls only: a small stack
+            try
+            {
+                RaceWindow.At(RaceWindow.WorkerStarting);
+                new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "Evariops.IO worker" }.UnsafeStart(); // system calls only: a small stack
+            }
+            catch (Exception)
+            {
+                // No thread (the process is at its limit of threads or of memory: the pids limit of a container). Counted
+                // as free, it would take the items queued next, and once the workers there are had ended, nothing would
+                // start one again. They take the item when they are free, and the next item queued tries again; with no
+                // worker at all, nothing would ever run it: the failure is the ring's.
+                Interlocked.Add(ref State, -OneFree);
+                if (Interlocked.Decrement(ref s_threads) == 0)
+                    throw;
+            }
+        }
+
+        public static TimeSpan IdleTimeout
+        {
+            get => Stopwatch.GetElapsedTime(0, Volatile.Read(ref s_idleTicks));
+            set
+            {
+                Volatile.Write(ref s_idleTicks, (long)(value.TotalSeconds * Stopwatch.Frequency));
+                FutexWake(s_state, int.MaxValue); // the workers that wait look again
+            }
         }
 
         private static void Loop()
         {
+            long idleSince = 0; // since when it found nothing to claim (0: it just ran something)
             while (true)
             {
                 long state = Volatile.Read(ref State);
                 if (Unclaimed(state) > 0)
                 {
+                    idleSince = 0;
                     // One item fewer, one free thread fewer, in one exchange
                     if (Interlocked.CompareExchange(ref State, state - 1 - OneFree, state) != state)
                         continue;
@@ -236,11 +264,35 @@ internal sealed partial class ThreadEngine
                     continue;
                 }
 
+                long now = Stopwatch.GetTimestamp();
+                if (idleSince == 0)
+                    idleSince = now;
+                long left = idleSince + Volatile.Read(ref s_idleTicks) - now;
+                if (left <= 0)
+                {
+                    if (TryRetire())
+                        return;
+                    continue; // an item came, or another worker changed the counts meanwhile
+                }
+
                 Interlocked.Increment(ref s_waiters);
                 if (Unclaimed(Volatile.Read(ref State)) == 0)
-                    FutexWait(s_state, 0);
+                    FutexWait(s_state, 0, (long)(left * (1_000_000_000.0 / Stopwatch.Frequency)));
                 Interlocked.Decrement(ref s_waiters);
             }
+        }
+
+        /// <summary>
+        /// Idle for too long: the thread ends, no longer counted as free, unless an item came meanwhile (the thread
+        /// that queued it may have counted on this one). After that, the next item queued starts a thread if it needs one.
+        /// </summary>
+        private static bool TryRetire()
+        {
+            long state = Volatile.Read(ref State);
+            if (Unclaimed(state) != 0 || Interlocked.CompareExchange(ref State, state - OneFree, state) != state)
+                return false;
+            Interlocked.Decrement(ref s_threads);
+            return true;
         }
     }
 }

@@ -577,9 +577,9 @@ public sealed class EdgeTests : IAsyncLifetime
     [Fact]
     public void Linux_is_supported_on_the_architectures_the_bindings_were_written_for()
     {
-        Assert.True(RingEngine.SupportsLinuxArchitecture(System.Runtime.InteropServices.Architecture.X64));
-        Assert.True(RingEngine.SupportsLinuxArchitecture(System.Runtime.InteropServices.Architecture.Arm64));
-        foreach (var other in new[] { System.Runtime.InteropServices.Architecture.X86, System.Runtime.InteropServices.Architecture.Arm, System.Runtime.InteropServices.Architecture.S390x, System.Runtime.InteropServices.Architecture.Ppc64le, System.Runtime.InteropServices.Architecture.LoongArch64, System.Runtime.InteropServices.Architecture.RiscV64 })
+        Assert.True(RingEngine.SupportsLinuxArchitecture(Architecture.X64));
+        Assert.True(RingEngine.SupportsLinuxArchitecture(Architecture.Arm64));
+        foreach (Architecture other in Enum.GetValues<Architecture>().Where(a => a is not (Architecture.X64 or Architecture.Arm64)))
             Assert.False(RingEngine.SupportsLinuxArchitecture(other), other.ToString());
     }
 
@@ -748,6 +748,82 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(elapsed < TimeSpan.FromMilliseconds(100 + Reads * 25), $"{Reads} reads took {elapsed.TotalMilliseconds:N0} ms; captures {PoolContinuations.Captures} drained {PoolContinuations.Drained} stalls {pool.Rings[0].PoolStalls} handed {pool.GetStatistics().HandedOverContinuations}");
         device.Dispose();
         await pool.DisposeAsync();
+    }
+
+    // ---- R25: the workers of the fallback engine ---------------------------------------------------------
+
+    // The threads that block in the system calls of the fallback engine never ended: after a peak, up to 512 of them
+    // stayed for the life of the process. Idle for a while (20 s, as the thread pool's workers), a worker ends; the next
+    // operation starts one again.
+    [LinuxFact]
+    public async Task The_workers_of_the_fallback_engine_end_when_idle()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+            using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(64 * 4096);
+            await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask()));
+            Assert.True(ThreadEngine.WorkerThreads > 0);
+
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers still there");
+            Assert.Equal(4096, await file.ReadAsync(5 * 4096L, memory.Memory[..4096]).AsTask().WaitAsync(TimeSpan.FromSeconds(5))); // one starts again
+            Assert.Equal(5, memory.Memory.Span[0]);
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
+    // A worker that could not be started (the process at its limit of threads: the pids limit of a container) stayed
+    // counted as a free worker: the items queued next counted on a thread that did not exist, and once the real workers
+    // had ended, nothing ever started one again. The failure also went up to the ring thread, and ended the process.
+    [LinuxFact]
+    public async Task A_worker_that_could_not_start_is_not_counted()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+            using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(64 * 4096);
+            Assert.Equal(4096, await file.ReadAsync(0, memory.Memory[..4096])); // a worker
+            int failed = 0;
+            RaceWindow.Hook = site =>
+            {
+                // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
+                if (site == RaceWindow.WorkerStarting && ThreadEngine.WorkerThreads > 1 && Interlocked.Exchange(ref failed, 1) == 0)
+                    throw new OutOfMemoryException("Injected: no thread.");
+            };
+            try
+            {
+                await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask())).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+
+            Assert.Equal(1, failed);
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers still counted");
+            Assert.Equal(4096, await file.ReadAsync(7 * 4096L, memory.Memory[..4096]).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(7, memory.Memory.Span[0]);
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
+    private static async Task<bool> WorkersEnd()
+    {
+        for (int wait = 0; wait < 100 && ThreadEngine.WorkerThreads > 0; wait++)
+            await Task.Delay(20);
+        return ThreadEngine.WorkerThreads == 0;
     }
 
     // ---- Cancellation, the same on every engine ----------------------------------------------------------

@@ -431,6 +431,6 @@ public sealed class EngineTests : IAsyncLifetime
             for (int i = 0; i < 2000; i++)
                 (await file.ReadAsync(i % 256 * 4096L, 4096)).Dispose();
         });
-        Assert.Equal(threads, ThreadEngine.WorkerThreads);
+        Assert.True(ThreadEngine.WorkerThreads <= threads, $"{ThreadEngine.WorkerThreads} workers, {threads} before"); // fewer: an idle one ended meanwhile
     }
 }
