@@ -171,8 +171,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
             (int shortRead, string atEnd, bool written) = await pool.Run(async () =>
             {
-                // dependent reads, one after the other: after a few of them a ring with direct I/O stops using the ring
-                for (int i = 0; i < 40; i++)
+                // dependent reads, one after the other: once the file has its own handles (after 256 operations), a ring
+                // with direct I/O stops using the ring
+                for (int i = 0; i < 300; i++)
                 {
                     int offset = i % 2 * 4096;
                     using IoLease page = await file.ReadAsync(offset, 4096);

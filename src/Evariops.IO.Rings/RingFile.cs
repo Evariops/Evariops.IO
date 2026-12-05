@@ -43,16 +43,17 @@ public sealed class RingFile : IDisposable
     // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
     // 8 rings). Reads do not serialize, but every ring then counts its references on the same object: worth an
     // open per ring on a file that stays, not on one that is read once (an open per ring and per file made a
-    // 64 KiB file cost up to 31 % more than with .NET). So a file opened for reading keeps one handle
-    // for its first operations, and each ring opens its own after that. When the share mode forbids reopening,
-    // every ring uses the main handle.
+    // 64 KiB file cost up to 31 % more than with .NET). So a file keeps one handle for its first operations, and
+    // each ring opens its own after that: a file read or written a little (a small file written once from the thread
+    // pool) pays no open per ring, and one written a lot gets the measured gain. When the share mode forbids
+    // reopening, every ring uses the main handle.
     private readonly uint _access;
     private readonly uint _share;
     private readonly uint _flags;
     private readonly bool _readOnly;
     private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the rings have their handles
 
-    /// <summary>Operations a file opened for reading sees through its main handle before each ring opens its own.</summary>
+    /// <summary>Operations a file sees through its main handle before each ring opens its own (and its direct-call handles).</summary>
     private const int OwnHandlesAfter = 256;
     private nint[]? _ringHandleValues;
     private SafeFileHandle?[]? _ringHandles;
@@ -100,9 +101,9 @@ public sealed class RingFile : IDisposable
     {
         if (_access == 0 || ring.Pool != Pool)
             return _handle;
-        if (_readOnly && _operationsBeforeOwnHandles < OwnHandlesAfter)
+        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
         {
-            _operationsBeforeOwnHandles++; // a file that is read and closed never pays the opens
+            _operationsBeforeOwnHandles++; // a file used a little and closed never pays the opens
             return _handle;
         }
 
@@ -130,6 +131,7 @@ public sealed class RingFile : IDisposable
         }
 
         _ringHandles![ring.Index] = reopened;
+        Interlocked.Increment(ref OpenedHandles);
         return handles[ring.Index] = reopened.DangerousGetHandle();
     }
 
@@ -139,26 +141,23 @@ public sealed class RingFile : IDisposable
     {
         if (OperatingSystem.IsLinux())
             return HandleFor(ring); // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
-        if (_readOnly)
-            HandleFor(ring); // a direct call counts too towards the ring's own handle: opened at a known point, not at the first operation that is not direct, whenever that is
+        // A direct call saves about 15 µs per operation; the file object it needs costs an open (hundreds of µs behind
+        // a file-system filter). Not for a file that sees few operations: until the rings open their own handles, the
+        // I/O ring. A direct call counts towards that too (HandleFor), so the opens happen at a known point.
+        HandleFor(ring);
+        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
+            return 0;
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
         nint handle = handles is not null && slot < handles.Length ? handles[slot] : 0;
         if (handle == 0)
-        {
-            // A direct call saves about 15 µs per operation; the file object it needs costs an open (hundreds of µs
-            // behind a file-system filter). Not for a file that sees a few operations: until then, the I/O ring.
-            // (A count kept without care for other rings: approximate is enough.)
-            if (++_directWanted < DirectHandleAfter)
-                return 0;
             handle = OpenDirectHandle(ring, slot, writeThrough);
-        }
 
         return handle > 0 ? handle : 0;
     }
 
-    private const int DirectHandleAfter = 32;
-    private int _directWanted; // operations of this file that could have been direct calls, before it has the handle for them
+    /// <summary>Handles opened for the rings beyond the file's own (tests).</summary>
+    internal int OpenedHandles;
 
     private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough)
     {
@@ -180,6 +179,7 @@ public sealed class RingFile : IDisposable
         }
 
         safeHandles[slot] = reopened;
+        Interlocked.Increment(ref OpenedHandles);
         return handles[slot] = reopened.DangerousGetHandle();
     }
 

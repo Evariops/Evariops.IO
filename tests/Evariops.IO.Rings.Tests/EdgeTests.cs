@@ -460,6 +460,27 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.InRange(ring.WaitCapacity, 1, 2048);                                   // its queues back to their first size
     }
 
+    // ---- R16: a file opened for writing got a handle per ring at once -----------------------------------
+
+    // A file opened for reading keeps its own handle for its first 256 operations: a small file read once pays one open.
+    // A file opened for writing reopened itself on every ring at its first operation there: written from the thread
+    // pool, a small file paid an open (hundreds of µs behind a file-system filter) on each ring, and a pool of 32 rings
+    // left 96 handles for one file.
+    [WindowsFact]
+    public async Task A_file_written_a_little_keeps_its_one_handle()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.ReadWrite, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        for (int i = 0; i < 100; i++)
+            await Task.Run(async () => await file.WriteAsync((i & 63) * 4096L, memory.Memory)); // round robin over the rings
+        Assert.Equal(0, file.OpenedHandles);
+
+        for (int i = 0; i < 1000; i++)
+            await Task.Run(async () => await file.WriteAsync((i & 63) * 4096L, memory.Memory));
+        Assert.InRange(file.OpenedHandles, 1, 16); // a file written a lot: each ring its own, as measured best
+    }
+
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation

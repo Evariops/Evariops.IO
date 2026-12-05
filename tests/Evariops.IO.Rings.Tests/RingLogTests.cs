@@ -78,7 +78,7 @@ public sealed class RingLogTests : IAsyncLifetime
         byte[] record = Record(1, 1, 512);
         long allocated = await _pool.Run(async () =>
         {
-            for (int i = 0; i < 200; i++) // warm-up: pools, registries, tiering
+            for (int i = 0; i < 1000; i++) // warm-up: pools, registries, tiering, the rings' own handles (after 256 writes)
                 await log.AppendAsync(record);
             long before = GC.GetAllocatedBytesForCurrentThread();
             for (int i = 0; i < 2000; i++)

@@ -12,7 +12,7 @@ namespace Evariops.IO.Rings;
 // hold back the operations behind it, which need a slot only (the writes that would give buffers back, for one).
 internal sealed partial class RingThread
 {
-    /// <summary>Ring thread: an operation posted by <see cref="PostOperation"/> arrives.</summary>
+    /// <summary>Ring thread: an operation posted by <see cref="Accept"/> arrives.</summary>
     public void IssuePosted(IoOp op)
     {
         Volatile.Write(ref _takenOps, _takenOps + 1);
