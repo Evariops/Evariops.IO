@@ -796,3 +796,253 @@ public sealed class HeldRingTests : IAsyncLifetime
         Assert.DoesNotContain(held, placed);
     }
 }
+
+/// <summary>
+/// A service ring held by the ordinary code it resumed inline (the default mode) says so, and the pool routes around it
+/// (docs/spec-ring-code.md): nothing is written on the hot path for it; a peer sees a ring that does not wait for work and
+/// whose turns stopped.
+/// </summary>
+[Collection("Alone")]
+public sealed class ServiceRingHoldTests : IAsyncLifetime
+{
+    private const int Blocks = 64;
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-servicehold-" + Guid.NewGuid().ToString("N"));
+    private string _path = "";
+
+    public Task InitializeAsync()
+    {
+        Directory.CreateDirectory(_dir);
+        _path = Path.Combine(_dir, "blocks.bin");
+        byte[] content = new byte[Blocks * 4096];
+        for (int b = 0; b < Blocks; b++)
+            content.AsSpan(b * 4096, 4096).Fill((byte)b);
+        File.WriteAllBytes(_path, content);
+        return Task.CompletedTask;
+    }
+
+    public Task DisposeAsync()
+    {
+        Directory.Delete(_dir, recursive: true);
+        return Task.CompletedTask;
+    }
+
+    private sealed class Listener : System.Diagnostics.Tracing.EventListener
+    {
+        public readonly List<(bool Ongoing, string Code, string Hint)> Held = [];
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Warning);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName == "ServiceRingHeld")
+            {
+                lock (Held)
+                    Held.Add(((bool)e.Payload![3]!, (string)e.Payload[4]!, (string)e.Payload[5]!));
+            }
+        }
+    }
+
+    private static async Task Warm(RingFile file)
+    {
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                using IoLease lease = await file.ReadAsync(((f + i) % Blocks) * 4096L, 4096);
+            }
+        })));
+        await Task.Delay(200); // past the suspension a compilation may have caused
+    }
+
+    /// <summary>
+    /// Code that lives on a ring and reads until <paramref name="until"/> completes: a ring that works, so that it watches the
+    /// others every 10 ms (the adaptive rings may put every ordinary flow on the held ring, and an idle ring sleeps up to a second).
+    /// </summary>
+    private static Task Watcher(RingPool pool, RingFile file, Task until) => pool.Run(async () =>
+    {
+        for (int i = 0; !until.IsCompleted; i++)
+        {
+            using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096);
+        }
+    });
+
+    /// <summary>Flows of reads from thread-pool code until <paramref name="until"/> completes.</summary>
+    private static Task Busy(RingFile file, Task until, int flows) => Task.WhenAll(Enumerable.Range(0, flows).Select(f => Task.Run(async () =>
+    {
+        for (int i = 0; !until.IsCompleted; i++)
+        {
+            using IoLease lease = await file.ReadAsync(((f * 7 + i) % Blocks) * 4096L, 4096);
+        }
+    })));
+
+    /// <summary>
+    /// Starts <paramref name="code"/> from the thread pool until its first continuation resumes inline on a service ring
+    /// (<paramref name="onRing"/>): one may go to the thread pool instead (the turn's budget spent, the backoff after an
+    /// overrun: the first runs of the load's code compile it, inline), and then it does not hold anything. The attempt that
+    /// did is returned.
+    /// </summary>
+    private static async Task<Task> OnAServiceRing(Func<Task> code, Func<bool> onRing)
+    {
+        Task attempt = Task.CompletedTask;
+        for (int k = 0; k < 100 && !onRing(); k++)
+        {
+            if (k > 0)
+                await Task.Delay(20); // the backoff after an overrun lasts 100 times the overrun
+            attempt = Task.Run(code);
+            await Task.WhenAny(attempt, Task.Delay(50));
+        }
+
+        return attempt;
+    }
+
+    [Fact]
+    public async Task A_service_ring_held_by_ordinary_code_is_reported_while_it_lasts_and_named_when_it_returns()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+
+        bool heldOnRing = false;
+        async Task HoldsItsServiceRing()
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (onRing)
+            {
+                Volatile.Write(ref heldOnRing, true);
+                Thread.Sleep(300);
+            }
+        }
+
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task keepBusy = Task.WhenAll(Watcher(pool, file, done.Task), Busy(file, done.Task, flows: 8));
+        Task bad = await OnAServiceRing(HoldsItsServiceRing, () => Volatile.Read(ref heldOnRing));
+        await bad;
+        done.SetResult();
+        await keepBusy;
+        for (int wait = 0; wait < 100 && pool.HeldServiceRings != 0; wait++)
+            await Task.Delay(10);
+
+        Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
+        Assert.Equal(0, pool.HeldServiceRings);
+        lock (listener.Held)
+        {
+            Assert.Contains(listener.Held, h => h.Ongoing);                                         // while it lasted, by a peer
+            Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsItsServiceRing")); // and named when it returned
+        }
+    }
+
+    [Fact]
+    public async Task A_healthy_load_holds_no_service_ring()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+        long before = Volatile.Read(ref pool.ServiceRingHoldReports);
+
+        Task window = Task.Delay(1000);
+        await Busy(file, window, flows: 16);
+
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+    }
+
+    // A flow alone on its ring: each read is a direct call of the ring, issued by the continuation of the previous one,
+    // so the whole run is one turn of the ring. That is the ring serving the flow, not code holding it (it was reported
+    // held for the whole run before direct calls counted as progress).
+    [Fact]
+    public async Task A_flow_alone_on_its_ring_chains_direct_calls_without_being_reported()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+        long before = Volatile.Read(ref pool.ServiceRingHoldReports);
+        long directBefore = pool.GetStatistics().DirectOperations;
+
+        Task window = Task.Delay(500);
+        Task watcher = Watcher(pool, file, window); // a code ring that works watches the service rings every 10 ms
+        await Busy(file, window, flows: 1);
+        await watcher;
+
+        long direct = pool.GetStatistics().DirectOperations - directBefore;
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported ({direct} direct calls): {reports}");
+    }
+
+    // A deadlock of a service ring (ordinary code resumed on it waits synchronously for an operation it issued there):
+    // without containment, every flow that the round robin sent there afterwards was stuck too, one in N at once and most
+    // of them within seconds. The held ring is left out of the round robin: new flows go on elsewhere.
+    [Fact]
+    public async Task A_service_ring_that_a_synchronous_wait_holds_gets_no_new_callers_and_the_report_says_why()
+    {
+        using var listener = new Listener();
+        // Every ring active, and no direct call of a ring: the deadlock happens every time (with them it depends on the
+        // load and the moment: a ring left aside sends the read elsewhere, an idle ring completes it as it is issued)
+        var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+
+        async Task<int> Load(long offset)
+        {
+            using IoLease lease = await file.ReadAsync(offset, 4096);
+            return lease.Span[0];
+        }
+
+        bool heldOnRing = false;
+        async Task WaitsForItsRing()
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (onRing)
+            {
+                Volatile.Write(ref heldOnRing, true);
+#pragma warning disable EVA1001 // the misbehavior under test
+                Load(4096).Wait(TimeSpan.FromSeconds(3)); // a deadlock of its ring, bounded so that the test can end
+#pragma warning restore EVA1001
+            }
+        }
+
+        // A ring that works watches the others; once the held ring is seen, new flows start and must all get through.
+        // Ordinary flows keep operations in flight on the bad code's ring: alone there, its read would be a direct call
+        // of the ring, completed as it is issued (the deadlock appears under load only).
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task keepBusy = Task.WhenAll(Watcher(pool, file, done.Task), Busy(file, done.Task, flows: 8));
+        Task bad = await OnAServiceRing(WaitsForItsRing, () => Volatile.Read(ref heldOnRing));
+        for (int wait = 0; wait < 100 && pool.HeldServiceRings == 0; wait++)
+            await Task.Delay(10);
+        Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
+        Assert.Equal(1, pool.HeldServiceRings);
+
+        var clock = Stopwatch.StartNew();
+        await Task.WhenAll(Enumerable.Range(0, 32).Select(f => Task.Run(async () =>
+        {
+            for (int i = 0; i < 20; i++)
+            {
+                using IoLease lease = await file.ReadAsync(((f + i) % Blocks) * 4096L, 4096);
+            }
+        })));
+        TimeSpan newFlows = clock.Elapsed;
+        Assert.False(bad.IsCompleted, "the held ring was released before the new flows were measured");
+        Assert.True(newFlows < TimeSpan.FromSeconds(1.5), $"new flows took {newFlows.TotalMilliseconds:N0} ms: some went to the held ring");
+
+        await bad;
+        done.SetResult();
+        await keepBusy;
+        await pool.DisposeAsync();
+        lock (listener.Held)
+            Assert.Contains(listener.Held, h => h.Ongoing && h.Hint.Contains("synchronous wait"));
+    }
+}

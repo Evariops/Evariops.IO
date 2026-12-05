@@ -355,6 +355,9 @@ public sealed class RingPool : IAsyncDisposable
         _rings = new RingThread[Options.Rings];
         _codeRings = new RingThread?[Options.Rings];
         _scanWindows = new ScanWindow?[Math.Max(2, Options.Rings)];
+        _watchTurns = new long[_rings.Length];
+        _watchSince = new long[_rings.Length];
+        _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
         _regulationPeriod = Stopwatch.Frequency / 50;
@@ -584,7 +587,76 @@ public sealed class RingPool : IAsyncDisposable
 
         for (int i = 0; i < _codeRings.Length; i++)
             Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
+        for (int i = 0; i < _rings.Length; i++)
+            WatchServiceRing(i, now);
     }
+
+    // ---- Service rings held by the ordinary code they resumed inline (the default mode) ----
+    // Nothing is written on the hot path for this: a ring that is not waiting for work and whose turns stopped advancing
+    // is held by what it runs. Its direct calls count as progress: a flow alone on its ring chains them inside one turn
+    // (RingThread.TryDirect), which is the ring serving it, not code holding it (seen before they counted: a healthy load
+    // of 16 callers had a ring reported held for its whole run). The watcher (one ring per period) keeps what it saw last;
+    // the pool routes new operations around a held ring (NextRing) until it progresses again, so a ring that a deadlock
+    // holds for good loses its new callers instead of collecting them (measured before: one caller in N stuck for good,
+    // then most of them).
+    // The watchers are the rings that work (a ring regulates every 64 turns and after each sleep): while one is busy, a held
+    // ring is seen within the report threshold; when every other ring sleeps, within a second or two (a sleep lasts a second
+    // at most). No thread of its own watches.
+    private readonly long[] _watchTurns;     // the turns and direct calls of each service ring at the watch that first saw that count
+    private readonly long[] _watchSince;     // when that watch was
+    private readonly bool[] _watchReported;
+    private long _heldServiceRings;  // bit i: service ring i is held (rings beyond 64 are not marked)
+    internal long ServiceRingHoldReports;
+
+    private void WatchServiceRing(int i, long now)
+    {
+        RingThread ring = _rings[i];
+        long turns = Volatile.Read(ref ring.Turns) + Volatile.Read(ref ring.DirectOps);
+        if (ring.IsWaitingForWork || turns != _watchTurns[i] || ring.IsStopping)
+        {
+            _watchTurns[i] = turns;
+            _watchSince[i] = now;
+            _watchReported[i] = false;
+            MarkHeld(i, held: false);
+            return;
+        }
+
+        long held = now - _watchSince[i]; // no turn since that watch, and not waiting for work: held at least that long
+        if (held < RingThread.ReportTicks)
+            return;
+        MarkHeld(i, held: true);
+        if (!_watchReported[i])
+        {
+            _watchReported[i] = true;
+            Interlocked.Increment(ref ServiceRingHoldReports);
+            RingEvents.Log.ServiceRingHeld(Id, i, Stopwatch.GetElapsedTime(_watchSince[i], now).TotalMilliseconds, ongoing: true, null, ring.NotSubmitted);
+        }
+    }
+
+    private void MarkHeld(int i, bool held)
+    {
+        if (i >= 64)
+            return;
+        long bit = 1L << i;
+        if (((Volatile.Read(ref _heldServiceRings) & bit) != 0) != held)
+        {
+            if (held)
+                Interlocked.Or(ref _heldServiceRings, bit);
+            else
+                Interlocked.And(ref _heldServiceRings, ~bit);
+        }
+    }
+
+    /// <summary>Ring thread: ordinary code that held service ring <paramref name="index"/> for long returned (RingThread.RunInline).</summary>
+    internal void ServiceRingReturned(int index, long heldTicks, object? what)
+    {
+        MarkHeld(index, held: false);
+        Interlocked.Increment(ref ServiceRingHoldReports);
+        RingEvents.Log.ServiceRingHeld(Id, index, Stopwatch.GetElapsedTime(0, heldTicks).TotalMilliseconds, ongoing: false, what, 0);
+    }
+
+    /// <summary>Service rings held right now by the code they resumed (any thread: approximate).</summary>
+    internal int HeldServiceRings => System.Numerics.BitOperations.PopCount((ulong)Volatile.Read(ref _heldServiceRings));
 
     /// <summary>
     /// Code ring <paramref name="index"/>, created and started if it does not exist yet. Lock-free: whoever installs its
@@ -822,7 +894,38 @@ public sealed class RingPool : IAsyncDisposable
     /// measured and dropped: each thread spreads its own operations evenly, but flows started by a few threads land
     /// unevenly on the rings, and the busiest ring sets the pace.
     /// </summary>
-    internal RingThread NextRing() => _rings[(int)((uint)Interlocked.Increment(ref _nextRing.Value) % (uint)Volatile.Read(ref _active))];
+    internal RingThread NextRing()
+    {
+        int active = Volatile.Read(ref _active);
+        int k = (int)((uint)Interlocked.Increment(ref _nextRing.Value) % (uint)active);
+        long held = Volatile.Read(ref _heldServiceRings); // a line nobody writes while every ring serves
+        if (held != 0 && k < 64 && (held & (1L << k)) != 0)
+            k = NextUnheld(k, active, _rings.Length, held);
+        return _rings[k];
+    }
+
+    /// <summary>
+    /// The next active ring that its resumed code does not hold; if every active ring is held, a ring the adaptive rings
+    /// left aside (idle, it serves at once); the one given if every ring is held.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int NextUnheld(int k, int active, int rings, long held)
+    {
+        for (int step = 1; step < active; step++)
+        {
+            int j = (k + step) % active;
+            if (j >= 64 || (held & (1L << j)) == 0)
+                return j;
+        }
+
+        for (int j = active; j < rings; j++)
+        {
+            if (j >= 64 || (held & (1L << j)) == 0)
+                return j;
+        }
+
+        return k;
+    }
 
     /// <summary>
     /// Operations waiting for a ring right now, beyond what the rings keep in the kernel: 0 when the pool keeps

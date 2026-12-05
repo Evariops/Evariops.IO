@@ -132,8 +132,23 @@ internal sealed partial class RingThread
         long burst = now - _inlineStamp;
         _inlineStamp = now;
         if (burst > _inlineBudget * OverrunFactor)
-            NoteOverrun(now, burst);
+            NoteOverrun(now, burst, state);
     }
+
+    /// <summary>
+    /// Whether this ring is waiting for work (asleep, or spinning before it sleeps): a ring that is not, and whose turns
+    /// do not advance, is held by what it runs (any thread: approximate).
+    /// </summary>
+    internal bool IsWaitingForWork => Volatile.Read(ref _shared.IdleSince) != 0;
+
+    /// <summary>Whether the ring was asked to stop (its pool is being disposed).</summary>
+    internal bool IsStopping => _stopping;
+
+    /// <summary>
+    /// Operations this ring has built or queued and not handed to the kernel yet (any thread: approximate). While the ring
+    /// is held, only the code holding it can have issued them: a synchronous wait for one of them never ends.
+    /// </summary>
+    internal int NotSubmitted => _engine.Unsubmitted + _slotWaits.Count + _bufferWaits.Count;
 
     /// <summary>
     /// Ring thread: the time just spent is the library's own (opening this ring's handle of a file, the first time an
@@ -161,7 +176,7 @@ internal sealed partial class RingThread
     /// read 650K blocks per second instead of 921K (p50 266 to 381 µs instead of 168 to 178).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void NoteOverrun(long now, long burst)
+    private void NoteOverrun(long now, long burst, object? state)
     {
         int collections = GC.CollectionCount(0);
         if (collections != _collectionsSeen)
@@ -173,5 +188,9 @@ internal sealed partial class RingThread
 
         InlineOverruns++;
         _noInlineUntil = now + burst * InlineBackoff;
+
+        // Held for long: said with the code's name now that it returned, and the ring is routed to again
+        if (burst > ReportTicks && !_codeRing)
+            Pool.ServiceRingReturned(Index, burst, state);
     }
 }
