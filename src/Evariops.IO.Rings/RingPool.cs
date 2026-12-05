@@ -154,6 +154,17 @@ public sealed record RingPoolOptions
     internal double RingGrowBusy { get; init; } = 0.75;
 
     /// <summary>
+    /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too (less the time it polled for work),
+    /// not only from the time it did not wait for work. With io_uring the ring submits and completes in the call it sleeps
+    /// in, and the kernel's share is most of an operation's cost on a fast device; a direct call counted as a wait for the
+    /// device. By the time alone, two rings at their ceiling seemed half idle: 16 callers on a device without latency
+    /// read 2.5M blocks per second on 2 rings; with the CPU time, 7.0M to 7.4M on 16 rings (thread-pool resumption: 3.3M
+    /// to 4.0M, for 1.7 times the CPU per operation). Nothing changed at 50 µs. The time is read by the ring that
+    /// regulates, one system call per ring and period. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool RingBusyFromCpu { get; init; } = true;
+
+    /// <summary>
     /// Adaptive spin: a ring with several operations in flight polls for about as long as its next event usually
     /// takes, when that is at most this long (a fast device); a slower one sleeps. Only while the pool keeps rings
     /// in reserve (<see cref="AdaptiveRings"/>): under full load the processors are better spent on continuations.
@@ -330,6 +341,8 @@ public sealed class RingPool : IAsyncDisposable
         public readonly long[] Shed = new long[rings];
         public readonly long[] Completions = new long[rings];
         public readonly long[] Preemptions = new long[rings];
+        public readonly long[] Cpu = new long[rings];  // Linux: nanoseconds of CPU time of each ring thread
+        public readonly long[] Spin = new long[rings]; // ticks each ring spent polling for work
         public long ContendedUntil;
         public double PreemptionRate;
         public double Load;
@@ -751,7 +764,8 @@ public sealed class RingPool : IAsyncDisposable
     /// The active rings follow the load: one per <see cref="RingPoolOptions.RingFlows"/> operations in flight or
     /// waiting (a moving average), so that a ring batches several of them instead of sleeping after each one.
     /// Twice as many when the active rings are saturated (they work more than <see cref="RingPoolOptions.RingGrowBusy"/>
-    /// of the time: waiting for the device, sleeping and spinning are not work) or hand more than an eighth of
+    /// of the time: sleeping and spinning are not work; on Linux, the CPU time of a ring thread is, even in the call
+    /// that sleeps or in a direct call, see <see cref="RingPoolOptions.RingBusyFromCpu"/>) or hand more than an eighth of
     /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
     /// more than one ring fewer per period.
     /// </summary>
@@ -766,19 +780,30 @@ public sealed class RingPool : IAsyncDisposable
         int active = Volatile.Read(ref _active);
         double busy = 0;
         long load = 0, shed = 0, completions = 0, preempted = 0;
+        bool fromCpu = OperatingSystem.IsLinux() && Options.RingBusyFromCpu;
+        double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
             long idle = r.IdleTicksAt(now);
             long preemptions = r.Preemptions;
+            long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
+            long spin = r.PolledTicks;
             if (i < active)
             {
-                busy += Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
+                // Working: not waiting for work, or using the processor without polling for work (io_uring submits and
+                // completes in the call that sleeps; a direct call waits for the device, in the kernel)
+                double share = Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
+                if (cpu != 0 && previous.Cpu[i] != 0)
+                    share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i] - (spin - previous.Spin[i]) * nanosecondsPerTick) / (window * nanosecondsPerTick), 0, 1));
+                busy += share;
                 preempted += preemptions - previous.Preemptions[i];
             }
 
             state.Idle[i] = idle;
             state.Preemptions[i] = preemptions;
+            state.Cpu[i] = cpu;
+            state.Spin[i] = spin;
             load += r.InFlight + r.Waiting;
             long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
             shed += s - previous.Shed[i];

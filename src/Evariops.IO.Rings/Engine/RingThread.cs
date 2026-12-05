@@ -117,6 +117,7 @@ internal sealed partial class RingThread
         [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report
         [FieldOffset(272)] public long ReportedSince;   // the start of the last piece reported while it lasted (once per piece)
         [FieldOffset(280)] public long HoldReports;     // holds reported, by whoever saw them
+        [FieldOffset(288)] public long PolledTicks;      // time spent polling for work before a sleep (CPU time that is not work)
     }
 
     private long _nextContentionSample;
@@ -327,6 +328,9 @@ internal sealed partial class RingThread
 
     /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
     internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
+
+    /// <summary>Time the ring thread spent polling for work, in <see cref="Stopwatch"/> ticks (any thread: approximate).</summary>
+    internal long PolledTicks => Volatile.Read(ref _shared.PolledTicks);
 
     private nint _threadHandle;
     private int _tid;

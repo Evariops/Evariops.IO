@@ -229,16 +229,23 @@ internal sealed partial class RingThread
         if (spin > 0)
         {
             // Completions are visible in user mode: polling for a while saves the sleep and the wake-up.
+            long polling = t0;
             if (_engine.Unsubmitted > 0)
+            {
                 Submit(); // never wait for operations the kernel has not seen
+                polling = Stopwatch.GetTimestamp(); // the submission is work, the polling is not (RingPool.Regulate)
+            }
+
             long until = t0 + spin;
             long now;
             do
             {
                 if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions)
                 {
+                    now = Stopwatch.GetTimestamp();
+                    Volatile.Write(ref _shared.PolledTicks, _shared.PolledTicks + (now - polling));
                     if (_adaptiveSpinLimit != 0)
-                        NoteWait(Stopwatch.GetTimestamp() - t0);
+                        NoteWait(now - t0);
                     return;
                 }
 
@@ -246,6 +253,7 @@ internal sealed partial class RingThread
                 now = Stopwatch.GetTimestamp();
             }
             while (now < until);
+            Volatile.Write(ref _shared.PolledTicks, _shared.PolledTicks + (now - polling));
         }
 
         if (_engine.PrepareSleep() && Reap() > 0)
