@@ -522,6 +522,31 @@ code unchanged; 256 callers with 5 µs of CPU per block −30 % (502K, ring code
 CPU work −39 % (355K, ring code 573K, .NET 54K); next to a starved pool, at the level of the hand-off measured before
 (about 500K, .NET 220 per second).
 
+**Five options, one campaign** (both systems, alternated passes, medians of two or three): A `main`; B the prototype
+(tag `prototype-ring-drivers`, Linux in `COOP_TASKRUN`); C this design (hand-off); D this design with the adaptive
+mode on service rings (`ExternalContinuations = Adaptive`); E this design where a post does not wake a ring that is
+completing operations (the internal option `LazyWake`). Reads per second; for consumers, the good ones' reads per
+second and their longest read.
+
+| Case | A | B | C | D | E |
+|---|---:|---:|---:|---:|---:|
+| Windows, 256 callers | 1,020K | 1,025K | 725K | 1,012K | 816K |
+| Windows, pool busy with CPU work | 580K | 582K | 340K | 584K | 185K |
+| Linux, 16 callers | 215K | 215K | 178K | 213K | 177K |
+| Linux, 256 callers | 1,092K | 1,099K | 940K | 1,145K | 993K |
+| Linux, pool busy with CPU work | 639K | 645K | 150K | 643K | 84K |
+| Windows, good consumers alone | 339K, 8 ms | 377K, 4 ms | 273K, 3 ms | 361K, 8 ms | 266K, 12 ms |
+| + bad ring code that sleeps | 1K, 126 ms | 388K, 8 ms | 281K, 3 ms | 386K, 4 ms | 287K, 3 ms |
+| + bad ordinary code that sleeps | 263K, 61 ms | 285K, 8 ms | 289K, 3 ms | 268K, 63 ms | 286K, 4 ms |
+| + bad ordinary code that waits for its own pool | deadlock | 268K, 7 ms | 265K, 4 ms | deadlock | |
+| Linux, good consumers alone | 562K, 1 ms | 556K, 1 ms | 509K, 1 ms | 554K, 1 ms | 344K, 1 ms |
+| + bad ring code that sleeps | 73K, 199 ms | 545K, 5 ms | 517K, 1 ms | 541K, 1 ms | 357K, 1 ms |
+| + bad ordinary code that sleeps | 451K, 51 ms | 511K, 5 ms | 497K, 2 ms | 459K, 51 ms | 358K, 1 ms |
+
+`COOP_TASKRUN` cost nothing measurable for B on this Linux bed; B took a ring over 0 to 5 times a second under healthy
+load. E loses where a ring has few operations in flight: a posted operation waits for the next completion. The
+default is not decided yet: these figures are the basis of that decision.
+
 **Tests**: 200 on each runtime (8, 10, 11), Windows and Linux, io_uring and worker threads, including 28 for the
 contract (seven ways to hold a thread, from ordinary code and from ring code; code rings; held rings and their
 reports) and the analyzer's.
@@ -537,7 +562,7 @@ reports) and the analyzer's.
 | Keep the adaptive mode as the default on service rings | Unknown code is still admitted: one continuation still holds a shared ring for as long as it lasts, once per hundred times its length; and the mode changes regime under stress. It stays as an internal option: if the price of the hand-off is refused once measured, going back is one line, and rules 1 and 3 stand without it. |
 | Hand continuations over in batches (H1) | No gain with 256 callers (700K with and without): the cost is not the pool's queue. |
 | A service ring that spins for the operations coming back after a hand-off | Nothing with 1 and 16 callers (they come back after more than 30 µs), 7 % fewer reads with 256. |
-| Post to a sleeping ring with operations in flight without waking it | +15 % with 256 callers on Windows, but the delay of a posted operation is bounded only by the ring's next completion (a long flush in flight), and Windows has no wait short enough to bound it otherwise. To reopen on Linux, where a wait can be bounded to the microsecond. |
+| Post to a sleeping ring with operations in flight without waking it | Built as the internal option `LazyWake` (option E above) and measured on both systems: +13 % over the hand-off with 256 callers on Windows, but −46 % (Windows) and −44 % (Linux) next to a busy thread pool, −32 % for good consumers alone on Linux. A posted operation waits for the ring's next completion. |
 | Admit the flows that proved short (a probation per call site) | What a flow did a thousand times says nothing of the next time. A table per site, and the same incident, later. |
 | Pump the ring from inside a managed wait | Covers cases 2 and 4 only, and runs continuations nested in a wait. The notification is kept to report, not to repair. |
 | Throw when ring code enters a wait | Sees managed waits only, and cannot know whether the wait will be long. Possible later as a development switch. |
