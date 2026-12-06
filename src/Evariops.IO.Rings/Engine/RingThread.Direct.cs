@@ -87,8 +87,7 @@ internal sealed partial class RingThread
         if (_engine.InFlight != 0 || !_callerDirect || _stopping || Waiting != 0
             || Volatile.Read(ref _shared.InboxHead) is not null || Volatile.Read(ref _shared.UnconsumedDirect) != 0)
             return CallerDirectStart.Refused;
-        // A slow device (this ring's), or a starved thread pool (the pool's): the I/O ring for a second
-        long offUntil = Math.Max(Volatile.Read(ref _shared.DirectOffUntil), Volatile.Read(ref Pool.CallerDirectOffUntil));
+        long offUntil = Volatile.Read(ref _shared.DirectOffUntil);
         if (offUntil != 0 && Stopwatch.GetTimestamp() < offUntil)
             return CallerDirectStart.Refused;
         if (Volatile.Read(ref _shared.DirectClaim) != 0 || Interlocked.CompareExchange(ref _shared.DirectClaim, 1, 0) != 0)

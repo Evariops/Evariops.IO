@@ -227,12 +227,6 @@ public sealed record RingPoolOptions
     internal double RingGrowBusy { get; init; } = 0.6;
 
     /// <summary>
-    /// <see cref="ResumeMode.ThreadPool"/>: a starved thread pool stops the callers' direct calls for a second
-    /// (<see cref="RingPool.CallerDirectOffUntil"/>). Internal: on by default, off for A/B measurements.
-    /// </summary>
-    internal bool CallerDirectOffOnStall { get; init; } = true;
-
-    /// <summary>
     /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
     /// not only from the time it did not wait for work. With io_uring the ring submits and completes in the call it sleeps
     /// in, and the kernel's share is most of an operation's cost on a fast device; a direct call counted as a wait for the
@@ -702,14 +696,6 @@ public sealed class RingPool : IAsyncDisposable
     private readonly bool[] _watchReported;
     private long _heldServiceRings;  // bit i: service ring i is held (rings beyond 64 are not marked)
     internal long ServiceRingHoldReports;
-
-    /// <summary>
-    /// <see cref="ResumeMode.ThreadPool"/>: callers make no direct call, in the whole pool, until this time. Set when a ring
-    /// sees the thread pool start nothing it handed over: a caller's direct call blocks its worker, and at 256 callers
-    /// they fed on each other (their rings idle, so more direct calls): one pass in three ran 95 % of its reads as direct
-    /// calls and read 128K blocks per second instead of 620K, with a p99 of 110 ms (Windows).
-    /// </summary>
-    internal long CallerDirectOffUntil;
 
     private void WatchServiceRing(int i, long now, long paused)
     {
