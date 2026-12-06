@@ -22,6 +22,8 @@ internal static partial class Quick
         yield return new("cdm.rnd.write.q32.ring", "CDM RND4K Q32T1 write · one code ring, 32 in flight", () => Cdm(CdmKind.RandomWrite, depth: 32, flows: 1, onRing: true));
         yield return new("cdm.rnd.read.t16q32", "RND4K read · 16 flows x 32 in flight, default pool", () => Cdm(CdmKind.RandomRead, depth: 32, flows: 16, onRing: false));
         yield return new("cdm.rnd.write.t16q32", "RND4K write · 16 flows x 32 in flight, default pool", () => Cdm(CdmKind.RandomWrite, depth: 32, flows: 16, onRing: false));
+        yield return new("cdm.rnd.read.t16q32.ring", "RND4K read · 16 flows x 32 in flight, each on a code ring", () => Cdm(CdmKind.RandomRead, depth: 32, flows: 16, onRing: true, rings: 16));
+        yield return new("cdm.rnd.write.t16q32.ring", "RND4K write · 16 flows x 32 in flight, each on a code ring", () => Cdm(CdmKind.RandomWrite, depth: 32, flows: 16, onRing: true, rings: 16));
         yield return new("cdm.rnd.read.q1", "CDM RND4K Q1T1 read · one flow, one at a time (latency = 1/IOPS)", () => Cdm(CdmKind.RandomRead, depth: 1, flows: 1, onRing: false));
         yield return new("cdm.rnd.write.q1", "CDM RND4K Q1T1 write · one flow, one at a time (latency = 1/IOPS)", () => Cdm(CdmKind.RandomWrite, depth: 1, flows: 1, onRing: false));
         yield return new("cdm.rnd.mix.q1", "CDM RND4K Q1T1 mix 70/30 · one flow, one at a time", () => Cdm(CdmKind.RandomMix, depth: 1, flows: 1, onRing: false));
@@ -31,7 +33,7 @@ internal static partial class Quick
 
     private static bool IsCdmBandwidth(string id) => id.StartsWith("cdm.seq");
 
-    private static Setup Cdm(CdmKind kind, int depth, int flows, bool onRing)
+    private static Setup Cdm(CdmKind kind, int depth, int flows, bool onRing, int rings = 1)
     {
         bool sequential = kind is CdmKind.SeqRead or CdmKind.SeqWrite;
         bool writes = kind is CdmKind.SeqWrite or CdmKind.RandomWrite or CdmKind.RandomMix;
@@ -39,7 +41,7 @@ internal static partial class Quick
         // On a raw device that keeps no data, the writes go there too; on a file system, to the write file
         string readPath = s_data;
         string writePath = s_rawDevice is not null ? s_data : s_write;
-        RingPool pool = NewPool(onRing ? new RingPoolOptions { Rings = 1 } : new RingPoolOptions());
+        RingPool pool = NewPool(onRing ? new RingPoolOptions { Rings = rings } : new RingPoolOptions());
         RingFile reader = RingFile.Open(readPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: pool);
         RingFile? writer = writes ? RingFile.Open(writePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool) : null;
         long readLength = s_rawDevice?.Bytes ?? new FileInfo(readPath).Length;
