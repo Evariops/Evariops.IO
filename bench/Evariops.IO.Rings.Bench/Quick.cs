@@ -74,7 +74,7 @@ internal static partial class Quick
 
         s_write = Path.Combine(dir, "write-uncached.bin");
         bool Wants(params string[] prefixes) => filter is not null && filter.Split(',').Any(f => prefixes.Any(p => f.StartsWith(p)));
-        if (filter is null || Wants("iocp", "def", "i.", "linux", "commit", "append", "adaptive", "starved", "gc"))
+        if (filter is null || Wants("iocp", "def", "i.", "linux", "commit", "append", "adaptive", "starved", "gc", "cdm"))
         {
             TestData.Ensure(s_write, (long)Sizes.WriteGiB << 30);
             s_writeOffsets = TestData.RandomBlockOffsets((long)Sizes.WriteGiB << 30, 2 << 20, seed: 12);
@@ -329,6 +329,8 @@ internal static partial class Quick
         foreach (QuickCase c in LinuxCases())
             yield return c;
         foreach (QuickCase c in ConsumerCases())
+            yield return c;
+        foreach (QuickCase c in CdmCases())
             yield return c;
     }
 
@@ -641,7 +643,7 @@ internal static partial class Quick
         });
     }
 
-    private static bool IsBandwidth(string id) => id.StartsWith("s2") || id.StartsWith("stream.") || id.StartsWith("i.scan") || id.StartsWith("def.scan") || id.StartsWith("def.writer") || id.StartsWith("def.create");
+    private static bool IsBandwidth(string id) => IsCdmBandwidth(id) || id.StartsWith("s2") || id.StartsWith("stream.") || id.StartsWith("i.scan") || id.StartsWith("def.scan") || id.StartsWith("def.writer") || id.StartsWith("def.create");
 
     // ---- Stream adapters ------------------------------------------------------------------------
 
