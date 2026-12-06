@@ -1057,10 +1057,9 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     public async Task A_service_ring_that_a_synchronous_wait_holds_gets_no_new_callers_and_the_report_says_why()
     {
         using var listener = new Listener();
-        // Every ring active, no direct call of a ring, and no spill: the deadlock happens every time (with them it depends
-        // on the load and the moment: a ring left aside sends the read elsewhere, an idle ring completes it as it is
-        // issued, a loaded ring spills it to a less loaded one, which completes it)
-        var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false, SpillOps = 0 });
+        // Every ring active, and no direct call of a ring: the deadlock happens every time (with them it depends on the
+        // load and the moment: a ring left aside sends the read elsewhere, an idle ring completes it as it is issued)
+        var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false });
         using RingFile file = RingFile.Open(_path, pool: pool);
         await Warm(file);
 

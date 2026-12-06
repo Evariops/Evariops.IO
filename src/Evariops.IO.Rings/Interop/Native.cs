@@ -214,18 +214,6 @@ internal static class Native
         }
     }
 
-    /// <summary>Overlapped positional I/O on a handle opened with FILE_FLAG_OVERLAPPED: the OVERLAPPED must outlive the operation.</summary>
-    public static unsafe int ReadFileOverlapped(nint handle, nint buffer, uint length, NativeOverlapped* overlapped) =>
-        ReadFileRaw(handle, buffer, length, null, overlapped);
-
-    public static unsafe int WriteFileOverlapped(nint handle, nint buffer, uint length, NativeOverlapped* overlapped) =>
-        WriteFileRaw(handle, buffer, length, null, overlapped);
-
-    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
-    public static extern unsafe int GetOverlappedResult(nint handle, NativeOverlapped* overlapped, out uint transferred, int wait);
-
-    public const int ERROR_IO_PENDING = 997;
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int WriteFile(nint handle, nint buffer, uint length, ref uint written, ref NativeOverlapped overlapped)
     {

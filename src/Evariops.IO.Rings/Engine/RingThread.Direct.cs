@@ -33,16 +33,7 @@ internal sealed partial class RingThread
         if (op.WantsBuffer && op.Buffer < 0)
             op.Buffer = TakeBuffer();
         nint memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
-        int hr, transferred;
-        if (_directPollTicks > 0 && !op.WriteThrough && !linux && Pool.TryBeginPoll())
-        {
-            (hr, transferred) = DirectPolled(op.Kind, op.File.HandleFor(this), memory, op.Offset, op.Length);
-            Pool.EndPoll();
-        }
-        else
-        {
-            (hr, transferred) = Call(op.Kind, handle, memory, op.Offset, op.Length, op.WriteThrough, op.FlushMode);
-        }
+        (int hr, int transferred) = Call(op.Kind, handle, memory, op.Offset, op.Length, op.WriteThrough, op.FlushMode);
         ReleaseDirectClaim(); // before the completion: the awaiter it resumes may issue the next direct call
 
         long t1 = Stopwatch.GetTimestamp();
@@ -176,46 +167,6 @@ internal sealed partial class RingThread
         OperatingSystem.IsLinux()
             ? DirectLinux(kind, (int)handle, memory, offset, length, writeThrough, flushMode)
             : DirectWindows(kind, handle, memory, offset, length);
-
-    private nint _pollEvent; // Windows: the event of a polled direct call, waited on once its poll gives up (DirectPolled)
-
-    /// <summary>
-    /// Windows: the direct call issued on the ring's overlapped handle, then its OVERLAPPED polled until the I/O manager
-    /// writes the status there, <see cref="RingPoolOptions.DirectPoll"/> at most (the event after that): the thread does
-    /// not sleep in the kernel and wait to be woken for each operation, as a synchronous ReadFile does.
-    /// </summary>
-    private unsafe (int Status, int Bytes) DirectPolled(OpKind kind, nint handle, nint memory, long offset, int length)
-    {
-        if (_pollEvent == 0)
-            _pollEvent = CreateEventW(0, 1, 0, 0);
-        NativeOverlapped overlapped = default;
-        overlapped.OffsetLow = (int)offset;
-        overlapped.OffsetHigh = (int)(offset >> 32);
-        overlapped.EventHandle = _pollEvent;
-        int ok = kind == OpKind.Write
-            ? WriteFileOverlapped(handle, memory, (uint)length, &overlapped)
-            : ReadFileOverlapped(handle, memory, (uint)length, &overlapped);
-        if (ok == 0)
-        {
-            int error = Marshal.GetLastPInvokeError();
-            if (error != ERROR_IO_PENDING)
-                return (unchecked((int)0x80070000 | error), 0);
-            long until = Stopwatch.GetTimestamp() + _directPollTicks;
-            while (Volatile.Read(ref overlapped.InternalLow) == StatusPending)
-            {
-                if (Stopwatch.GetTimestamp() > until)
-                    break; // a slow device: GetOverlappedResult waits on the event
-                Thread.SpinWait(4);
-            }
-        }
-
-        // Completed (or waited for here): the status and the count, as Win32 says them
-        if (GetOverlappedResult(handle, &overlapped, out uint transferred, 1) == 0)
-            return (unchecked((int)0x80070000 | Marshal.GetLastPInvokeError()), (int)transferred);
-        return (0, (int)transferred);
-    }
-
-    private const nint StatusPending = 0x103;
 
     private static (int Status, int Bytes) DirectWindows(OpKind kind, nint handle, nint memory, long offset, int length)
     {

@@ -67,7 +67,6 @@ internal sealed partial class RingThread
     private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
     private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
-    private readonly long _directPollTicks; // Windows: a direct call is polled this long before it waits (0: a synchronous call)
     private int _soloStreak;
 
     // Admission
@@ -243,7 +242,6 @@ internal sealed partial class RingThread
         _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
-        _directPollTicks = (long)(options.DirectPoll.TotalSeconds * Stopwatch.Frequency);
         _priority = options.Priority;
         _opsCap = 4 * _depth + 64;
         _maxRegistered = RegisteredOps(_depth);
@@ -287,21 +285,6 @@ internal sealed partial class RingThread
 
     /// <summary>Operations in the kernel (read from any thread: approximate).</summary>
     public int InFlight => _engine.InFlight;
-
-    /// <summary>Ring thread: operations in the kernel, built and not submitted yet, or waiting for a slot.</summary>
-    internal int Load => _engine.InFlight + _engine.Unsubmitted + _slotWaits.Count;
-
-    private int _spillCursor;
-
-    /// <summary>Ring thread: the next of the <paramref name="others"/> other rings to send a loaded ring's operation to (RingPool.Spill).</summary>
-    internal int NextSpill(int others)
-    {
-        int k = _spillCursor + 1;
-        if (k >= others)
-            k = 0;
-        _spillCursor = k;
-        return k;
-    }
 
     /// <summary>Operations waiting for this ring (read from any thread: approximate).</summary>
     public int Waiting => (int)(Volatile.Read(ref _shared.PostedOps) - Volatile.Read(ref _takenOps)) + Volatile.Read(ref _slotWaits.Count) + Volatile.Read(ref _bufferWaits.Count);

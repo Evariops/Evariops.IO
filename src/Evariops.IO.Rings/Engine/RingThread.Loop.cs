@@ -150,9 +150,6 @@ internal sealed partial class RingThread
             if (_threadHandle != 0)
                 CloseHandle(_threadHandle);
             _threadHandle = 0;
-            if (_pollEvent != 0)
-                CloseHandle(_pollEvent);
-            _pollEvent = 0;
             t_current = null;
             _exited.TrySetResult();
         }
