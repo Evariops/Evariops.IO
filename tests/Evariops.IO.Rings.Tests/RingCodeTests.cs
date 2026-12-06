@@ -524,6 +524,7 @@ public sealed class RingCodeTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
         using RingFile file = RingFile.Open(_path, pool: pool);
+        int underRingContext = 0;
         int[] onServiceRing = await Task.WhenAll(Enumerable.Range(0, 8).Select(f => Task.Run(async () =>
         {
             int count = 0;
@@ -531,13 +532,19 @@ public sealed class RingCodeTests : IAsyncLifetime
             {
                 using IoLease lease = await file.ReadAsync(((f + i) % Blocks) * 4096L, 4096);
                 if (RingThread.Current is { IsCodeRing: false })
+                {
                     count++;
+                    // Without the ring's context: what this code awaits next does not come back to the ring on its own
+                    if (SynchronizationContext.Current is RingSynchronizationContext)
+                        Interlocked.Increment(ref underRingContext);
+                }
             }
 
             return count;
         })));
 
         Assert.True(onServiceRing.Sum() > 0, "no continuation resumed inline on a service ring");
+        Assert.Equal(0, underRingContext);
         Assert.True(pool.GetStatistics().InlineContinuations > 0);
         Assert.Empty(pool.CodeRings);
     }
