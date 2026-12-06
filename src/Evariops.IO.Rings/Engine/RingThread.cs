@@ -48,7 +48,8 @@ internal sealed partial class RingThread
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
     private long _noInlineUntil;
-    private int _collectionsSeen;          // garbage collections so far, as last read by this ring
+    private readonly bool _callerDirectOffOnStall; // a starved thread pool stops the callers' direct calls (RingPool.CallerDirectOffUntil)
+    private int _collectionsSeen;         // garbage collections so far, as last read by this ring
     private int _collectionsObserved;      // the same, when this ring last thought the thread pool had stopped
     private long _handedOver;              // continuations this thread handed to the thread pool (every kind)
     private long _captureStamp;            // when this ring last asked for a drainer
@@ -228,6 +229,7 @@ internal sealed partial class RingThread
         _overrunTicks = _inlineBudget * OverrunFactor;
         _debtFactor = options.InlineDebtFactor;
         _denseOps = options.InlineDenseOps;
+        _callerDirectOffOnStall = options.CallerDirectOffOnStall;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a

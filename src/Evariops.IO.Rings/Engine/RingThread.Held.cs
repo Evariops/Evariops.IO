@@ -106,7 +106,8 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Any thread: reports this code ring if a piece of ring code has held it for longer than <see cref="ReportTicks"/>,
-    /// once per piece (whoever looks first). Cheap when it is not held: one read.
+    /// once per piece (whoever looks first), the collector's pauses since the ring's last regulation not counted (as
+    /// <see cref="LeaveCode"/> does). Cheap when it is not held: one read.
     /// </summary>
     internal void ReportIfHeld()
     {
@@ -114,7 +115,10 @@ internal sealed partial class RingThread
         if (since == 0)
             return;
         long now = Stopwatch.GetTimestamp();
-        if (now - since > ReportTicks && Volatile.Read(ref _shared.ReportedSince) != since
+        if (now - since <= ReportTicks)
+            return;
+        long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
+        if (held > ReportTicks && Volatile.Read(ref _shared.ReportedSince) != since
             && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
             ReportHold(since, now, ongoing: true);
     }

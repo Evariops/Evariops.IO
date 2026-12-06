@@ -992,9 +992,20 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
                 onRing = RingThread.Current is { IsCodeRing: false };
             if (onRing)
             {
+                // Held until a peer reported it (5 s at most), then a little longer: a fixed 300 ms was not always
+                // enough for a peer to run its watch while the first suite of a fresh process loads every processor
                 Volatile.Write(ref heldOnRing, true);
-                Thread.Sleep(300);
+                var held = Stopwatch.StartNew();
+                while (held.ElapsedMilliseconds < 5000 && !ReportedWhileHeld())
+                    Thread.Sleep(10);
+                Thread.Sleep(50);
             }
+        }
+
+        bool ReportedWhileHeld()
+        {
+            lock (listener.Held)
+                return listener.Held.Exists(h => h.Ongoing);
         }
 
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

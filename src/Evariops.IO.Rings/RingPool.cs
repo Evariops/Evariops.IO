@@ -227,6 +227,12 @@ public sealed record RingPoolOptions
     internal double RingGrowBusy { get; init; } = 0.6;
 
     /// <summary>
+    /// <see cref="ResumeMode.ThreadPool"/>: a starved thread pool stops the callers' direct calls for a second
+    /// (<see cref="RingPool.CallerDirectOffUntil"/>). Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool CallerDirectOffOnStall { get; init; } = true;
+
+    /// <summary>
     /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
     /// not only from the time it did not wait for work. With io_uring the ring submits and completes in the call it sleeps
     /// in, and the kernel's share is most of an operation's cost on a fast device; a direct call counted as a wait for the
@@ -434,6 +440,7 @@ public sealed class RingPool : IAsyncDisposable
         _scanWindows = new ScanWindow?[Math.Max(2, Options.Rings)];
         _watchTurns = new long[_rings.Length];
         _watchSince = new long[_rings.Length];
+        _watchPaused = new long[_rings.Length];
         _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
@@ -651,31 +658,32 @@ public sealed class RingPool : IAsyncDisposable
     // The watch of the code rings (RingThread.Held): one ring at a time looks at them, once per period
     private static readonly long s_watchPeriod = Stopwatch.Frequency / 100;
     private long _nextWatch;
-    private int _watchCollections;
 
     /// <summary>
     /// Any ring, at its regulation (every 64 turns, and after each sleep: at least once a second): every 10 ms one of them
-    /// reports the code rings that their code holds for long. Not right after a collection, which stopped them all.
-    /// True when this ring watched.
+    /// reports the rings that their code holds for long. True when this ring watched.
     /// </summary>
+    /// <remarks>
+    /// A collection stops every thread: a ring that made no progress during its pause is not held. The collector's pause
+    /// time since a ring was first seen without progress is taken off how long it looks held. Before, the watch skipped
+    /// its turn after any collection: under frequent collections (other code allocating) it never ran, and a service ring
+    /// held for 5 s went unreported.
+    /// </remarks>
     internal bool WatchCodeRings(long now)
     {
         long next = Volatile.Read(ref _nextWatch);
         if (now < next || Interlocked.CompareExchange(ref _nextWatch, now + s_watchPeriod, next) != next)
             return false;
-        int collections = GC.CollectionCount(0);
-        if (collections != Volatile.Read(ref _watchCollections))
-        {
-            Volatile.Write(ref _watchCollections, collections);
-            return true;
-        }
-
+        long paused = PausedTicks();
         for (int i = 0; i < _codeRings.Length; i++)
             Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
         for (int i = 0; i < _rings.Length; i++)
-            WatchServiceRing(i, now);
+            WatchServiceRing(i, now, paused);
         return true;
     }
+
+    /// <summary>The collector's total pause time so far, in <see cref="Stopwatch"/> ticks.</summary>
+    internal static long PausedTicks() => (long)(GC.GetTotalPauseDuration().Ticks * ((double)Stopwatch.Frequency / TimeSpan.TicksPerSecond));
 
     // ---- Service rings held by the ordinary code they resumed inline (the default mode) ----
     // Nothing is written on the hot path for this: a ring that is not waiting for work and whose turns stopped advancing
@@ -690,11 +698,20 @@ public sealed class RingPool : IAsyncDisposable
     // at most). No thread of its own watches.
     private readonly long[] _watchTurns;     // the turns and direct calls of each service ring at the watch that first saw that count
     private readonly long[] _watchSince;     // when that watch was
+    private readonly long[] _watchPaused;    // the collector's total pause time then (PausedTicks)
     private readonly bool[] _watchReported;
     private long _heldServiceRings;  // bit i: service ring i is held (rings beyond 64 are not marked)
     internal long ServiceRingHoldReports;
 
-    private void WatchServiceRing(int i, long now)
+    /// <summary>
+    /// <see cref="ResumeMode.ThreadPool"/>: callers make no direct call, in the whole pool, until this time. Set when a ring
+    /// sees the thread pool start nothing it handed over: a caller's direct call blocks its worker, and at 256 callers
+    /// they fed on each other (their rings idle, so more direct calls): one pass in three ran 95 % of its reads as direct
+    /// calls and read 128K blocks per second instead of 620K, with a p99 of 110 ms (Windows).
+    /// </summary>
+    internal long CallerDirectOffUntil;
+
+    private void WatchServiceRing(int i, long now, long paused)
     {
         RingThread ring = _rings[i];
         long turns = Volatile.Read(ref ring.Turns) + Volatile.Read(ref ring.DirectOps);
@@ -702,12 +719,14 @@ public sealed class RingPool : IAsyncDisposable
         {
             _watchTurns[i] = turns;
             _watchSince[i] = now;
+            _watchPaused[i] = paused;
             _watchReported[i] = false;
             MarkHeld(i, held: false);
             return;
         }
 
-        long held = now - _watchSince[i]; // no turn since that watch, and not waiting for work: held at least that long
+        // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses
+        long held = now - _watchSince[i] - (paused - _watchPaused[i]);
         if (held < RingThread.ReportTicks)
             return;
         MarkHeld(i, held: true);
@@ -715,7 +734,7 @@ public sealed class RingPool : IAsyncDisposable
         {
             _watchReported[i] = true;
             Interlocked.Increment(ref ServiceRingHoldReports);
-            RingEvents.Log.OrdinaryCodeHeld(Id, i, Stopwatch.GetElapsedTime(_watchSince[i], now).TotalMilliseconds, ongoing: true, null, ring.NotSubmitted);
+            RingEvents.Log.OrdinaryCodeHeld(Id, i, held * 1000.0 / Stopwatch.Frequency, ongoing: true, null, ring.NotSubmitted);
         }
     }
 

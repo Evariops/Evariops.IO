@@ -361,11 +361,11 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
 | Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
 | Garbage collections not charged | both | — | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). |
-| Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). |
+| Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
 | Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
 | Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
-| Direct call of the caller (`ResumeMode.ThreadPool`) | both | 4 probes, penalty 16 | No thread hop for a solo flow when every continuation goes to the pool. |
+| Direct call of the caller (`ResumeMode.ThreadPool`) | both | 4 probes, penalty 16, off for 1 s when the thread pool stalls | No thread hop for a solo flow when every continuation goes to the pool (1 caller: 9.9K → 11.6K reads/s, a third of the CPU). Without the stop, at 256 callers the direct calls blocked the pool's workers and fed on each other (one pass in three at 128K reads/s instead of 620K). |
 | Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |
 | Busy from the threads' CPU time | Linux | per 20 ms | io_uring submits and completes in the call that sleeps: 16 callers 2.5M → 7.0M on a fast device. |
 | Preemption sample | Linux | 10 ms, rate 2, 1 s | A contended machine gets every ring. |
@@ -376,6 +376,12 @@ A list to keep the design in view: each one is justified by a measurement, and e
 Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, preemption sample,
 shared flushes; the registered files and buffers follow what each kernel offers): each one was measured on the
 system where it is on, and found useless or harmful on the other.
+
+**What resuming a continuation inline costs.** A clock read, a look at the table of faulty methods, the thread's
+reset flag, and the synchronization context set and put back. Profiled at 256 callers on the device without latency
+(14.8M reads/s at 1.03 µs of CPU per read): the clock read is 1.0 % of the samples, the benchmark's own reads
+included, and none of the others reaches 0.76 %; under 4 % of an operation in all. Most of the rest is the kernel
+(block layer and io_uring, about 70 %).
 
 **One dependency on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
 a private field the runtime raises when code sets a thread's name, priority or background state (the thread pool

@@ -75,7 +75,13 @@ internal sealed partial class RingThread
             }
 
             if (!_poolStalled)
+            {
                 PoolStalls++;
+                // Callers that block a worker in a direct call make it worse: none in the pool for a second
+                if (_callerDirect && _callerDirectOffOnStall)
+                    Volatile.Write(ref Pool.CallerDirectOffUntil, now + Stopwatch.Frequency);
+            }
+
             _poolStalled = true;
 
             // Nothing started for a hundred times as long: the pool's workers are blocked (starvation). Short of that
