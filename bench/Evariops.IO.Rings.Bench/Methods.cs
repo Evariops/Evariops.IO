@@ -213,6 +213,7 @@ internal static partial class Quick
         public readonly SafeFileHandle? Handle;
         public readonly MemoryMappedFile? Map;
         public readonly MemoryMappedViewAccessor? View;
+        public readonly FileStream? MapStream; // a mapped file written: the file under the view, flushed after it
 
         public WayIo(Way way, string path, bool write, int rings = 0, FileMode mode = FileMode.Open, FileOptions hint = FileOptions.RandomAccess, bool writeThrough = false)
         {
@@ -226,6 +227,13 @@ internal static partial class Quick
                     break;
                 case Way.RandomAccessAsync:
                     Handle = System.IO.File.OpenHandle(path, mode, Access, FileShare.Read, writeThrough ? FileOptions.Asynchronous | FileOptions.WriteThrough : FileOptions.Asynchronous);
+                    break;
+                case Way.MemoryMapped when write:
+                    // Durable writes through a view need the view flushed (FlushViewOfFile) and then the file
+                    // (FlushFileBuffers): the accessor's Flush alone leaves the pages for the system to write later
+                    MapStream = new FileStream(path, mode, FileAccess.ReadWrite, FileShare.ReadWrite);
+                    Map = MemoryMappedFile.CreateFromFile(MapStream, null, 0, MemoryMappedFileAccess.ReadWrite, HandleInheritability.None, leaveOpen: true);
+                    View = Map.CreateViewAccessor();
                     break;
                 case Way.MemoryMapped:
                     Map = MemoryMappedFile.CreateFromFile(path, mode);
@@ -274,14 +282,18 @@ internal static partial class Quick
                 await File.FlushAsync();
             else if (Handle is not null)
                 RandomAccess.FlushToDisk(Handle);
-            else
-                View?.Flush(); // the accessor's Flush (FlushViewOfFile): what the API offers
+            else if (View is not null)
+            {
+                View.Flush();                     // FlushViewOfFile: the view's pages written
+                MapStream?.Flush(flushToDisk: true); // FlushFileBuffers: durable
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
             View?.Dispose();
             Map?.Dispose();
+            MapStream?.Dispose();
             Handle?.Dispose();
             File?.Dispose();
             if (Pool is not null)
