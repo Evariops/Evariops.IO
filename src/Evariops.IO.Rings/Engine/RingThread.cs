@@ -235,9 +235,10 @@ internal sealed partial class RingThread
         _debtFactor = options.InlineDebtFactor;
         _denseOps = options.InlineDenseOps;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
-        // A service ring runs no code it did not admit, and makes no synchronous call for one caller (it would hold every
-        // other operation of the ring behind one device): callers make their own. In the inline modes (measurements),
-        // the code that resumes on a service ring is already there, and the ring calls as it did before the code rings.
+        // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
+        // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
+        // service ring runs no ordinary code and must not hold its other operations behind one device: callers make their
+        // own calls on their threads. Code rings always make theirs.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
         _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
         _shareFlushes = options.ShareFlushes;

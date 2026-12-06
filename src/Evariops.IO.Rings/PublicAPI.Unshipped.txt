@@ -52,8 +52,8 @@ Evariops.IO.Rings.RingPoolOptions.Depth.init -> void
 Evariops.IO.Rings.RingPoolOptions.Equals(Evariops.IO.Rings.RingPoolOptions? other) -> bool
 Evariops.IO.Rings.RingPoolOptions.QueueLimit.get -> int
 Evariops.IO.Rings.RingPoolOptions.QueueLimit.init -> void
-Evariops.IO.Rings.RingPoolOptions.ResumeOnThreadPool.get -> bool
-Evariops.IO.Rings.RingPoolOptions.ResumeOnThreadPool.init -> void
+Evariops.IO.Rings.RingPoolOptions.Resume.get -> Evariops.IO.Rings.ResumeMode
+Evariops.IO.Rings.RingPoolOptions.Resume.init -> void
 Evariops.IO.Rings.RingPoolOptions.RingPoolOptions() -> void
 Evariops.IO.Rings.RingPoolOptions.Rings.get -> int
 Evariops.IO.Rings.RingPoolOptions.Rings.init -> void
@@ -102,3 +102,6 @@ static Evariops.IO.Rings.RingPool.IsSupported.get -> bool
 static Evariops.IO.Rings.RingPool.Shared.get -> Evariops.IO.Rings.RingPool!
 static Evariops.IO.Rings.RingPoolOptions.operator !=(Evariops.IO.Rings.RingPoolOptions? left, Evariops.IO.Rings.RingPoolOptions? right) -> bool
 static Evariops.IO.Rings.RingPoolOptions.operator ==(Evariops.IO.Rings.RingPoolOptions? left, Evariops.IO.Rings.RingPoolOptions? right) -> bool
+Evariops.IO.Rings.ResumeMode
+Evariops.IO.Rings.ResumeMode.Ring = 0 -> Evariops.IO.Rings.ResumeMode
+Evariops.IO.Rings.ResumeMode.ThreadPool = 1 -> Evariops.IO.Rings.ResumeMode

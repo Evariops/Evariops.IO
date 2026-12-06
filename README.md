@@ -3,10 +3,17 @@
 Asynchronous disk I/O for .NET on the kernel's I/O ring: IoRing on Windows 11, io_uring on Linux.
 
 In .NET, every asynchronous file operation ends on the thread pool: the completion is handed to a worker, and your
-code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own, and resumes your code on that thread
-while it is short, without a thread hop; code that blocks or computes for long goes to the thread pool, and the
-library says which code it was. Code you start with `pool.Run` lives on a ring of its own: it always resumes there,
-and must never block. Operations allocate nothing, and I/O keeps going when the thread pool is busy or starved.
+code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own, and lets you choose where your code
+resumes, in one of three modes:
+
+- **Resume on the ring** (the default): your code resumes on the ring's thread while it is short, without a thread
+  hop; code that blocks or computes for long goes to the thread pool, and the library says which code it was.
+- **Resume on the thread pool** (`RingPoolOptions.Resume = ResumeMode.ThreadPool`): as with .NET's own file I/O, for
+  code after its awaits that you do not control.
+- **Ring code** (`pool.Run`): the code lives on a ring of its own, always resumes there, and must never block.
+
+Operations allocate nothing, a ring that waits for the device does not use a processor, and I/O keeps going when the
+thread pool is busy or starved.
 
 > **Status: preview (0.3.0-preview).** The API can still change. The package is not on NuGet yet: build it from
 > this repository.
@@ -84,10 +91,11 @@ It is not for you if:
 2. **Dispose every `IoLease` once, and soon.** A lease holds one of its ring's buffers.
 3. **Unbuffered files need aligned I/O.** Files open unbuffered by default: offsets, lengths and memory must be
    multiples of `file.Alignment`. Leases and `RingMemory` are aligned.
-4. **Expect to resume on a `Evariops.IO ring N` thread.** Code that is correct on any thread is correct there. Do not
-   block or compute for long right after an await: the library moves such code to the thread pool and reports it, but
-   the first time it holds a ring that other callers share. Code started with `pool.Run` stays on its ring: it must
-   never block.
+4. **Know where your code resumes.** By default, on a `Evariops.IO ring N` thread: code that is correct on any thread
+   is correct there, but do not block or compute for long right after an await (the library moves such code to the
+   thread pool and reports it, the first time after it held a ring that other callers share). With
+   `ResumeMode.ThreadPool`, on the thread pool, always. Ring code (`pool.Run`) stays on its ring: it must never block.
+   [docs/guide.md](docs/guide.md#where-your-code-runs) compares the three modes.
 
 ## Documentation
 

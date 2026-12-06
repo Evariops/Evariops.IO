@@ -31,7 +31,7 @@ public sealed class RingThreadStateTests : IAsyncLifetime
     /// <summary>What the second continuation sees on the ring, before and after the first one changed it.</summary>
     private async Task<(T Before, T After)> SeenAfterAnother<T>(Action change, Func<T> observe)
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, ExternalContinuations = ExternalContinuations.Adaptive });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(_path, pool: pool);
 
         // A continuation that is not resumed inline (the ring's first pieces are compiled on the way and count as an

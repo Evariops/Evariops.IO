@@ -488,7 +488,7 @@ public sealed class EdgeTests : IAsyncLifetime
     public async Task A_continuation_that_flows_its_context_follows_the_resumption_policy(bool alwaysOnThePool)
     {
         ExternalContinuations mode = alwaysOnThePool ? ExternalContinuations.ThreadPool : ExternalContinuations.Adaptive;
-        var pool = new RingPool(new RingPoolOptions { Rings = 1, ExternalContinuations = mode });
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 }.With(mode));
         if (!HungDevice.Works(pool))
         {
             await pool.DisposeAsync();
@@ -783,7 +783,7 @@ public sealed class EdgeTests : IAsyncLifetime
     [Fact]
     public async Task A_sparse_flow_keeps_its_pace_while_the_thread_pool_is_starved()
     {
-        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
         if (!HungDevice.Works(pool))
         {
             await pool.DisposeAsync();
@@ -874,7 +874,7 @@ public sealed class EdgeTests : IAsyncLifetime
     public async Task A_drainer_takes_back_the_continuations_of_every_pool()
     {
         await using var other = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
-        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
         if (!HungDevice.Works(pool))
         {
             await pool.DisposeAsync();
@@ -925,7 +925,7 @@ public sealed class EdgeTests : IAsyncLifetime
     public async Task A_continuation_registered_after_its_operation_completed_resumes_while_the_thread_pool_is_starved(bool handOff)
     {
         ExternalContinuations mode = handOff ? ExternalContinuations.ThreadPool : ExternalContinuations.Adaptive;
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, ExternalContinuations = mode });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(mode));
         using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         using var never = new CancellationTokenSource(); // a cancellable token: through the ring, no direct call

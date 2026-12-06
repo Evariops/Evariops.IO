@@ -189,9 +189,17 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(reads > 100, $"{hold}: only {reads} reads while ring code held its thread");
     }
 
-    /// <summary>The strict isolation (the hand-off, an option): a service ring runs no application code.</summary>
-    // The strict isolation, through its public option
-    private static RingPoolOptions Strict(RingPoolOptions options) => options with { ResumeOnThreadPool = true };
+    /// <summary>ResumeMode.ThreadPool, through its public option: a service ring runs no application code.</summary>
+    private static RingPoolOptions Strict(RingPoolOptions options) => options with { Resume = ResumeMode.ThreadPool };
+
+    [Fact]
+    public async Task The_resume_mode_is_the_ring_by_default_and_only_a_named_mode_is_accepted()
+    {
+        Assert.Equal(ResumeMode.Ring, new RingPoolOptions().Resume);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RingPool(new RingPoolOptions { Rings = 1, Resume = (ResumeMode)7 }));
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Resume = ResumeMode.ThreadPool });
+        Assert.Equal(ResumeMode.ThreadPool, pool.Options.Resume);
+    }
 
     [Theory]
     [MemberData(nameof(Holds))]
@@ -907,7 +915,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
         protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
         {
-            if (e.EventName == "ServiceRingHeld")
+            if (e.EventName == "OrdinaryCodeHeld")
             {
                 lock (Held)
                     Held.Add(((bool)e.Payload![3]!, (string)e.Payload[4]!, (string)e.Payload[5]!));
@@ -1079,7 +1087,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             {
                 Volatile.Write(ref heldOnRing, true);
 #pragma warning disable EVA1001 // the misbehavior under test
-                Load(4096).Wait(TimeSpan.FromSeconds(3)); // a deadlock of its ring, bounded so that the test can end
+                Load(4096).Wait(TimeSpan.FromSeconds(5)); // a deadlock of its ring, bounded so that the test can end
 #pragma warning restore EVA1001
             }
         }
@@ -1090,7 +1098,9 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task keepBusy = Task.WhenAll(Watcher(pool, file, done.Task), Busy(file, done.Task, flows: 8));
         Task bad = await OnAServiceRing(WaitsForItsRing, () => Volatile.Read(ref heldOnRing));
-        for (int wait = 0; wait < 100 && pool.HeldServiceRings == 0; wait++)
+        // Seen within 25 ms when the watchers run; up to a second or two when collections of a loaded test host make
+        // them skip their watch (seen once in a full suite on net8.0, 1 s was not enough)
+        for (int wait = 0; wait < 200 && pool.HeldServiceRings == 0; wait++)
             await Task.Delay(10);
         Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
         Assert.Equal(1, pool.HeldServiceRings);

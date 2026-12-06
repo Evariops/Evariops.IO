@@ -63,9 +63,9 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.True(seen["evariops.io.rings.operations"] >= 10, $"operations: {seen["evariops.io.rings.operations"]}");
         foreach (string name in new[]
         {
-            "evariops.io.rings.operations.in_flight", "evariops.io.rings.operations.waiting", "evariops.io.rings.operations.refused", "evariops.io.rings.continuations.inline",
-            "evariops.io.rings.continuations.handed_over", "evariops.io.rings.continuations.overruns", "evariops.io.rings.continuations.overrun_time",
-            "evariops.io.rings.service_rings.held", "evariops.io.rings.thread_pool.stalls", "evariops.io.rings.wait_timeouts",
+            "evariops.io.rings.operations.in_flight", "evariops.io.rings.operations.waiting", "evariops.io.rings.operations.refused", "evariops.io.rings.ordinary_code.inline",
+            "evariops.io.rings.ordinary_code.handed_over", "evariops.io.rings.ordinary_code.overruns", "evariops.io.rings.ordinary_code.overrun_time",
+            "evariops.io.rings.ordinary_code.held_rings", "evariops.io.rings.thread_pool.stalls", "evariops.io.rings.wait_timeouts", "evariops.io.rings.ring_code.held_rings",
         })
         {
             Assert.True(seen.ContainsKey(name), name);

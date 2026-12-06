@@ -32,7 +32,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task In_the_adaptive_mode_thread_pool_callers_with_short_continuations_resume_on_the_ring()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         int onRing = await Task.Run(async () =>
@@ -59,7 +59,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task In_the_adaptive_mode_a_continuation_that_blocks_a_ring_sends_the_next_ones_to_the_thread_pool()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         (bool blockedOnRing, int onRingAfterwards) = await Task.Run(async () =>
@@ -121,7 +121,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task In_the_adaptive_mode_awaiting_something_else_after_an_inline_resume_does_not_come_back_to_the_ring()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
         (bool onRingAfterRead, bool onRingAfterDelay) = await Task.Run(async () =>
@@ -314,7 +314,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         string path = NewContentFile(4 << 20);
         foreach (ExternalContinuations mode in new[] { ExternalContinuations.Adaptive, ExternalContinuations.ThreadPool })
         {
-            await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = mode });
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(mode));
             using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
             await using RingLog log = file.CreateLog(2 << 20, 2 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
             byte[] record = new byte[256];
@@ -355,7 +355,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     {
         string path = NewContentFile(8 << 20);
         RingPool defaults = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 });
-        RingPool onThePool = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096, ExternalContinuations = ExternalContinuations.ThreadPool });
+        RingPool onThePool = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
         RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: defaults);
         RingFile other = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: onThePool);
         RingLog log = file.CreateLog(4 << 20, 4 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
@@ -467,7 +467,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task In_the_adaptive_mode_a_collection_during_an_inline_continuation_is_not_charged_to_it()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Adaptive });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         int onRing = 0;

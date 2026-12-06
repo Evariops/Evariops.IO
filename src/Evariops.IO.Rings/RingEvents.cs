@@ -17,8 +17,8 @@ internal sealed class RingEvents : EventSource
     }
 
     /// <summary>
-    /// Code that lives on a ring held that ring's thread: the other code of the ring, and its operations, waited for it.
-    /// <paramref name="ongoing"/>: it still holds it (reported by another thread); otherwise it has just returned.
+    /// Ring code (started with RingPool.Run) held its ring's thread: the other code of the ring, and its operations, waited
+    /// for it. <paramref name="ongoing"/>: it still holds it (reported by another thread); otherwise it has just returned.
     /// </summary>
     [NonEvent]
     public void RingCodeHeld(int pool, int ring, double milliseconds, bool ongoing, object? what)
@@ -27,32 +27,32 @@ internal sealed class RingEvents : EventSource
             RingCodeHeld(pool, ring, milliseconds, ongoing, Describe(what));
     }
 
-    [Event(1, Level = EventLevel.Warning, Message = "Code that lives on ring {1} of pool {0} held its thread for {2:N1} ms (still holding it: {3}): {4}. Code started with RingPool.Run must not block nor compute for long.")]
+    [Event(1, Level = EventLevel.Warning, Message = "Ring code on ring {1} of pool {0} held its thread for {2:N1} ms (still holding it: {3}): {4}. Code started with RingPool.Run must not block nor compute for long.")]
     private void RingCodeHeld(int pool, int ring, double milliseconds, bool ongoing, string code) =>
         WriteEvent(1, pool, ring, milliseconds, ongoing, code);
 
     /// <summary>
-    /// Ordinary code that resumed inline on a service ring held that ring's thread: the ring's other callers and
-    /// operations waited for it, and the pool routes new operations to the other rings meanwhile. Reported by another
-    /// ring while it lasts (the code is not known then), and by the ring itself, with the code's name, when it returns.
+    /// Ordinary code resumed on a ring (ResumeMode.Ring) held that ring's thread: the ring's other callers and operations
+    /// waited for it, and the pool routes new operations to the other rings meanwhile. Reported by another ring while it
+    /// lasts (the code is not known then), and by the ring itself, with the code's name, when it returns.
     /// <paramref name="issued"/>: operations that code issued on the ring meanwhile; with the ring still held, a synchronous
     /// wait for one of them is likely, which never ends (the ring that would complete it is the one held).
     /// </summary>
     [NonEvent]
-    public void ServiceRingHeld(int pool, int ring, double milliseconds, bool ongoing, object? what, int issued)
+    public void OrdinaryCodeHeld(int pool, int ring, double milliseconds, bool ongoing, object? what, int issued)
     {
         if (IsEnabled(EventLevel.Warning, EventKeywords.All))
         {
             string code = ongoing ? "code, or a direct call of the ring, that has not returned yet (code is named when it returns)" : Describe(what);
             string hint = ongoing && issued > 0
                 ? $"it issued {issued} operation(s) on this ring meanwhile: a synchronous wait for one of them (.Wait(), .Result) would never end"
-                : "ordinary code must not block nor compute for long after an await";
-            ServiceRingHeld(pool, ring, milliseconds, ongoing, code, hint);
+                : "ordinary code must not block nor compute for long after an await, or use ResumeMode.ThreadPool";
+            OrdinaryCodeHeld(pool, ring, milliseconds, ongoing, code, hint);
         }
     }
 
-    [Event(2, Level = EventLevel.Warning, Message = "Ring {1} of pool {0}, which serves ordinary callers, was held by the code it resumed for {2:N1} ms (still held: {3}): {4}; {5}.")]
-    private void ServiceRingHeld(int pool, int ring, double milliseconds, bool ongoing, string code, string hint) =>
+    [Event(2, Level = EventLevel.Warning, Message = "Ordinary code resumed on ring {1} of pool {0} held its thread for {2:N1} ms (still holding it: {3}): {4}; {5}.")]
+    private void OrdinaryCodeHeld(int pool, int ring, double milliseconds, bool ongoing, string code, string hint) =>
         WriteEvent(2, pool, ring, milliseconds, ongoing, code, hint);
 
     /// <summary>

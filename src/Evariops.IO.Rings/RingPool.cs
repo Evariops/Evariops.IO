@@ -14,32 +14,51 @@ internal enum LinuxBackend
     Threads,
 }
 
-/// <summary>Where the awaiter of an operation started outside the pool resumes.</summary>
+/// <summary>
+/// Where ordinary code resumes after it awaits an operation of the library (<see cref="RingPoolOptions.Resume"/>). Code
+/// started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>, the third mode, always resumes on its own ring,
+/// whatever this says (docs/guide.md, "Where your code runs").
+/// </summary>
+public enum ResumeMode
+{
+    /// <summary>
+    /// The default: on the ring that completed the operation, without a thread hop, while the code is short. Code that
+    /// blocks or computes for long holds that ring once, then is moved to the thread pool and reported, with its name.
+    /// </summary>
+    Ring,
+
+    /// <summary>
+    /// Always on the thread pool, as .NET's own file I/O does: a thread hop per completion, and no caller can delay
+    /// another. For code after its awaits that the application does not control, or a latency that must not depend on
+    /// the neighbours.
+    /// </summary>
+    ThreadPool,
+}
+
+/// <summary>The engine's view of where the awaiter of an operation started outside the pool resumes.</summary>
 internal enum ExternalContinuations
 {
     /// <summary>
     /// Always on the thread pool (its high-priority queue, like the I/O completions of .NET); on a thread of the
-    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring: the
-    /// strict isolation, public as <see cref="RingPoolOptions.ResumeOnThreadPool"/>.
+    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring:
+    /// <see cref="ResumeMode.ThreadPool"/>.
     /// </summary>
     ThreadPool,
 
     /// <summary>
-    /// Always inline on the ring thread, under the ring's context: the async flow moves onto the ring and
-    /// stays there. Fastest, but that code must never block. For measurements only.
+    /// Always inline on the ring thread, under the ring's context: the async flow moves onto the ring and stays there.
+    /// No protection: that code must never block. For measurements only (<see cref="RingPoolOptions.ResumeInlineAlways"/>).
     /// </summary>
     Inline,
 
     /// <summary>
-    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (the default; the backoff
-    /// by method for code that blocks, the debt on busy rings and the containment of a held ring protect the others).
-    /// A turn of the ring runs continuations inline for at most <see cref="RingPoolOptions.InlineBudget"/>
-    /// (100 µs; the rest of the turn goes to the thread pool); a continuation that runs longer than 4 budgets
-    /// suspends inlining on that ring for 100 times its duration. Short continuations (a lookup, a parse of
-    /// one block) cost no thread hop, long or blocking ones cannot hold a ring for more than about 1 % of its
-    /// time, and CPU-heavy consumers keep the whole thread pool. When the thread pool stops starting what a
-    /// ring hands to it (starvation), the ring keeps its continuations instead. The continuation runs without
-    /// the ring's context: unlike <see cref="Inline"/>, awaits of other things inside it do not come back
+    /// <see cref="ResumeMode.Ring"/>: inline on the ring thread while the ring has time for it, on the thread pool
+    /// otherwise (the backoff by method for code that blocks, the debt on busy rings and the containment of a held ring
+    /// protect the others). A turn of the ring runs continuations inline for at most
+    /// <see cref="RingPoolOptions.InlineBudget"/> (100 µs; the rest of the turn goes to the thread pool); a continuation
+    /// that runs longer than 4 budgets suspends inlining on that ring for 100 times its duration. When the thread pool
+    /// stops starting what a ring hands to it (starvation), the ring keeps its continuations instead. The continuation
+    /// runs without the ring's context: unlike <see cref="Inline"/>, awaits of other things inside it do not come back
     /// to the ring.
     /// </summary>
     Adaptive,
@@ -85,16 +104,17 @@ public sealed record RingPoolOptions
     public int QueueLimit { get; init; }
 
     /// <summary>
-    /// Where ordinary code resumes after it awaits an operation. Default false: on the ring that completed the operation,
-    /// without a thread hop, while it is short; code that blocks or computes for long is moved to the thread pool and
-    /// reported, after it held that ring once (docs/guide.md, "Where your code runs"). True: always on the thread pool,
-    /// as .NET's own file I/O does. No caller can then delay another, and code that waits synchronously for an operation
-    /// of this pool cannot deadlock a ring; each completion costs a thread hop: measured, 29 % fewer reads at 256 callers
-    /// on Windows (NVMe), 14 % to 18 % on Linux, about 40 % at 16 callers on a device that answers at once. For code
-    /// after its awaits that the application does not control, or a latency that must not depend on the neighbours.
-    /// Code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its ring.
+    /// Where ordinary code resumes after it awaits an operation of this pool. Default <see cref="ResumeMode.Ring"/>: on
+    /// the ring that completed the operation, without a thread hop, while it is short; code that blocks or computes for
+    /// long is moved to the thread pool and reported, after it held that ring once (docs/guide.md, "Where your code
+    /// runs"). <see cref="ResumeMode.ThreadPool"/>: always on the thread pool, as .NET's own file I/O does; no caller can
+    /// then delay another, and code that waits synchronously for an operation of this pool cannot deadlock a ring; each
+    /// completion costs a thread hop: measured, 29 % fewer reads at 256 callers on Windows (NVMe), 14 % to 18 % on Linux,
+    /// about 40 % at 16 callers on a device that answers at once. <see cref="RingPool.Shared"/> uses the default: to
+    /// choose, create a pool and pass it to <see cref="RingFile.Open"/>. Code started with
+    /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its own ring, in both modes.
     /// </summary>
-    public bool ResumeOnThreadPool { get; init; }
+    public ResumeMode Resume { get; init; }
 
     // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/design.md) ---
 
@@ -106,15 +126,27 @@ public sealed record RingPoolOptions
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
     /// <summary>
-    /// Where awaiters without a ring context resume. Default <see cref="ExternalContinuations.Adaptive"/>: on the service
-    /// ring that completed the operation while the continuation is short (100 µs of the ring's time per turn), on the
-    /// thread pool after one held the ring longer. Measured against <see cref="ExternalContinuations.ThreadPool"/> (the
-    /// hand-off, a ring that runs no code it did not admit): the same with 1 to 16 callers on a real disk, 1.01M against
-    /// 725K reads/s with 256 callers (Windows), 12.7M against 4M on a device that answers at once (Linux). The hand-off
-    /// stays as the strict isolation: no caller can delay another, and ordinary code that waits synchronously for its own
-    /// pool cannot deadlock a ring (docs/spec-ring-code.md).
+    /// Measurements only: ordinary code resumes inline on the ring, always, without budget nor protection (the code moves
+    /// onto the ring and stays there). Measured against <see cref="ResumeMode.Ring"/>: little more throughput (Windows
+    /// 1.05M against 1.01M reads/s at 256 callers), and none of its protections.
     /// </summary>
-    internal ExternalContinuations ExternalContinuations { get; init; } = ExternalContinuations.Adaptive;
+    internal bool ResumeInlineAlways { get; init; }
+
+    /// <summary>
+    /// The engine's mode, from <see cref="Resume"/> and <see cref="ResumeInlineAlways"/>. <see cref="ResumeMode.Ring"/>
+    /// measured against <see cref="ResumeMode.ThreadPool"/>: the same with 1 to 16 callers on a real disk, 1.01M against
+    /// 725K reads/s with 256 callers (Windows), 12.7M against 4M on a device that answers at once (Linux).
+    /// </summary>
+    internal ExternalContinuations ExternalContinuations =>
+        ResumeInlineAlways ? ExternalContinuations.Inline : Resume == ResumeMode.ThreadPool ? ExternalContinuations.ThreadPool : ExternalContinuations.Adaptive;
+
+    /// <summary>Tests and benchmark: these options with the engine's mode set (through <see cref="Resume"/>, or the measurement mode).</summary>
+    internal RingPoolOptions With(ExternalContinuations mode) => mode switch
+    {
+        ExternalContinuations.Inline => this with { Resume = ResumeMode.Ring, ResumeInlineAlways = true },
+        ExternalContinuations.ThreadPool => this with { Resume = ResumeMode.ThreadPool, ResumeInlineAlways = false },
+        _ => this with { Resume = ResumeMode.Ring, ResumeInlineAlways = false },
+    };
 
     /// <summary>
     /// Direct I/O: a ring that has nothing in flight and receives single operations one after the other (a commit
@@ -201,10 +233,12 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Adaptive spin: a ring with several operations in flight polls for about as long as its next event usually
     /// takes, when that is at most this long (a fast device); a slower one sleeps. Only while the pool keeps rings
-    /// in reserve (<see cref="AdaptiveRings"/>): under full load the processors are better spent on continuations.
-    /// Zero: never. Linux only: the Windows I/O ring offers no way to look at its completion queue without popping.
+    /// in reserve (<see cref="AdaptiveRings"/>). Linux only: the Windows I/O ring offers no way to look at its completion
+    /// queue without popping. Default zero, never: a ring that waits does not use a processor. With 200 µs, 16 callers on
+    /// the 50 µs test bed read 17 % to 22 % more for twice the CPU per read (5.6 -> 11.9 µs), one flow with 32 reads in
+    /// flight was unstable, and nothing changed on a device that answers at once. Internal: for A/B measurements.
     /// </summary>
-    internal TimeSpan AdaptiveSpinLimit { get; init; } = OperatingSystem.IsLinux() ? TimeSpan.FromMicroseconds(200) : TimeSpan.Zero;
+    internal TimeSpan AdaptiveSpinLimit { get; init; }
 
     /// <summary>Linux: io-wq workers a ring may have for requests the kernel cannot issue without blocking (fsync...). 0: kernel default.</summary>
     internal int IoWorkersPerRing { get; init; } = 16;
@@ -235,10 +269,10 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(AdaptiveSpinLimit));
         if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
+        if (!Enum.IsDefined(Resume))
+            throw new ArgumentOutOfRangeException(nameof(Resume));
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
-        return ResumeOnThreadPool
-            ? this with { Rings = rings, ExternalContinuations = ExternalContinuations.ThreadPool }
-            : this with { Rings = rings };
+        return this with { Rings = rings };
     }
 }
 
@@ -279,7 +313,7 @@ internal readonly struct RingPoolStatistics
     /// <summary>Continuations of callers without a ring context that a ring ran inline (no thread hop).</summary>
     public long InlineContinuations { get; }
 
-    /// <summary>Continuations that a ring handed to the thread pool instead of running them (by default every continuation of code that does not live on a ring).</summary>
+    /// <summary>Continuations of ordinary code that a ring handed to the thread pool instead of running them: every one with <see cref="ResumeMode.ThreadPool"/>, the long or blocking ones with <see cref="ResumeMode.Ring"/>.</summary>
     public long HandedOverContinuations { get; }
 
     /// <summary>Inline continuations that held a ring for more than 400 µs: CPU-heavy or blocking code. Each one suspends inlining on its ring for 100 times its duration.</summary>
@@ -332,11 +366,12 @@ internal readonly struct RingPoolStatistics
 }
 
 /// <summary>
-/// The executor behind every <see cref="RingFile"/>: a few dedicated threads, each owning one kernel
-/// I/O ring (the Windows I/O ring, or io_uring on Linux). Service rings carry the operations of ordinary code and hand
-/// each completion to the thread pool: nothing a caller does after an await can delay another caller. Code started
-/// with <see cref="Run{T}(Func{ValueTask{T}})"/> lives on a ring of its own, issues its I/O straight into it and
-/// resumes inline when it completes: no thread hop, no allocation, and the duty never to block.
+/// The executor behind every <see cref="RingFile"/>: a few dedicated threads, each owning one kernel I/O ring (the
+/// Windows I/O ring, or io_uring on Linux). Code meets it in one of three modes. Ordinary code resumes after an await on
+/// the ring that completed its operation while it is short (<see cref="ResumeMode.Ring"/>, the default), or always on
+/// the thread pool (<see cref="ResumeMode.ThreadPool"/>, <see cref="RingPoolOptions.Resume"/>). Ring code, started with
+/// <see cref="Run{T}(Func{ValueTask{T}})"/>, lives on a ring of its own, issues its I/O straight into it and resumes
+/// there: no thread hop, no allocation, and the duty never to block.
 /// </summary>
 public sealed class RingPool : IAsyncDisposable
 {
@@ -556,8 +591,11 @@ public sealed class RingPool : IAsyncDisposable
     internal string DebugState => string.Join(Environment.NewLine, AllRings.Select(r => r.DebugState));
 
     /// <summary>
-    /// Runs <paramref name="body"/> on a ring of its own: a code ring, which hosts code started this way and carries
-    /// only its operations. The body's I/O is issued straight into that ring, and its awaits resume there inline.
+    /// Runs <paramref name="body"/> as ring code, the third mode (with <see cref="ResumeMode.Ring"/> and
+    /// <see cref="ResumeMode.ThreadPool"/> for ordinary code): on a ring of its own, a code ring, which hosts code started
+    /// this way and carries only its operations. The body's I/O is issued straight into that ring, and its awaits resume
+    /// there inline, whatever the pool's <see cref="RingPoolOptions.Resume"/>. The body must not block nor compute for
+    /// long between two awaits: it would hold its ring (counted and reported, never moved).
     /// </summary>
     public Task<T> Run<T>(Func<ValueTask<T>> body)
     {
@@ -684,7 +722,7 @@ public sealed class RingPool : IAsyncDisposable
         {
             _watchReported[i] = true;
             Interlocked.Increment(ref ServiceRingHoldReports);
-            RingEvents.Log.ServiceRingHeld(Id, i, Stopwatch.GetElapsedTime(_watchSince[i], now).TotalMilliseconds, ongoing: true, null, ring.NotSubmitted);
+            RingEvents.Log.OrdinaryCodeHeld(Id, i, Stopwatch.GetElapsedTime(_watchSince[i], now).TotalMilliseconds, ongoing: true, null, ring.NotSubmitted);
         }
     }
 
@@ -707,11 +745,27 @@ public sealed class RingPool : IAsyncDisposable
     {
         MarkHeld(index, held: false);
         Interlocked.Increment(ref ServiceRingHoldReports);
-        RingEvents.Log.ServiceRingHeld(Id, index, Stopwatch.GetElapsedTime(0, heldTicks).TotalMilliseconds, ongoing: false, what, 0);
+        RingEvents.Log.OrdinaryCodeHeld(Id, index, Stopwatch.GetElapsedTime(0, heldTicks).TotalMilliseconds, ongoing: false, what, 0);
     }
 
     /// <summary>Service rings held right now by the code they resumed (any thread: approximate).</summary>
     internal int HeldServiceRings => System.Numerics.BitOperations.PopCount((ulong)Volatile.Read(ref _heldServiceRings));
+
+    /// <summary>Code rings that their code holds right now, for more than 400 µs (any thread: approximate).</summary>
+    internal int HeldCodeRings
+    {
+        get
+        {
+            int held = 0;
+            for (int i = 0; i < _codeRings.Length; i++)
+            {
+                if (Volatile.Read(ref _codeRings[i]) is { IsHeld: true })
+                    held++;
+            }
+
+            return held;
+        }
+    }
 
     /// <summary>
     /// Code ring <paramref name="index"/>, created and started if it does not exist yet. Lock-free: whoever installs its

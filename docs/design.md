@@ -58,12 +58,17 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 
 ## Where continuations run
 
-**Code that lives on a ring** (started with `pool.Run`) always resumes on its code ring, inline, without a thread hop,
+Three modes, one vocabulary (docs/guide.md, "Where your code runs"): ordinary code resumed on the ring
+(`ResumeMode.Ring`, the default), ordinary code resumed on the thread pool (`ResumeMode.ThreadPool`), and ring code
+(`pool.Run`). Internally, *service rings* carry ordinary code and *code rings* host ring code; a ring is one or the
+other, never both.
+
+**Ring code** (started with `pool.Run`) always resumes on its code ring, inline, without a thread hop,
 and its operations go straight into that ring. Its continuations never run in parallel with each other and keep their
 thread. It must not block nor compute for long: when it does, it holds its ring, and only the code of that ring waits.
 A held ring says so (below).
 
-**Ordinary code** resumes on the service ring that completed its operation, inline, within a budget of 100 µs per turn
+**Ordinary code, resumed on the ring** resumes on the service ring that completed its operation, inline, within a budget of 100 µs per turn
 of the ring; beyond the budget, the rest of the turn goes to the thread pool's high-priority queue. Its next operation,
 issued on the ring's thread, goes into that ring: a flow of short continuations stays on one ring and never crosses
 threads. The `Post` of a context the awaiter captured is always made from the thread pool. What protects the other
@@ -80,14 +85,15 @@ callers of a ring, from the cheapest to the rarest case:
   of an overrun makes its ring hand over for a hundred times its excess. On 4 rings of 17 flows, 4 flows computing
   150 to 400 µs after each read halved the others before.
 - **A held service ring** (not waiting for work, no turn nor direct call for 25 ms) is seen by the ring that watches
-  the others every 10 ms, reported (`ServiceRingHeld`), and left out of the round robin until it moves again: a
+  the others every 10 ms, reported (`OrdinaryCodeHeld`), and left out of the round robin until it moves again: a
   deadlock of ordinary code on its own ring loses its new callers instead of collecting them.
 - **The thread's state** (name, priority, background) is put back after each continuation, as the thread pool does:
   the runtime flags the change, the ring reads the flag.
 
-The strict isolation of the first version of the contract (every continuation handed to the thread pool) remains as
-the option `RingPoolOptions.ResumeOnThreadPool`: nothing a caller does can delay another, for a thread hop per
-completion.
+**Ordinary code, resumed on the thread pool** (`ResumeMode.ThreadPool`, the strict isolation of the first version of
+the contract): every continuation is handed to the thread pool, nothing a caller does can delay another, for a thread
+hop per completion. The ring makes no synchronous call for one caller then: the caller makes it on its own thread when
+the ring is idle (`DirectGuard`, a claim per ring).
 
 - A ring counts every continuation it hands to the thread pool and every start. When the pool starts nothing for
   **100 ms**, library threads (`Evariops.IO continuations`, one per

@@ -1,13 +1,14 @@
 # Ring code by contract: a ring never waits for code it did not admit
 
-Status: implemented on the branch `ring-code-contract` (5 and 6 December 2026), steps 0 to 3, 6 and 7 of the
-[order of work](#order-of-work), and step 5 in part (registered buffers, `O_NOATIME`); the API (step 4) waits for its
-review. Five options were measured on both systems ([Results](#results)), and the default of ordinary code is the
-adaptive mode on service rings (option D), hardened against the regimes the campaign found
-([After the decision](#after-the-decision-d-hardened)). The hand-off of the first version of rule 2 (option C) remains
-as the strict isolation. It replaces "Rings and drivers", whose
-implementation is kept at the tag `prototype-ring-drivers` and whose measurements are in the
-[appendix](#appendix-what-the-prototype-measured). Where the measurements changed the proposal, the text says so.
+Status: implemented (5 and 6 December 2026). The three modes an application sees have their names in the API since
+6 December: ordinary code **resumed on the ring** (`ResumeMode.Ring`, the default, called option D or the adaptive
+mode in the campaign below), ordinary code **resumed on the thread pool** (`ResumeMode.ThreadPool`, option C, the
+hand-off of the first version of rule 2), and **ring code** (`pool.Run`). The letters A to E name the options of the
+campaign that chose between them ([Results](#results)); nothing else uses them. Resuming on the ring was hardened
+against the regimes the campaign found ([After the decision](#after-the-decision-d-hardened)), and validated on Windows
+on 6 December. This design replaces "Rings and drivers", whose implementation is kept at the tag
+`prototype-ring-drivers` and whose measurements are in the [appendix](#appendix-what-the-prototype-measured). Where the
+measurements changed the proposal, the text says so.
 
 - [Summary](#summary)
 - [The problem](#the-problem)
@@ -264,9 +265,9 @@ writer. That code is bounded, tested with the library, and blocks on nothing.
 When the thread pool is starved by blocking code elsewhere in the application, the continuations handed to it run on
 a thread of the library, as today (`PoolContinuations`), never on a ring.
 
-In `main`'s terms: the internal option `ExternalContinuations` takes the value `Adaptive` by default. `ThreadPool`
-(the strict isolation: every continuation handed over, and the callers make their own direct calls) is public as
-`RingPoolOptions.ResumeOnThreadPool` (API review, lot A); `Inline` remains internal, for the benchmarks.
+In the API: `RingPoolOptions.Resume` takes the value `ResumeMode.Ring` by default (the engine's `Adaptive`).
+`ResumeMode.ThreadPool` is the strict isolation: every continuation handed over, and the callers make their own direct
+calls. The engine's `Inline` (everything inline, no protection) remains internal, for the benchmarks.
 
 ### Rule 3: ring code is admitted by declaration, and answers for itself
 
@@ -377,7 +378,7 @@ ring code, cost 10 % on the fastest path (measured). Nothing is written for it o
 watches the code rings every 10 ms also looks at the service rings, and one that is not waiting for work and whose
 turns and direct calls have not advanced for 25 ms is held. Then:
 
-- it is reported while it lasts (event `ServiceRingHeld`, still held, without the code's name, which only the ring
+- it is reported while it lasts (event `OrdinaryCodeHeld`, still held, without the code's name, which only the ring
   knows), with a hint when it has operations built or waiting that it has not submitted: only the code holding it can
   have issued them, so a synchronous wait for one of them is likely, and never ends; and again, with the code's name,
   when the continuation returns (the overrun path);
@@ -385,7 +386,7 @@ turns and direct calls have not advanced for 25 ms is held. Then:
   for held code rings. Without that, a deadlock of ordinary code on its own ring (case 4 in its indirect form) froze the
   application progressively: every flow that passed through the round robin had one chance in N to land on the dead
   ring, for good (40 consumers out of 64 in 20 s, measured);
-- the instruments `evariops.io.rings.service_rings.held` (now) and `evariops.io.rings.continuations.overrun_time`.
+- the instruments `evariops.io.rings.ordinary_code.held_rings` (now) and `evariops.io.rings.ordinary_code.overrun_time`.
 
 The watchers are the rings that work: when every other ring sleeps, a held ring is seen within a second or two (a
 sleep lasts a second at most).
@@ -740,6 +741,8 @@ hot-path work after the merge). Until then, an A/B at 256 callers compares varia
 | Hand continuations over in batches (H1) | No gain with 256 callers (700K with and without): the cost is not the pool's queue. |
 | A service ring that spins for the operations coming back after a hand-off | Nothing with 1 and 16 callers (they come back after more than 30 µs), 7 % fewer reads with 256. |
 | Post to a sleeping ring with operations in flight without waking it | Built as the internal option `LazyWake` (option E above) and measured on both systems: +13 % over the hand-off with 256 callers on Windows, but −46 % (Windows) and −44 % (Linux) next to a busy thread pool, −32 % for good consumers alone on Linux. A posted operation waits for the ring's next completion. |
+| Spill the next operation of a loaded ring to an idle one (Windows, built and removed on 6 December) | One flow with 32 reads in flight on the NVMe drive: 136K → 216K reads/s, for 8.4 → 28.8 µs of CPU per read (1.1 → 6.2 cores busy): each read gained cost 64 µs of CPU, 7.6 times a normal read. It paid only because this machine's kernel spends 7.6 µs per read (BitLocker and an endpoint security agent); on Linux an earlier form took one flow from 1.34M to 0.51M. Large operations spread this way reached the drive out of order (14.6 → 11 GB/s). Against the rule kept since: a flow uses one processor at most, and a gain must not cost more than three times the CPU of a normal operation. |
+| Poll the completion of a ring's direct call instead of sleeping in the kernel (Windows, built and removed on 6 December) | One flow at queue depth 1: 58.9 → 54.8 µs per read, for 20 → 45 µs of CPU per read (0.35 → 0.8 core while the flow waits for the device): 370 µs of CPU per read gained, 18 times a normal read. A ring that waits does not use a processor. |
 | Admit the flows that proved short (a probation per call site) | What a flow did a thousand times says nothing of the next time. A table per site, and the same incident, later. |
 | Pump the ring from inside a managed wait | Covers cases 2 and 4 only, and runs continuations nested in a wait. The notification is kept to report, not to repair. |
 | Throw when ring code enters a wait | Sees managed waits only, and cannot know whether the wait will be long. Possible later as a development switch. |

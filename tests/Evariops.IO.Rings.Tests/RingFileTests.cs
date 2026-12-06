@@ -357,7 +357,7 @@ public sealed class RingFileTests : IAsyncLifetime
     [Fact]
     public async Task Inline_external_continuations_move_the_flow_onto_the_ring()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096, ExternalContinuations = ExternalContinuations.Inline });
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096 }.With(ExternalContinuations.Inline));
         using RingFile file = RingFile.Open(NewContentFile(64 * 1024), pool: pool);
         bool onRing = await Task.Run(async () =>
         {

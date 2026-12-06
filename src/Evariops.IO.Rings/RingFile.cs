@@ -278,7 +278,7 @@ public sealed class RingFile : IDisposable
     /// offsets, lengths and memory must be multiples of <see cref="Alignment"/>. Never mix buffered and unbuffered
     /// access to one file.
     /// </param>
-    /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>).</param>
+    /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>, which resumes ordinary code on the ring, <see cref="ResumeMode.Ring"/>): pass a pool created with <see cref="RingPoolOptions.Resume"/> to choose the other mode.</param>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare? share = null, bool buffered = false, RingPool? pool = null)
     {

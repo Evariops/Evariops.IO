@@ -10,9 +10,9 @@ namespace Evariops.IO.Rings;
 /// Continuation machinery shared by every awaitable of the executor (a ring-aware
 /// <see cref="ManualResetValueTaskSourceCore{TResult}"/>). The rule that makes the executor cheap:
 /// a completion signaled on a ring thread resumes an awaiter of that same ring <b>inline</b>, with no
-/// allocation, no queue and no thread hop. Any other awaiter resumes on the thread pool: a ring runs no code it did
-/// not admit, not even the Post of a context the awaiter captured (the internal modes of
-/// <see cref="ExternalContinuations"/> that resume ordinary code inline stay for measurements).
+/// allocation, no queue and no thread hop: ring code always, ordinary code while it is short with
+/// <see cref="ResumeMode.Ring"/> (the default). Other awaiters resume on the thread pool, and so does the Post of a
+/// context an awaiter captured: a ring never runs an application's context.
 /// </summary>
 internal struct RingCompletionCore
 {

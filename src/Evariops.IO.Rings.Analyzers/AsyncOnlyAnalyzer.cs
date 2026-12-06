@@ -51,12 +51,12 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
 
     private static readonly DiagnosticDescriptor s_blockingRingCode = new(
         id: BlockingRingCodeId,
-        title: "Code that lives on a ring must not block",
-        messageFormat: "'{0}' blocks the thread of the ring this code lives on (RingPool.Run): the other code of that ring waits for it",
+        title: "Ring code must not block",
+        messageFormat: "'{0}' blocks the thread of the ring this ring code runs on (RingPool.Run): the other code of that ring waits for it",
         category: "Usage",
         defaultSeverity: DiagnosticSeverity.Warning,
         isEnabledByDefault: true,
-        description: "Code started with RingPool.Run resumes on its ring's thread, without a thread hop, on the condition that it never blocks nor computes for long: while it does, the ring's other code and its operations wait. Await an asynchronous API instead, or move the work outside RingPool.Run.");
+        description: "Ring code (started with RingPool.Run) resumes on its ring's thread, without a thread hop, on the condition that it never blocks nor computes for long: while it does, the ring's other code and its operations wait. Await an asynchronous API instead, or move the work outside RingPool.Run.");
 
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } = ImmutableArray.Create(s_blocking, s_synchronousStream, s_blockingRingCode);
 
