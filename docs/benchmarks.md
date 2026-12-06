@@ -79,6 +79,11 @@ tools\ab.ps1 -Dir <bench dir> -Base main -Filter i.load.c16,i.load.c256 -Passes 
 sides, and a verdict: a difference counts when it exceeds twice the combined standard deviation. `tools/linux/ab.sh`
 does the same on Linux.
 
+`tools\options.ps1` (Windows) and `tools/linux/options.sh` (Linux) measure one build under several sets of internal
+options, in passes that alternate them, one JSON report per run; `tools\summarize.ps1 <folder>` turns those reports
+into a table of medians (throughput, CPU per operation, cores, p50 and p99). `tools/linux/beds.sh` recreates the two
+Linux test beds after a restart of the VM.
+
 Two environment variables let one build measure variants of an internal option in alternation:
 `EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline` sets where ordinary code resumes for every case that
 does not name it (`Adaptive` measures the engine as it was before the code rings), and
