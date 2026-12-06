@@ -149,6 +149,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal int SpillOps { get; init; } = OperatingSystem.IsWindows() ? 4 : 0;
 
+    /// <summary>
+    /// Windows: a direct call of a ring is issued overlapped and polled this long before it waits on an event (RingThread.
+    /// DirectPolled), instead of a synchronous call that sleeps in the kernel. Zero: synchronous. Internal: for A/B.
+    /// </summary>
+    internal TimeSpan DirectPoll { get; init; } = OperatingSystem.IsWindows() ? TimeSpan.FromMicroseconds(200) : TimeSpan.Zero;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 
@@ -398,6 +404,27 @@ public sealed class RingPool : IAsyncDisposable
     // The round-robin cursor: every operation from outside the rings changes it. Alone on its line: next to it, the
     // count of active rings and the time of the next regulation, read by the rings, moved between processors with it.
     private Cursor _nextRing;
+
+    // Windows: rings polling a direct call now (RingThread.DirectPolled). Alone on its line, as the cursor.
+    private Cursor _polling;
+    private const int MaxPolling = 2;
+
+    /// <summary>
+    /// Ring thread, Windows, before a direct call: whether it may poll its completion. Two rings at most: one flow that
+    /// waits for each read gets its device's latency (52 µs instead of 59 for a 4 KiB read on the NVMe drive), but 16
+    /// such flows polling on 16 rings read no more than sleeping ones, for five times the CPU per read.
+    /// </summary>
+    internal bool TryBeginPoll()
+    {
+        if (Volatile.Read(ref _polling.Value) >= MaxPolling)
+            return false; // a read: under load the others only read the line
+        if (Interlocked.Increment(ref _polling.Value) <= MaxPolling)
+            return true;
+        Interlocked.Decrement(ref _polling.Value);
+        return false;
+    }
+
+    internal void EndPoll() => Interlocked.Decrement(ref _polling.Value);
 
     [StructLayout(LayoutKind.Explicit, Size = 128)]
     private struct Cursor
