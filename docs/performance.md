@@ -1,215 +1,338 @@
 # Performance
 
-What an application gets from Evariops.IO.Rings, compared with the fastest code we could write with the .NET file APIs.
-Unless a line says otherwise, Evariops.IO.Rings is called from ordinary thread-pool code, with the default pool and every
-option at its default. Throughput is per second; CPU is per operation and includes the machine's interrupt time.
+What an application gets from Evariops.IO.Rings, against every standard .NET way to do the same I/O, a tuned .NET,
+and the native tool of each system. Two tables per system: the I/O alone, then the I/O with work after each read,
+which shows where code should run. Windows and Linux are measured on different devices and are not to be read side by
+side.
 
-> **The tables of this page predate the code rings** ([spec-ring-code.md](spec-ring-code.md)). They were measured
-> when ordinary code resumed on the ring that completed its operation, which only code started with `pool.Run` does
-> now. Code on a ring keeps these figures. Ordinary code keeps them with 1 to 16 callers (its single operations are
-> direct calls on its own thread) and for scans, writers and commits, and pays a thread hop per operation under heavy
-> concurrency. Measured on 5 December 2026 (Windows, a shared machine):
->
-> | Scenario | Best .NET | Ordinary code | Code on a ring |
-> |---|---:|---:|---:|
-> | 1 caller reading 4 KiB blocks one after the other | 9.9K | 10.8K | 11.0K |
-> | 16 callers | 158K | 176K | 175K |
-> | 256 callers | 888K | 690K | 1.05M |
-> | 256 callers, 5 µs of CPU per block | 614K | 502K | 938K |
-> | 64 readers next to a thread pool busy with CPU work | 54K | 355K | 573K |
-> | 64 readers next to a starved thread pool | 220 | about 500K | 528K |
-> | 100,000 concurrent callers | 748K | 801K | |
->
-> Linux (WSL 2, RAM-backed device): 1, 16 and 256 callers read 12.6K, 180K and 1.01M blocks per second as ordinary
-> code, 12.7K, 178K and 1.16M on rings. The tables below will be measured again with the next campaign.
->
-> The ceiling on Linux, on a device that answers at once (a `null_blk` that keeps no data, read raw), with the rings'
-> buffers registered: code on rings reads 1.42M blocks per second on one ring, 5.5M on 4, 10.4M on 8 and 15.1M on 16,
-> where fio, with registered files and buffers, reads 1.42M, 5.17M and 10.7M with 1, 4 and 8 jobs. Ordinary code reads
-> about 4M at 256 callers (see [spec-ring-code.md](spec-ring-code.md#on-a-fast-device)).
+**The rule these figures are held to**: at the same shape of load, the library's CPU per operation and its latency
+(p50, p99) are not above those of the best .NET code, and its throughput is not below. Where it is, the case is listed
+in [Where Evariops.IO.Rings does not win](#where-evariopsiorings-does-not-win). No mechanism spends processors to wait:
+a ring with nothing to do sleeps in the kernel, an idle pool costs under 0.1 % of a core, and a flow uses one processor
+at most.
 
-- [At a glance](#at-a-glance)
-- [Every .NET file API](#every-net-file-api) · [Reading](#reading) · [Writing](#writing) · [Durable commits](#durable-commits)
-- [Under pressure](#under-pressure)
-- [Linux](#linux)
+**How to read the cells**: throughput per second (K = thousands, M = millions; GB/s for sequential I/O), then the CPU
+per operation (the process and the machine's interrupt time; per MiB for sequential I/O), then, where latency matters,
+the p50 of an operation.
+
+- [The three modes](#the-three-modes) · [How each column makes its call](#how-each-column-makes-its-call)
+- [Windows](#windows): [the I/O alone](#windows-the-io-alone) · [work after each read](#windows-work-after-each-read)
+- [Linux](#linux): [the I/O alone](#linux-the-io-alone) · [work after each read](#linux-work-after-each-read)
 - [Where Evariops.IO.Rings does not win](#where-evariopsiorings-does-not-win)
 - [How it was measured](#how-it-was-measured)
 
-## At a glance
+## The three modes
 
-**Windows**, an NVMe drive (PCIe 5.0), .NET 10:
+| Mode | How | Where code resumes after an await |
+|---|---|---|
+| Ordinary code, resumed on the ring (default) | nothing to do | on the ring's thread when it is short, on the thread pool otherwise |
+| Ordinary code, resumed on the thread pool | `new RingPoolOptions { Resume = ResumeMode.ThreadPool }` | always on the thread pool, as .NET's own file I/O |
+| Ring code | `pool.Run(async () => ...)` | always on the same ring |
 
-| Scenario | Best .NET | Evariops.IO.Rings | |
+## How each column makes its call
+
+A *flow* keeps Q operations in flight: it issues them, awaits the oldest, checks the block (its first 8 bytes are its
+offset), and replaces it. "N flows" are N such flows at once; synchronous ways run one thread per flow. Offsets are
+random and 4 KiB-aligned. Every write is made durable within the measured time.
+
+| Column | Opening | Buffer | Call |
+|---|---|---|---|
+| `FileStream` | `new FileStream(path, FileMode.Open, access)`, one per flow (`useAsync: true` for the asynchronous one) | `new byte[4096]` | `Position = offset; ReadExactly(buffer)` or `await ReadAsync(buffer)` |
+| `RandomAccess` | `File.OpenHandle(path)` shared (`FileOptions.Asynchronous` for the asynchronous handle) | `new byte[4096]` | `RandomAccess.Read(handle, buffer, offset)` or `await RandomAccess.ReadAsync(...)` |
+| memory-mapped | `MemoryMappedFile.CreateFromFile(path, FileMode.Open)` and `CreateViewAccessor()` | `new byte[4096]` | `accessor.ReadArray(offset, buffer, 0, 4096)`; writes made durable by `accessor.Flush()` then `FileStream.Flush(true)` |
+| .NET tuned | `File.OpenHandle(path, ..., FileOptions.Asynchronous \| (FileOptions)0x20000000 \| RandomAccess)`: no system cache (`FILE_FLAG_NO_BUFFERING`, not named by .NET; `O_DIRECT` on Linux) | 4 KiB aligned, outside the managed heap | `await RandomAccess.ReadAsync(handle, buffer, offset)`; sequential: 8 requests of 1 MiB in flight, written by hand; commits: a synchronous `RandomAccess.Write` on an unbuffered `WriteThrough` handle per thread |
+| Evariops.IO.Rings | `RingFile.Open(path, pool: pool)`, the default options | `RingMemory.Allocate(4096)` | `await file.ReadAsync(offset, buffer)`; sequential: `ScanAsync`, `CreateWriter`; commits: `WriteAsync(..., writeThrough: true)` |
+
+The standard ways use the system cache, as such code is written; the cache is emptied before each case. Each way
+reads its own copy of the files (on NTFS, uncached I/O on a file that has a cache section serializes).
+
+## Windows
+
+AMD Ryzen 9 7950X (16 cores, 32 threads), 64 GB, Windows 11 Pro build 26300, a Samsung 9100 PRO 4 TB (NVMe PCIe 5.0)
+with BitLocker and an endpoint security agent (they take 7 to 16 µs of kernel CPU per operation, for every method),
+.NET 10. Files of 32 GiB.
+
+### Windows: the I/O alone
+
+| Scenario | Best standard .NET | .NET tuned | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` |
+|---|---:|---:|---:|---:|---:|
+| Random 4 KiB reads, 1 flow, 1 in flight | 10.2K · 33 µs · p50 92 µs (`RandomAccess`) | 10.4K · 70 µs · p50 90 µs | **11.4K · 25 µs · p50 82 µs** | 11.3K · 27 µs | 11.4K · 30 µs |
+| Random reads, 16 flows | 144K · 32 µs (`FileStream`) | 167K · 30 µs | **177K · 16 µs** | 179K · 15 µs | 176K · 17 µs |
+| Random reads, 256 flows | 216K · 140 µs (`FileStream`) | 846K · 23 µs | **1.04M · 21 µs** | 616K · 36 µs ¹ | 1.02M · 22 µs |
+| Random reads, 1 flow, 32 in flight | 28K · 35 µs | 126K · 25 µs (3.1 cores) | **137K · 8 µs (1.1 cores)** | 166K · 31 µs (5 cores) | 137K · 8 µs |
+| Random reads, 16 flows, 32 in flight each | 36K · 122 µs | 776K · 26 µs | 352K · 9 µs ² | 761K · 31 µs | **869K · 20 µs** |
+| Random reads, 100,000 flows | 118K · 8 µs | 708K · 26 µs, 141 B/op | **873K · 26 µs, 36 B/op** | 879K · 26 µs | 1.06M · 21 µs, 0 B/op |
+| Random 4 KiB writes, 1 flow | 39K · 36 µs ³ | 20.1K · 62 µs · p50 45 µs | **23.6K · 26 µs · p50 41 µs** | 23.7K · 26 µs | 23.5K · 28 µs |
+| Random writes, 16 flows | 38K · 70 µs ³ | 179K · 54 µs | **227K · 45 µs** | 227K · 47 µs | 220K · 44 µs |
+| Random writes, 256 flows | 73K · 19 µs ³ | 224K · 74 µs | **497K · 39 µs** | 363K · 56 µs | 508K · 39 µs |
+| Random writes, 1 flow, 32 in flight | 37K · 50 µs | 108K · 34 µs | **118K · 15 µs** | 185K · 51 µs | 120K · 16 µs |
+| Sequential 1 MiB reads, 1 reader | 6.3 GB/s · 103 µs | 13.3 GB/s · 112 µs | **13.3 GB/s · 65 µs** | 13.3 GB/s · 76 µs | 13.3 GB/s · 52 µs |
+| Sequential reads, 4 readers | 10.0 GB/s · 239 µs | 11.4 GB/s · 118 µs | **12.1 GB/s · 73 µs** | 12.1 GB/s · 75 µs | 12.0 GB/s · 71 µs |
+| Sequential rewrite | 3.5 GB/s · 327 µs | 7.3 GB/s · 244 µs | **9.9 GB/s · 237 µs** | 10.0 GB/s · 239 µs | 8.2 GB/s · 226 µs |
+| New file, 1 MiB writes | 2.9 GB/s · 370 µs | 3.9 GB/s · 285 µs | **6.0 GB/s · 251 µs** | 6.0 GB/s · 220 µs | 5.2 GB/s · 248 µs |
+| Durable 4 KiB commits, 1 committer | 14.5K · 65 µs | **25.6K · 26 µs · p50 32 µs** | 23.4K · 27 µs · p50 44 µs | 23.9K · 28 µs | 23.9K · 26 µs |
+| Durable commits, 16 committers | 114K · 53 µs | **232K · 45 µs** | 230K · 44 µs | 229K · 47 µs | 231K · 44 µs |
+| Durable commits, 64 committers | 113K · 53 µs | **520K · 51 µs** | 463K · 43 µs | 377K · 55 µs ¹ | 451K · 44 µs |
+| Durable commits, 256 committers | 113K · 52 µs | 516K · 51 µs | **503K · 40 µs** | 370K · 55 µs ¹ | 505K · 39 µs |
+| Small files of 64 KiB, 1 caller (files/s) | 3,861 · 242 µs | 4,066 · 238 µs | **4,930 · 188 µs** | 4,692 · 236 µs | 5,038 · 184 µs |
+| Small files, 16 callers | 26.8K · 264 µs | 35.8K · 327 µs | **44.9K · 253 µs** | 39.7K · 342 µs | 43.3K · 299 µs |
+| Small files, 64 callers | 30.9K · 290 µs | 62.1K · 317 µs | **78.6K · 279 µs** | 72.5K · 296 µs | 78.4K · 288 µs |
+
+¹ A known defect of `ResumeMode.ThreadPool` with hundreds of callers: a caller makes a solo operation's synchronous
+call on its own thread when its ring is idle; with hundreds of callers these calls can block the thread pool's workers
+and feed on each other (one pass in three at 128K reads/s; 256 flows computing 1 ms after each read, passes from 12.6K
+to 29.8K and a p99 of 143 ms). Two fixes were tried and not kept ([design.md](design.md#measured-and-dropped)). Until
+it is fixed, hundreds of flows are better served by the default mode or by ring code.
+² Bimodal (passes from 259K to 435K): deep flows of ordinary code gather on the rings where they resumed. Use
+`pool.Run`.
+³ The standard ways write into the system cache and pay the drive at the final flush; the kernel threads that write
+the cache's pages (with the encryption) are not counted in their CPU.
+
+`RandomAccess` on a shared synchronous handle serializes on Windows: 10K reads/s whatever the number of flows.
+
+**DiskSpd** on the same file and shapes, for reference (one thread per flow, Q overlapped requests per thread, no
+software cache; its CPU is its process's alone, without the interrupts, so the library's process share is given next
+to it):
+
+| Scenario | DiskSpd | `ResumeMode.Ring` (default): throughput · process CPU | `pool.Run` |
 |---|---:|---:|---:|
-| One caller reading 4 KiB blocks one after the other | 13K · 61 µs · p50 70 µs | **15K** · 20 µs · p50 57 µs | ⅓ of the CPU |
-| 512 callers reading 4 KiB | 931K · 22.7 µs | **1.07M** · 20.4 µs | 1.15x |
-| 256 callers, 5 µs of CPU per block | 603K | **953K** | 1.58x |
-| Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** · 56 µs/MiB | 1.19x |
-| 256 writers, 4 KiB | 373K | **486K** | 1.30x |
-| Durable 4 KiB commits, 256 committers (write-through writes) | 545K · 51 µs | 544K · **37 µs** | level, ¾ of the CPU |
-| 64 readers next to a thread pool busy with CPU work | 46K · p50 234 µs | **673K** · p50 86 µs | 14.6x |
-| 64 readers next to a thread pool starved by blocking code | 20K (0 on .NET 11) | **626K** | 31x |
-| 100,000 concurrent callers | 716K, 150 MB allocated | **1.09M**, under 10 MB | 1.52x |
+| Random 4 KiB reads, 1 flow | 10.4K · 11.8 µs · p50 92 µs | 11.4K · 13.8 µs · p50 82 µs | 11.4K · 13.6 µs |
+| 16 flows | 171K · 8.8 µs | 177K · 10.3 µs | 176K · 10.9 µs |
+| 256 flows | 964K · 17.3 µs | 1.04M · 13.8 µs | 1.02M · 13.9 µs |
+| 1 flow, 32 in flight | 115K · 6.7 µs | 137K · 4.6 µs | 137K · 4.6 µs |
+| 16 flows, 32 in flight each | 889K · 11.5 µs | 352K · 5.3 µs | 869K · 12.1 µs |
+| Sequential 1 MiB reads, 1 reader | 13.2 GB/s · 26 µs | 13.3 GB/s · 35 µs | 13.3 GB/s · 23 µs |
+| Sequential reads, 4 readers | 13.3 GB/s · 32 µs | 12.1 GB/s · 36 µs | 12.0 GB/s · 26 µs |
 
-**Linux**, io_uring in WSL 2 on the same machine, on a RAM-backed device with a 50 µs latency (the software path,
-not a drive). .NET has no asynchronous file I/O on Linux: `RandomAccess.ReadAsync` is a blocking `pread` on a
-thread-pool thread.
+**Data already in the system cache** (off target): a 1 GiB file read whole just before. The default library and the
+tuned .NET bypass the cache and read the drive (11K reads/s from one flow); `FileStream` reads memory (338K), the
+memory-mapped file 0.92M to 10.6M. With `RingFile.Open(..., buffered: true)` the library goes through the cache and
+joins `FileStream` (322K, 281K, 276K from 1, 16 and 256 flows).
 
-| Scenario | Best .NET | Evariops.IO.Rings | |
-|---|---:|---:|---:|
-| One caller reading 4 KiB blocks one after the other | 10K · 102 µs | **13K** · 15.7 µs | ⅙ of the CPU |
-| 256 callers reading 4 KiB | 251K · 24.4 µs | **1.21M** · 12.0 µs | 4.8x |
-| Sequential read | 2.37 GB/s (`FileStream`) | **15.6 GB/s** | 6.6x |
-| 256 writers, 4 KiB | 267K · 25.1 µs | **1.17M** · 5.0 µs | 4.4x |
-| 64 readers next to a starved thread pool | 226K | **714K** | 3.2x |
-| 100,000 concurrent callers | 316K | **1.12M** | 3.5x |
+### Windows: work after each read
 
-## Every .NET file API
+Each flow reads a 4 KiB block, then computes W µs on it (or makes a blocking call of about 1.5 ms), and starts again.
+Each cell: the mode's throughput divided by the tuned .NET's on the same shape (1.00× = level), then the p99 of a cycle
+in µs. **Bold**: at least 10 % below the tuned .NET.
 
-Windows, .NET 10, throughput then CPU per operation in µs. "Best .NET" is `RandomAccess` on an unbuffered handle
-(it needs the undocumented `(FileOptions)0x20000000`) and, for sequential reads, a hand-written pipeline of 8
-overlapping requests.
+**P: 16 flows, about one per ring.**
 
-| Scenario | `FileStream` | Memory-mapped | Best .NET | Evariops.IO.Rings |
-|---|---:|---:|---:|---:|
-| Random read 4 KiB | 192K · 59 | 188K · 32 | 931K · 22.7 | **1.07M** · 20.4 |
-| Sequential read 1 MiB | 6.27 GB/s · 114 | 2.35 GB/s · 348 | 11.55 GB/s · 105 | **13.74 GB/s** · 56 |
-| Random write 4 KiB | 30K · 39 | 38K · 34 | 373K · 56 | **486K** · 40 |
-| Sequential rewrite 1 MiB | 3.68 GB/s · 353 | 1.70 GB/s · 550 | **12.58 GB/s** · 380 | 12.22 GB/s · 267 |
-| New file, 1 MiB writes | 3.22 GB/s · 312 | | **5.82 GB/s** · 249 | 5.77 GB/s · 241 |
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 167K | 1.06× · 139 | 1.05× · 142 | 1.06× · 139 | 1.07× · 139 |
+| 5 µs | 160K | 1.04× · 142 | 1.02× · 146 | 1.06× · 142 | **0.84×** · 171 |
+| 20 µs | 133K | 1.05× · 162 | 1.05× · 162 | 1.08× · 158 | **0.89×** · 184 |
+| 50 µs | 105K | 1.03× · 194 | 1.03× · 194 | 1.05× · 190 | 0.93× · 214 |
+| 100 µs | 77K | 1.03× · 253 | 1.03× · 253 | 1.04× · 253 | 0.97× · 266 |
+| 250 µs | 43K | 1.04× · 416 | 1.04× · 416 | 1.03× · 429 | 0.99× · 442 |
+| 500 µs | 25.6K | 0.99× · 1062 | 1.03× · 672 | 1.02× · 685 | 0.99× · 710 |
+| 1 ms | 14.1K | 1.01× · 1190 | 1.02× · 1190 | 1.01× · 1190 | 0.99× · 1242 |
+| blocking 1.5 ms | 10.5K | 0.99× · 2022 | 1.00× · 1600 | 1.01× · 1574 | 1.01× · 1574 |
 
-Against what most code uses, `FileStream` and memory-mapped files, Evariops.IO.Rings reads and writes 2 to 16 times faster
-for less CPU. .NET 10, .NET 11 and .NET 11 with runtime async give the same results within 5 % on these
-scenarios.
+**Q: 256 flows, about 8 per ring.**
 
-## Reading
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` ¹ | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 850K | 1.22× · 960 | **0.82×** · 7885 | 1.18× · 3251 | 1.15× · 3533 |
+| 5 µs | 649K | 1.44× · 1242 | 1.04× · 2432 | 1.40× · 2432 | 1.17× · 2022 |
+| 20 µs | 545K | 1.16× · 2483 | **0.85×** · 858 | 1.15× · 3328 | 0.98× · 1190 |
+| 50 µs | 360K | 1.08× · 2534 | **0.86×** · 1344 | 0.96× · 6093 | 0.95× · 1664 |
+| 100 µs | 227K | 1.00× · 4250 | **0.77×** · 13005 | 0.91× · 9523 | 0.95× · 1600 |
+| 250 µs | 105K | 1.03× · 10138 | **0.76×** · 43827 | 0.93× · 13005 | 0.99× · 2995 |
+| 500 µs | 56.5K | 1.00× · 5376 | **0.85×** · 89293 | 0.95× · 26010 | 0.99× · 6195 |
+| 1 ms | 29.0K | 0.99× · 11366 | **0.54×** · 149094 | 0.97× · 48742 | 0.99× · 11162 |
+| blocking 1.5 ms | 24.9K | 1.13× · 11981 | 1.52× · 1715 | 0.93× · 82739 | 1.59× · 10138 |
 
-Random 4 KiB reads, by number of callers:
+**R: 64 flows on a pool limited to 4 rings (16 per ring).**
 
-| Callers | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
-|---:|---:|---:|---:|---:|
-| 1 | 13K · 61 µs | **15K** · 20 µs | 10K · 102 µs | **13K** · 15.7 µs |
-| 16 | | | 167K · 35.5 µs | **225K** · 12.5 µs |
-| 256 to 512 | 931K | **1.07M** | 251K | **1.21M** |
-| 100,000 | 716K | **1.09M** | 316K | **1.12M** |
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 531K | **0.73×** · 374 | **0.55×** · 608 | **0.79×** · 278 | **0.79×** · 285 |
+| 5 µs | 459K | **0.56×** · 531 | **0.62×** · 659 | **0.58×** · 355 | **0.63×** · 400 |
+| 20 µs | 429K | **0.48×** · 570 | **0.61×** · 621 | **0.31×** · 659 | **0.62×** · 400 |
+| 50 µs | 308K | **0.57×** · 634 | **0.80×** · 582 | **0.22×** · 1370 | **0.80×** · 406 |
+| 100 µs | 211K | **0.75×** · 659 | 1.08× · 621 | **0.17×** · 2586 | 1.10× · 621 |
+| 250 µs | 103K | **0.85×** · 1062 | 1.01× · 986 | **0.15×** · 6298 | 1.03× · 986 |
+| 500 µs | 55.1K | 1.03× · 1549 | 1.02× · 1523 | **0.14×** · 12390 | 1.02× · 1600 |
+| 1 ms | 28.7K | 1.00× · 3533 | 1.02× · 3533 | **0.14×** · 29901 | 1.00× · 2995 |
+| blocking 1.5 ms | 22.5K | 1.09× · 3098 | 1.38× · 3251 | **0.12×** · 44646 | 1.46× · 3046 |
 
-A caller alone gets the latency of a synchronous read (the ring runs a lone flow as direct calls) for a third
-(Windows) to a sixth (Linux) of the CPU of `RandomAccess.ReadAsync`.
+What it says on Windows:
 
-Sequential reads of a whole file:
-
-| | Windows | Linux |
-|---|---:|---:|
-| `FileStream.ReadAsync`, 1 MiB | 3.3 GB/s | 2.37 GB/s |
-| Best .NET (8 overlapping 1 MiB reads) | 11.6 GB/s | |
-| `RingStream.ReadAsync`, 1 MiB | 13.3 GB/s | 14.4 GB/s |
-| `ScanAsync` | **13.7 GB/s** · 56 µs of CPU per MiB | **15.6 GB/s** · 84 µs per MiB |
-| fio with io_uring (native C, for reference) | | 13.3 GB/s |
-
-Many small files, each opened, read whole and closed (512 files of 64 KiB, files per second):
-
-| Callers | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
-|---:|---:|---:|---:|---:|
-| 1 | 2,620 · 424 µs | **2,747** · 280 µs | 2,683 | **3,144** |
-| 16 | 28.1K · 366 µs | **29.9K** · 288 µs | 40.8K | **48.1K** |
-| 64 | 63.9K · 367 µs | **67.1K** · 373 µs | 44.9K | **170K** |
-
-## Writing
-
-Windows, .NET 10:
-
-| Scenario | `FileStream` | Best .NET | Evariops.IO.Rings |
-|---|---:|---:|---:|
-| Random write 4 KiB | 30K · 39 µs | 373K · 56 µs | **486K** · 40 µs |
-| Sequential rewrite 1 MiB | 3.68 GB/s | **12.58 GB/s** · 380 µs/MiB | 12.22 GB/s · 267 µs/MiB |
-| New file, 1 MiB writes | 3.22 GB/s | **5.82 GB/s** | 5.77 GB/s |
-
-Sequential writes reach the device's ceiling with both; Evariops.IO.Rings gets there with 30 % less CPU. On Linux,
-`RingWriter` creates new 512 MiB files at 10.6 to 11.1 GB/s by extending them ahead of its writes (6.7 GB/s when
-every write extends the file).
-
-## Durable commits
-
-4 KiB records, each durable before its writer goes on. Windows, an NVMe drive with a volatile cache, so a
-write-through write is a FUA write. The best .NET code is one synchronous write-through write per commit, on a
-handle per thread.
-
-| Committers | Best .NET | `WriteAsync(..., writeThrough: true)` |
-|---:|---:|---:|
-| 1 | 26.0K · 27 µs | **27.2K** · 26 µs |
-| 16 | **236K** · 44 µs | 218K · **42 µs** |
-| 64 | **533K** · 52 µs | 473K · **41 µs** |
-| 256 | 545K · 51 µs | 544K · **37 µs** |
-
-- Write, then `FlushAsync`: 9.7K commits/s from 16 committers and 37K from 64 on Windows, where concurrent flushes
-  of a file are shared (7.0K and 11.7K without). A flush asks the drive to empty its volatile cache, about 0.7 ms
-  on this drive: for commits, a write-through write is the request to make.
-- On Linux, a write-through write into extents prepared by `TrySetValidLength` is a single FUA write: 1.5 to 1.8
-  times the commits of a write followed by a flush.
-
-## Under pressure
-
-64 readers while the rest of the application misuses the thread pool:
-
-| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
-|---|---:|---:|---:|---:|
-| Pool busy with 2 ms CPU work items | 46K · p50 234 µs | **673K** · p50 86 µs | 281K · p50 108 µs | **663K** · p50 83 µs |
-| Pool starved by blocking calls | 20K (0 on .NET 11) | **626K** | 226K · p50 99 µs | **714K** · p50 75 µs |
-
-Consumers that always resume through the thread pool, with every pool worker blocked:
-
-| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: Evariops.IO.Rings |
-|---|---:|---:|---:|
-| Sequential read, `FileStream` or `RingStream.ReadAsync` 1 MiB | 1 MiB/s | **10.3 GB/s** | 17.8 GB/s |
-| Sequential read, `ScanAsync` | | **11.6 GB/s** | 15.9 GB/s |
-
-Garbage collections, 256 readers:
-
-| | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
-|---|---:|---:|---:|---:|
-| A thread allocating 3 GB/s | 846K | **1.06M** | 258K | **991K** |
-| A blocking full collection every 100 ms | 735K | **954K** | 269K | **898K** |
-
-Requests arriving faster than they are served (1M per second on 4 rings that serve about 250K): without a limit
-the backlog becomes the latency (p50 1 s); with `QueueLimit = 256` the excess is refused (p50 3.6 ms); a caller
-that sheds on `pool.Waiting` serves 275K/s at a p50 of 2 ms and a p99 of 5 ms.
+- **About one flow per ring** (P): every mode is level with the tuned .NET or above, whatever the work, for 20 to
+  35 % less CPU up to 100 µs. Handing the work to the thread pool from ring code (`await Task.Run`) only costs there:
+  25 to 30 µs of CPU per read and up to 16 % of throughput.
+- **Several flows per ring** (Q): the default stays level with the tuned .NET or above at every size of work, its
+  p99 at or below the tuned .NET's. Ring code holds its throughput up to 20 µs of work, but from 50 µs its p99 grows
+  (6 ms against 2.5 ms; 49 ms at 1 ms of work): there, hand the work over with `Task.Run`.
+- **Few rings for many flows** (R, 4 rings): between 5 and 250 µs of work, ordinary code resumed on the ring is
+  held by the 4 ring threads (0.48 to 0.85× the tuned .NET); `ResumeMode.ThreadPool` does 0.61 to 1.08×. Ring code
+  that computes there is capped at 4 cores. An application that limits its rings and computes after its awaits
+  should use `ResumeMode.ThreadPool` or hand the work over.
+- **A blocking call** never belongs on a ring: as ring code, 0.93× with a p99 of 83 ms on Q, 0.12× on R.
 
 ## Linux
 
-- Evariops.IO.Rings on io_uring runs about 5 times the throughput of .NET at 256 callers, because .NET has no asynchronous
-  file I/O there.
-- fio (native C, io_uring) on the same files: 1.07M random reads/s, 943K writes/s, 13.3 GB/s sequential. Called
-  from thread-pool code, Evariops.IO.Rings matches it on random reads and passes it on sequential reads.
-- From kernel 7.3 on, writes cost 40 % less CPU: 16 writers, 175K writes/s at 22 µs on 6.18 against 218K at 13 µs on
-  7.4.
-- Without io_uring, on worker threads: 12.9K reads/s from one caller, 649K from 256, 13.3 GB/s for a scan.
-- At 256 callers and beyond, the test bed saturates on its own RAM disk (most samples sit in a lock of `null_blk`).
-  Results there vary by up to a quarter from run to run for .NET, within 5 % for Evariops.IO.Rings.
+The same machine, WSL 2 with 16 virtual processors and 31 GiB, kernel 6.18. The device is a RAM-backed `null_blk` with
+a 50 µs completion latency, formatted XFS (data files of 4 GiB): it measures the software path, not a drive. .NET has
+no asynchronous file I/O on Linux: `RandomAccess.ReadAsync` is a blocking `pread` on a thread-pool thread, and the
+tuned .NET opens its files `O_DIRECT`.
+
+### Linux: the I/O alone
+
+| Scenario | Best standard .NET ⁴ | .NET tuned | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` |
+|---|---:|---:|---:|---:|---:|
+| Random 4 KiB reads, 1 flow, 1 in flight | 12.7K · 17 µs · p50 77 µs (`FileStream`) | 10.7K · 92 µs · p50 91 µs | **12.7K · 16 µs · p50 75 µs** | 12.9K · 16 µs | 12.9K · 15 µs |
+| Random reads, 16 flows | 181K · 26 µs (`RandomAccess`) | 170K · 32 µs | **177K · 4.8 µs** | 157K · 35 µs | 180K · 23 µs |
+| Random reads, 256 flows | memory ⁴ | 249K · 24 µs | **1.27M · 11 µs** | 972K · 16 µs | 1.30M · 12 µs |
+| Random reads, 1 flow, 32 in flight | 195K · 39 µs | 193K · 35 µs (6.8 cores) | **267K · 2.8 µs (0.75 core)** | 136K · 17 µs | 277K · 2.4 µs |
+| Random reads, 16 flows, 32 in flight each | 821K · 11 µs | 289K · 24 µs | 563K · 2.7 µs | 794K · 14 µs | **1.33M · 12 µs** |
+| Random reads, 100,000 flows | 920K · 5 µs | 273K · 23 µs | **1.05M · 14 µs** | 921K · 16 µs | 1.10M · 15 µs |
+| Random 4 KiB writes, 1 flow | memory ⁴ | 10.7K · 90 µs | **12.8K · 16 µs** | 12.9K · 15 µs | 12.6K · 15 µs |
+| Random writes, 16 flows | memory ⁴ | 169K · 32 µs | 161K · 5.1 µs | 160K · 32 µs | **176K · 25 µs** |
+| Random writes, 256 flows | memory ⁴ | 187K · 27 µs | **1.32M · 5.3 µs** | 994K · 10 µs | 1.36M · 3.6 µs |
+| Random writes, 1 flow, 32 in flight | memory ⁴ | 168K · 33 µs | **214K · 4.0 µs** | 68K · 44 µs | 228K · 2.8 µs |
+| Sequential 1 MiB reads, 1 reader | 2.8 GB/s · 277 µs | 14.3 GB/s · 554 µs | **16.2 GB/s · 87 µs** | 15.4 GB/s · 99 µs | 16.7 GB/s · 72 µs |
+| Sequential reads, 4 readers | 9.8 GB/s · 315 µs | 12.7 GB/s · 1228 µs | **17.8 GB/s · 257 µs** | 18.8 GB/s · 244 µs | 20.2 GB/s · 223 µs |
+| Sequential rewrite | 5.0 GB/s · 213 µs | 11.6 GB/s · 570 µs | **11.6 GB/s · 216 µs** | 12.0 GB/s · 231 µs | 9.8 GB/s · 169 µs |
+| New file, 1 MiB writes | 3.9 GB/s · 360 µs | 4.5 GB/s · 403 µs | **10.5 GB/s · 276 µs** | 11.6 GB/s · 268 µs | 9.0 GB/s · 186 µs |
+| Durable 4 KiB commits, 1 committer | 11.4K · 22 µs | 12.9K · 14 µs | **12.9K · 15 µs** | 12.7K · 15 µs | 12.7K · 15 µs |
+| Durable commits, 16 committers | 133K · 51 µs | **181K · 22 µs** | 161K · 4.6 µs | 159K · 32 µs | 179K · 24 µs |
+| Durable commits, 64 committers | 143K · 47 µs | 572K · 15 µs | **566K · 5.3 µs** | 532K · 20 µs | 570K · 8.6 µs |
+| Durable commits, 256 committers | 143K · 45 µs | 673K · 14 µs | **1.52M · 5.1 µs** | 1.02M · 9.9 µs | 1.72M · 4.9 µs |
+| Small files of 64 KiB, 1 caller (files/s) | 7,859 · 126 µs | 9,526 · 109 µs | **11,054 · 34 µs** | 11,120 · 28 µs | 10,997 · 29 µs |
+| Small files, 16 callers | 107K · 87 µs | 114K · 79 µs | **125K · 54 µs** | 118K · 67 µs | 127K · 52 µs |
+| Small files, 64 callers | 131K · 74 µs | 131K · 69 µs | **281K · 50 µs** | 138K · 97 µs | 259K · 52 µs |
+
+⁴ The standard ways go through the page cache: their writes go to memory and reach the device at the final flush,
+in large requests; their reads at high throughput read blocks again within the run, from memory (p50 of 1 to 2 µs).
+Those cells measure memory, not the device: 0.5M to 10.9M operations per second.
+
+On the device without latency (the software's own ceiling; only the tuned .NET and the library read it):
+
+| Scenario | .NET tuned | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` |
+|---|---:|---:|---:|---:|
+| Random 4 KiB reads, 1 flow | 608K · 6.0 µs | **657K · 1.6 µs** | 670K · 1.5 µs | 656K · 1.6 µs |
+| 16 flows | 5.8M · 2.7 µs | **7.6M · 1.7 µs** | 4.8M · 2.7 µs | 8.4M · 1.9 µs |
+| 256 flows | 6.0M · 2.6 µs | **13.6M · 1.1 µs** | 3.9M · 3.9 µs | 17.0M · 0.9 µs |
+| 1 flow, 32 in flight | **2.17M · 7.1 µs (15.5 cores)** | 1.35M · 0.8 µs (1.1 cores) | 0.63M · 4.1 µs | 1.46M · 0.7 µs |
+| 16 flows, 32 in flight each | 5.6M · 2.8 µs | 3.3M · 0.7 µs | 3.9M · 3.2 µs | **17.6M · 0.9 µs** |
+| 100,000 flows | 6.2M · 2.5 µs | **8.0M · 1.7 µs** | 3.6M · 3.5 µs | 10.6M · 1.5 µs |
+
+**fio** on the same shapes, for reference (io_uring, `O_DIRECT`; "registered" adds `--registerfiles --fixedbufs`; one
+job per flow):
+
+| Scenario | fio | fio, registered | `ResumeMode.Ring` (default) | `pool.Run` |
+|---|---:|---:|---:|---:|
+| 50 µs device, random reads, 1 flow | 12.8K · 20 µs | 12.9K · 20 µs | 12.7K · 16 µs | 12.9K · 15 µs |
+| 16 flows | 177K · 26 µs | 179K · 25 µs | 177K · 4.8 µs | 180K · 23 µs |
+| 256 flows | 1.23M · 13 µs | 1.28M · 13 µs | 1.27M · 11 µs | 1.30M · 12 µs |
+| 1 flow, 32 in flight | 193K · 5.4 µs | 209K · 5.1 µs | 267K · 2.8 µs | 277K · 2.4 µs |
+| 16 flows, 32 in flight each | 1.47M · 11 µs | 1.50M · 11 µs | 563K · 2.7 µs | 1.33M · 12 µs |
+| Random writes, 16 flows | 163K · 22 µs | 163K · 22 µs | 161K · 5.1 µs | 176K · 25 µs |
+| Sequential reads, 1 reader | 12.6 GB/s · 88 µs | 17.0 GB/s · 65 µs | 16.2 GB/s · 87 µs | 16.7 GB/s · 72 µs |
+| Device without latency, random reads, 1 flow | 521K · 2.1 µs | 629K · 1.7 µs | 657K · 1.6 µs | 656K · 1.6 µs |
+| 16 flows | 7.0M · 2.3 µs | 8.3M · 1.9 µs | 7.6M · 1.7 µs | 8.4M · 1.9 µs |
+| 256 flows | 7.1M · 2.3 µs | 13.4M ⁵ | 13.6M · 1.1 µs | 17.0M · 0.9 µs |
+| 1 flow, 32 in flight | 522K · 2.0 µs | 631K · 1.7 µs | 1.35M · 0.8 µs | 1.46M · 0.7 µs |
+
+⁵ fio's CPU at 256 jobs counts the start of its 256 processes: not comparable.
+
+**Data already in the page cache** (off target): the standard ways read memory (0.9M to 1.2M reads/s from one flow,
+7M to 11.5M from 16 and 256); the default library reads the device (12.9K); with `buffered: true`, 1.03M from one flow
+and 7.95M from 16 and 256, 0.7 to 0.84× `FileStream`.
+
+### Linux: work after each read
+
+The same shapes as on Windows. With the tuned .NET, each read blocks a thread-pool thread: at 256 flows the thread
+pool caps it (193K reads/s without work).
+
+**P: 16 flows, about one per ring.**
+
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 178K | 0.96× · 154 | **0.88×** · 219 | 1.00× · 126 | 1.00× · 122 |
+| 5 µs | 167K | **0.88×** · 141 | 0.91× · 203 | 1.02× · 122 | **0.64×** · 219 |
+| 20 µs | 139K | **0.89×** · 178 | 0.92× · 215 | 1.03× · 137 | **0.69×** · 244 |
+| 50 µs | 112K | 1.01× · 162 | 0.91× · 256 | 1.00× · 166 | **0.73×** · 274 |
+| 100 µs | 81K | 1.02× · 215 | 0.97× · 324 | 1.02× · 223 | **0.80×** · 356 |
+| 250 µs | 44.9K | 0.92× · 926 | 1.02× · 565 | 1.02× · 381 | 0.92× · 680 |
+| 500 µs | 26.2K | 0.90× · 1393 | 1.01× · 647 | 1.01× · 647 | 0.93× · 1196 |
+| 1 ms | 14.2K | 0.92× · 2392 | 1.00× · 1196 | 1.01× · 1229 | 0.95× · 2195 |
+| blocking 1 ms | 13.8K | 0.95× · 1589 | 1.00× · 1196 | 1.00× · 1196 | 0.96× · 1262 |
+
+**Q: 256 flows.**
+
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 193K | 6.55× · 455 | 5.09× · 1688 | 6.87× · 381 | 6.76× · 389 |
+| 5 µs | 202K | 5.88× · 496 | 4.06× · 1851 | 6.13× · 283 | 4.96× · 1458 |
+| 20 µs | 170K | 3.29× · 2130 | 2.42× · 3637 | 3.39× · 504 | 2.86× · 3768 |
+| 50 µs | 132K | 1.91× · 5439 | 1.68× · 5046 | 2.05× · 1024 | 1.76× · 4391 |
+| 100 µs | 101K | 1.33× · 7143 | 1.22× · 6095 | 1.43× · 1917 | 1.30× · 5702 |
+| 250 µs | 52K | 1.10× · 10617 | 1.08× · 8520 | 1.14× · 4522 | 1.10× · 8520 |
+| 500 µs | 28.2K | 1.05× · 12190 | 1.05× · 11928 | 1.04× · 24379 | 1.05× · 12714 |
+| 1 ms | 14.7K | 1.03× · 21758 | 1.02× · 20709 | 1.02× · 78643 | 1.02× · 21234 |
+| blocking 1 ms | 17.3K | 1.26× · 13500 | 1.28× · 1196 | **0.83×** · 93323 | 1.58× · 10617 |
+
+**R: 64 flows on 4 rings.**
+
+| W | .NET tuned (reads/s) | `ResumeMode.Ring` | `ResumeMode.ThreadPool` | `pool.Run` | `pool.Run` + `Task.Run` |
+|---|---:|---:|---:|---:|---:|
+| 0 µs | 295K | 1.90× · 158 | 1.64× · 324 | 2.11× · 137 | 2.10× · 137 |
+| 5 µs | 303K | 1.13× · 274 | 1.88× · 207 | 1.17× · 240 | 1.49× · 283 |
+| 20 µs | 284K | **0.74×** · 496 | 1.70× · 283 | **0.53×** · 520 | 1.60× · 307 |
+| 50 µs | 221K | **0.81×** · 811 | 1.08× · 713 | **0.32×** · 1130 | 1.16× · 2327 |
+| 100 µs | 139K | **0.84×** · 1524 | 0.93× · 1491 | **0.27×** · 2048 | 0.97× · 6488 |
+| 250 µs | 58.8K | 0.93× · 4784 | 0.96× · 8520 | **0.26×** · 4522 | 0.98× · 8782 |
+| 500 µs | 30.1K | 0.98× · 9830 | 0.95× · 9830 | **0.26×** · 8782 | 0.99× · 9568 |
+| 1 ms | 15.2K | 0.99× · 11403 | 0.98× · 11665 | **0.25×** · 32244 | 0.99× · 11665 |
+| blocking 1 ms | 27.9K | 1.14× · 2458 | 1.22× · 4391 | **0.13×** · 34079 | 1.33× · 2195 |
+
+What it says on Linux: ring code is the best choice with about one flow per ring at every size of work, and with
+several flows per ring up to 250 µs; beyond, its p99 grows (24 ms against 12 ms at 500 µs). With one flow per ring,
+the default is about 10 % below the tuned .NET at 5 to 20 µs and from 250 µs (a long continuation goes to the thread
+pool and the next read comes back through a ring). With few rings, the default gives way between 20 and 100 µs, where
+`ResumeMode.ThreadPool` is better. A blocking call never belongs on a ring.
 
 ## Where Evariops.IO.Rings does not win
 
-- **Durable commits.** One synchronous write-through write per commit is 8 to 11 % faster at 16 to 64 committers,
-  and level at 1 and 256; Evariops.IO.Rings uses 5 to 27 % less CPU per commit.
-- **Sequential writes**: level with the best .NET code (0.97x rewriting a file, 0.99x creating one), for 30 % less
-  CPU.
-- **Many small files on Windows**: opening and closing a file costs the same with both; Evariops.IO.Rings is level with .NET
-  and uses 20 to 35 % less CPU up to 16 callers.
-- **Synchronous code.** Blocking on an operation is not supported. .NET's synchronous file API serves a blocked
-  thread best.
-- **Not measured yet**: a real NVMe drive on bare-metal Linux, and an unencrypted Windows volume (BitLocker blocks
-  BypassIO on the test machine).
+- **Several deep flows of ordinary code** (16 flows keeping 32 reads in flight each): 352K reads/s on Windows (bimodal)
+  against 776K for the tuned .NET; 563K against 289K on Linux, but 3.3M against 5.6M on a device without latency.
+  As ring code (`pool.Run`): 869K, 1.33M and 17.6M.
+- **One deep flow on a device that answers at once** (Linux, no latency): 1.35M reads/s on one core against 2.17M for
+  the tuned .NET on 15.5 cores. A flow uses one processor at most, by design.
+- **Few rings for many flows that compute** (64 flows on 4 rings): from 5 to 250 µs of work, the default does 0.48 to
+  0.85× the tuned .NET on Windows, 0.74 to 0.84× on Linux from 20 to 100 µs. `ResumeMode.ThreadPool` or `Task.Run`.
+- **Durable commits on Windows**: one synchronous write-through write per commit on a handle per thread is 1 to 11 %
+  faster, and its latency from one committer is lower (p50 32 against 44 µs); the library uses 14 to 23 % less CPU
+  per commit from 64 committers. On Linux, at 16 committers: 161K against 181K (−11 %), for a fifth of the CPU;
+  `pool.Run` does 179K.
+- **On Linux, a few flows computing for several hundred µs after each read**: 0.90 to 0.92× the tuned .NET. Use
+  `pool.Run` (level) or `ResumeMode.ThreadPool`.
+- **`ResumeMode.ThreadPool` with a deep flow on Linux**: every completion goes to the thread pool, which wakes a ring
+  for the next operation: 136K reads/s from one flow at 32 in flight against 193K for the tuned .NET, 68K writes
+  against 168K.
+- **`ResumeMode.ThreadPool` with hundreds of callers**: a known defect (note ¹): the callers' synchronous calls can
+  block the thread pool's workers; 616K reads/s at 256 callers on Windows against 1.04M for the default, 0.54 to 0.86×
+  the tuned .NET with work after each read. Use the default mode or ring code there.
+- **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
+  with `FileStream`; the memory-mapped file stays out of reach.
+- **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
+  best.
+- **Not measured**: a real NVMe drive on bare-metal Linux, and an unencrypted Windows volume.
 
 ## How it was measured
 
-- **Machine**: AMD Ryzen 9 7950X (16 cores, 32 threads), 64 GB. Windows 11 build 26300 with HVCI, a Samsung 9100
-  PRO 4 TB (PCIe 5.0) with BitLocker, and an endpoint security agent that inspects every write. Linux: WSL 2 with 16
-  virtual processors and 32 GB on the same machine, kernel 6.18, a 24 GiB `null_blk` device with a 50 µs completion
-  latency, formatted XFS.
-- **Method**: cold cache; every block read is verified; mean of 2 to 5 repetitions of 1 to 3 s. A difference counts
-  only beyond twice the combined standard deviation. CPU = the benchmark process (exact cycle count on Windows) plus
-  the machine's interrupt and DPC time. Runs were made with the host's load watched; the Linux runs sampled the
-  host's CPU outside the VM.
-- **Dates**: December 2026. Windows reads, writes and thread-pool pressure on December 2; commits, starved
-  consumers, collections and small files on December 3; Linux on December 3. Changes made since were checked by
-  alternated A/B runs against the build before them.
-- **Reproduce**: see [benchmarks.md](benchmarks.md).
+- **Code**: the library at commit `d8b9bfc`, the benchmark at `1d32d2e` (two corrections of its own measurement). The
+  campaign also found a defect of the watch of held rings, which skipped its turn after any collection; the fix
+  changes no figure of these tables.
+- **Method**: `quick` cases of the `m.` family ([benchmarks.md](benchmarks.md)), 3 passes of 3 s (2 s for the work
+  table), medians; the cache emptied before each case; every block read verified; every write made durable within
+  the measured time. CPU: the benchmark process (an exact cycle count on Windows, every thread including io_uring's
+  workers on Linux) plus the machine's interrupt time, measured from a thread at the highest priority.
+- **Native tools**: DiskSpd 2.x (from CrystalDiskMark 9.0.1) on Windows, fio 3.36 on Linux, with the same shapes; their
+  CPU is their process's, measured from outside.
+- **Reproduce**: `tools\options.ps1 -Variants "w=" -Cases m. -Passes 3 -Seconds 3` (Windows) or
+  `CASES=m. VARIANTS='w=' tools/linux/options.sh` (Linux), then `tools\tables.ps1` on the result folders;
+  `tools\diskspd.ps1 -Shapes m` and `SHAPES=m tools/linux/fio-shapes.sh` for the native rows.

@@ -168,13 +168,14 @@ The limits, which the library reports rather than hides (events below):
   that ring. The library detects the held ring within 25 ms (a second or two when no other ring is working), stops
   sending new operations there, and says why (event `OrdinaryCodeHeld`, with a hint when the code issued operations
   on the ring it holds). The flows already on that ring stay blocked, and `DisposeAsync` waits for it.
-- **On few rings crowded with flows**, continuations that compute 150 to 400 µs after each read slow the other flows
-  of those rings (4 rings of 17 flows, 300 µs: 21 % fewer reads than resuming on the thread pool on Linux, 44 % on
-  Windows). With the default number of rings this does not show. If you limit `Rings` and compute after your awaits,
-  move that work with `Task.Run`, or choose `ResumeMode.ThreadPool`.
+- **On few rings crowded with flows**, continuations that compute after each read take turns on the ring's thread:
+  64 flows on 4 rings computing 5 to 250 µs read 0.48 to 0.85 times what a tuned .NET reads on Windows (0.74 to 0.84
+  from 20 to 100 µs on Linux), where `ResumeMode.ThreadPool` reads 0.61 to 1.08 times. With the default number of
+  rings this does not show. If you limit `Rings` and compute after your awaits, choose `ResumeMode.ThreadPool` or move
+  that work with `Task.Run`.
 - **Several deep flows** (each keeping many operations in flight) gather on the rings where they resumed, and share
-  their processors: 16 flows at queue depth 32 read 183K blocks per second on Windows as ordinary code, 864K as ring
-  code. Start such flows with `pool.Run`.
+  their processors: 16 flows at queue depth 32 read 352K blocks per second on Windows as ordinary code, 869K as ring
+  code (a tuned .NET: 776K). Start such flows with `pool.Run`.
 - **On Linux, a few flows that compute for several hundred µs after each read** (16 flows, 500 µs) read 7 to 10 %
   less than .NET, for 7 % more CPU per read: such a continuation overruns its ring's budget and goes to the thread
   pool, and the flow's next read comes back through a ring (two thread wake-ups per read), whereas .NET on Linux reads
@@ -186,9 +187,14 @@ The limits, which the library reports rather than hides (events below):
 When the code after your awaits is not yours to control, `Resume = ResumeMode.ThreadPool` resumes it on the thread
 pool every time, as .NET's own file I/O does: no caller can delay another and no ring can be deadlocked, for a thread
 hop per completion ([Options](#options)). The ring makes no synchronous call for one caller in this mode: a flow that
-reads one block at a time makes that call on its own thread when the ring is idle. One consequence to know: a flow that
-keeps several operations in flight issues them from thread-pool threads, so they spread over the rings and over that
-many processors.
+reads one block at a time makes that call on its own thread when the ring is idle. A known defect: with hundreds of
+callers these calls can block the thread pool's workers and feed on each other (on Windows, one pass in three read
+128K blocks per second at 256 callers instead of 620K); hundreds of flows are better served by the default mode or by
+ring code until it is fixed. One consequence to know: a flow that keeps several
+operations in flight issues them from thread-pool threads, so they spread over the rings and over that many
+processors (one flow at queue depth 32 on Windows: 166K reads per second on 5 cores, where the default reads 137K on
+one); on Linux each completion then wakes a ring for the next operation, and such a flow reads less than a tuned .NET
+(136K against 193K).
 
 ### Ring code
 
@@ -222,36 +228,37 @@ arrives.
 
 ## Under pressure
 
-Measured on Windows (NVMe, .NET 10) on 5 December 2026, a shared machine: orders of magnitude, a pass or two each.
-Ordinary code is the default; code on a ring is the same work started with `pool.Run`.
+**Work after an await: where should it run?** Measured on 6 December 2026 ([performance.md](performance.md#windows-work-after-each-read)),
+flows that read a 4 KiB block and then compute on it, against a tuned .NET:
 
-**Expensive code after an await.** 256 callers, each spending CPU on every 4 KiB block it reads:
+| Your shape | Ordinary code (default) | `ResumeMode.ThreadPool` | Ring code (`pool.Run`) |
+|---|---|---|---|
+| About one flow per ring (up to as many flows as processors) | level or above on Windows; on Linux about 10 % below at 5 to 20 µs and from 250 µs | level or above on Windows; 0.88 to 0.97× up to 100 µs on Linux | the best, at any work size; handing the work over (`Task.Run`) only costs |
+| Many flows per ring (hundreds of flows) | level or above at any work size | 0.8 to 1.0× on Windows, above on Linux | the best up to 20 µs of work (250 µs on Linux); beyond, its p99 grows: hand the work over with `Task.Run` |
+| Few rings for many flows (`Rings` limited) | 0.48 to 0.85× from 5 to 250 µs of work | level or above from 100 µs (from 5 µs on Linux) | capped at the rings' threads: hand the work over |
+| A blocking call after each read | holds its ring once per backoff | **the safe choice** | never: 0.12× on 4 rings, p99 of 83 ms on many |
 
-| CPU per block | `RandomAccess.ReadAsync` | Ordinary code | Code on a ring |
-|---|---:|---:|---:|
-| 5 µs (a lookup) | 614K/s | 502K/s | **938K/s** |
-| 50 µs (a decode) | 337K/s | 333K/s | **404K/s** |
-| 500 µs (a heavy parse) | 55K/s | 51K/s | 58K/s |
+Ordinary code pays a thread hop only when its continuation is too long for the ring; ring code never pays one, and its
+work delays the other code of its ring.
 
-Ordinary code pays a thread hop per operation; code on a ring saves it, and its work delays the other code of its
-ring, so keep it short there.
+**A thread pool busy with CPU work.** 64 readers next to a pool whose every worker runs 2 ms items (Windows,
+6 December): 588K reads/s for ordinary code, 594K for code on a ring; with `ResumeMode.ThreadPool`, whose
+continuations wait for a pool worker, 335K. The ring threads run above normal priority: at normal priority, the same
+load read 172K.
 
-**A thread pool busy with CPU work.** 64 readers next to a pool whose every worker runs 2 ms items: 355K reads/s for
-ordinary code, whose continuations wait for a pool worker; 573K for code on a ring, which never needs one
-(`RandomAccess.ReadAsync`: 54K).
-
-**A starved thread pool** (blocking calls on pool threads, sync over async). 64 readers: about 500K reads/s for
-ordinary code, 528K for code on a ring (`RandomAccess.ReadAsync`: 220 per second). A scan consumed from thread-pool
-code keeps its throughput. Your continuations still run, on at most one library thread per processor: the code that
-starved the pool remains your bottleneck.
+**A starved thread pool** (blocking calls on pool threads, sync over async). 64 readers (Windows): 535K reads/s for
+ordinary code, 545K for code on a ring, about 510K with `ResumeMode.ThreadPool` (some passes far lower: the defect
+described above). A scan consumed from thread-pool code keeps
+its throughput. Your continuations still run, on at most one library thread per processor: the code that starved the
+pool remains your bottleneck.
 
 **Garbage collections.** A collection stops the rings like every thread, but its pause is not held against the code
-it interrupted. 256 readers with a blocking full collection every 100 ms: 599K reads/s (.NET: 685K).
+it interrupted, nor taken for a held ring. 256 readers next to a thread allocating 3 GB/s: 1.04M reads/s (Windows).
 
 **Far more callers than the device can serve.** A ring keeps at most `Depth` operations in the kernel; the others
-wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 801K reads/s
-(`RandomAccess.ReadAsync`: 748K/s, and many times the allocations). Latency is the backlog divided by the throughput,
-as with any queue.
+wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 873K reads/s on Windows, 36 bytes
+allocated per read (a tuned .NET: 708K, 141 bytes). Latency is the backlog divided by the throughput, as with any
+queue.
 
 **Requests that arrive faster than they are served** (a server, an open loop). Callers that wait for their previous
 operation limit themselves; requests that keep arriving do not, and the backlog becomes the latency. 1M requests

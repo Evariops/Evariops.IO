@@ -39,28 +39,27 @@ await foreach (IoBlock chunk in file.ScanAsync())
 
 ## What you get
 
-Called from ordinary thread-pool code, with every option at its default, against the fastest code we could write
-with the .NET file APIs (`RandomAccess` on an unbuffered handle). .NET 10, throughput per second.
+Called from ordinary thread-pool code, with every option at its default, against a tuned .NET (`RandomAccess` on an
+unbuffered handle, aligned memory, several operations in flight) and, for a single caller, the synchronous
+`RandomAccess.Read`, the fastest .NET code there. .NET 10, 6 December 2026; throughput per second, then CPU per
+operation.
 
 | Scenario | Windows: .NET | Windows: Evariops.IO.Rings | Linux: .NET | Linux: Evariops.IO.Rings |
 |---|---:|---:|---:|---:|
-| Hundreds of callers reading 4 KiB blocks | 931K | **1.07M** | 251K | **1.21M** |
-| One caller reading block after block (CPU per read) | 61 µs | **20 µs** | 102 µs | **16 µs** |
-| Sequential read | 11.6 GB/s (3.3 with `FileStream`) | **13.7 GB/s** | 2.4 GB/s (`FileStream`) | **15.6 GB/s** |
-| 256 writers, 4 KiB | 373K | **486K** | 267K | **1.17M** |
-| 64 readers next to a thread pool busy with CPU work | 46K | **673K** | 281K | **663K** |
-| 64 readers next to a starved thread pool | 20K (0 on .NET 11) | **626K** | 226K | **714K** |
+| One caller reading block after block | 10.2K · 33 µs · p50 92 µs | **11.4K · 25 µs · p50 82 µs** | 12.7K · 17 µs | **12.7K · 16 µs** |
+| 16 callers reading 4 KiB blocks | 167K · 30 µs | **177K · 16 µs** | 170K · 32 µs | **177K · 4.8 µs** |
+| 256 callers | 846K · 23 µs | **1.04M · 21 µs** | 249K · 24 µs | **1.27M · 11 µs** |
+| 100,000 callers | 708K · 141 B/op | **873K · 36 B/op** | 273K | **1.05M** |
+| Sequential read | 13.3 GB/s · 112 µs/MiB | **13.3 GB/s · 65 µs/MiB** | 14.3 GB/s · 554 µs/MiB | **16.2 GB/s · 87 µs/MiB** |
+| 256 writers, 4 KiB | 224K · 74 µs | **497K · 39 µs** | 187K · 27 µs | **1.32M · 5.3 µs** |
 
-Windows: an NVMe drive (PCIe 5.0). Linux: WSL 2 on the same machine, with a RAM-backed device that has a 50 µs
-latency, so those numbers show the software path rather than a drive. Evariops.IO.Rings does not win everywhere: sequential
-writes and durable commits are level with .NET, for less CPU. [docs/performance.md](docs/performance.md) has the
-details and the method.
-
-> **These figures predate the code rings**, and were measured with the resumption of ordinary code on the rings that
-> completed its operations, which is the default again ([docs/spec-ring-code.md](docs/spec-ring-code.md)); they will be
-> measured again. Since then, on Linux, a device that answers at once reads 7M blocks per second from 16 callers and
-> more than 10M from 256, and ordinary code that blocks after an await costs its neighbours one hold every few seconds
-> instead of several per second. [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
+Windows: an NVMe drive (PCIe 5.0) with BitLocker and an endpoint security agent. Linux: WSL 2 on the same machine,
+with a RAM-backed device that has a 50 µs latency, so those numbers show the software path rather than a drive.
+Against DiskSpd, the native tool, on the same file: the same CPU per read within a few µs, and as much throughput or
+more. Evariops.IO.Rings does not win everywhere: durable commits on Windows (1 to 11 % below a tuned .NET), several
+deep flows of ordinary code (start them with `pool.Run`), a pool limited to a few rings with code that computes after
+its awaits. [docs/performance.md](docs/performance.md) has every method, both tables per system, the losses and the
+method; [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
 
 ## Is it for you?
 

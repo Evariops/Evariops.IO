@@ -5,8 +5,10 @@ Status: implemented (5 and 6 December 2026). The three modes an application sees
 mode in the campaign below), ordinary code **resumed on the thread pool** (`ResumeMode.ThreadPool`, option C, the
 hand-off of the first version of rule 2), and **ring code** (`pool.Run`). The letters A to E name the options of the
 campaign that chose between them ([Results](#results)); nothing else uses them. Resuming on the ring was hardened
-against the regimes the campaign found ([After the decision](#after-the-decision-d-hardened)), and validated on Windows
-on 6 December. This design replaces "Rings and drivers", whose implementation is kept at the tag
+against the regimes the campaign found ([After the decision](#after-the-decision-d-hardened)), validated on Windows
+on 6 December, and measured against every standard .NET way the same day ([performance.md](performance.md)). The
+mechanisms that bought throughput with processors (spilling to idle rings, polling a direct call, spinning before a
+sleep) were removed: a ring that waits does not use a processor. This design replaces "Rings and drivers", whose implementation is kept at the tag
 `prototype-ring-drivers` and whose measurements are in the [appendix](#appendix-what-the-prototype-measured). Where the
 measurements changed the proposal, the text says so.
 
@@ -478,6 +480,10 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
    the pool thread make that call itself while the ring is in its backoff would be a new routing path: not built.
    As ring code, or with `ResumeMode.ThreadPool`, such flows equal .NET. Not on Windows, where .NET pays a hop too
    (the default reads 2 % more there, for 4 % less CPU per read).
+13. `ResumeMode.ThreadPool` with hundreds of callers: a caller's synchronous call of a solo operation blocks its
+   thread-pool worker; at 256 callers these calls can feed on each other (their rings go idle, which invites more):
+   one pass in three at 128K reads/s instead of 620K on Windows. Two fixes were measured and not kept (design.md). A
+   known defect, the first open item.
 
 ## What it costs
 
@@ -563,9 +569,9 @@ After the roles are in place, the consumer family is the acceptance test:
    `RingMemory` blocks registered with the rings that use them (Linux), unbuffered files opened with `O_NOATIME`.
    Not done: registered files (about 2 % of an operation), a use count of a file per ring instead of one shared (+16 %
    at 16 rings on one file, nothing up to 8), `min_wait`.
-6. **Documents.** Done for the guide, the design notes and the benchmark page. The performance tables say they were
-   measured before the code rings, with the new figures beside them, until the next campaign measures them again.
-7. **D by default, hardened.** Done, measured on Linux (Windows pass to come): the adaptive mode as the default, the
+6. **Documents.** Done: the guide, the design notes, the benchmark page, and the performance page measured again on
+   6 December 2026 with the three modes, every standard .NET way, a tuned .NET and the native tools.
+7. **D by default, hardened.** Done, measured on Linux and on Windows (6 December): the adaptive mode as the default, the
    strict isolation kept; the regulation counts a ring's CPU time; the held service ring reported and contained; the
    backoff by method for code that blocks; the debt on busy rings; the reset of the thread's state; the event before a
    ring stops the process. See [After the decision](#after-the-decision-d-hardened).
