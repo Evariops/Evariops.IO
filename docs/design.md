@@ -86,7 +86,8 @@ callers of a ring, from the cheapest to the rarest case:
   the runtime flags the change, the ring reads the flag.
 
 The strict isolation of the first version of the contract (every continuation handed to the thread pool) remains as
-an option: nothing a caller does can delay another, for a thread hop per completion.
+the option `RingPoolOptions.ResumeOnThreadPool`: nothing a caller does can delay another, for a thread hop per
+completion.
 
 - A ring counts every continuation it hands to the thread pool and every start. When the pool starts nothing for
   **100 ms**, library threads (`Evariops.IO continuations`, one per

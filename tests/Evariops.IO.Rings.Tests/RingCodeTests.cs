@@ -190,7 +190,8 @@ public sealed class RingCodeTests : IAsyncLifetime
     }
 
     /// <summary>The strict isolation (the hand-off, an option): a service ring runs no application code.</summary>
-    private static RingPoolOptions Strict(RingPoolOptions options) => options with { ExternalContinuations = ExternalContinuations.ThreadPool };
+    // The strict isolation, through its public option
+    private static RingPoolOptions Strict(RingPoolOptions options) => options with { ResumeOnThreadPool = true };
 
     [Theory]
     [MemberData(nameof(Holds))]

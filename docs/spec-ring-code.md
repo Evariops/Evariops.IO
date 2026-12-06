@@ -265,8 +265,8 @@ When the thread pool is starved by blocking code elsewhere in the application, t
 a thread of the library, as today (`PoolContinuations`), never on a ring.
 
 In `main`'s terms: the internal option `ExternalContinuations` takes the value `Adaptive` by default. `ThreadPool`
-(the strict isolation: every continuation handed over, and the callers make their own direct calls) remains, its
-public form to be decided by the API review; `Inline` remains internal, for the benchmarks.
+(the strict isolation: every continuation handed over, and the callers make their own direct calls) is public as
+`RingPoolOptions.ResumeOnThreadPool` (API review, lot A); `Inline` remains internal, for the benchmarks.
 
 ### Rule 3: ring code is admitted by declaration, and answers for itself
 

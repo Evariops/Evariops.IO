@@ -19,8 +19,8 @@ internal enum ExternalContinuations
 {
     /// <summary>
     /// Always on the thread pool (its high-priority queue, like the I/O completions of .NET); on a thread of the
-    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring (default:
-    /// a ring never waits for code it did not admit, docs/spec-ring-code.md).
+    /// library while the pool is starved and starts nothing (<see cref="PoolContinuations"/>), never on a ring: the
+    /// strict isolation, public as <see cref="RingPoolOptions.ResumeOnThreadPool"/>.
     /// </summary>
     ThreadPool,
 
@@ -31,8 +31,8 @@ internal enum ExternalContinuations
     Inline,
 
     /// <summary>
-    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (the default before the
-    /// code rings; kept for measurements).
+    /// Inline on the ring thread while the ring has time for it, on the thread pool otherwise (the default; the backoff
+    /// by method for code that blocks, the debt on busy rings and the containment of a held ring protect the others).
     /// A turn of the ring runs continuations inline for at most <see cref="RingPoolOptions.InlineBudget"/>
     /// (100 µs; the rest of the turn goes to the thread pool); a continuation that runs longer than 4 budgets
     /// suspends inlining on that ring for 100 times its duration. Short continuations (a lookup, a parse of
@@ -83,6 +83,18 @@ public sealed record RingPoolOptions
     /// writers are not subject to it: their windows bound them.
     /// </summary>
     public int QueueLimit { get; init; }
+
+    /// <summary>
+    /// Where ordinary code resumes after it awaits an operation. Default false: on the ring that completed the operation,
+    /// without a thread hop, while it is short; code that blocks or computes for long is moved to the thread pool and
+    /// reported, after it held that ring once (docs/guide.md, "Where your code runs"). True: always on the thread pool,
+    /// as .NET's own file I/O does. No caller can then delay another, and code that waits synchronously for an operation
+    /// of this pool cannot deadlock a ring; each completion costs a thread hop: measured, 29 % fewer reads at 256 callers
+    /// on Windows (NVMe), 14 % to 18 % on Linux, about 40 % at 16 callers on a device that answers at once. For code
+    /// after its awaits that the application does not control, or a latency that must not depend on the neighbours.
+    /// Code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its ring.
+    /// </summary>
+    public bool ResumeOnThreadPool { get; init; }
 
     // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/design.md) ---
 
@@ -224,7 +236,9 @@ public sealed record RingPoolOptions
         if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
-        return this with { Rings = rings };
+        return ResumeOnThreadPool
+            ? this with { Rings = rings, ExternalContinuations = ExternalContinuations.ThreadPool }
+            : this with { Rings = rings };
     }
 }
 
@@ -980,7 +994,8 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>
     /// Operations waiting for a ring right now, beyond what the rings keep in the kernel: 0 when the pool keeps
     /// up. Cheap enough to read before every request: an application that sheds load when this grows never
-    /// pays for a <see cref="RingOverloadedException"/>.
+    /// pays for a <see cref="RingOverloadedException"/>. It also grows when code holds a ring (the operations posted to
+    /// that ring before the pool stopped sending it new ones wait there): the events of the library tell which.
     /// </summary>
     public int Waiting
     {

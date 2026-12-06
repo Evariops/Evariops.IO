@@ -155,6 +155,10 @@ The limits, which the library reports rather than hides (events below):
   sending new operations there, and says why (event `ServiceRingHeld`, with a hint when the code issued operations
   on the ring it holds). The flows already on that ring stay blocked, and `DisposeAsync` waits for it.
 
+When the code after your awaits is not yours to control, `RingPoolOptions.ResumeOnThreadPool = true` resumes it on the
+thread pool every time, as .NET's own file I/O does: no caller can delay another and no ring can be deadlocked, for a
+thread hop per completion ([Options](#options)).
+
 ### Code that lives on a ring
 
 `pool.Run(async () => ...)` starts the delegate on a *code ring*: a ring that hosts code started this way and carries
@@ -268,13 +272,15 @@ a reason.
 | `Depth` | 64 operations in the kernel per ring | The device's latency is a millisecond or more. On a fast NVMe drive a deeper queue adds nothing and lengthens the tail under overload. |
 | `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
+| `ResumeOnThreadPool` | false: short code resumes on the ring | The code after your awaits is not yours to control (it may block, or wait synchronously for its own I/O), or the latency of each caller must not depend on its neighbours. Every completion then costs a thread hop: 29 % fewer reads at 256 callers on Windows, 14 % to 18 % on Linux, about 40 % at 16 callers on a fast device. |
 
 Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers.
 
 ## Monitoring
 
 `pool.Waiting` is the load gauge: operations waiting for a ring right now, 0 while the pool keeps up. It is cheap
-enough to read before every request.
+enough to read before every request. It also grows when code holds a ring (what was posted to that ring before the
+pool stopped sending it work waits there): the events below tell which.
 
 Every pool publishes its counters as .NET metrics on the meter `Evariops.IO.Rings`, one series per pool (tag
 `evariops.io.rings.pool`): `dotnet-counters monitor -n <process> --counters Evariops.IO.Rings` shows them, and OpenTelemetry collects
