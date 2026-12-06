@@ -207,12 +207,6 @@ internal abstract class RingEngine : IDisposable
     /// <summary>Pops up to <c>completions.Length</c> completions; returns how many.</summary>
     public abstract int TryPopMany(Span<RingCompletion> completions);
 
-    /// <summary>
-    /// Whether a completion can be popped right now (a cheap look, no system call), for the spin of a ring that is
-    /// about to sleep. The spin is Linux only (<see cref="RingPoolOptions.AdaptiveSpinLimit"/>).
-    /// </summary>
-    public abstract bool HasCompletions { get; }
-
     // ---- Threads --------------------------------------------------------------------------------------
 
     /// <summary>Called once on the ring thread before its loop starts.</summary>

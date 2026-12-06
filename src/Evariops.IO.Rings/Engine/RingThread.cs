@@ -36,10 +36,6 @@ internal sealed partial class RingThread
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
 
-    // Waiting for work: a spin as long as the next event usually takes (AdaptiveSpinLimit)
-    private readonly long _adaptiveSpinLimit;  // 0: no spin
-    private long _waitEstimate;                 // ticks from "nothing to do" to the next event, moving average
-
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
     private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
@@ -123,7 +119,6 @@ internal sealed partial class RingThread
         [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report
         [FieldOffset(272)] public long ReportedSince;   // the start of the last piece reported while it lasted (once per piece)
         [FieldOffset(280)] public long HoldReports;     // holds reported, by whoever saw them
-        [FieldOffset(288)] public long PolledTicks;      // time spent polling for work before a sleep (CPU time that is not work)
     }
 
     private long _nextContentionSample;
@@ -227,7 +222,6 @@ internal sealed partial class RingThread
         _view.OpRegistry = new IndexRegistry<IoOp>();
         _depth = options.Depth;
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
-        _adaptiveSpinLimit = OperatingSystem.IsLinux() ? (long)(options.AdaptiveSpinLimit.TotalSeconds * Stopwatch.Frequency) : 0; // the Windows ring cannot be peeked at
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _faultyByMethod = options.HandOffFaultyCode;
@@ -343,9 +337,6 @@ internal sealed partial class RingThread
 
     /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
     internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
-
-    /// <summary>Time the ring thread spent polling for work, in <see cref="Stopwatch"/> ticks (any thread: approximate).</summary>
-    internal long PolledTicks => Volatile.Read(ref _shared.PolledTicks);
 
     private nint _threadHandle;
     private int _tid;

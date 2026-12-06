@@ -168,6 +168,18 @@ The limits, which the library reports rather than hides (events below):
   that ring. The library detects the held ring within 25 ms (a second or two when no other ring is working), stops
   sending new operations there, and says why (event `OrdinaryCodeHeld`, with a hint when the code issued operations
   on the ring it holds). The flows already on that ring stay blocked, and `DisposeAsync` waits for it.
+- **On few rings crowded with flows**, continuations that compute 150 to 400 µs after each read slow the other flows
+  of those rings (4 rings of 17 flows, 300 µs: 21 % fewer reads than resuming on the thread pool on Linux, 44 % on
+  Windows). With the default number of rings this does not show. If you limit `Rings` and compute after your awaits,
+  move that work with `Task.Run`, or choose `ResumeMode.ThreadPool`.
+- **Several deep flows** (each keeping many operations in flight) gather on the rings where they resumed, and share
+  their processors: 16 flows at queue depth 32 read 183K blocks per second on Windows as ordinary code, 864K as ring
+  code. Start such flows with `pool.Run`.
+- **On Linux, a few flows that compute for several hundred µs after each read** (16 flows, 500 µs) read 7 to 10 %
+  less than .NET, for 7 % more CPU per read: such a continuation overruns its ring's budget and goes to the thread
+  pool, and the flow's next read comes back through a ring (two thread wake-ups per read), whereas .NET on Linux reads
+  synchronously on the pool thread. Start such flows with `pool.Run` (equal to .NET) or choose
+  `ResumeMode.ThreadPool`. Windows is not concerned: .NET pays a thread hop per read there too.
 
 ### Ordinary code, resumed on the thread pool
 

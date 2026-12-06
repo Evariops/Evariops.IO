@@ -216,11 +216,18 @@ public sealed record RingPoolOptions
     /// <summary>Adaptive rings: operations in flight or waiting per active ring (8 per ring kept the throughput of 16 rings at a half to a fifth of the CPU).</summary>
     internal int RingFlows { get; init; } = 8;
 
-    /// <summary>Adaptive rings: active rings busier than this on average (working, not waiting): twice as many.</summary>
-    internal double RingGrowBusy { get; init; } = 0.75;
+    /// <summary>
+    /// Adaptive rings: active rings busier than this on average (working, not waiting): twice as many. Ordinary code
+    /// resumed inline is work: with 0.75, 16 flows computing 50 µs after each read stayed on 11 rings, two flows sharing
+    /// a ring took turns on its thread, and they read 95K blocks per second (.NET 108K to 112K); with 0.6, 110K to 115K,
+    /// p50 182 -> 141 µs, for 7 % more CPU per read. Nothing else moved beyond the noise (load from 1 to 256 callers,
+    /// commits, small files, bad consumers, a busy or starved thread pool; XFS at 50 µs and the device without latency);
+    /// 0.5 cost 15 to 70 % more CPU per read to 16 callers without work.
+    /// </summary>
+    internal double RingGrowBusy { get; init; } = 0.6;
 
     /// <summary>
-    /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too (less the time it polled for work),
+    /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
     /// not only from the time it did not wait for work. With io_uring the ring submits and completes in the call it sleeps
     /// in, and the kernel's share is most of an operation's cost on a fast device; a direct call counted as a wait for the
     /// device. By the time alone, two rings at their ceiling seemed half idle: 16 callers on a device without latency
@@ -229,17 +236,6 @@ public sealed record RingPoolOptions
     /// regulates, one system call per ring and period. Internal: on by default, off for A/B measurements.
     /// </summary>
     internal bool RingBusyFromCpu { get; init; } = true;
-
-    /// <summary>
-    /// Adaptive spin: a ring with several operations in flight polls for about as long as its next event usually
-    /// takes, when that is at most this long (a fast device); a slower one sleeps. Only while the pool keeps rings
-    /// in reserve (<see cref="AdaptiveRings"/>). Linux only: the Windows I/O ring offers no way to look at its completion
-    /// queue without popping. Default zero, never: a ring that waits does not use a processor. With 200 µs, 16 callers on
-    /// the 50 µs test bed read 17 % to 22 % more for twice the CPU per read (5.6 -> 11.9 µs), one flow with 32 reads in
-    /// flight was unstable, and nothing changed on a device that answers at once. Internal: for A/B measurements.
-    /// </summary>
-    internal TimeSpan AdaptiveSpinLimit { get; init; }
-
     /// <summary>Linux: io-wq workers a ring may have for requests the kernel cannot issue without blocking (fsync...). 0: kernel default.</summary>
     internal int IoWorkersPerRing { get; init; } = 16;
 
@@ -265,8 +261,6 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (QueueLimit < 0)
             throw new ArgumentOutOfRangeException(nameof(QueueLimit));
-        if (AdaptiveSpinLimit < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(AdaptiveSpinLimit));
         if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         if (!Enum.IsDefined(Resume))
@@ -413,7 +407,6 @@ public sealed class RingPool : IAsyncDisposable
         public readonly long[] Completions = new long[rings];
         public readonly long[] Preemptions = new long[rings];
         public readonly long[] Cpu = new long[rings];  // Linux: nanoseconds of CPU time of each ring thread
-        public readonly long[] Spin = new long[rings]; // ticks each ring spent polling for work
         public long ContendedUntil;
         public double PreemptionRate;
         public double Load;
@@ -832,12 +825,6 @@ public sealed class RingPool : IAsyncDisposable
         return NextRing();
     }
 
-    /// <summary>
-    /// Whether callers are routed to fewer rings than the pool has and the ring threads are not preempted: the load
-    /// leaves processors to spare, a ring may spin.
-    /// </summary>
-    internal bool HasSpareRings => Volatile.Read(ref _active) < _rings.Length && Volatile.Read(ref _contended) == 0;
-
     /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
     internal bool HasIdleRings => Volatile.Read(ref _active) < _rings.Length;
 
@@ -861,7 +848,7 @@ public sealed class RingPool : IAsyncDisposable
     /// The active rings follow the load: one per <see cref="RingPoolOptions.RingFlows"/> operations in flight or
     /// waiting (a moving average), so that a ring batches several of them instead of sleeping after each one.
     /// Twice as many when the active rings are saturated (they work more than <see cref="RingPoolOptions.RingGrowBusy"/>
-    /// of the time: sleeping and spinning are not work; on Linux, the CPU time of a ring thread is, even in the call
+    /// of the time: sleeping is not work; on Linux, the CPU time of a ring thread is, even in the call
     /// that sleeps or in a direct call, see <see cref="RingPoolOptions.RingBusyFromCpu"/>) or hand more than an eighth of
     /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
     /// more than one ring fewer per period.
@@ -885,14 +872,13 @@ public sealed class RingPool : IAsyncDisposable
             long idle = r.IdleTicksAt(now);
             long preemptions = r.Preemptions;
             long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
-            long spin = r.PolledTicks;
             if (i < active)
             {
-                // Working: not waiting for work, or using the processor without polling for work (io_uring submits and
+                // Working: not waiting for work, or using the processor while it waits (io_uring submits and
                 // completes in the call that sleeps; a direct call waits for the device, in the kernel)
                 double share = Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
                 if (cpu != 0 && previous.Cpu[i] != 0)
-                    share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i] - (spin - previous.Spin[i]) * nanosecondsPerTick) / (window * nanosecondsPerTick), 0, 1));
+                    share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i]) / (window * nanosecondsPerTick), 0, 1));
                 busy += share;
                 preempted += preemptions - previous.Preemptions[i];
             }
@@ -900,7 +886,6 @@ public sealed class RingPool : IAsyncDisposable
             state.Idle[i] = idle;
             state.Preemptions[i] = preemptions;
             state.Cpu[i] = cpu;
-            state.Spin[i] = spin;
             load += r.InFlight + r.Waiting;
             long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
             shed += s - previous.Shed[i];
@@ -916,7 +901,7 @@ public sealed class RingPool : IAsyncDisposable
             next = Math.Max(next, Math.Min(_rings.Length, active * 2));
 
         // The active ring threads are preempted (a busy application, threads blocked on each read): the processors
-        // are contended, each ring thread is a share of them. Every ring, and no spin, for at least a second.
+        // are contended, each ring thread is a share of them. Every ring, for at least a second.
         // Measured per ring and 20 ms: 4.6 next to a busy thread pool, 31 with 64 blocking threads; 0.4 to 1.1 with
         // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
         // workers (write completions) on a few rings is not contention.

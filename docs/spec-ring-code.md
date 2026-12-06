@@ -440,8 +440,9 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 **Limits, stated rather than hidden**
 
 1. Ordinary code that blocks or computes after an await holds the ring that resumed it once before it is moved: the
-   other callers of that ring wait that long, once per backoff (measured: 64 good consumers next to 4 that block
-   50 ms after each read, 6 to 9 reads a second wait more than 10 ms; none under the strict isolation).
+   other callers of that ring wait that long, once per backoff (measured on 6 December with the default number of
+   rings: 64 good consumers next to 4 that block 50 ms after each read see 2.1 to 2.8 reads a second wait more than
+   10 ms on Windows, 5.6 on Linux; 0 to 4.6 with `ResumeMode.ThreadPool`, which reads 10 to 23 % less on Windows).
 2. Ordinary code that waits synchronously for an operation of the same pool can wait for its own ring, which then
    never completes it: a deadlock of that ring. It appears under load only (alone, the read is a direct call that
    completes at once). The analyzer rejects the direct form; the indirect one (`.Wait()` on a task of one's own async
@@ -458,8 +459,25 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 7. A report names the first link of an `await` chain, and the backoff by method takes the method that awaited the
    operation: when the code that blocks is one of its callers, resumed synchronously when it returned, every user of
    that method is handed over during the backoff.
-8. Without a listener (meter, event source), nothing of the reports is seen; a direct reading of the pool's health is
-   a matter for the API review.
+8. Without a listener (meter, event source), nothing of the reports is seen; the API offers no direct reading of a
+   pool's health (decided on 6 December: an application cannot repair a held ring, only watch it).
+9. On few rings crowded with flows (4 rings of 17 flows), continuations that compute 150 to 400 µs after each read
+   cost the other flows of those rings: with 300 µs, they read 21 % less than with `ResumeMode.ThreadPool` on Linux,
+   44 % less on Windows, where the kernel already takes 7 to 16 µs of each operation on the ring's thread. With the
+   default number of rings (2 flows per ring here), resuming on the ring reads more. An application that limits its
+   rings and computes after its awaits is better served by `ResumeMode.ThreadPool`, or by moving that work.
+10. Several flows that each keep many operations in flight gather, as ordinary code, on the rings where they resumed:
+   16 flows at queue depth 32 read 183K blocks per second on Windows (864K as ring code, 802K for a tuned .NET) and
+   0.7M on the Linux test bed (1.32M as ring code). Run them as ring code (`pool.Run`).
+11. `ResumeMode.ThreadPool` hands each completion to the thread pool, which issues the next operation through the
+   round robin: a flow that keeps many operations in flight spreads over the rings and that many processors (one flow
+   at queue depth 32: 210K reads per second on 6.7 cores on Windows, 32 µs of CPU per read).
+12. On Linux, a few flows of ordinary code that compute for several hundred µs after each read (16 flows, 500 µs)
+   read 7 to 10 % less than .NET: the continuation overruns, goes to the thread pool, and the next read comes back
+   through a ring, two thread wake-ups per read, where .NET on Linux reads synchronously on the pool thread. Letting
+   the pool thread make that call itself while the ring is in its backoff would be a new routing path: not built.
+   As ring code, or with `ResumeMode.ThreadPool`, such flows equal .NET. Not on Windows, where .NET pays a hop too
+   (the default reads 2 % more there, for 4 % less CPU per read).
 
 ## What it costs
 
@@ -742,6 +760,7 @@ hot-path work after the merge). Until then, an A/B at 256 callers compares varia
 | A service ring that spins for the operations coming back after a hand-off | Nothing with 1 and 16 callers (they come back after more than 30 µs), 7 % fewer reads with 256. |
 | Post to a sleeping ring with operations in flight without waking it | Built as the internal option `LazyWake` (option E above) and measured on both systems: +13 % over the hand-off with 256 callers on Windows, but −46 % (Windows) and −44 % (Linux) next to a busy thread pool, −32 % for good consumers alone on Linux. A posted operation waits for the ring's next completion. |
 | Spill the next operation of a loaded ring to an idle one (Windows, built and removed on 6 December) | One flow with 32 reads in flight on the NVMe drive: 136K → 216K reads/s, for 8.4 → 28.8 µs of CPU per read (1.1 → 6.2 cores busy): each read gained cost 64 µs of CPU, 7.6 times a normal read. It paid only because this machine's kernel spends 7.6 µs per read (BitLocker and an endpoint security agent); on Linux an earlier form took one flow from 1.34M to 0.51M. Large operations spread this way reached the drive out of order (14.6 → 11 GB/s). Against the rule kept since: a flow uses one processor at most, and a gain must not cost more than three times the CPU of a normal operation. |
+| A ring that spins before it sleeps when it has operations in flight (Linux, `AdaptiveSpinLimit`, 200 µs; on by default from the Linux port to 6 December, off since) | On the 50 µs test bed, 16 callers read 22 % more for twice the CPU per read (5.2 → 11.1 µs: 37 µs of CPU per read gained, seven times a normal read), one flow with 32 reads in flight 26 % more for 13 % more CPU per read; on a device that answers at once, nothing (16 callers 8.0M with or without, 256 callers 14.3M to 14.7M). A ring that waits does not use a processor, and the gain is most likely the VM's expensive wake-ups (16 µs of a read at 16 callers): to measure again on a physical machine. |
 | Poll the completion of a ring's direct call instead of sleeping in the kernel (Windows, built and removed on 6 December) | One flow at queue depth 1: 58.9 → 54.8 µs per read, for 20 → 45 µs of CPU per read (0.35 → 0.8 core while the flow waits for the device): 370 µs of CPU per read gained, 18 times a normal read. A ring that waits does not use a processor. |
 | Admit the flows that proved short (a probation per call site) | What a flow did a thousand times says nothing of the next time. A table per site, and the same incident, later. |
 | Pump the ring from inside a managed wait | Covers cases 2 and 4 only, and runs continuations nested in a wait. The notification is kept to report, not to repair. |
@@ -752,6 +771,8 @@ hot-path work after the merge). Until then, an A/B at 256 callers compares varia
 | One thread per flow, synchronous I/O | No hop and a protected ring, at one thread per flow. |
 | A watcher on a completion port, `Thread.Interrupt`, `CancelSynchronousIo` | Each reaches some waits and not others. |
 | Reading or rewriting the application's code | Native code and ahead-of-time compilation: criterion 1. |
+| Take the operations a held service ring has not submitted yet and issue them on another ring | They never reached the kernel, so moving them replays nothing; it would free the flows already waiting on a deadlocked ring. But the ring's local queues would become readable by its peers (one thread owns them today), and a direct call or a submission already made escapes it. Not built: routing around the held ring is enough in what was measured (6 December, Windows: no good consumer stuck in 25 s, against 41 out of 64 before). |
+| Be told when ordinary code on a ring blocks (`SynchronizationContext.SetWaitNotificationRequired`) | The notification covers waits on wait handles, not the `Monitor` waits behind `Task.Wait`, `.Result` and `ManualResetEventSlim`, which are the ones that hold a ring; and the ring's context is removed while ordinary code runs inline (so that its later awaits do not come back to the ring), so the context would not be there to be told. |
 | Issuing the stalled operations again on another ring | An operation issued twice: criterion 2. |
 
 ## Appendix: what the prototype measured

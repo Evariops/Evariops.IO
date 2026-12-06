@@ -195,9 +195,6 @@ internal sealed class IoRingEngine : RingEngine
         return n;
     }
 
-    /// <summary>The Windows ring has no way to peek, and the spin that would ask is Linux only.</summary>
-    public override bool HasCompletions => false;
-
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>

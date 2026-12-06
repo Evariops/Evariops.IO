@@ -622,9 +622,6 @@ internal sealed class UringEngine : RingEngine
         return n;
     }
 
-    public override unsafe bool HasCompletions =>
-        *_cqHead != Volatile.Read(ref *_cqTail) || (_taskrunFlag && (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0);
-
     // ---- Sleeping -------------------------------------------------------------------------------
 
     /// <summary>

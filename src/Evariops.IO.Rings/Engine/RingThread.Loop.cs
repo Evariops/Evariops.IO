@@ -232,7 +232,7 @@ internal sealed partial class RingThread
     {
         long t0 = Stopwatch.GetTimestamp();
         Volatile.Write(ref _shared.IdleSince, t0);
-        WaitForWork(t0);
+        WaitForWork();
         long t1 = Stopwatch.GetTimestamp();
         Volatile.Write(ref _shared.IdleSince, 0);
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
@@ -241,39 +241,13 @@ internal sealed partial class RingThread
         Regulate(t1);
     }
 
-    private void WaitForWork(long t0)
+    /// <summary>
+    /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and never polls for work (a
+    /// ring that waits does not use a processor). The adaptive spin it had on Linux until 6 December (polling for about as
+    /// long as the next event usually took) read 22 % more at 16 callers on the 50 µs test bed, for twice the CPU per read.
+    /// </summary>
+    private void WaitForWork()
     {
-        long spin = SpinTicks();
-        if (spin > 0)
-        {
-            // Completions are visible in user mode: polling for a while saves the sleep and the wake-up.
-            long polling = t0;
-            if (_engine.Unsubmitted > 0)
-            {
-                Submit(); // never wait for operations the kernel has not seen
-                polling = Stopwatch.GetTimestamp(); // the submission is work, the polling is not (RingPool.Regulate)
-            }
-
-            long until = t0 + spin;
-            long now;
-            do
-            {
-                if (!InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions)
-                {
-                    now = Stopwatch.GetTimestamp();
-                    Volatile.Write(ref _shared.PolledTicks, _shared.PolledTicks + (now - polling));
-                    if (_adaptiveSpinLimit != 0)
-                        NoteWait(now - t0);
-                    return;
-                }
-
-                Thread.SpinWait(1);
-                now = Stopwatch.GetTimestamp();
-            }
-            while (now < until);
-            Volatile.Write(ref _shared.PolledTicks, _shared.PolledTicks + (now - polling));
-        }
-
         if (_engine.PrepareSleep() && Reap() > 0)
             return;
 
@@ -293,31 +267,5 @@ internal sealed partial class RingThread
         _engine.Sleep(brief: _handedOver != _shedRunSeen);
 
         Volatile.Write(ref _shared.Sleeping, 0);
-        if (_adaptiveSpinLimit != 0 && _engine.InFlight > 0)
-            NoteWait(Stopwatch.GetTimestamp() - t0);
-    }
-
-    /// <summary>
-    /// How long to poll before sleeping: a ring with several operations in flight polls about as long as the next
-    /// event usually takes, when that is short (a fast device): its operations complete together, so the spin
-    /// catches the whole burst. Only while the pool keeps rings in reserve (light or moderate load): with every ring
-    /// active the processors are busy, rings rarely sleep anyway, and a spin takes time from the continuations and
-    /// the thread pool (measured at 256 callers: unstable, 717K to 1.06M reads/s, against 1.03M to 1.08M without).
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long SpinTicks()
-    {
-        if (_adaptiveSpinLimit == 0 || _engine.InFlight < 2 || !Pool.HasSpareRings)
-            return 0;
-        long estimate = _waitEstimate;
-        return estimate <= _adaptiveSpinLimit ? estimate + estimate / 4 : 0;
-    }
-
-    /// <summary>Only with an adaptive spin (the caller checks: the timestamp is not free).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void NoteWait(long ticks)
-    {
-        long sample = Math.Min(ticks, _adaptiveSpinLimit * 4); // a timeout or a long idle period must not dominate
-        _waitEstimate += (sample - _waitEstimate) / 8;
     }
 }

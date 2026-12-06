@@ -344,6 +344,47 @@ The `def.*` benchmark cases redo the sweeps.
 | A service ring that spins on its inbox after handing continuations over | Nothing with 1 and 16 callers (the next operation comes back after more than 30 µs: a pool worker must wake), 7 % fewer reads with 256. |
 | Posting to a sleeping ring with operations in flight without waking it (its next completion does) | +15 % with 256 callers on Windows, but an operation posted behind a long flush would wait for it: Windows has no wait short enough to bound it. |
 | Deciding a caller's direct calls by the operations its thread issued | The thread pool runs many flows on one thread: their operations broke every run (16 callers: no direct call). |
+| Spilling a loaded ring's next operation to an idle ring (Windows) | One flow at queue depth 32: 136K → 216K reads/s for 1.1 → 6.2 cores. Each read gained cost 64 µs of CPU, 7.6 times a normal read. Removed (spec-ring-code.md). |
+| Polling the completion of a ring's direct call (Windows) | 58.9 → 54.8 µs per read at queue depth 1, for 0.35 → 0.8 core while the flow waits. Removed. |
+| Spinning before sleeping with operations in flight (Linux, adaptive spin) | Default until 6 December: +22 % reads at 16 callers on the 50 µs bed for twice the CPU per read, nothing on a device that answers at once. Off: a ring that waits does not use a processor. |
+| Keeping a caller thread's burst of submissions on one ring (ordinary code, 50 µs window) | 16 flows with 32 reads in flight each: ×2.6 to ×3.4 on Linux (each flow on one ring, as `pool.Run` does). 16 callers with one read each on the device without latency: 8.3M → 3.6M reads/s, a thread-pool worker runs several of them in one burst and they all landed on one ring. No window separates the two. Not kept: deep ordinary flows are a documented limit (guide.md). |
+| Not counting, for ring growth, the continuations handed over during an overrun's backoff (Linux) | 16 flows computing 500 µs after each read: +2 % (noise), the active rings fell from 16 to 1 and the reads still came back through a ring. The loss against .NET there is the thread hops, not the ring count. |
+
+## Every mechanism, and why it is there
+
+A list to keep the design in view: each one is justified by a measurement, and each one is the smallest answer found.
+
+| Mechanism | System | Constants | Measured reason |
+|---|---|---|---|
+| Inline budget per turn (ordinary code) | both | 100 µs | Short continuations without a thread hop: 1.01M against 725K reads/s at 256 callers (Windows). |
+| Overrun backoff by ring | both | 4 budgets, 100 times the duration | A preemption is not an overrun; an overrun costs about 1 % of the ring. |
+| Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
+| Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
+| Garbage collections not charged | both | — | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). |
+| Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). |
+| Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
+| Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
+| Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
+| Direct call of the caller (`ResumeMode.ThreadPool`) | both | 4 probes, penalty 16 | No thread hop for a solo flow when every continuation goes to the pool. |
+| Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |
+| Busy from the threads' CPU time | Linux | per 20 ms | io_uring submits and completes in the call that sleeps: 16 callers 2.5M → 7.0M on a fast device. |
+| Preemption sample | Linux | 10 ms, rate 2, 1 s | A contended machine gets every ring. |
+| Shared flushes | Windows | — | NTFS serializes concurrent flushes: 16 committers 7.0K → 9.7K/s, 256: 10.4K → 126K/s. |
+| Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
+| One-second sleep | both | 1 s | A lost wake-up costs a second, not a hung ring; it also lets an idle ring watch the others. |
+
+Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, preemption sample,
+shared flushes; the registered files and buffers follow what each kernel offers): each one was measured on the
+system where it is on, and found useless or harmful on the other.
+
+**One dependency on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
+a private field the runtime raises when code sets a thread's name, priority or background state (the thread pool
+resets its workers the same way, `Thread.ResetThreadPoolThread`). It is read through `UnsafeAccessor`: no reflection
+at run time, and nothing breaks if the field disappears. A runtime without it makes the accessor throw
+`MissingFieldException` once, at startup; the ring then compares the three properties at its regulation instead (every
+64 turns and after each sleep), so a change lasts a few turns at most. A test says which path the runtime takes
+(`RingThread.ReadsThreadChangeFlag`), so a runtime that drops the field is seen in the suite, not in production.
+To settle before publication: keep it, or ask .NET for a public way to read the flag.
 
 ## How the code is checked
 
