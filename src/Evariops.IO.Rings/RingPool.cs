@@ -607,23 +607,25 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>
     /// Any ring, at its regulation (every 64 turns, and after each sleep: at least once a second): every 10 ms one of them
     /// reports the code rings that their code holds for long. Not right after a collection, which stopped them all.
+    /// True when this ring watched.
     /// </summary>
-    internal void WatchCodeRings(long now)
+    internal bool WatchCodeRings(long now)
     {
         long next = Volatile.Read(ref _nextWatch);
         if (now < next || Interlocked.CompareExchange(ref _nextWatch, now + s_watchPeriod, next) != next)
-            return;
+            return false;
         int collections = GC.CollectionCount(0);
         if (collections != Volatile.Read(ref _watchCollections))
         {
             Volatile.Write(ref _watchCollections, collections);
-            return;
+            return true;
         }
 
         for (int i = 0; i < _codeRings.Length; i++)
             Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
         for (int i = 0; i < _rings.Length; i++)
             WatchServiceRing(i, now);
+        return true;
     }
 
     // ---- Service rings held by the ordinary code they resumed inline (the default mode) ----
@@ -771,15 +773,16 @@ public sealed class RingPool : IAsyncDisposable
     internal bool Contended => Volatile.Read(ref _contended) != 0;
 
     /// <summary>Ring thread <paramref name="ring"/>, often: adjusts the number of active rings once per period.</summary>
-    internal void MaybeRegulate(long now, int ring)
+    internal bool MaybeRegulate(long now, int ring)
     {
         if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation))
-            return;
+            return false;
         Regulation previous = Volatile.Read(ref _regulation);
         long seq = Volatile.Read(ref previous.Seq);
         if (seq < 0 || now - previous.Time < _regulationPeriod)
-            return;
+            return false;
         Regulate(previous, seq, now, ring);
+        return true;
     }
 
     /// <summary>

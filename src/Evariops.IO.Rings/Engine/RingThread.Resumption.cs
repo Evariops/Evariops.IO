@@ -158,7 +158,10 @@ internal sealed partial class RingThread
         if (burst > _overrunTicks)
             NoteOverrun(now, burst, state);
         else if (_debtFactor > 0 && _engine.InFlight + _engine.Unsubmitted > _denseOps)
+        {
+            InlineDebts++;
             _noInlineUntil = Math.Max(_noInlineUntil, now + (burst - _inlineBudget) * _debtFactor);
+        }
     }
 
     /// <summary>

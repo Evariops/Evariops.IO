@@ -12,22 +12,25 @@ internal sealed partial class RingThread
     /// <summary>
     /// Ring thread: samples how often it was preempted (one getrusage every 10 ms at most), then lets the pool
     /// adapt. A ring thread that the scheduler preempts competes with other threads for the processors: the pool
-    /// must not give rings up nor spin then.
+    /// must not give rings up nor spin then. True when it did more than read a few fields: a system call, the pool's
+    /// regulation, the watch of the other rings.
     /// </summary>
-    private void Regulate(long now)
+    private bool Regulate(long now)
     {
         _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
         if (_codeRing)
             _pausedAtRegulate = GC.GetTotalPauseDuration(); // the same for a piece of ring code (RingThread.Held)
+        bool worked = false;
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
         {
             _nextContentionSample = now + Stopwatch.Frequency / 100;
             SampleContention();
+            worked = true;
         }
 
-        if (!_codeRing)
-            Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
-        Pool.WatchCodeRings(now);           // a code ring held by its code is reported while it lasts (RingThread.Held)
+        worked |= !_codeRing && Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
+        worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
+        return worked;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

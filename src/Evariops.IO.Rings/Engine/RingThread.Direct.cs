@@ -41,9 +41,18 @@ internal sealed partial class RingThread
         if (t1 - t0 > _directSlowTicks)
             _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0)); // the ring waited for the device, it did not work
+
+        // A chain of direct calls can last a whole run inside one turn: the pool must still adapt. Its regulation (the CPU
+        // time of every ring read, the watch of the others) is the library's time, not the continuation's: counted, it made
+        // continuations of a dense ring overrun their budget 50 times a second (256 callers: 12.2M reads/s down to 10.5M).
+        if (Regulate(t1))
+        {
+            t1 = Stopwatch.GetTimestamp();
+            ExcludeFromCode(t1);
+        }
+
         _inlineStamp = t1;      // the wait is not CPU time of the caller's continuation
         _inlineTurnStart = t1;
-        Regulate(t1); // a chain of direct calls can last a whole run inside one turn: the pool must still adapt
         Completions++;
         DirectOps++;
         op.Direct = true;

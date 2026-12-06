@@ -195,6 +195,7 @@ internal sealed partial class RingThread
     internal long InlineOverruns;
     internal long OverrunTicks;           // the time those overruns held the ring
     internal long MaxOverrunTicks;        // the longest of them (diagnostics)
+    internal long InlineDebts;            // continuations over the budget on a dense ring, which suspended inlining for 100 times their excess
     internal long FaultyHandOffs;         // continuations handed over because their async method overran (FaultyCode)
     internal long InlinePauses;          // long inline continuations that sat through a garbage collection: not charged
     internal long PoolStalls;
@@ -204,7 +205,7 @@ internal sealed partial class RingThread
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), debts {InlineDebts:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, waiting for a slot {_slotWaits.Count}, for a buffer {_bufferWaits.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
