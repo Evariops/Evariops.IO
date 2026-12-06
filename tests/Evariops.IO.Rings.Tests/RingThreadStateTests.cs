@@ -65,14 +65,14 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         return (before, after);
     }
 
-    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    [Fact]
     public async Task Thread_priority_set_by_ordinary_code_does_not_reach_the_next_caller()
     {
         (ThreadPriority before, ThreadPriority after) = await SeenAfterAnother(() => Thread.CurrentThread.Priority = ThreadPriority.Lowest, () => Thread.CurrentThread.Priority);
         Assert.Equal(before, after);
     }
 
-    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    [Fact]
     public async Task A_ring_thread_made_foreground_by_ordinary_code_is_background_again_for_the_next_caller()
     {
         (bool before, bool after) = await SeenAfterAnother(() => Thread.CurrentThread.IsBackground = false, () => Thread.CurrentThread.IsBackground);
@@ -80,7 +80,7 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         Assert.Equal(before, after);
     }
 
-    [Fact(Skip = "Leaks today (doubt 1.7): fixed by step 3.4 of the plan")]
+    [Fact]
     public async Task A_ring_thread_renamed_by_ordinary_code_keeps_its_name_for_the_next_caller()
     {
         (string? before, string? after) = await SeenAfterAnother(
@@ -96,6 +96,35 @@ public sealed class RingThreadStateTests : IAsyncLifetime
                 }
             },
             () => Thread.CurrentThread.Name);
+        Assert.Equal(before, after);
+    }
+
+    // The reset reads the flag the runtime raises for its thread pool: a runtime without it falls back to a slower check at
+    // each regulation, which these tests would not tell apart. Fails on such a runtime, so that someone looks.
+    [Fact]
+    public void The_runtime_flags_the_thread_changes_the_rings_reset()
+    {
+        Assert.True(RingThread.ReadsThreadChangeFlag, "Thread._mayNeedResetForThreadPool is gone: the rings compare the thread's state at each regulation instead");
+    }
+
+    // The same for code that lives on a ring: one piece changes its thread, the next piece on that ring finds it as it was
+    [Fact]
+    public async Task Ring_code_that_changes_its_thread_does_not_hand_the_change_to_the_next_piece()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        static (string? Name, bool Background, ThreadPriority Priority) Seen() =>
+            (Thread.CurrentThread.Name, Thread.CurrentThread.IsBackground, Thread.CurrentThread.Priority);
+
+        var before = await pool.Run(() => ValueTask.FromResult(Seen()));
+        await pool.Run(() =>
+        {
+            Thread.CurrentThread.IsBackground = false;
+            Thread.CurrentThread.Priority = ThreadPriority.Lowest;
+            Thread.CurrentThread.Name = "renamed by ring code";
+            return ValueTask.FromResult(0);
+        });
+        var after = await pool.Run(() => ValueTask.FromResult(Seen()));
+
         Assert.Equal(before, after);
     }
 

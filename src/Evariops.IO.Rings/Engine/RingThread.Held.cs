@@ -47,6 +47,7 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void LeaveCode(long since)
     {
+        ResetThreadIfChanged(); // what the application's code changed on the thread (RingThread.Resumption)
         if (!_codeRing || --_codeDepth != 0)
             return;
         long now = Stopwatch.GetTimestamp();

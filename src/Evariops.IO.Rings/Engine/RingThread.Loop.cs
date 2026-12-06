@@ -28,6 +28,8 @@ internal sealed partial class RingThread
             worked = true;
         }
 
+        CheckThread(); // only on a runtime whose flag of thread changes the ring cannot read (RingThread.Resumption)
+
         worked |= !_codeRing && Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
         worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
         return worked;

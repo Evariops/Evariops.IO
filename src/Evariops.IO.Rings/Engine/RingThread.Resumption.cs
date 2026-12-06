@@ -141,6 +141,7 @@ internal sealed partial class RingThread
             SynchronizationContext.SetSynchronizationContext(_context);
         }
 
+        ResetThreadIfChanged();
         long now = Stopwatch.GetTimestamp();
         long burst = now - _inlineStamp;
         _inlineStamp = now;
@@ -162,6 +163,62 @@ internal sealed partial class RingThread
             InlineDebts++;
             _noInlineUntil = Math.Max(_noInlineUntil, now + (burst - _inlineBudget) * _debtFactor);
         }
+    }
+
+    // ---- What the application's code leaves on the ring's thread ----
+    // Its name, priority and background state are the ring's: code that changed them (a continuation of ordinary code
+    // resumed inline, a piece of ring code) must not hand them to the next caller's code. The runtime raises a flag on the
+    // thread when any of them is set, for the thread pool, which resets its workers after each work item the same way
+    // (Thread.ResetThreadPoolThread): reading it is one load per piece of code. A runtime without that field: the ring
+    // compares the three at its regulation instead (every 64 turns and after each sleep).
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_mayNeedResetForThreadPool")]
+    private static extern ref bool MayNeedReset(Thread thread);
+
+    private static readonly bool s_seesThreadChanges = SeesThreadChanges();
+
+    /// <summary>Tests: whether this runtime has the flag (otherwise the slower check at each regulation applies).</summary>
+    internal static bool ReadsThreadChangeFlag => s_seesThreadChanges;
+
+    private static bool SeesThreadChanges()
+    {
+        try
+        {
+            _ = MayNeedReset(Thread.CurrentThread);
+            return true;
+        }
+        catch (MissingFieldException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Ring thread, after a piece of the application's code: puts back what it changed on the thread.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ResetThreadIfChanged()
+    {
+        if (s_seesThreadChanges && MayNeedReset(_thread))
+            ResetThread();
+    }
+
+    /// <summary>Ring thread, at its regulation, on a runtime whose flag it cannot read: compares what code could have changed.</summary>
+    private void CheckThread()
+    {
+        if (!s_seesThreadChanges && (!ReferenceEquals(_thread.Name, _threadName) || !_thread.IsBackground || _thread.Priority != _priority))
+            ResetThread();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ResetThread()
+    {
+        if (!ReferenceEquals(_thread.Name, _threadName))
+            _thread.Name = _threadName;
+        if (!_thread.IsBackground)
+            _thread.IsBackground = true;
+        if (_thread.Priority != _priority)
+            _thread.Priority = _priority;
+        if (s_seesThreadChanges)
+            MayNeedReset(_thread) = false; // last: the setters raise it again
     }
 
     /// <summary>
