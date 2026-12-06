@@ -58,6 +58,7 @@ public sealed class RingFile : IDisposable
     private const int OwnHandlesAfter = 256;
     private nint[]? _ringHandleValues;
     private SafeFileHandle?[]? _ringHandles;
+    private int[]? _registeredPlaces; // Linux: per ring, 1 + the place of the descriptor in its table of files (0: none)
 
     // Synchronous file objects, per ring and per write-through flavor, for operations a ring runs alone
     // (RingThread.TryDirect). Opened lazily by the ring; a slot holds 0 (not tried), a handle, or -1 (refused).
@@ -123,8 +124,15 @@ public sealed class RingFile : IDisposable
         if (OperatingSystem.IsLinux())
         {
             // One descriptor shared by every ring did as well as a descriptor per ring (256 readers 991K vs 862K
-            // reads/s, 256 writers 933K vs 908K), without an open per ring and file.
-            return handles[ring.Index] = _handle;
+            // reads/s, 256 writers 933K vs 908K), without an open per ring and file. Registered with the ring's table of
+            // files, its operations name their place instead (UringEngine.RegisterFiles); emptied when the file closes.
+            int place = ring.RegisterFile((int)_handle);
+            ring.ExcludeFromInline(); // a system call of the library, not time of the continuation that issued the operation
+            if (place < 0)
+                return handles[ring.Index] = _handle;
+            int[] places = Volatile.Read(ref _registeredPlaces) ?? Interlocked.CompareExchange(ref _registeredPlaces, new int[ring.Pool.RingSlots], null) ?? _registeredPlaces!;
+            places[ring.Index] = place + 1; // before the operation completes: whoever closes the handles after it sees it
+            return handles[ring.Index] = (nint)(UringEngine.RegisteredFileTag | (long)place);
         }
 
         nint opened = ReopenFor(ring, handles);
@@ -154,7 +162,10 @@ public sealed class RingFile : IDisposable
         if (!_positional)
             return 0;
         if (OperatingSystem.IsLinux())
-            return HandleFor(ring); // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
+        {
+            HandleFor(ring); // counts towards the ring's own handle (its place in the table of files), which pread cannot use
+            return _handle;  // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
+        }
         // A direct call saves about 15 µs per operation; the file object it needs costs an open (hundreds of µs behind
         // a file-system filter). Not for a file that sees few operations: until the rings open their own handles, the
         // I/O ring. A direct call counts towards that too (HandleFor), so the opens happen at a known point.
@@ -492,8 +503,23 @@ public sealed class RingFile : IDisposable
                 handle?.Dispose();
         }
 
+        // Linux: each ring that registered the descriptor empties its place (the kernel keeps a reference to the file
+        // until then, not to the descriptor: closing it first sends nothing to another file)
+        if (Volatile.Read(ref _registeredPlaces) is { } places)
+        {
+            RingPool pool = Pool; // exists: its rings registered the descriptor
+            for (int slot = 0; slot < places.Length; slot++)
+            {
+                if (places[slot] > 0 && pool.RingAtSlot(slot) is { } ring)
+                    ring.ForgetFile(places[slot] - 1);
+            }
+        }
+
         Handle.Dispose();
     }
+
+    /// <summary>Tests: the rings that registered this file's descriptor in their table of files.</summary>
+    internal int RegisteredRings => Volatile.Read(ref _registeredPlaces)?.Count(p => p > 0) ?? 0;
 
     // =============================================================================================
     // Metadata (synchronous kernel calls)

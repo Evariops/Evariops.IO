@@ -519,6 +519,10 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Indexes a ring can have: service rings from 0, code rings from <see cref="RingCount"/> (tables per ring).</summary>
     internal int RingSlots => _rings.Length * 2;
 
+    /// <summary>The ring of index <paramref name="slot"/> (<see cref="RingThread.Index"/>), or null for a code ring not created.</summary>
+    internal RingThread? RingAtSlot(int slot) =>
+        slot < _rings.Length ? _rings[slot] : Volatile.Read(ref _codeRings[slot - _rings.Length]);
+
     /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit.</summary>
     public static bool IsSupported => RingEngine.IsSupported;
 

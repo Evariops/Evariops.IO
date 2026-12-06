@@ -211,4 +211,28 @@ internal sealed partial class RingThread
     {
         public override void Execute() => ring._engine.UnregisterCallerBuffer(index);
     }
+
+    /// <summary>Ring thread: registers a file's descriptor with the engine; its place in the ring's table of files, or -1.</summary>
+    internal int RegisterFile(int fd)
+    {
+        Debug.Assert(IsCurrent);
+        return _engine.RegisterFile(fd);
+    }
+
+    /// <summary>Files registered in this ring's table now (tests; any thread: approximate).</summary>
+    internal int RegisteredFiles => _engine.RegisteredFiles;
+
+    /// <summary>Any thread: the file registered at <paramref name="index"/> is closed: the ring empties its place (on its thread).</summary>
+    internal void ForgetFile(int index)
+    {
+        if (IsCurrent)
+            _engine.UnregisterFile(index);
+        else
+            TryPost(new ForgetFileItem(this, index)); // a stopped ring has no table left
+    }
+
+    private sealed class ForgetFileItem(RingThread ring, int index) : RingWorkItem
+    {
+        public override void Execute() => ring._engine.UnregisterFile(index);
+    }
 }

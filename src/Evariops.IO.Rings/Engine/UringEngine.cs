@@ -287,10 +287,74 @@ internal sealed class UringEngine : RingEngine
         }
 
         if (_registerBuffers)
+        {
             RegisterBuffers();
+            RegisterFiles();
+        }
 
         ArmWake();
         Submit();
+    }
+
+    // ---- Registered files -----------------------------------------------------------------------
+
+    /// <summary>Places in each ring's table of registered files (a sparse table: empty until a file is used enough).</summary>
+    private const int FileSlots = 1024;
+
+    private int[]? _fileFree;     // free places of the table (a stack); null while the ring registers no file
+    private int _fileFreeCount;
+
+    /// <summary>
+    /// Ring thread: an empty table of registered files. An operation on a registered file names its place
+    /// (IOSQE_FIXED_FILE) instead of a descriptor, and the kernel no longer looks the descriptor up and takes and drops a
+    /// reference to its file for each one (fget, fput: 5 % of a read on a fast device).
+    /// </summary>
+    private void RegisterFiles()
+    {
+        int[] empty = new int[FileSlots];
+        Array.Fill(empty, -1);
+        if (io_uring_register(_fd, IORING_REGISTER_FILES, empty.AsSpan()) != 0)
+            return; // a kernel without sparse tables: descriptors, as before
+        int[] free = new int[FileSlots];
+        for (int i = 0; i < FileSlots; i++)
+            free[i] = FileSlots - 1 - i; // the lowest place on top
+        _fileFreeCount = FileSlots;
+        _fileFree = free;
+    }
+
+    /// <summary>
+    /// Ring thread: puts descriptor <paramref name="fd"/> in a free place of the table; the kernel keeps a reference to its
+    /// file until the place is emptied (<see cref="UnregisterFile"/>), whatever becomes of the descriptor. -1: no place.
+    /// </summary>
+    public override int RegisterFile(int fd)
+    {
+        if (_fileFree is null || _fileFreeCount == 0)
+            return -1;
+        int index = _fileFree[--_fileFreeCount];
+        if (UpdateFile(index, fd) == 1)
+            return index;
+        _fileFree[_fileFreeCount++] = index;
+        return -1;
+    }
+
+    public override int RegisteredFiles => _fileFree is null ? 0 : FileSlots - Volatile.Read(ref _fileFreeCount);
+
+    public override void UnregisterFile(int index)
+    {
+        if (_fileFree is null || _fd < 0)
+            return; // the ring closed: its table went with it
+        UpdateFile(index, -1);
+        _fileFree[_fileFreeCount++] = index;
+    }
+
+    private int UpdateFile(int index, int fd)
+    {
+        unsafe
+        {
+            io_uring_rsrc_update2 update = new() { offset = (uint)index, data = (ulong)(&fd), nr = 1 };
+            int r = io_uring_register_struct(_fd, IORING_REGISTER_FILES_UPDATE2, ref update);
+            return r >= 0 ? r : -Marshal.GetLastPInvokeError();
+        }
     }
 
     /// <summary>A registered region spans at most 1 GiB (the kernel's limit).</summary>
@@ -378,7 +442,7 @@ internal sealed class UringEngine : RingEngine
 
     /// <summary>Fills the next SQE. The tail is published to the kernel only before the next system call.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufIndex = 0)
+    private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufIndex = 0, byte sqeFlags = 0)
     {
         uint tail = _sqLocalTail;
         if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries)
@@ -386,6 +450,7 @@ internal sealed class UringEngine : RingEngine
         io_uring_sqe* sqe = &_sqes[tail & _sqMask];
         *sqe = default;
         sqe->opcode = opcode;
+        sqe->flags = sqeFlags;
         sqe->fd = fd;
         sqe->off = offset;
         sqe->addr = address;
@@ -404,6 +469,7 @@ internal sealed class UringEngine : RingEngine
     protected override int Build(IoOp op, nint file, nuint userData)
     {
         int fd = (int)file;
+        byte fixedFile = (file & RegisteredFileTag) != 0 ? IOSQE_FIXED_FILE : (byte)0; // a place of the table (RingFile.HandleFor)
         uint dsync = op.WriteThrough ? RWF_DSYNC : 0;
         if (op.Kind is OpKind.Read or OpKind.Write)
         {
@@ -424,25 +490,28 @@ internal sealed class UringEngine : RingEngine
             if (registered >= 0)
             {
                 return op.Kind == OpKind.Read
-                    ? Prep(IORING_OP_READ_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, 0, userData, (ushort)registered)
-                    : Prep(IORING_OP_WRITE_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, dsync, userData, (ushort)registered);
+                    ? Prep(IORING_OP_READ_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, 0, userData, (ushort)registered, fixedFile)
+                    : Prep(IORING_OP_WRITE_FIXED, fd, address, (uint)op.Length, (ulong)op.Offset, dsync, userData, (ushort)registered, fixedFile);
             }
         }
 
         return op.Kind switch
         {
-            OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData),
-            OpKind.Write => Prep(IORING_OP_WRITE, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, dsync, userData),
-            OpKind.ReadScatter => Prep(IORING_OP_READV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, 0, userData),
-            OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData),
+            OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.Write => Prep(IORING_OP_WRITE, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, dsync, userData, 0, fixedFile),
+            OpKind.ReadScatter => Prep(IORING_OP_READV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             _ => (FlushMode)op.FlushMode switch
             {
-                FlushMode.NoSync => Prep(IORING_OP_SYNC_FILE_RANGE, fd, 0, 0, 0, SYNC_FILE_RANGE_WRITE, userData),
-                FlushMode.Full => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, 0, userData),
-                _ => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, IORING_FSYNC_DATASYNC, userData),
+                FlushMode.NoSync => Prep(IORING_OP_SYNC_FILE_RANGE, fd, 0, 0, 0, SYNC_FILE_RANGE_WRITE, userData, 0, fixedFile),
+                FlushMode.Full => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, 0, userData, 0, fixedFile),
+                _ => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, IORING_FSYNC_DATASYNC, userData, 0, fixedFile),
             },
         };
     }
+
+    /// <summary>The bit of a handle value that names a place of the ring's table of registered files rather than a descriptor.</summary>
+    internal const long RegisteredFileTag = 1L << 40;
 
     protected override int BuildCancel(nint file, nuint target, nuint userData) => Prep(IORING_OP_ASYNC_CANCEL, -1, target, 0, 0, 0, userData);
 

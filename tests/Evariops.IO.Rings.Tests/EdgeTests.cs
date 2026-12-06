@@ -40,6 +40,39 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // ---- R1: a file closed with an operation not handed to the kernel yet ------------------------------
 
+    // Linux: a file used enough is registered in the table of files of each ring that uses it, its operations name their
+    // place (IOSQE_FIXED_FILE), and each ring empties the place once the file is closed. Elsewhere nothing is registered.
+    [Fact]
+    public async Task A_file_used_enough_is_registered_with_its_rings_and_forgotten_when_it_closes()
+    {
+        string path = NewBlockFile(16);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        RingFile file = RingFile.Open(path, pool: pool);
+        int wrong = 0;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(async () =>
+        {
+            for (int i = 0; i < 400; i++) // beyond the 256 operations after which the rings use their own handles
+            {
+                int block = (f * 5 + i) % 16;
+                using IoLease lease = await file.ReadAsync(block * 4096L, 4096);
+                if (lease.Span[0] != (byte)block)
+                    Interlocked.Increment(ref wrong);
+            }
+        })));
+
+        Assert.Equal(0, wrong);
+        bool registers = OperatingSystem.IsLinux() && !pool.Backend.StartsWith("threads", StringComparison.Ordinal);
+        if (registers)
+            Assert.True(file.RegisteredRings > 0, "no ring registered the file");
+        else
+            Assert.Equal(0, file.RegisteredRings);
+
+        file.Dispose();
+        for (int wait = 0; wait < 100 && pool.Rings.Sum(r => r.RegisteredFiles) != 0; wait++)
+            await Task.Delay(10);
+        Assert.Equal(0, pool.Rings.Sum(r => r.RegisteredFiles));
+    }
+
     // The file counts its operations per ring (RingFile.TryAddUse): disposed while flows on every ring and on code rings
     // issue reads, each read either completes with the right data or is refused, and the handles close once the last
     // read in flight completes, never before (a read that reached the kernel with a closed handle fails, or reads

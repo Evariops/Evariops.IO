@@ -172,8 +172,11 @@ internal static class Linux
     public const uint RWF_DSYNC = 2;
 
     public const uint IORING_REGISTER_BUFFERS = 0;
+    public const uint IORING_REGISTER_FILES = 2;
     public const uint IORING_REGISTER_ENABLE_RINGS = 12;
+    public const uint IORING_REGISTER_FILES_UPDATE2 = 14;
     public const uint IORING_REGISTER_BUFFERS_UPDATE = 16;
+    public const byte IOSQE_FIXED_FILE = 1 << 0;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;

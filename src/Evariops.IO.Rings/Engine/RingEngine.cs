@@ -185,6 +185,20 @@ internal abstract class RingEngine : IDisposable
     {
     }
 
+    /// <summary>
+    /// Ring thread: registers a file's descriptor with the kernel, so that operations name its place instead (Linux). Its
+    /// place, or -1 when the engine does not register files or has no place left.
+    /// </summary>
+    public virtual int RegisterFile(int fd) => -1;
+
+    /// <summary>Ring thread: the file registered at <paramref name="index"/> is closed (no operation uses it any more).</summary>
+    public virtual void UnregisterFile(int index)
+    {
+    }
+
+    /// <summary>Files registered now (tests; any thread: approximate).</summary>
+    public virtual int RegisteredFiles => 0;
+
     // ---- Submitting and popping ---------------------------------------------------------------------
 
     /// <summary>Hands every built operation to the kernel (one syscall), without waiting.</summary>
