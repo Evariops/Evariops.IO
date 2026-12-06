@@ -144,8 +144,21 @@ internal sealed partial class RingThread
         long now = Stopwatch.GetTimestamp();
         long burst = now - _inlineStamp;
         _inlineStamp = now;
-        if (burst > _inlineBudget * OverrunFactor)
+        if (burst > _inlineBudget)
+            NoteLong(now, burst, state);
+    }
+
+    /// <summary>
+    /// A continuation longer than the budget: an overrun beyond <see cref="_overrunTicks"/>; below, on a ring where others
+    /// wait behind it, a debt: no inlining on this ring for <see cref="RingPoolOptions.InlineDebtFactor"/> times the excess.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteLong(long now, long burst, object? state)
+    {
+        if (burst > _overrunTicks)
             NoteOverrun(now, burst, state);
+        else if (_debtFactor > 0 && _engine.InFlight + _engine.Unsubmitted > _denseOps)
+            _noInlineUntil = Math.Max(_noInlineUntil, now + (burst - _inlineBudget) * _debtFactor);
     }
 
     /// <summary>

@@ -134,6 +134,22 @@ public sealed record RingPoolOptions
     internal TimeSpan InlineBudget { get; init; } = TimeSpan.FromMicroseconds(100);
 
     /// <summary>
+    /// Adaptive: on a dense ring (<see cref="InlineDenseOps"/>), a continuation longer than the budget but short of an
+    /// overrun suspends inlining on that ring for this many times its excess over the budget. Code that computes 150 to
+    /// 400 µs after each await was neither suspended nor counted: on 4 rings of 17 flows each, 4 such flows held their
+    /// rings at every turn, and the 64 others read 193K to 218K blocks per second at 300 µs (thread-pool resumption 543K
+    /// to 553K); now 440K to 490K, and 440K to 456K at 150 µs (286K before). 0: never. Internal: for A/B measurements.
+    /// </summary>
+    internal int InlineDebtFactor { get; init; } = 100;
+
+    /// <summary>
+    /// Adaptive: the debt applies on a ring with more operations than this in flight or to submit, which wait behind a long
+    /// continuation. With a threshold of 12, the same load on 16 rings lost 9 % of its reads (backoffs handed over flows
+    /// that waited for nobody); with 16, nothing changed there, nor under a healthy load.
+    /// </summary>
+    internal int InlineDenseOps { get; init; } = 16;
+
+    /// <summary>
     /// Adaptive: the backoff after an overrun is the faulty async method's, on every ring (<see cref="FaultyCode"/>), rather
     /// than the ring's for everyone's code. Internal: on by default, off for A/B measurements.
     /// </summary>
