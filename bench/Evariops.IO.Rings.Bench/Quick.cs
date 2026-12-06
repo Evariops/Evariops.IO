@@ -342,6 +342,8 @@ internal static partial class Quick
         if (s_continuations is { } forced && options.ExternalContinuations == new RingPoolOptions().ExternalContinuations)
             options = options with { ExternalContinuations = forced }; // cases that name a mode (.tp, .resume) keep it
         options = WithForcedOptions(options);
+        if (s_shift > 0)
+            s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (plan 7.7: layout modes)
         var pool = new RingPool(options);
         s_currentPool = pool;
         return pool;
@@ -381,6 +383,10 @@ internal static partial class Quick
         Enum.TryParse(Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS"), ignoreCase: true, out ExternalContinuations mode) ? mode : null;
 
     private static RingPool NewPool(int depth, int buffers, int bufferSize) => NewPool(One(depth, buffers, bufferSize));
+
+    /// <summary>EVARIOPS_IO_RINGS_BENCH_SHIFT=bytes: an allocation of that size right before each pool (layout modes).</summary>
+    private static readonly int s_shift = int.TryParse(Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_SHIFT"), out int shift) ? shift : 0;
+    private static byte[]? s_shiftObject;
 
     /// <summary>
     /// EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE=/dev/name:GiB: the random reads go to that block device instead of the data
