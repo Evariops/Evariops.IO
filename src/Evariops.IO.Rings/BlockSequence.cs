@@ -571,17 +571,18 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     {
         while (_outstanding < _depth && HasMoreRequests)
         {
-            if (!_file.TryAddUse()) // counted until the read completes (RingThread.Accept for the other operations)
+            if (!_file.TryAddUse(_ring.Index)) // counted until the read completes (RingThread.Accept for the other operations)
                 _file.ThrowDisposed();
             int slot = -1;
             if (_scan && !(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out slot))
             {
-                _file.ReleaseUse();
+                _file.ReleaseUse(_ring.Index);
                 break; // every chunk is in flight or still with the consumer: its next MoveNext refills
             }
 
             IoOp op = _ring.RentOp();
             op.Bind(_file, OpKind.Read, 0, 0);
+            op.UseSlot = _ring.Index;
             op.Target = this;
             op.Tag = _issued++;
             if (_scan)
@@ -600,7 +601,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
                 if (!_file.IsAligned(offset, _blockLength))
                 {
                     _ring.Recycle(op);
-                    _file.ReleaseUse();
+                    _file.ReleaseUse(_ring.Index);
                     _file.ThrowMisaligned(offset, _blockLength);
                 }
 

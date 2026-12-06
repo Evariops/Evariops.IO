@@ -31,11 +31,13 @@ internal sealed partial class RingThread
     public bool Accept(IoOp op, bool onRing)
     {
         RingFile file = op.File!;
-        if (!file.TryAddUse())
+        if (!file.TryAddUse(Index))
         {
             Recycle(op);
             return false;
         }
+
+        op.UseSlot = Index;
 
         if (onRing)
         {
@@ -47,7 +49,7 @@ internal sealed partial class RingThread
         if (TryPost(op))
             return true;
         Interlocked.Decrement(ref _shared.PostedOps);
-        file.ReleaseUse();
+        file.ReleaseUse(Index);
         Recycle(op);
         return false;
     }

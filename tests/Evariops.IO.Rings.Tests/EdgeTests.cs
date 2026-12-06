@@ -40,6 +40,55 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // ---- R1: a file closed with an operation not handed to the kernel yet ------------------------------
 
+    // The file counts its operations per ring (RingFile.TryAddUse): disposed while flows on every ring and on code rings
+    // issue reads, each read either completes with the right data or is refused, and the handles close once the last
+    // read in flight completes, never before (a read that reached the kernel with a closed handle fails, or reads
+    // another file opened meanwhile).
+    [Fact]
+    public async Task A_file_disposed_while_every_ring_reads_it_closes_its_handles_once_the_last_read_completes()
+    {
+        string path = NewBlockFile(16);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        for (int round = 0; round < 20; round++)
+        {
+            RingFile file = RingFile.Open(path, pool: pool);
+            int wrong = 0, refused = 0, completed = 0;
+            using var stop = new CancellationTokenSource();
+
+            async Task Flow(int f)
+            {
+                for (int i = 0; ; i++)
+                {
+                    int block = (f + i) % 16;
+                    try
+                    {
+                        using IoLease lease = await file.ReadAsync(block * 4096L, 4096);
+                        if (lease.Span[0] != (byte)block)
+                            Interlocked.Increment(ref wrong);
+                        Interlocked.Increment(ref completed);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        Interlocked.Increment(ref refused);
+                        return;
+                    }
+                }
+            }
+
+            Task[] flows = [.. Enumerable.Range(0, 8).Select(f => Task.Run(() => Flow(f))), .. Enumerable.Range(8, 4).Select(f => pool.Run(() => new ValueTask(Flow(f))))];
+            await Task.Delay(5 + round % 7);
+            file.Dispose();
+            await Task.WhenAll(flows).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(0, wrong);
+            Assert.Equal(flows.Length, refused);
+            Assert.True(completed > 0, $"round {round}: no read completed before the file was disposed");
+            for (int wait = 0; wait < 100 && !file.HandlesClosed; wait++)
+                await Task.Delay(10);
+            Assert.True(file.HandlesClosed, $"round {round}: the handles stayed open after the last read");
+        }
+    }
+
     // The operation carried the handle's value. Closed before the ring submitted it, the value went to the next file
     // opened, and the write landed there, reported as a success.
     [Fact]

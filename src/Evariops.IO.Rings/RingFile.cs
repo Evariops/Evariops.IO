@@ -352,28 +352,94 @@ public sealed class RingFile : IDisposable
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 
-    // Operations of this file handed to a ring and not completed yet, plus one for the file while it is open (and the
-    // Closed bit once it is disposed). The handles are closed when the count drops to zero: an operation never reaches
-    // the kernel with a handle value that was closed meanwhile, and maybe given to another file.
-    private int _uses = 1;
-    private const int Closed = 1 << 30;
+    // Operations of this file handed to a ring and not completed yet, counted by ring: the first ring that uses the file
+    // counts in a field, the others in an array allocated when a second ring uses it, each count on a cache line of its
+    // own. One count shared by every ring was two atomic operations per operation on one line all of them wrote: 16 % of
+    // the reads of 16 rings on one file. The handles are closed once the file is disposed and every count is back to
+    // zero: an operation never reaches the kernel with a handle value that was closed meanwhile, and maybe given to
+    // another file.
+    //
+    // Why it holds: an issuer increments its count (a full fence), then reads the flag; Dispose sets the flag (a full
+    // fence), then sums the counts. One of the two sees the other's write: either the issuer sees the flag and gives its
+    // operation up, or the sum sees its count and the handles stay open until it completes. A completion decrements (a
+    // full fence), then reads the flag and, when set, sums: the last one closes. Several may see a zero sum: closing is
+    // done once (CloseHandles). The array is installed by a compare-and-swap before its first increment: the same
+    // argument holds for a sum that read no array.
+    private long _baseUses;
+    private int _baseSlot = -1;
+    private long[]? _ringUses;
+    private int _closed;
     private int _handlesClosed;
+    private const int UseStride = 8; // longs: one count per 64 bytes
 
-    /// <summary>Before an operation of this file is handed to its ring: false once the file is disposed.</summary>
+    /// <summary>
+    /// Before an operation of this file is handed to ring <paramref name="slot"/> (<see cref="RingThread.Index"/>): false
+    /// once the file is disposed. The same slot releases it (<see cref="IoOp.UseSlot"/>).
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryAddUse()
+    internal bool TryAddUse(int slot)
     {
-        if ((Interlocked.Increment(ref _uses) & Closed) == 0)
+        Interlocked.Increment(ref UseCount(slot));
+        if (Volatile.Read(ref _closed) == 0)
             return true;
-        ReleaseUse();
+        ReleaseUse(slot);
         return false;
     }
 
     /// <summary>An operation of this file completed (or was not started after all): the last one after Dispose closes the handles.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void ReleaseUse()
+    internal void ReleaseUse(int slot)
     {
-        if (Interlocked.Decrement(ref _uses) == Closed)
+        Interlocked.Decrement(ref UseCount(slot));
+        if (Volatile.Read(ref _closed) != 0)
+            CloseIfUnused();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ref long UseCount(int slot)
+    {
+        if (_baseSlot == slot) // set once: a stale -1 takes the slow path
+            return ref _baseUses;
+        return ref UseCountSlow(slot);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ref long UseCountSlow(int slot)
+    {
+        int first = Volatile.Read(ref _baseSlot);
+        if (first < 0)
+        {
+            first = Interlocked.CompareExchange(ref _baseSlot, slot, -1);
+            if (first < 0)
+                return ref _baseUses;
+        }
+
+        if (first == slot)
+            return ref _baseUses;
+        long[]? uses = Volatile.Read(ref _ringUses);
+        if (uses is null)
+        {
+            var allocated = new long[(Pool.RingSlots + 2) * UseStride]; // a line of padding at each end
+            uses = Interlocked.CompareExchange(ref _ringUses, allocated, null) ?? allocated;
+        }
+
+        return ref uses[(slot + 1) * UseStride];
+    }
+
+    /// <summary>Tests: whether the handles were closed (the file disposed and its last operation completed).</summary>
+    internal bool HandlesClosed => Volatile.Read(ref _handlesClosed) != 0;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CloseIfUnused()
+    {
+        long sum = Volatile.Read(ref _baseUses);
+        if (Volatile.Read(ref _ringUses) is { } uses)
+        {
+            for (int i = UseStride; i < uses.Length - UseStride; i += UseStride)
+                sum += Volatile.Read(ref uses[i]);
+        }
+
+        if (sum == 0)
             CloseHandles();
     }
 
@@ -384,7 +450,7 @@ public sealed class RingFile : IDisposable
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     internal void ThrowNotAccepted()
     {
-        if ((Volatile.Read(ref _uses) & Closed) != 0)
+        if (Volatile.Read(ref _closed) != 0)
             ThrowDisposed();
         throw new ObjectDisposedException(nameof(RingPool), $"The pool of '{Path}' is disposed.");
     }
@@ -400,8 +466,8 @@ public sealed class RingFile : IDisposable
     /// </remarks>
     public void Dispose()
     {
-        if ((Interlocked.Or(ref _uses, Closed) & Closed) == 0)
-            ReleaseUse();
+        if (Interlocked.Exchange(ref _closed, 1) == 0)
+            CloseIfUnused();
     }
 
     private void CloseHandles()
@@ -874,7 +940,7 @@ public sealed class RingFile : IDisposable
             return null;
         DirectGuard.LastRing = ring;
         int buffer = lease ? ring.TryTakeReturnedBuffer() : -1;
-        if ((lease && buffer < 0) || !TryAddUse()) // counted until the operation completes, as RingThread.Accept counts the others
+        if ((lease && buffer < 0) || !TryAddUse(ring.Index)) // counted until the operation completes, as RingThread.Accept counts the others
         {
             if (buffer >= 0)
                 ring.ReleaseBuffer(buffer);
@@ -885,6 +951,7 @@ public sealed class RingFile : IDisposable
         IoOp op = ring.RentSharedOp();
         op.Note(IoOp.Ev.Rent);
         op.Bind(this, kind, offset, length);
+        op.UseSlot = ring.Index;
         op.WriteThrough = writeThrough;
         op.FlushMode = flushMode;
         if (lease)

@@ -47,6 +47,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public bool WriteThrough;
     public int FlushMode;
     public IOpTarget? Target;
+    public int UseSlot;               // the ring whose count of its file holds it until it completes (RingFile.TryAddUse)
     public int Tag;
     public int Result;                // HRESULT
     public int Bytes;
@@ -189,7 +190,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Note(Ev.Complete);
         if (Done)
             ThrowCompletedTwice();
-        File!.ReleaseUse(); // counted since it was handed to its ring (RingThread.Accept)
+        File!.ReleaseUse(UseSlot); // counted since it was handed to its ring (RingThread.Accept), in that ring's count
         Result = hr;
         Bytes = bytes;
         Done = true;
