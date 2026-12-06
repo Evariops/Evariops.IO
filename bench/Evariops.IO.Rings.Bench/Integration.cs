@@ -279,8 +279,8 @@ internal static partial class Quick
             // replaces it for a whole run: Adaptive measures the engine as it was before the code rings).
             var options = api switch
             {
-                Api.RingResume => new RingPoolOptions { ExternalContinuations = ExternalContinuations.Inline },
-                Api.RingTp => new RingPoolOptions { ExternalContinuations = ExternalContinuations.ThreadPool },
+                Api.RingResume => new RingPoolOptions().With(ExternalContinuations.Inline),
+                Api.RingTp => new RingPoolOptions().With(ExternalContinuations.ThreadPool),
                 _ => new RingPoolOptions(),
             };
             RingPool pool = NewPool(tweak is null ? options : tweak(options));
@@ -326,25 +326,45 @@ internal static partial class Quick
             Thread.SpinWait(50);
     }
 
-    /// <summary>The measured window: count what completes while the workload is in its steady state.</summary>
-    private static Setup Window(Workload load, Func<ValueTask> cleanup, Func<string>? note = null, int unit = 0)
+    /// <summary>
+    /// The measured window: count what completes while the workload is in its steady state. <paramref name="beforeSleep"/>
+    /// opens the gate of a workload that waits for the window; <paramref name="finished"/> ends the window early (a
+    /// workload that reads each byte once); <paramref name="afterSleep"/> runs inside the measured time (the flush that
+    /// makes writes durable).
+    /// </summary>
+    private static Setup Window(Workload load, Func<ValueTask> cleanup, Func<string>? note = null, int unit = 0,
+        Action? beforeSleep = null, Func<bool>? finished = null, Action? afterSleep = null)
     {
-        long allocated = 0;
+        long allocated = 0, ops = 1;
         var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
         return new Setup(() =>
         {
             long allocated0 = GC.GetTotalAllocatedBytes();
             load.Measuring = true;
             long before = load.Total();
-            Thread.Sleep(TimeSpan.FromSeconds(s_seconds));
+            beforeSleep?.Invoke();
+            if (finished is null)
+            {
+                Thread.Sleep(TimeSpan.FromSeconds(s_seconds));
+            }
+            else
+            {
+                long end = Stopwatch.GetTimestamp() + (long)(s_seconds * Stopwatch.Frequency);
+                while (Stopwatch.GetTimestamp() < end && !finished())
+                    Thread.Sleep(2);
+            }
+
+            afterSleep?.Invoke();
             long n = load.Total() - before;
             load.Measuring = false;
             allocated = GC.GetTotalAllocatedBytes() - allocated0;
+            ops = Math.Max(unit > 0 ? n / unit : n, 1);
             if (unit > 0)
-                return (Math.Max(n / unit, 1), n); // the workload counts bytes
-            return (Math.Max(n, 1), n * Small);
+                return (ops, n); // the workload counts bytes
+            return (ops, n * Small);
         }, async () =>
         {
+            s_allocatedPerOp = allocated / (double)ops;
             latency.Merge(load.MergedLatency());
             if (s_currentPool is { } current)
             {

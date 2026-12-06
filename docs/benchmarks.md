@@ -56,6 +56,28 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 | `linux.` | Thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
 | `rings.`, `iocp.`, `pages.`, `stream.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters. |
 | `cons.` | Consumers good, bad and mixed (docs/spec-ring-code.md): 64 good consumers on 4 rings next to bad ones that hold their thread 50 ms after each read (compute, sleep, wait, synchronous reads, a synchronous wait for their own pool), from ordinary code and from code on a ring. The measure is what the good consumers get: reads per second and their longest read. |
+| `cdm.` | The tests of CrystalDiskMark written with the library: SEQ1M Q8T1, RND4K Q32T1 and Q1T1, mix 70/30, and 16 flows at queue depth 32. |
+| `m.` | The detailed tables of [performance.md](performance.md): the same workload with every standard .NET way to do it without tuning, a tuned .NET, and the three modes of the library. Random reads and writes (`m.rr.`, `m.rw.`, `q<depth>.f<flows>`), sequential reads and writes (`m.sr.`, `m.sw.`), a new file (`m.sc.`), durable commits (`m.cm.`), small files each read once (`m.sf.`), and work after each read (`m.work.w<µs>.<shape>`, `m.work.b1.` for a blocking call of about 1 ms). The suffix names the way. |
+
+The suffixes of the `m.` cases:
+
+| Suffix | Way |
+|---|---|
+| `fs`, `fs.async` | `FileStream`, synchronous (a thread per flow) or `useAsync: true` |
+| `ra`, `ra.async.sync`, `ra.async` | `RandomAccess.Read/Write` on `File.OpenHandle(path)` (a thread per flow), `RandomAccess.*Async` on that synchronous handle, and on a handle opened `FileOptions.Asynchronous` |
+| `mmf` | a memory-mapped file and its view accessor (a thread per flow) |
+| `whole` | `File.ReadAllBytesAsync` |
+| `tuned` | .NET tuned: an asynchronous handle without the system cache (`(FileOptions)0x20000000`, O_DIRECT on Linux), the access hint, aligned native memory, several operations in flight |
+| `ring` | the library, `ResumeMode.Ring` (the default) |
+| `threadpool` | the library, `ResumeMode.ThreadPool` |
+| `run`, `run.offload` | the library, ring code (`pool.Run`); `.offload` hands the work after each read to the thread pool (`await Task.Run(...)`) |
+
+The older families keep their suffixes, so that past results still match: in `i.` cases, `.ring` is the default mode,
+`.tp` is `ResumeMode.ThreadPool`, `.on` is ring code and `.resume` the internal measurement mode that resumes
+everything inline; in `cdm.` and `cons.` cases, `.ring` is ring code.
+
+`tools\diskspd.ps1` (DiskSpd, Windows) and `tools/linux/fio-shapes.sh` (fio, Linux) run the native tools on the shapes
+of the `cdm.` and `m.` cases, with their CPU, and write reports that `tools\summarize.ps1` reads with the benchmark's.
 
 ## Reading the output
 

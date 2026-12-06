@@ -41,10 +41,15 @@ internal static partial class Quick
 
     private static readonly string[] s_default = ["f0.", "s1.", "s2.", "s8."];
 
-    /// <summary>The cases whose id starts with one of the comma-separated prefixes of <paramref name="filter"/>.</summary>
+    /// <summary>
+    /// The cases whose id starts with one of the comma-separated prefixes of <paramref name="filter"/>; a prefix that ends
+    /// with '$' names one case exactly ("i.load.c1.ring$" is that case alone, not also "i.load.c1.ring.tp").
+    /// </summary>
     private static QuickCase[] Select(string? filter) => Cases().Where(c => (filter is null
         ? s_default.Any(p => c.Id.StartsWith(p))
-        : filter.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(p => c.Id.StartsWith(p, StringComparison.OrdinalIgnoreCase))) && (OperatingSystem.IsWindows() || !IsWindowsOnly(c.Id))).ToArray();
+        : filter.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(p => p.EndsWith('$')
+            ? c.Id.Equals(p[..^1], StringComparison.OrdinalIgnoreCase)
+            : c.Id.StartsWith(p, StringComparison.OrdinalIgnoreCase))) && (OperatingSystem.IsWindows() || !IsWindowsOnly(c.Id))).ToArray();
 
     /// <returns>Process exit code: 2 when no case matches the filter.</returns>
     public static int Run(string dir, int reps, double seconds, string? filter, string? output)
@@ -74,7 +79,7 @@ internal static partial class Quick
 
         s_write = Path.Combine(dir, "write-uncached.bin");
         bool Wants(params string[] prefixes) => filter is not null && filter.Split(',').Any(f => prefixes.Any(p => f.StartsWith(p)));
-        if (filter is null || Wants("iocp", "def", "i.", "linux", "commit", "append", "adaptive", "starved", "gc", "cdm"))
+        if (filter is null || Wants("iocp", "def", "i.", "linux", "commit", "append", "adaptive", "starved", "gc", "cdm", "m."))
         {
             TestData.Ensure(s_write, (long)Sizes.WriteGiB << 30);
             s_writeOffsets = TestData.RandomBlockOffsets((long)Sizes.WriteGiB << 30, 2 << 20, seed: 12);
@@ -83,6 +88,24 @@ internal static partial class Quick
         s_stream = Path.Combine(dir, "stream.bin");
         if (Wants("stream", "i.", "def", "starved"))
             TestData.Ensure(s_stream, StreamBytes);
+
+        // The "m." cases: copies for the standard ways, which go through the system cache (NTFS serializes uncached I/O
+        // on a file that has a cache section), and the files of the commits
+        s_dataCached = Path.Combine(dir, "data-cached.bin");
+        s_writeCached = Path.Combine(dir, "write-cached.bin");
+        s_walCached = Path.Combine(dir, "wal-cached.bin");
+        s_walUncached = Path.Combine(dir, "wal-uncached.bin");
+        if (Wants("m.") && s_rawDevice is null)
+        {
+            TestData.Ensure(s_dataCached, (long)Sizes.DataGiB << 30);
+            TestData.Ensure(s_writeCached, (long)Sizes.WriteGiB << 30);
+        }
+
+        if (Wants("m.cm"))
+        {
+            TestData.Ensure(s_walCached, WalBytes);
+            TestData.Ensure(s_walUncached, WalBytes);
+        }
 
         StartWatchdog(seconds);
 
@@ -102,6 +125,7 @@ internal static partial class Quick
         // overruns as the first case of a process, 757K to 883K and 1 to 4 after another case).
         RunCase(cases[0], $"warm-up {cases[0].Id}");
         s_counters = null;
+        s_allocatedPerOp = null;
         Log($"{s_currentCase,-30} (not measured)");
 
         for (int rep = 0; rep < reps; rep++)
@@ -110,6 +134,9 @@ internal static partial class Quick
             foreach (QuickCase c in order)
             {
                 (Sample sample, Setup setup) = RunCase(c, $"rep {rep + 1}/{reps} {c.Id}");
+                if (s_allocatedPerOp is double allocated)
+                    (s_counters ??= [])["AllocatedBytesPerOp"] = allocated;
+                s_allocatedPerOp = null;
                 if (s_counters is { } recorded)
                     counters[c.Id].Add(recorded);
                 s_counters = null;
@@ -200,6 +227,7 @@ internal static partial class Quick
     private static long s_phaseStart;
     private static volatile RingPool? s_currentPool;
     private static Dictionary<string, double>? s_counters;
+    private static double? s_allocatedPerOp; // bytes the process allocated per operation during the last window (Window)
 
     /// <summary>Pool counters of the run that just ended (per operation or shares), saved with the case in the JSON.</summary>
     private static void RecordCounters(Dictionary<string, double> counters) => s_counters = counters;
@@ -332,6 +360,8 @@ internal static partial class Quick
             yield return c;
         foreach (QuickCase c in CdmCases())
             yield return c;
+        foreach (QuickCase c in MethodCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
@@ -340,7 +370,7 @@ internal static partial class Quick
     private static RingPool NewPool(RingPoolOptions options)
     {
         if (s_continuations is { } forced && options.ExternalContinuations == new RingPoolOptions().ExternalContinuations)
-            options = options with { ExternalContinuations = forced }; // cases that name a mode (.tp, .resume) keep it
+            options = options.With(forced); // cases that name a mode (.tp, .resume) keep it
         options = WithForcedOptions(options);
         if (s_shift > 0)
             s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (plan 7.7: layout modes)
@@ -649,7 +679,7 @@ internal static partial class Quick
         });
     }
 
-    private static bool IsBandwidth(string id) => IsCdmBandwidth(id) || id.StartsWith("s2") || id.StartsWith("stream.") || id.StartsWith("i.scan") || id.StartsWith("def.scan") || id.StartsWith("def.writer") || id.StartsWith("def.create");
+    private static bool IsBandwidth(string id) => IsCdmBandwidth(id) || id.StartsWith("m.sr.") || id.StartsWith("m.sw.") || id.StartsWith("m.sc.") || id.StartsWith("s2") || id.StartsWith("stream.") || id.StartsWith("i.scan") || id.StartsWith("def.scan") || id.StartsWith("def.writer") || id.StartsWith("def.create");
 
     // ---- Stream adapters ------------------------------------------------------------------------
 

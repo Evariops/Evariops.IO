@@ -31,12 +31,12 @@ internal static partial class Quick
         {
             yield return new($"gc.c{callers}.net", $"{callers} callers, garbage collector busy · RandomAccess.ReadAsync NoBuffering", () => Callers(Api.Net, callers, pressure: Pressure.Collecting));
             yield return new($"gc.c{callers}.ring", $"{callers} callers, garbage collector busy · Evariops.IO.Rings leases (default)", () => Callers(Api.Ring, callers, pressure: Pressure.Collecting));
-            yield return new($"gc.c{callers}.ring.resume", $"{callers} callers, garbage collector busy · Evariops.IO.Rings, callers resumed on the rings", () => Callers(Api.Ring, callers, pressure: Pressure.Collecting, tweak: o => o with { ExternalContinuations = ExternalContinuations.Inline }));
+            yield return new($"gc.c{callers}.ring.resume", $"{callers} callers, garbage collector busy · Evariops.IO.Rings, callers resumed on the rings", () => Callers(Api.Ring, callers, pressure: Pressure.Collecting, tweak: o => o.With(ExternalContinuations.Inline)));
         }
 
         // Longer pauses: a blocking full collection of a live graph of 2 million objects, ten times per second
         yield return new("gc.pause.c256.net", "256 callers, every thread stopped 10 times per second · RandomAccess.ReadAsync NoBuffering", () => Callers(Api.Net, 256, pressure: Pressure.Pausing));
         yield return new("gc.pause.c256.ring", "256 callers, every thread stopped 10 times per second · Evariops.IO.Rings leases (default)", () => Callers(Api.Ring, 256, pressure: Pressure.Pausing));
-        yield return new("gc.pause.c256.ring.resume", "256 callers, every thread stopped 10 times per second · Evariops.IO.Rings, callers resumed on the rings", () => Callers(Api.Ring, 256, pressure: Pressure.Pausing, tweak: o => o with { ExternalContinuations = ExternalContinuations.Inline }));
+        yield return new("gc.pause.c256.ring.resume", "256 callers, every thread stopped 10 times per second · Evariops.IO.Rings, callers resumed on the rings", () => Callers(Api.Ring, 256, pressure: Pressure.Pausing, tweak: o => o.With(ExternalContinuations.Inline)));
     }
 }

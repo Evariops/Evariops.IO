@@ -46,4 +46,17 @@ internal static unsafe class BenchNative
 
     [DllImport("ntdll.dll", ExactSpelling = true)]
     public static extern int NtQuerySystemInformation(int systemInformationClass, void* info, uint length, uint* returnLength);
+
+    public const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 2;
+    public const uint TIMER_ALL_ACCESS = 0x1F0003;
+
+    /// <summary>A high-resolution timer waits about the time asked (Thread.Sleep(1) lasts a timer tick: 15.6 ms by default).</summary>
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern nint CreateWaitableTimerExW(nint attributes, string? name, uint flags, uint access);
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern int SetWaitableTimer(nint timer, long* dueTime, int period, nint completion, nint argument, int resume);
+
+    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
+    public static extern uint WaitForSingleObject(nint handle, uint milliseconds);
 }
