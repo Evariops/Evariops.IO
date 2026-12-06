@@ -286,6 +286,21 @@ internal sealed partial class RingThread
     /// <summary>Operations in the kernel (read from any thread: approximate).</summary>
     public int InFlight => _engine.InFlight;
 
+    /// <summary>Ring thread: operations in the kernel, built and not submitted yet, or waiting for a slot.</summary>
+    internal int Load => _engine.InFlight + _engine.Unsubmitted + _slotWaits.Count;
+
+    private int _spillCursor;
+
+    /// <summary>Ring thread: the next of the <paramref name="others"/> other rings to send a loaded ring's operation to (RingPool.Spill).</summary>
+    internal int NextSpill(int others)
+    {
+        int k = _spillCursor + 1;
+        if (k >= others)
+            k = 0;
+        _spillCursor = k;
+        return k;
+    }
+
     /// <summary>Operations waiting for this ring (read from any thread: approximate).</summary>
     public int Waiting => (int)(Volatile.Read(ref _shared.PostedOps) - Volatile.Read(ref _takenOps)) + Volatile.Read(ref _slotWaits.Count) + Volatile.Read(ref _bufferWaits.Count);
 

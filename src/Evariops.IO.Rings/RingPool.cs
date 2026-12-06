@@ -139,6 +139,16 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool RegisteredBuffers { get; init; } = true;
 
+    /// <summary>
+    /// Ordinary code resumed inline on a service ring issues its next operation on that ring, unless the ring already has
+    /// this many operations in flight, built or waiting and the next ring of its own round robin has less than a quarter of
+    /// that (RingPool.Spill): then there. Windows only by default (4): one flow with 32 reads in flight on the NVMe drive,
+    /// 136K -> 218K reads/s (writes 122K -> 182K), 16 such flows 0.25M-0.35M -> 0.78M; 256 callers 2 % to 3 % fewer.
+    /// Linux: a post costs more than the kernel's work on an operation (one flow at QD32 fell from 1.3M to 0.5M): 0.
+    /// 0: never. Internal: for A/B measurements.
+    /// </summary>
+    internal int SpillOps { get; init; } = OperatingSystem.IsWindows() ? 4 : 0;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 
@@ -355,6 +365,7 @@ public sealed class RingPool : IAsyncDisposable
     // from the operations in flight and waiting (RingFlows per ring), and from whether the active rings are saturated
     // or hand their callers' continuations over to the thread pool.
     private int _active;
+    private readonly int _spillOps; // a ring this loaded sends the next operation of the code it resumed elsewhere (RingForCaller)
     private readonly bool _adaptiveRings;
     private readonly long _regulationPeriod;
     private long _nextRegulation;
@@ -408,6 +419,7 @@ public sealed class RingPool : IAsyncDisposable
         _watchSince = new long[_rings.Length];
         _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
+        _spillOps = Options.SpillOps > 0 ? Options.SpillOps : int.MaxValue;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
         _regulationPeriod = Stopwatch.Frequency / 50;
         _regulation = new Regulation(_rings.Length) { Time = Stopwatch.GetTimestamp() };
@@ -772,10 +784,32 @@ public sealed class RingPool : IAsyncDisposable
     internal RingThread RingForCaller()
     {
         RingThread? current = RingThread.Current;
-        if (current is not null && current.Pool == this
-            && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
-            return current;
+        if (current is not null && current.Pool == this)
+        {
+            if (current.IsCodeRing || SynchronizationContext.Current is RingSynchronizationContext)
+                return current;
+            int active = Volatile.Read(ref _active);
+            if (current.Index < active)
+                return current.Load < _spillOps || active < 2 ? current : Spill(current, active);
+        }
+
         return NextRing();
+    }
+
+    /// <summary>
+    /// Service ring <paramref name="current"/>, loaded, in a continuation it resumed: the operation goes to the next ring
+    /// of its own round robin if that one has less than a quarter of its load (a deep flow next to idle rings), and stays
+    /// otherwise (the load is already spread: moving it would only add posts; with half instead of a quarter, 256 callers
+    /// read the same). Windows: the kernel's work on an operation
+    /// (6 to 16 µs behind BitLocker and a file-system filter) dwarfs a post to another ring, and a deep flow confined to
+    /// the ring it resumes on used one processor: one flow with 32 reads in flight read 136K blocks per second, against
+    /// 210K when its operations spread. On Linux the post costs more than the kernel's work: off.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingThread Spill(RingThread current, int active)
+    {
+        RingThread next = _rings[(current.Index + 1 + current.NextSpill(active - 1)) % active];
+        return next.InFlight + next.Waiting < current.Load / 4 ? next : current;
     }
 
     /// <summary>
