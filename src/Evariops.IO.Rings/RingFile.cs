@@ -658,7 +658,7 @@ public sealed class RingFile : IDisposable
     /// </summary>
     public ValueTask<IoLease> ReadAsync(long offset, int length, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Admit();
+        RingThread ring = Admit(length);
         if ((uint)length > (uint)ring.BufferSize)
             ThrowLeaseTooLong(length, ring.BufferSize);
         CheckAligned(offset, length);
@@ -673,7 +673,7 @@ public sealed class RingFile : IDisposable
     /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read (short at end of file).</summary>
     public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Admit();
+        RingThread ring = Admit(destination.Length);
         MemoryHandle pin = destination.Pin();
         if (!IsAligned(offset, destination.Length, RawMemory.Address(ref pin)))
         {
@@ -703,7 +703,7 @@ public sealed class RingFile : IDisposable
     /// <param name="cancellationToken">Cancels the write if it has not completed.</param>
     public ValueTask<int> WriteAsync(long offset, ReadOnlyMemory<byte> source, bool writeThrough = false, CancellationToken cancellationToken = default)
     {
-        RingThread ring = Admit();
+        RingThread ring = Admit(source.Length);
         MemoryHandle pin = source.Pin();
         if (!IsAligned(offset, source.Length, RawMemory.Address(ref pin)))
         {
@@ -797,7 +797,7 @@ public sealed class RingFile : IDisposable
             throw new ArgumentOutOfRangeException(nameof(pages), pages.Length, $"An operation carries at most {MaxPages} pages (its length is an int).");
         CheckAligned(offset, pages.Length * 4096);
 
-        RingThread ring = Admit();
+        RingThread ring = Admit(pages.Length * 4096L);
         IoOp op = Prepare(ring, kind, offset, pages.Length * 4096, cancellationToken, out bool onRing);
         op.WriteThrough = writeThrough;
         try
@@ -897,14 +897,25 @@ public sealed class RingFile : IDisposable
     // Plumbing
     // =============================================================================================
 
-    /// <summary>The ring that serves the caller's next operation, unless too many already wait for it (QueueLimit).</summary>
+    /// <summary>
+    /// The ring that serves the caller's next operation, unless too many already wait for it (QueueLimit). Operations of
+    /// <see cref="SpillMaxBytes"/> or less may be spilled to an idle ring (RingPool.Spill); larger ones stay in order on
+    /// the caller's ring.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private RingThread Admit()
+    private RingThread Admit(long bytes = long.MaxValue)
     {
-        RingThread ring = Pool.RingForCaller();
+        RingThread ring = Pool.RingForCaller(spillable: bytes <= SpillMaxBytes);
         ring.Admit();
         return ring;
     }
+
+    /// <summary>
+    /// The largest operation a loaded ring sends to an idle one: the kernel's work dominates a small operation, the transfer
+    /// a large one, and a sequential flow of 1 MiB reads spread over the rings reached the drive out of order (14.6 GB/s ->
+    /// 11 GB/s on the NVMe drive).
+    /// </summary>
+    private const int SpillMaxBytes = 64 << 10;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private IoOp Prepare(RingThread ring, OpKind kind, long offset, int length, CancellationToken cancellationToken, out bool onRing)

@@ -808,7 +808,7 @@ public sealed class RingPool : IAsyncDisposable
     /// service ring the pool no longer routes to (the internal inline modes: no ring context) moves to an active ring
     /// with its next operation.
     /// </summary>
-    internal RingThread RingForCaller()
+    internal RingThread RingForCaller(bool spillable = false)
     {
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this)
@@ -817,7 +817,7 @@ public sealed class RingPool : IAsyncDisposable
                 return current;
             int active = Volatile.Read(ref _active);
             if (current.Index < active)
-                return current.Load < _spillOps || active < 2 ? current : Spill(current, active);
+                return !spillable || current.Load < _spillOps || active < 2 ? current : Spill(current, active);
         }
 
         return NextRing();
