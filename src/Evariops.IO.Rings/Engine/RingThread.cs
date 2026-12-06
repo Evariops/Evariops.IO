@@ -7,7 +7,8 @@ namespace Evariops.IO.Rings;
 
 /// <summary>
 /// One executor: a dedicated thread that owns one I/O ring, for life. A service ring carries the operations of
-/// ordinary code and runs none of it: it hands each completion to the thread pool. A code ring hosts the bodies passed
+/// ordinary code and resumes that code inline while it is short, handing the rest to the thread pool
+/// (RingThread.Resumption). A code ring hosts the bodies passed
 /// to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: their awaits resume on it inline, and the operations they
 /// issue go directly into it. Any other thread goes through the inbox.
 /// </summary>

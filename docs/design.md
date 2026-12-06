@@ -23,9 +23,10 @@ system call; completions come back through a second queue. The submission side i
 a worker. That is a thread hop per operation, plus a queue, plus a wake-up.
 
 Resuming the awaiter directly on the thread that reaps completions removes the hop. It also means that any slow or
-blocking continuation delays every other operation of that ring. Evariops.IO.Rings resolves that tension by contract
-([spec-ring-code.md](spec-ring-code.md)): a ring that serves many callers runs none of their code, and code that wants
-to resume on a ring says so, gets rings of its own, and answers for itself.
+blocking continuation delays every other operation of that ring. Evariops.IO.Rings resolves that tension in two ways
+([spec-ring-code.md](spec-ring-code.md)): a ring that serves many callers runs their code only while it is short, and
+moves code that holds it to the thread pool, measured and named; code that wants to resume on a ring for good says so,
+gets rings of its own, and answers for itself.
 
 Most of the gain comes from that execution model, not from the I/O ring itself. A benchmark-only engine with the
 same model on classic overlapped I/O and a private completion port gets within a few percent of the I/O ring on
@@ -62,9 +63,30 @@ and its operations go straight into that ring. Its continuations never run in pa
 thread. It must not block nor compute for long: when it does, it holds its ring, and only the code of that ring waits.
 A held ring says so (below).
 
-**Everything else** is handed to the thread pool's high-priority queue by its service ring, which never runs it: not a
-continuation, not the `Post` of a context the awaiter captured. Nothing a caller does after an await can delay another
-caller's operation, and the path is the same whatever the neighbours do: there is no mode to fall into under stress.
+**Ordinary code** resumes on the service ring that completed its operation, inline, within a budget of 100 µs per turn
+of the ring; beyond the budget, the rest of the turn goes to the thread pool's high-priority queue. Its next operation,
+issued on the ring's thread, goes into that ring: a flow of short continuations stays on one ring and never crosses
+threads. The `Post` of a context the awaiter captured is always made from the thread pool. What protects the other
+callers of a ring, from the cheapest to the rarest case:
+
+- **An overrun** (a continuation of more than 400 µs, four budgets: a preemption is not one) makes its ring hand
+  everything over for a hundred times its length. A collection that stopped the ring meanwhile is not charged.
+- **A block** (more than 25 ms) puts the continuation's async method in a table every ring reads (`FaultyCode`: the
+  type of its state machine box, nothing read from the code): every ring hands that method over for a hundred times
+  the block, and keeps running the rest inline. Shorter overruns stay the ring's: under a healthy load, preemptions
+  and compilations make overruns of 1 to 11 ms in the method every caller shares, and handed over everywhere they
+  brought 256 callers on a fast device from 10M reads per second to 3.5M.
+- **A debt** on a busy ring (more than 16 operations in flight or to submit): a continuation over the budget but short
+  of an overrun makes its ring hand over for a hundred times its excess. On 4 rings of 17 flows, 4 flows computing
+  150 to 400 µs after each read halved the others before.
+- **A held service ring** (not waiting for work, no turn nor direct call for 25 ms) is seen by the ring that watches
+  the others every 10 ms, reported (`ServiceRingHeld`), and left out of the round robin until it moves again: a
+  deadlock of ordinary code on its own ring loses its new callers instead of collecting them.
+- **The thread's state** (name, priority, background) is put back after each continuation, as the thread pool does:
+  the runtime flags the change, the ring reads the flag.
+
+The strict isolation of the first version of the contract (every continuation handed to the thread pool) remains as
+an option: nothing a caller does can delay another, for a thread hop per completion.
 
 - A ring counts every continuation it hands to the thread pool and every start. When the pool starts nothing for
   **100 ms**, library threads (`Evariops.IO continuations`, one per

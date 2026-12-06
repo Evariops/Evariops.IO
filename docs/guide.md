@@ -111,28 +111,49 @@ A pool has two kinds of rings, and your code meets one kind or the other, never 
 
 | Your code | After `await`, it runs | Use it for |
 |---|---|---|
-| Ordinary async code (thread pool, ASP.NET, a library): **the default** | On the thread pool; on your own thread when the operation completed before it returned | Everything. Nothing you do after an await can delay another caller's I/O. |
-| Started with `pool.Run(...)` | On its ring, always, without a thread hop | Hot paths that only await I/O and never block: the fastest way to use the library, at the price of a duty (below). |
+| Ordinary async code (thread pool, ASP.NET, a library): **the default** | On the ring that completed the operation, while it is short; on the thread pool when it is long, blocks, or was captured by a context | Everything. Short code gets no thread hop; long code costs its neighbours little, and is named. |
+| Started with `pool.Run(...)` | On its ring, always, without a thread hop | Hot paths that only await I/O and never block: the code keeps its thread, at the price of a duty (below). |
 
 ### Ordinary code
 
-*Service rings* carry the operations of ordinary code and run none of it:
+*Service rings* carry the operations of ordinary code. When an operation completes, its ring resumes the code that
+awaited it right there, on its own thread, within a budget:
 
-- **A completion goes to the thread pool's high-priority queue**, where .NET runs the continuations of its own I/O.
-  The ring goes back to its I/O at once: a continuation that blocks, computes or waits holds a pool thread, never a
-  ring. The `Post` of a `SynchronizationContext` or `TaskScheduler` your code captured is made from the thread pool
-  too.
-- **A single operation on an idle ring is made by your thread**, as a synchronous call, and completes before
-  `ReadAsync` or `WriteAsync` returns: the `await` does not suspend, and nothing crosses threads. That is how a flow
-  that reads one block at a time (a lookup, a chain of dependent reads) gets the latency of the device. Operations you
-  issue before awaiting the previous ones stay concurrent: they go through the ring.
+- **A turn of the ring runs such continuations for 100 µs at most.** Beyond that, the rest of the turn goes to the
+  thread pool's high-priority queue, where .NET runs the continuations of its own I/O. Your code's next operation,
+  issued from the ring's thread, goes straight into that ring: a flow of short continuations never crosses threads.
+- **A continuation that holds the ring for more than 400 µs** (it blocks, or computes) makes that ring hand everything
+  over for a hundred times as long: about 1 % of the ring's time, whatever the code does.
+- **One that holds it for more than 25 ms** has its async method handed to the thread pool by every ring for a
+  hundred times as long; the other code keeps resuming inline. Without that, the same blocking method came back to
+  the next ring and held it, several times a second with the default number of rings.
+- **On a busy ring** (more than 16 operations in flight), a continuation that merely exceeds the budget (150 to
+  400 µs of work) makes its ring hand over for a hundred times its excess: the others waited behind it.
+- **The `Post` of a `SynchronizationContext` or `TaskScheduler`** your code captured is made from the thread pool: a
+  ring never runs an application's context.
+- **A single operation on an idle ring** is made by the ring as a synchronous call: a flow that reads one block at a
+  time (a lookup, a chain of dependent reads) gets the latency of the device.
+- **Ordinary code is the thread pool's guest**: what it changes on the thread (its name, priority, background state,
+  culture, `AsyncLocal` values) is put back before the next caller's code runs there.
 - When the thread pool stops starting what a ring hands to it (blocking code elsewhere starves it), threads of the
   library named `Evariops.IO continuations` run your continuations until it recovers.
 
-What it means for your code: nothing to decide, and nothing to fear from your own continuations. What it costs, under
-heavy concurrency, is a thread hop per operation: 256 callers on Windows read about 700K blocks per second this way,
-against 1.05M for the same work started with `pool.Run` (and 890K for `RandomAccess.ReadAsync`). With one to sixteen
-callers, the direct calls make the default as fast as code on a ring.
+What it means for your code: write it as for the thread pool, and keep blocking calls and heavy work away from the
+code right after an await, or move them with `Task.Run`. What you get: on Linux, a device that answers at once
+reads 6.5M to 7.8M blocks per second from 16 callers this way (3.8M to 4.7M when every continuation goes to the
+thread pool), and more than 10M from 256. Next to 4 callers out of 68 that block 50 ms after each read, the 64
+others read 820K to 870K blocks per second and see 6 to 9 reads a second wait more than 10 ms (thread pool for
+everyone: 650K to 690K, none).
+
+The limits, which the library reports rather than hides (events below):
+
+- **Code that blocks holds its ring once** before it is moved: the other callers of that ring wait that long, once
+  per backoff (every 5 s for a 50 ms block).
+- **Code that waits synchronously for an operation of the same pool** (`.Wait()` or `.Result` on a task that awaits
+  one, which the analyzer cannot always see) can wait for its own ring, which then never completes it: a deadlock of
+  that ring. The library detects the held ring within 25 ms (a second or two when no other ring is working), stops
+  sending new operations there, and says why (event `ServiceRingHeld`, with a hint when the code issued operations
+  on the ring it holds). The flows already on that ring stay blocked, and `DisposeAsync` waits for it.
 
 ### Code that lives on a ring
 
@@ -284,12 +305,19 @@ with `dotnet-trace collect --providers Evariops-IO-Rings` or an `EventListener`.
 ## Checklist
 
 - Await every operation; the analyzer catches the exceptions (`EVA1001`, `EVA1002`).
-- Put the hot path that only awaits I/O in `pool.Run`; keep blocking calls and heavy work out of it (`EVA1003`).
+- Keep blocking calls and heavy work away from the code right after an await, or move them with `Task.Run`: short
+  continuations run on the ring that completed the operation.
+- Never wait synchronously for a task that awaits an operation of the library (`.Wait()`, `.Result`, even through
+  your own async methods): it can deadlock the ring it runs on.
+- Code that only awaits I/O and must keep its thread can live on a ring with `pool.Run`; keep blocking calls and heavy
+  work out of it (`EVA1003`).
 - Dispose leases promptly, and do not hold them across heavy work or other awaits.
 - Never mix buffered and unbuffered access to one file.
 - Open loop? Set `QueueLimit`, and shed on `pool.Waiting`.
-- Watch `evariops.io.rings.ring_code.holds`, the `RingCodeHeld` events, `evariops.io.rings.thread_pool.stalls` and
-  `evariops.io.rings.operations.waiting` in production.
+- Watch `evariops.io.rings.continuations.overruns`, `evariops.io.rings.service_rings.held`,
+  `evariops.io.rings.ring_code.holds`, the `ServiceRingHeld` and `RingCodeHeld` events,
+  `evariops.io.rings.thread_pool.stalls` and `evariops.io.rings.operations.waiting` in production. Without a listener
+  (dotnet-counters, OpenTelemetry, an `EventListener`), nothing of this is seen.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
   `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
   to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,

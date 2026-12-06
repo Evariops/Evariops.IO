@@ -3,10 +3,10 @@
 Asynchronous disk I/O for .NET on the kernel's I/O ring: IoRing on Windows 11, io_uring on Linux.
 
 In .NET, every asynchronous file operation ends on the thread pool: the completion is handed to a worker, and your
-code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own. Code you start with `pool.Run` lives on a
-ring: it resumes there without a thread hop, and must never block. Ordinary code resumes on the thread pool, or on
-its own thread when a single operation completes at once: nothing it does can delay another caller. Operations
-allocate nothing, and I/O keeps going when the thread pool is busy or starved.
+code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own, and resumes your code on that thread
+while it is short, without a thread hop; code that blocks or computes for long goes to the thread pool, and the
+library says which code it was. Code you start with `pool.Run` lives on a ring of its own: it always resumes there,
+and must never block. Operations allocate nothing, and I/O keeps going when the thread pool is busy or starved.
 
 > **Status: preview (0.3.0-preview).** The API can still change. The package is not on NuGet yet: build it from
 > this repository.
@@ -49,12 +49,11 @@ latency, so those numbers show the software path rather than a drive. Evariops.I
 writes and durable commits are level with .NET, for less CPU. [docs/performance.md](docs/performance.md) has the
 details and the method.
 
-> **These figures predate the code rings.** They were measured when ordinary code resumed on the rings that
-> completed its operations. Since then ([docs/spec-ring-code.md](docs/spec-ring-code.md)), only code started with
-> `pool.Run` does, and it keeps these figures (256 callers on Windows: 1.05M reads/s). Ordinary code is as fast with
-> 1 to 16 callers (its single operations are direct calls on its own thread), and pays a thread hop per operation
-> under heavy concurrency: 256 callers on Windows, about 700K reads/s (`RandomAccess.ReadAsync`: 890K in the same run);
-> next to a busy thread pool, 355K (.NET: 54K). [docs/guide.md](docs/guide.md#under-pressure) has the current numbers.
+> **These figures predate the code rings**, and were measured with the resumption of ordinary code on the rings that
+> completed its operations, which is the default again ([docs/spec-ring-code.md](docs/spec-ring-code.md)); they will be
+> measured again. Since then, on Linux, a device that answers at once reads 7M blocks per second from 16 callers and
+> more than 10M from 256, and ordinary code that blocks after an await costs its neighbours one hold every few seconds
+> instead of several per second. [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
 
 ## Is it for you?
 
@@ -85,8 +84,10 @@ It is not for you if:
 2. **Dispose every `IoLease` once, and soon.** A lease holds one of its ring's buffers.
 3. **Unbuffered files need aligned I/O.** Files open unbuffered by default: offsets, lengths and memory must be
    multiples of `file.Alignment`. Leases and `RingMemory` are aligned.
-4. **Expect to resume on a `Evariops.IO ring N` thread.** Code that is correct on any thread is correct there. Code
-   started with `pool.Run` stays on its ring: it must never block.
+4. **Expect to resume on a `Evariops.IO ring N` thread.** Code that is correct on any thread is correct there. Do not
+   block or compute for long right after an await: the library moves such code to the thread pool and reports it, but
+   the first time it holds a ring that other callers share. Code started with `pool.Run` stays on its ring: it must
+   never block.
 
 ## Documentation
 

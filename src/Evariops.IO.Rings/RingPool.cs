@@ -329,8 +329,8 @@ public sealed class RingPool : IAsyncDisposable
     private static RingPool? s_shared;
 
     // A ring serves callers or hosts code, never both (docs/spec-ring-code.md). Service rings carry the operations of
-    // ordinary code and run none of it. Code rings host the code started with Run, and carry only its operations; one
-    // is created the first time Run needs it, up to as many as there are service rings.
+    // ordinary code and resume it inline while it is short. Code rings host the code started with Run, and carry only
+    // its operations; one is created the first time Run needs it, up to as many as there are service rings.
     private readonly RingThread[] _rings;
     private readonly RingThread?[] _codeRings;
     private readonly string? _threadsReason; // Linux: why every ring runs on worker threads, or null

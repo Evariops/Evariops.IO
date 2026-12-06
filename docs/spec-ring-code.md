@@ -1,10 +1,11 @@
 # Ring code by contract: a ring never waits for code it did not admit
 
-Status: implemented on the branch `ring-code-contract` (5 December 2026), steps 0 to 3 and 6 of the
+Status: implemented on the branch `ring-code-contract` (5 and 6 December 2026), steps 0 to 3, 6 and 7 of the
 [order of work](#order-of-work), and step 5 in part (registered buffers, `O_NOATIME`); the API (step 4) waits for its
-review. Five options were measured on both systems ([Results](#results)), and the default of ordinary code is decided:
-the adaptive mode on service rings (option D) instead of the hand-off of rule 2 (option C), which the text below still
-describes until the change is made. It replaces "Rings and drivers", whose
+review. Five options were measured on both systems ([Results](#results)), and the default of ordinary code is the
+adaptive mode on service rings (option D), hardened against the regimes the campaign found
+([After the decision](#after-the-decision-d-hardened)). The hand-off of the first version of rule 2 (option C) remains
+as the strict isolation. It replaces "Rings and drivers", whose
 implementation is kept at the tag `prototype-ring-drivers` and whose measurements are in the
 [appendix](#appendix-what-the-prototype-measured). Where the measurements changed the proposal, the text says so.
 
@@ -41,22 +42,29 @@ shared ring to unknown code, instead of taking the ring back afterwards. Three r
 
 1. **A ring serves callers or hosts code, never both.** *Service rings* carry the operations of ordinary callers.
    *Code rings* host the code that asked to live on a ring, and carry only the operations of that code.
-2. **A service ring runs no application code.** It hands each completion to the thread pool and goes back to its
-   I/O. Nothing a caller does after an `await` can delay somebody else's operation.
+2. **A service ring runs ordinary code only while it is short, and never an application's context.** It resumes a
+   continuation inline within a budget, hands the rest to the thread pool, and moves code that held it there for a
+   while, by ring or, when it blocks, by method on every ring. A held service ring is reported and gets no new
+   callers. (The first version of this rule handed every completion to the thread pool: it remains as the strict
+   isolation, measured below.)
 3. **Ring code is admitted by declaration, and answers for itself.** Code started with `pool.Run` resumes inline on
    its code ring, without a hop, as today. If it holds its thread, it delays itself and the code that shares its
    ring, nobody else, and the library says which code did it.
 
 A ring keeps one thread for life, and its kernel ring stays in the mode `main` uses: one issuer, deferred task
 work (`SINGLE_ISSUER | DEFER_TASKRUN`). There is no control word, no spare thread and no takeover. Compared with
-`main`, the engine gains a second group of rings and a clock around ring code; it loses the inline resumption of
-code it does not know.
+`main`, the engine gains a second group of rings and a clock around ring code, and the inline resumption of ordinary
+code gains its protections: a backoff by method for code that blocks, a debt on busy rings, the watch and the
+containment of a held service ring, the reset of the thread's state.
 
-The price, measured on both systems against four other options ([Results](#five-options-one-campaign)): ordinary
-code pays a hop per completion. At 256 callers it reads 725K blocks per second on a real disk where the adaptive mode
-gives 1.01M to 1.02M (Windows), 940K against 1.09M to 1.15M on Linux, and about 4M against 12.7M on a device that
-answers at once. That advantage of the adaptive mode disappears when a caller misbehaves (see
-[What it costs](#what-it-costs)). Ring code keeps the best figures of the library (1.05M, 1.18M and 14.8M).
+Why D and not the strict isolation, measured on both systems against three other options
+([Results](#five-options-one-campaign)): handing every completion over costs a hop each. At 256 callers the hand-off
+reads 725K blocks per second on a real disk where the adaptive mode gives 1.01M to 1.02M (Windows), 940K against
+1.09M to 1.15M on Linux, and about 4M against more than 10M on a device that answers at once; at 16 callers on that
+device, 3.8M to 4.7M against 6.5M to 7.8M. The campaign also showed what the adaptive mode cost when a caller
+misbehaves; the hardening of step 7 brought that cost below the hand-off's in throughput (64 good consumers next to
+4 that block 50 ms: 820K to 870K reads per second against 650K to 690K), for 6 to 9 slow reads a second (none with
+the hand-off). Ring code keeps the best figures of the library (1.05M, 1.18M and 14.8M).
 
 ## The problem
 
@@ -193,20 +201,25 @@ The prototype adds a fourth:
   task, an ASP.NET handler, a thread of the application.
 - **Ring code**: code that asked to live on a ring. Today: what `pool.Run` starts, and what resumes under a
   ring's `SynchronizationContext`.
-- **Service ring**: a ring that carries the operations of ordinary code. It runs only the library's code.
+- **Service ring**: a ring that carries the operations of ordinary code, and resumes that code inline while it is
+  short.
 - **Code ring**: a ring that hosts ring code and carries the operations that code issues.
-- **Hand-off**: what a service ring does with a completion: it gives the awaiter to the thread pool.
+- **Hand-off**: what a service ring does with a completion it does not resume inline: it gives the awaiter to the
+  thread pool.
+- **Budget, overrun, block, debt**: 100 µs of ordinary code per turn of a ring; a continuation of more than 400 µs; one
+  of more than 25 ms; a continuation over the budget on a busy ring.
 - **Unit**: several operations that the library runs on a ring as one request of the caller: a scan, a batch of
   reads, a log's group commit, a writer's window.
-- **Held**: a code ring is held while a piece of ring code has kept its thread longer than a threshold.
+- **Held**: a ring is held while code it runs (ring code, or ordinary code resumed inline) has kept its thread longer
+  than a threshold.
 
 ### Rule 1: a ring serves callers or hosts code, never both
 
 A pool has two groups of rings. The rule that routes an operation is the one `main` has, read on two groups:
 
 - an operation issued on a ring's thread goes to that ring, built straight into it: no inbox, no wake-up. On a
-  code ring that is ring code. On a service ring it can only be one of the library's own units, since nothing
-  else runs there;
+  code ring that is ring code. On a service ring it is ordinary code resumed inline, or one of the library's own
+  units;
 - any other operation goes to a service ring, chosen as today (round-robin over the rings that the load keeps
   active);
 - `pool.Run` posts its code to a code ring.
@@ -217,28 +230,43 @@ ring code has exactly the threads it has today.
 A ring keeps its thread for life, and that thread is the only one that touches its kernel ring. Nothing is
 shared between the two groups but the files, which belong to neither.
 
-### Rule 2: a service ring runs no application code
+### Rule 2: a service ring runs ordinary code only while it is short, never an application's context
 
-On a service ring, a completion does one thing with its awaiter: it hands it off. The thread pool runs it. The
-ring's thread never executes:
+On a service ring, a completion resumes its awaiter inline, on the ring's thread, as long as the turn has spent less
+than its budget (100 µs) in such continuations; beyond it, the rest of the turn is handed to the thread pool. The
+continuation runs without the ring's context, so what it awaits next does not come back on its own, but its next
+operation, issued on the ring's thread, goes into that ring: a flow of short continuations stays on one ring. The
+ring's thread never executes the `Post` of a `SynchronizationContext` or the scheduling of a `TaskScheduler` that the
+awaiter captured: those are called from the thread pool.
 
-- the continuation of an awaiter;
-- the `Post` of a `SynchronizationContext` or the scheduling of a `TaskScheduler` that the awaiter captured:
-  those are application code too. They are called from the pool side of the hand-off. (`main` calls them from the
-  ring's thread.)
+What protects the other callers of a service ring from the code it resumed:
 
-What a service ring still runs is the library's own: the pump of a scan, the group commit of a log, the window of
-a writer. That code is bounded, tested with the library, and blocks on nothing.
+- **Overrun** (a continuation of more than 400 µs, four budgets: a preemption or an interrupt is not one): the ring
+  hands every continuation over for a hundred times its length, about 1 % of its time whatever the code does. A
+  garbage collection that stopped the ring meanwhile is not charged.
+- **Block** (more than 25 ms): the backoff becomes the async method's, on every ring of every pool, and the ring keeps
+  resuming the rest inline (`FaultyCode`: the type of the state machine box, the identity of an object). Before, the
+  method, handed over, came back through the round robin and held the next ring: with the default number of rings,
+  some ring was held several times a second, and each one stopped inlining everyone's code meanwhile. Shorter
+  overruns keep the ring's backoff: under a healthy load, preemptions and compilations make overruns of 1 to 11 ms in
+  the method all callers share, and handed over everywhere they brought 256 callers from 10M reads per second to 3.5M.
+- **Debt** on a busy ring (more than 16 operations in flight or to submit): a continuation over the budget but short
+  of an overrun makes the ring hand over for a hundred times its excess. Code that computes 150 to 400 µs after each
+  read was neither suspended nor counted, and on dense rings it held them at every turn.
+- **Containment** of a held service ring: see [A held ring says so](#a-held-ring-says-so).
+- **The thread's state**: the name, priority and background state that the code changed are put back after each
+  continuation, as the thread pool does for its workers; the runtime restores the `ExecutionContext` (culture,
+  `AsyncLocal` values) itself.
 
-A service ring makes no direct call either: a shared ring must not wait for one device on behalf of one caller
-(case 5).
+What a service ring also runs is the library's own: the pump of a scan, the group commit of a log, the window of a
+writer. That code is bounded, tested with the library, and blocks on nothing.
 
-When the thread pool is starved by blocking code elsewhere in the application, the continuations handed to it
-run on a thread of the library, as today (`PoolContinuations`), never on a ring.
+When the thread pool is starved by blocking code elsewhere in the application, the continuations handed to it run on
+a thread of the library, as today (`PoolContinuations`), never on a ring.
 
-In `main`'s terms: the internal option `ExternalContinuations` takes the value `ThreadPool` by default. `Adaptive`
-and `Inline` remain as internal options, for the A/B of this change and for the benchmarks; they are not part of
-the contract.
+In `main`'s terms: the internal option `ExternalContinuations` takes the value `Adaptive` by default. `ThreadPool`
+(the strict isolation: every continuation handed over, and the callers make their own direct calls) remains, its
+public form to be decided by the API review; `Inline` remains internal, for the benchmarks.
 
 ### Rule 3: ring code is admitted by declaration, and answers for itself
 
@@ -282,10 +310,13 @@ a ring: that is ring code, and it follows rule 3.
 
 A direct call is a synchronous `ReadFile`, `pread` or flush made by a ring's thread for a single operation when
 nothing else is in flight. It stays where the thread that waits is the thread of the code that asked: on code
-rings. The code that issued the operation would wait for it in any case.
+rings, and on a service ring for a flow resumed inline there, which is alone on that ring (nothing in flight, nothing
+posted). The code that issued the operation would wait for it in any case, and a chain of such calls is the ring
+serving that one flow (the watch of held rings counts direct calls as progress). On a fast device it is the fastest
+regime: 16 callers on 16 rings read 6.5M to 7.8M blocks per second, mostly by direct calls.
 
-On service rings it goes (rule 2), and the caller makes it on its own thread (variant H3, retained): a dependent flow
-of ordinary code gets no hop at all, and blocks its own thread, never a ring. As built:
+Under the strict isolation, service rings make none, and the caller makes it on its own thread (variant H3): a
+dependent flow of ordinary code gets no hop at all, and blocks its own thread, never a ring. As built:
 
 - a service ring lends its direct handles to one caller at a time (a compare-and-swap) when it has nothing to batch
   the operation with: nothing in flight, waiting or posted;
@@ -341,6 +372,24 @@ Whether the thread computed or waited is not said (it would need a system call p
 number of holds and the time held. The pool's statistics show, on request, the rings that are held at that
 moment. No logging abstraction is needed.
 
+**Service rings.** Ordinary code resumed inline can hold a service ring too, and a stamp per continuation, as for
+ring code, cost 10 % on the fastest path (measured). Nothing is written for it on the hot path: the ring that
+watches the code rings every 10 ms also looks at the service rings, and one that is not waiting for work and whose
+turns and direct calls have not advanced for 25 ms is held. Then:
+
+- it is reported while it lasts (event `ServiceRingHeld`, still held, without the code's name, which only the ring
+  knows), with a hint when it has operations built or waiting that it has not submitted: only the code holding it can
+  have issued them, so a synchronous wait for one of them is likely, and never ends; and again, with the code's name,
+  when the continuation returns (the overrun path);
+- the round robin leaves it aside until it moves again (an inactive ring when every active one is held), as `Run` does
+  for held code rings. Without that, a deadlock of ordinary code on its own ring (case 4 in its indirect form) froze the
+  application progressively: every flow that passed through the round robin had one chance in N to land on the dead
+  ring, for good (40 consumers out of 64 in 20 s, measured);
+- the instruments `evariops.io.rings.service_rings.held` (now) and `evariops.io.rings.continuations.overrun_time`.
+
+The watchers are the rings that work: when every other ring sleeps, a held ring is seen within a second or two (a
+sleep lasts a second at most).
+
 **At compile time.** `EVA1001` already rejects a synchronous wait on an operation of the library, which is case 4
 in its direct form. `EVA1003` (a warning) reports the blocking calls written in a lambda or a local function given to
 `RingPool.Run`: `Thread.Sleep`, waits on tasks, wait handles and slim primitives, the result of a task not awaited,
@@ -375,57 +424,64 @@ nobody else has business in that ring. The Windows I/O ring and the fallback eng
 
 **Guarantees**
 
-1. An operation issued by ordinary code never waits for application code: not a continuation, not a posted
-   delegate, not the `Post` of a context. It never waits for a single device call made for somebody else.
+1. An operation issued by ordinary code never waits for an application's context (the `Post` of a captured context
+   or scheduler is made from the thread pool), nor for a device call made for somebody else.
 2. Each operation is issued once and completes once; each continuation runs once.
 3. The continuations of the ring code of one ring never run in parallel with each other, and always run on the
    same thread.
-4. The path does not depend on how the neighbours behave: there is no regime to fall into under stress.
-5. Ring code that holds its thread for more than 25 ms is reported once with its name: while it lasts (seen by the
-   other rings within a second at most), or when it returns.
+4. Ordinary code that holds a service ring holds it once per backoff: for a hundred times the hold on that ring
+   (overrun), on every ring for that method (block, beyond 25 ms), or for a hundred times its excess on a busy ring
+   (debt). What it changed on the thread does not reach the next caller.
+5. A ring held for more than 25 ms, by ring code or by ordinary code, is reported: while it lasts (seen by the other
+   rings within 25 ms when one of them works, a second or two otherwise), and with the code's name when it returns.
+   A held service ring gets no new operations meanwhile.
 
 **Limits, stated rather than hidden**
 
-1. Ordinary code pays a hand-off per completion it awaits. Units and ring code are the two ways not to.
-2. Ring code that holds its thread delays the ring code of the same ring, and its operations, for as long as it
-   lasts. The library names; it does not repair.
-3. Ring code that waits synchronously for an operation of its own ring deadlocks that ring. The analyzer rejects
-   the direct form; the wait is reported at run time.
-4. A direct call that does not return holds its code ring.
-5. Disposing a pool waits for ring code that holds a ring.
-6. Ordinary code that blocks is the thread pool's business. The pool replaces a blocked worker slowly (0.4 to 1 s
-   measured, then one or two threads per second); the library's own threads keep completions flowing meanwhile,
-   as today.
-7. A report names the first link of an `await` chain.
-8. Under heavy concurrency the hand-off costs more than .NET's own asynchronous file I/O on Windows (256 callers:
-   725K reads per second against 888K for `RandomAccess.ReadAsync`): a completion port wakes the worker that
-   runs the continuation, where a service ring hands it over and must then be woken for the next operation. The
-   faster the device, the larger its share: on a device that answers at once, ordinary code reads about 4M blocks
-   per second at 256 callers against 12.7M in the adaptive mode and 14.8M as ring code (see
-   [Results](#on-a-fast-device)).
+1. Ordinary code that blocks or computes after an await holds the ring that resumed it once before it is moved: the
+   other callers of that ring wait that long, once per backoff (measured: 64 good consumers next to 4 that block
+   50 ms after each read, 6 to 9 reads a second wait more than 10 ms; none under the strict isolation).
+2. Ordinary code that waits synchronously for an operation of the same pool can wait for its own ring, which then
+   never completes it: a deadlock of that ring. It appears under load only (alone, the read is a direct call that
+   completes at once). The analyzer rejects the direct form; the indirect one (`.Wait()` on a task of one's own async
+   method) is detected, reported with its likely cause and contained: the flows already on that ring stay blocked,
+   and disposing the pool waits for it. The strict isolation has no such case.
+3. Ring code that holds its thread delays the ring code of the same ring, and its operations, for as long as it
+   lasts. The library names; it does not repair. Ring code that waits synchronously for an operation of its own ring
+   deadlocks that ring.
+4. A direct call that does not return holds its ring (a code ring, or the service ring of the flow that made it).
+5. Disposing a pool waits for code that holds a ring.
+6. Ordinary code that blocks on the thread pool is the thread pool's business. The pool replaces a blocked worker
+   slowly (0.4 to 1 s measured, then one or two threads per second); the library's own threads keep completions
+   flowing meanwhile.
+7. A report names the first link of an `await` chain, and the backoff by method takes the method that awaited the
+   operation: when the code that blocks is one of its callers, resumed synchronously when it returned, every user of
+   that method is handed over during the backoff.
+8. Without a listener (meter, event source), nothing of the reports is seen; a direct reading of the pool's health is
+   a matter for the API review.
 
 ## What it costs
 
-**Ordinary code: a hop per awaited completion.** 256 callers, random 4 KiB reads, reads per second and processor time
-per read ([Results](#results)):
+**Ordinary code: inline while short.** 256 callers, random 4 KiB reads, reads per second and processor time per read
+([Results](#results); the fast-device column was measured again on 6 December, after step 7):
 
 | Mode | Windows, NVMe | Linux, RAM disk at 50 µs | Linux, a device that answers at once |
 |---|---:|---:|---:|
-| Hand-off (C) | 725K · 33.8 µs | 940K · 15.9 µs | 3.6M to 4.2M · about 4 µs |
-| Adaptive inline (A, and D on service rings) | 1,012K to 1,020K · 21.3 to 21.9 µs | 1,092K to 1,145K · 12.8 to 13.1 µs | 12.3M to 13.0M · 1.15 µs |
+| Strict isolation (C) | 725K · 33.8 µs | 940K · 15.9 µs | 3.6M to 4.2M · about 4 µs |
+| Default (D) | 1,012K to 1,020K · 21.3 to 21.9 µs | 1,092K to 1,145K · 12.8 to 13.1 µs | 10.1M to 12.9M · 1.2 to 1.4 µs (two modes, below) |
 | Ring code (`pool.Run`) | 1,051K · 21.4 µs | 1,175K · 13.6 µs | 14.8M · 1.1 µs |
 
-The hand-off is 29 % below the adaptive mode on Windows, 14 % to 18 % on Linux, 70 % on the fast device; next to a
-thread pool busy with CPU work, 41 % (Windows) and 77 % (Linux). With 1 to 16 callers it costs little on Windows
-(the direct calls of callers), 17 % at 16 callers on Linux. A hand-off in batches gains nothing: the cost is two
-thread crossings per operation, the wake-up of a worker and of the ring that the next operation needs.
+At 16 callers on the fast device: D 6.5M to 7.8M at 1.9 to 2.1 µs per read, C 3.8M to 4.7M at 2.7 to 3.4 µs (before
+step 7, D stayed on 2 rings and read 2.5M: see [After the decision](#after-the-decision-d-hardened)). A hand-off in
+batches gains nothing: its cost is two thread crossings per operation, the wake-up of a worker and of the ring that
+the next operation needs.
 
-**That advantage of the adaptive mode is conditional.** It holds while every caller behaves. With 4 consumers out
-of 68 that sleep after their reads, the ring-wide suspension sends everybody's continuations to the pool: the 64
-good consumers read 263K per second instead of 339K alone on Windows (451K instead of 562K on Linux), the level of
-the hand-off (273K to 289K, 497K to 509K). The hand-off pays that price always, and never more: the worst wait of a
-good consumer stays at 2 to 5 ms whatever its neighbours do, where the adaptive mode lets one sleep cost the others
-50 to 63 ms.
+**When a caller misbehaves.** 64 good consumers next to 4 that block 50 ms after each read (Linux, 50 µs, 16 rings,
+16 s, measured on a quiet machine): D reads 820K to 870K blocks per second for them, with 6 to 9 reads a second over
+10 ms; C reads 645K to 690K, with none (one pass had 59 when computing instead of sleeping). Before step 7 D read 557K
+to 606K with 55 to 93 slow reads a second. Code that computes 150 to 400 µs after each read, on 4 rings of 17 flows:
+D 440K to 490K, C 543K to 562K (D before the debt: 193K to 288K); on 16 rings D stays above C (830K against 765K to
+803K).
 
 **Ring code: what it costs on `main`, plus a stamp.** No control word, no queue between the completion and the
 continuation. Two stores and a clock read per piece of ring code: within the noise on real I/O.
@@ -490,6 +546,10 @@ After the roles are in place, the consumer family is the acceptance test:
    at 16 rings on one file, nothing up to 8), `min_wait`.
 6. **Documents.** Done for the guide, the design notes and the benchmark page. The performance tables say they were
    measured before the code rings, with the new figures beside them, until the next campaign measures them again.
+7. **D by default, hardened.** Done, measured on Linux (Windows pass to come): the adaptive mode as the default, the
+   strict isolation kept; the regulation counts a ring's CPU time; the held service ring reported and contained; the
+   backoff by method for code that blocks; the debt on busy rings; the reset of the thread's state; the event before a
+   ring stops the process. See [After the decision](#after-the-decision-d-hardened).
 
 ## Results
 
@@ -503,7 +563,7 @@ Both systems, alternated passes of a second, medians of two or three, one filter
 - **A**: `main`, the adaptive inline resumption on every ring (no code rings).
 - **B**: the prototype (tag `prototype-ring-drivers`): A, plus a held ring taken over by a spare thread; Linux in
   `COOP_TASKRUN`.
-- **C**: this design, with the hand-off of rule 2.
+- **C**: this design, with the first version of rule 2 (every completion handed off): the strict isolation today.
 - **D**: this design with the adaptive mode on service rings (`ExternalContinuations = Adaptive`): the code rings,
   the reports and `EVA1003` kept; ordinary code resumes inline on its service ring while it is short.
 - **E**: C, where a post does not wake a ring that is completing operations (the internal option `LazyWake`).
@@ -648,12 +708,35 @@ alone and two full runs since.
 **Found on the way**: a direct call on a file without a position (a FIFO) failed with `ESPIPE`; it was hidden in
 `main` by the five solo operations a ring waits for before calling directly.
 
+### After the decision: D hardened
+
+Linux, WSL 2 (16 cores), 5 and 6 December 2026; each change against the previous build or behind an internal option,
+alternated passes. The first measurements of 6 December were taken while the host had no free memory left (the VM's
+memory paged out): they were thrown away, and the figures below come from a quiet machine, after an A/A run (16
+callers ±6 %, 256 callers ±2 %, 1 caller ±2.5 %).
+
+| Change | What it fixed | Measured |
+|---|---|---|
+| Held service ring reported and contained | A deadlock of ordinary code on its ring froze the application progressively (40 consumers of 64 stuck in 20 s); a ring held by blocking code went unseen | Detected within 25 ms, new flows routed around (32 new flows × 20 reads pass in less than 1.5 s, test); healthy load unchanged. Direct calls count as progress: without that, a flow alone on its ring was reported held for its whole run |
+| Regulation by CPU time | With io_uring a ring submits and completes in the call it sleeps in, and a direct call counted as a wait: two rings at their ceiling seemed half idle, and 16 callers stayed on 2 rings | 16 callers on a device that answers at once: 2.5M to 2.8M → 6.5M to 7.8M (C 3.8M to 4.7M); 1 and 256 callers, 50 µs, `i.busy`, `gc.c256`, `i.work`: unchanged |
+| Backoff by method for blocks | One blocking method held some ring several times a second, each ring it held stopped inlining everyone's code | 64 good consumers next to 4 that block 50 ms: 55 to 93 → 6 to 9 slow reads a second, 557K to 606K → 820K to 870K reads (C 645K to 690K); healthy load unchanged. Without the 25 ms threshold, spurious overruns of the shared method brought 256 callers from 10M to 3.5M |
+| Debt on busy rings | Code computing 150 to 400 µs after each read was neither suspended nor counted, and held dense rings at every turn | 4 rings of 17 flows: 193K to 218K → 440K to 490K at 300 µs, 286K → 440K to 456K at 150 µs (C 543K to 562K); 16 rings and healthy load unchanged. Applied on every ring, it cost 16 rings 9 % |
+| Thread state reset | A name, priority or foreground state set by ordinary code stayed for the next caller | Tests; 1, 16, 256 callers and ring code unchanged |
+
+Tried and dropped: moving flows off a ring at its ceiling towards rings with room (faster to settle at start, 5 % fewer
+reads and 7 % more CPU once settled); an overrun at two budgets (does not see 150 µs).
+
+Found on the way: at 256 callers on the fast device, the same build reads 10.1M to 10.5M or 11.3M to 12.9M depending
+on one allocation more or less before the pool is created, a stable mode for a given sequence of allocations. Likely
+false sharing between fields a ring writes at each operation and fields other threads read; to be isolated (the
+hot-path work after the merge). Until then, an A/B at 256 callers compares variants built the same way.
+
 ## Alternatives considered and dropped
 
 | Idea | Why not |
 |---|---|
 | Take the ring over when its thread is held (the prototype) | See [What the prototype taught](#what-the-prototype-taught). |
-| Keep the adaptive mode as the default on service rings | Unknown code is still admitted: one continuation still holds a shared ring for as long as it lasts, once per hundred times its length; and the mode changes regime under stress. It stays as an internal option: if the price of the hand-off is refused once measured, going back is one line, and rules 1 and 3 stand without it. |
+| The strict isolation as the default on service rings (option C, the first version of rule 2) | Measured on both systems: a hop per completion costs 14 % to 29 % of the reads at 256 callers on real disks, half of them at 16 callers on a fast device, and the adaptive mode, hardened (step 7), keeps more throughput than it next to misbehaving callers too. Its strengths stay as an option: no caller can delay another, and no deadlock of a ring by ordinary code. |
 | Hand continuations over in batches (H1) | No gain with 256 callers (700K with and without): the cost is not the pool's queue. |
 | A service ring that spins for the operations coming back after a hand-off | Nothing with 1 and 16 callers (they come back after more than 30 µs), 7 % fewer reads with 256. |
 | Post to a sleeping ring with operations in flight without waking it | Built as the internal option `LazyWake` (option E above) and measured on both systems: +13 % over the hand-off with 256 callers on Windows, but −46 % (Windows) and −44 % (Linux) next to a busy thread pool, −32 % for good consumers alone on Linux. A posted operation waits for the ring's next completion. |
