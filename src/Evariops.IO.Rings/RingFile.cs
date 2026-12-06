@@ -395,11 +395,17 @@ public sealed class RingFile : IDisposable
             CloseIfUnused();
     }
 
+    // Only the sum of the counts matters (CloseIfUnused): a stale read that sends an increment or its release to another
+    // count than the one its slot usually takes (the field instead of the array, or the reverse) leaves the sum right,
+    // since both land in counts that the sum reads; one count may go below zero meanwhile.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ref long UseCount(int slot)
     {
-        if (_baseSlot == slot) // set once: a stale -1 takes the slow path
+        if (_baseSlot == slot) // set once
             return ref _baseUses;
+        long[]? uses = _ringUses; // the other rings, each on its own line: without a call (a NoInlining one cost 1 % at 16 rings)
+        if (uses is not null)
+            return ref uses[(slot + 1) * UseStride];
         return ref UseCountSlow(slot);
     }
 
