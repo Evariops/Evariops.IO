@@ -63,7 +63,10 @@ internal sealed partial class RingThread
     /// pool does: a broken invariant of the library, a system call that failed in a way it cannot handle (attaching
     /// the engine to the thread included: the pool's constructor does not wait for its threads), or the caller's code
     /// (a delegate posted to the ring's <see cref="SynchronizationContext"/> that throws, such as the exception of an
-    /// async void method). It goes up wrapped in one that says which ring stopped and in what state.
+    /// async void method). It goes up wrapped in one that says which ring stopped and in what state; the event RingFailed
+    /// says the same to a listener of the process just before (a session outside the process may lose it with the process).
+    /// Not kept alive as a dead ring: after a broken invariant its state is doubtful, the kernel may still hold its memory,
+    /// the operations and code bound to it would wait for ever, and .NET ends the process for the thread pool's case too.
     /// </summary>
     private void Loop()
     {
@@ -127,7 +130,17 @@ internal sealed partial class RingThread
         }
         catch (Exception e)
         {
-            throw new InvalidOperationException($"An exception escaped the thread of Evariops.IO.Rings {DebugState}.", e);
+            string state = DebugState;
+            try
+            {
+                RingEvents.Log.RingFailed(Pool.Id, Index, state, e); // to a listener of the process; maybe lost outside it
+            }
+            catch (Exception)
+            {
+                // a listener that throws must not replace the exception that stops the process
+            }
+
+            throw new InvalidOperationException($"An exception escaped the thread of Evariops.IO.Rings, pool {Pool.Id}, {state}.", e);
         }
         finally
         {

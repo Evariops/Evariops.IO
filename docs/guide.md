@@ -157,8 +157,12 @@ are not concerned. The library does not move or interrupt the code, but it says 
 Waiting synchronously, in code on a ring, for an operation of that same ring is a deadlock: only that thread could
 complete it. One more trap: `ConfigureAwait(false)` on a task inside such code leaves the ring for the rest of the flow.
 
-An exception that escapes code on a ring (a delegate posted to its `SynchronizationContext`, the exception of an
-`async void` method) ends the process, as it does on the thread pool. The exception names the ring and its state.
+An exception that escapes code on a ring's thread (a delegate posted to its `SynchronizationContext`, the exception of
+an `async void` method resumed there) ends the process, as it does on the thread pool. Ordinary code resumed inline on
+a service ring is concerned too. The exception names the pool, the ring and its state; just before, the event
+`RingFailed` (level Critical) says the same to an `EventListener` of the process. A session outside the process
+(`dotnet-trace`, `dotnet-monitor`) may lose it with the process: the exception's message is the channel that always
+arrives.
 
 ## Under pressure
 

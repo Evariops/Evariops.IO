@@ -199,7 +199,14 @@ direct call).
   does: a broken invariant of the library, a system call that failed in a way the ring cannot handle (attaching its
   engine to its thread included: the pool's constructor does not wait for its threads), or the caller's code (a
   delegate posted to the ring's `SynchronizationContext` that throws). It goes up wrapped in an exception that names
-  the ring and its state. Failing the ring's operations and going on without it is a design not taken yet.
+  the pool, the ring and its state, and the event `RingFailed` says the same to a listener of the process just before
+  (measured: an EventPipe session outside the process loses it with the process). Keeping the process alive with a
+  dead ring (its operations failed, the others going on) was weighed and set aside: after a broken invariant the
+  ring's state is doubtful; the kernel may still hold its memory (registered buffers, operations in flight); a ring
+  created with `SINGLE_ISSUER` can only be driven by its thread; every flow, writer, scan or piece of ring code bound to
+  it would wait for ever, which is a deadlock reported as such; and .NET makes the same choice for the thread pool. The
+  one case worth revisiting, if it is ever observed: a kernel ring that fails while the ring's own state is sound,
+  which could stop the ring as `DisposeAsync` does.
 
 ## Windows
 

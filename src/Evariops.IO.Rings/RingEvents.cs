@@ -56,6 +56,23 @@ internal sealed class RingEvents : EventSource
         WriteEvent(2, pool, ring, milliseconds, ongoing, code, hint);
 
     /// <summary>
+    /// An exception escaped a ring's thread: the process is about to end, as with one that escapes a work item of the thread
+    /// pool. Written synchronously before the exception goes up: an <see cref="EventListener"/> of the process receives it;
+    /// a session outside the process (EventPipe: dotnet-trace, dotnet-monitor) may lose it with the process (measured: lost).
+    /// The message of the exception, which carries the same, is the channel that always arrives.
+    /// </summary>
+    [NonEvent]
+    public void RingFailed(int pool, int ring, string state, Exception exception)
+    {
+        if (IsEnabled(EventLevel.Critical, EventKeywords.All))
+            RingFailed(pool, ring, state, exception.GetType().FullName ?? exception.GetType().Name, exception.Message);
+    }
+
+    [Event(3, Level = EventLevel.Critical, Message = "An exception escaped ring {1} of pool {0}, which stops the process: {3}: {4} ({2}).")]
+    private void RingFailed(int pool, int ring, string state, string exceptionType, string message) =>
+        WriteEvent(3, pool, ring, state, exceptionType, message);
+
+    /// <summary>
     /// What holds a ring, in the words of the code: the async method whose state machine the ring resumed (the first link
     /// of an await chain, which is not always the one that blocks), or the method of a delegate.
     /// </summary>
