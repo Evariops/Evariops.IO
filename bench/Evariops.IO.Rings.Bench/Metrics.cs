@@ -167,18 +167,47 @@ internal static class Harness
 
 internal static class Meter
 {
+    /// <summary>
+    /// Runs <paramref name="body"/>, which counts the operations of its window, and measures the time and the CPU of that
+    /// window. The measuring thread runs at the highest priority meanwhile: with 256 threads of a synchronous way busy,
+    /// at normal priority it waited for a processor between reading the CPU counter and reading the operation counter,
+    /// and the CPU of that wait was charged to operations not counted (256 FileStream readers showed 42 cores busy on a
+    /// machine of 32 threads, 256 readers of a mapped file 77). The CPU counter is read right next to the clock.
+    /// </summary>
     public static Sample Measure(Func<(long Ops, long Bytes)> body, double idleCores = 0)
     {
-        ulong cycles0 = Cpu.ProcessCycles();
-        double dpc0 = Cpu.DpcAndInterruptSeconds();
-        double sys0 = Cpu.SystemBusySeconds();
-        long t0 = Stopwatch.GetTimestamp();
-        (long ops, long bytes) = body();
-        double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
-        double process = (Cpu.ProcessCycles() - cycles0) / Cpu.CyclesPerSecond;
-        double dpc = Cpu.DpcAndInterruptSeconds() - dpc0;
-        double sys = Math.Max(0, (Cpu.SystemBusySeconds() - sys0) / seconds - idleCores);
-        return new Sample(ops, bytes, seconds, process, dpc, sys);
+        Thread thread = Thread.CurrentThread;
+        ThreadPriority priority = thread.Priority;
+        TrySetPriority(thread, ThreadPriority.Highest);
+        try
+        {
+            double dpc0 = Cpu.DpcAndInterruptSeconds();
+            double sys0 = Cpu.SystemBusySeconds();
+            ulong cycles0 = Cpu.ProcessCycles();
+            long t0 = Stopwatch.GetTimestamp();
+            (long ops, long bytes) = body();
+            double seconds = Stopwatch.GetElapsedTime(t0).TotalSeconds;
+            double process = (Cpu.ProcessCycles() - cycles0) / Cpu.CyclesPerSecond;
+            double dpc = Cpu.DpcAndInterruptSeconds() - dpc0;
+            double sys = Math.Max(0, (Cpu.SystemBusySeconds() - sys0) / seconds - idleCores);
+            return new Sample(ops, bytes, seconds, process, dpc, sys);
+        }
+        finally
+        {
+            TrySetPriority(thread, priority);
+        }
+    }
+
+    private static void TrySetPriority(Thread thread, ThreadPriority priority)
+    {
+        try
+        {
+            thread.Priority = priority;
+        }
+        catch (Exception e) when (e is ThreadStateException or PlatformNotSupportedException or UnauthorizedAccessException)
+        {
+            // Linux without the right to raise a thread's priority: measured at normal priority
+        }
     }
 }
 
