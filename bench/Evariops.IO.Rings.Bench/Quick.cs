@@ -101,6 +101,9 @@ internal static partial class Quick
             TestData.Ensure(s_writeCached, (long)Sizes.WriteGiB << 30);
         }
 
+        if (s_rawDevice is null && cases.Any(c => c.Id.StartsWith("m.warm.")))
+            PrepareWarm(dir);
+
         if (Wants("m.cm"))
         {
             TestData.Ensure(s_walCached, WalBytes);

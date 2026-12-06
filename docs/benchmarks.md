@@ -52,12 +52,12 @@ Raw reports stay out of the repository (`bench/results/` is ignored).
 | `starved.` | Consumers that resume through a starved thread pool: scans, streams, commits. |
 | `gc.` | Readers under frequent and blocking garbage collections. |
 | `files.` | Many small files opened, read whole and closed. |
-| `adaptive.` | Adaptive rings and adaptive spin, alone and together, and their sweeps. |
+| `adaptive.` | Adaptive rings on and off, and how many flows an active ring takes. |
 | `linux.` | Thread priority, the worker-thread engine, cancellation, durable commits, writers that extend files ahead. |
 | `rings.`, `iocp.`, `pages.`, `stream.` | Ring count at a fixed total depth; the I/O ring against overlapped I/O with a completion port; scatter reads; `Stream` adapters. |
 | `cons.` | Consumers good, bad and mixed (docs/spec-ring-code.md): 64 good consumers on 4 rings next to bad ones that hold their thread 50 ms after each read (compute, sleep, wait, synchronous reads, a synchronous wait for their own pool), from ordinary code and from code on a ring. The measure is what the good consumers get: reads per second and their longest read. |
 | `cdm.` | The tests of CrystalDiskMark written with the library: SEQ1M Q8T1, RND4K Q32T1 and Q1T1, mix 70/30, and 16 flows at queue depth 32. |
-| `m.` | The detailed tables of [performance.md](performance.md): the same workload with every standard .NET way to do it without tuning, a tuned .NET, and the three modes of the library. Random reads and writes (`m.rr.`, `m.rw.`, `q<depth>.f<flows>`), sequential reads and writes (`m.sr.`, `m.sw.`), a new file (`m.sc.`), durable commits (`m.cm.`), small files each read once (`m.sf.`), and work after each read (`m.work.w<µs>.<shape>`, `m.work.b1.` for a blocking call of about 1 ms). The suffix names the way. |
+| `m.` | The detailed tables of [performance.md](performance.md): the same workload with every standard .NET way to do it without tuning, a tuned .NET, and the three modes of the library. Random reads and writes (`m.rr.`, `m.rw.`, `q<depth>.f<flows>`), sequential reads and writes (`m.sr.`, `m.sw.`), a new file (`m.sc.`), durable commits (`m.cm.`), small files each read once (`m.sf.`), random reads of data already in the system cache (`m.warm.`, a file of 1 GiB read whole before each case: off target for the library, which bypasses the cache by default), and work after each read (`m.work.w<µs>.<shape>`, `m.work.b1.` for a blocking call of about 1 ms). The suffix names the way. |
 
 The suffixes of the `m.` cases:
 
@@ -71,6 +71,10 @@ The suffixes of the `m.` cases:
 | `ring` | the library, `ResumeMode.Ring` (the default) |
 | `threadpool` | the library, `ResumeMode.ThreadPool` |
 | `run`, `run.offload` | the library, ring code (`pool.Run`); `.offload` hands the work after each read to the thread pool (`await Task.Run(...)`) |
+| `ring.buffered` | the library, the default mode, the file opened through the system cache (`RingFile.Open(..., buffered: true)`) |
+
+`idle --dir <dir> --seconds 60` measures what an idle pool costs: a default pool reads one block, then does nothing
+for the given time; the command prints the process's CPU time and the rings' sleeps and kernel calls per second.
 
 The older families keep their suffixes, so that past results still match: in `i.` cases, `.ring` is the default mode,
 `.tp` is `ResumeMode.ThreadPool`, `.on` is ring code and `.resume` the internal measurement mode that resumes

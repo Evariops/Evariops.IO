@@ -55,6 +55,9 @@ internal static partial class Quick
 
         /// <summary>The library, <c>pool.Run</c>, the work after each read handed to the thread pool (<c>await Task.Run</c>).</summary>
         RunOffload,
+
+        /// <summary>The library, default pool, the file opened through the system cache (<c>RingFile.Open(..., buffered: true)</c>).</summary>
+        RingBuffered,
     }
 
     private static string WayId(Way way) => way switch
@@ -70,7 +73,8 @@ internal static partial class Quick
         Way.Ring => "ring",
         Way.ThreadPool => "threadpool",
         Way.Run => "run",
-        _ => "run.offload",
+        Way.RunOffload => "run.offload",
+        _ => "ring.buffered",
     };
 
     private static string WayName(Way way) => way switch
@@ -86,7 +90,8 @@ internal static partial class Quick
         Way.Ring => "Evariops.IO.Rings, ResumeMode.Ring (default)",
         Way.ThreadPool => "Evariops.IO.Rings, ResumeMode.ThreadPool",
         Way.Run => "Evariops.IO.Rings, pool.Run",
-        _ => "Evariops.IO.Rings, pool.Run + Task.Run for the work",
+        Way.RunOffload => "Evariops.IO.Rings, pool.Run + Task.Run for the work",
+        _ => "Evariops.IO.Rings, ResumeMode.Ring, RingFile.Open(buffered: true)",
     };
 
     private static bool IsLibrary(Way way) => way >= Way.Ring;
@@ -101,6 +106,27 @@ internal static partial class Quick
     private static string s_walCached = "";
     private static string s_walUncached = "";
     private const long WalBytes = 1L << 30;
+    private static string s_warm = "";            // the data of the "m.warm." cases, read whole before each one
+    private static long[] s_warmOffsets = [];
+    private const long WarmBytes = 1L << 30;
+
+    /// <summary>The "m.warm." cases are selected: their file and offsets (no raw device).</summary>
+    private static void PrepareWarm(string dir)
+    {
+        s_warm = Path.Combine(dir, "warm.bin");
+        TestData.Ensure(s_warm, WarmBytes);
+        s_warmOffsets = TestData.RandomBlockOffsets(WarmBytes, 1 << 20, seed: 13);
+    }
+
+    /// <summary>Reads a file whole through the system cache, so that the case finds its data there.</summary>
+    private static void ReadWhole(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20);
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(1 << 20);
+        while (stream.Read(buffer) > 0)
+        {
+        }
+    }
 
     private static IEnumerable<QuickCase> MethodCases()
     {
@@ -145,6 +171,14 @@ internal static partial class Quick
         foreach (int callers in new[] { 1, 16, 64 })
             foreach (Way way in opener)
                 yield return new($"m.sf.f{callers}.{WayId(way)}", $"small files of 64 KiB, {callers} caller(s) · {WayName(way)}", () => SmallFilesOnce(way, callers));
+
+        // Off target: random reads of data already in the system cache (a file of 1 GiB read whole just before). The ways
+        // that go through the cache read memory; the tuned .NET and the library bypass it by default and still read the
+        // device (their own copy, the first GiB of it); RingFile.Open(buffered: true) goes through the cache too.
+        Way[] warm = [Way.FileStream, Way.RandomAccess, Way.RandomAccessAsync, Way.MemoryMapped, Way.Tuned, Way.Ring, Way.RingBuffered];
+        foreach (int flows in new[] { 1, 16, 256 })
+            foreach (Way way in warm)
+                yield return new($"m.warm.rr.q1.f{flows}.{WayId(way)}", $"random 4 KiB reads of cached data, {flows} flow(s) · {WayName(way)}", () => RandomFlows(way, false, flows, depth: 1, warm: true));
 
         // Table 2: work after each read (µs of CPU, or a blocking call of about 1 ms), in three shapes
         Way[] table2 = [Way.RandomAccessAsync, Way.Tuned, Way.Ring, Way.ThreadPool, Way.Run, Way.RunOffload];
@@ -203,7 +237,7 @@ internal static partial class Quick
                 case >= Way.Ring:
                     var options = new RingPoolOptions { Rings = rings, Resume = way == Way.ThreadPool ? ResumeMode.ThreadPool : ResumeMode.Ring };
                     Pool = NewPool(options);
-                    File = RingFile.Open(path, mode, write ? FileAccess.ReadWrite : FileAccess.Read, pool: Pool);
+                    File = RingFile.Open(path, mode, write ? FileAccess.ReadWrite : FileAccess.Read, buffered: way == Way.RingBuffered, pool: Pool);
                     break;
             }
         }
@@ -322,15 +356,18 @@ internal static partial class Quick
     // A, B and table 2: random 4 KiB operations
     // =============================================================================================
 
-    private static Setup RandomFlows(Way way, bool write, int flows, int depth, int workMicroseconds = 0, bool blocking = false, int rings = 0)
+    private static Setup RandomFlows(Way way, bool write, int flows, int depth, int workMicroseconds = 0, bool blocking = false, int rings = 0, bool warm = false)
     {
         bool raw = s_rawDevice is not null;
-        if (raw && UsesCache(way))
+        bool cached = UsesCache(way) || way == Way.RingBuffered;
+        if (raw && (cached || warm))
             throw new InvalidOperationException("the standard ways read files through the cache: not on a raw device");
-        string path = raw ? s_data : write ? (UsesCache(way) ? s_writeCached : s_write) : (UsesCache(way) ? s_dataCached : s_data);
-        if (UsesCache(way))
+        string path = warm ? (cached ? s_warm : s_data) : raw ? s_data : write ? (UsesCache(way) ? s_writeCached : s_write) : (UsesCache(way) ? s_dataCached : s_data);
+        if (warm && cached)
+            ReadWhole(path);
+        else if (UsesCache(way))
             TestData.PurgeCache(path);
-        long[] offsets = write && !raw ? s_writeOffsets : s_offsets;
+        long[] offsets = warm ? s_warmOffsets : write && !raw ? s_writeOffsets : s_offsets;
         int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
         if (blocking)
             _ = s_sleepMicroseconds.Value;
