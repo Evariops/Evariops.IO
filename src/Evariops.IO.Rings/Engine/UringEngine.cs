@@ -561,6 +561,7 @@ internal sealed class UringEngine : RingEngine
 
         if (r < 0)
         {
+            LastCloneError = Marshal.GetLastPInvokeError();
             _callerFree[_callerFreeCount++] = index;
             return -1;
         }
@@ -571,6 +572,7 @@ internal sealed class UringEngine : RingEngine
     }
 
     internal long ClonedBlocks; // blocks this ring took from another ring's table (tests, the bench)
+    internal int LastCloneError; // errno of the last clone refused (diagnostics)
 
     public override void UnregisterCallerBuffer(int index)
     {

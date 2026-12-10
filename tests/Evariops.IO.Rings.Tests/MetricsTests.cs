@@ -246,7 +246,9 @@ public sealed class MetricsTests : IAsyncLifetime
     }
 
     // Linux 6.13, io_uring: a block used by several rings is registered by the first and cloned by the others: pinned and
-    // counted once (an arena of 1 GiB on 16 rings counted 16 GiB before), and every ring reads into it with READ_FIXED
+    // counted once (an arena of 1 GiB on 16 rings counted 16 GiB before), and every ring reads into it with READ_FIXED.
+    // Each block of the arena receives one read at a time: two reads in flight into the same memory can leave bytes of
+    // neither on a virtual machine whose disk copies through bounce buffers (seen on WSL's disk, io_uring, 4 such reads)
     [LinuxFact]
     public async Task A_block_used_by_several_rings_is_registered_once()
     {
@@ -262,22 +264,23 @@ public sealed class MetricsTests : IAsyncLifetime
         using var cts = new CancellationTokenSource(); // a cancellable token: through the I/O rings, never a direct call
         using (RingFile file = RingFile.Open(path, pool: pool))
         {
-            await Task.WhenAll(Enumerable.Range(0, 64).Select(t => Task.Run(async () =>
+            for (int round = 0; round < 2; round++) // the second finds the block registered by a ring of the first
             {
-                for (int i = 0; i < 16; i++)
+                arena.Memory.Span.Clear();
+                await Task.WhenAll(Enumerable.Range(0, 16).Select(t => Task.Run(async () =>
                 {
-                    int block = (t * 16 + i) % 256;
-                    await file.ReadAsync(block * 4096L, arena.Memory.Slice(block * 4096, 4096), cts.Token);
-                }
-            })));
+                    for (int i = 0; i < 16; i++)
+                        Assert.Equal(4096, await file.ReadAsync((t * 16 + i) * 4096L, arena.Memory.Slice((t * 16 + i) * 4096, 4096), cts.Token));
+                })));
+                Assert.True(arena.Memory.Span.SequenceEqual(data), $"round {round}: the bytes read into the shared block");
+            }
         }
 
-        Assert.True(arena.Memory.Span.SequenceEqual(data), "the bytes read into the shared block");
         int rings = pool.AllRings.Count(r => r.RegisteredBytes > 0 || r.ClonedBlocks > 0);
         long cloned = pool.AllRings.Sum(r => r.ClonedBlocks);
         Assert.True(rings >= 2, $"the block reached {rings} ring(s)");
-        if (cloned == 0)
-            Assert.Equal(rings * (long)(1 << 20), Collect(pool)["evariops.io.rings.memory.registered"]); // a kernel before 6.13: each ring registers it
+        if (cloned == 0) // a kernel before 6.13: each ring registers it
+            Assert.Equal(rings * (long)(1 << 20), Collect(pool)["evariops.io.rings.memory.registered"]);
         else
         {
             Assert.Equal(rings - 1, cloned);

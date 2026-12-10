@@ -162,7 +162,7 @@ public sealed class RingMemory : MemoryManager<byte>
             foreach (MemoryRegistration registration in registrations)
             {
                 if (registration.Ring == ring)
-                    return registration.Index;
+                    return Math.Max(registration.Index, -1);
             }
         }
 
@@ -172,16 +172,37 @@ public sealed class RingMemory : MemoryManager<byte>
     private int Register(RingThread ring)
     {
         // Another ring of the pool registered it: its entry is cloned (the same pinned pages, counted once) when the kernel
-        // can; otherwise this ring registers it too
-        int index = -1;
+        // can. Another ring is pinning it right now (rings that start together meet the block at once, and each pinned it
+        // for itself): this operation goes without, and the next one clones. Otherwise this ring registers it, saying so
+        bool pinnedElsewhere = false;
         foreach (MemoryRegistration other in Volatile.Read(ref _registrations) ?? [])
         {
-            if (other.Index >= 0 && other.Ring != ring && (index = ring.CloneMemory(other.Ring, other.Index, _length)) >= 0)
-                break;
+            if (other.Ring == ring)
+                continue;
+            if (other.Index >= 0)
+            {
+                int cloned = ring.CloneMemory(other.Ring, other.Index, _length);
+                if (cloned >= 0)
+                    return Record(ring, cloned, replace: false);
+            }
+            else if (other.Index == MemoryRegistration.Pinning)
+            {
+                pinnedElsewhere = true;
+            }
         }
 
-        if (index < 0)
-            index = _address != 0 ? ring.RegisterMemory(_address, _length) : -1;
+        if (pinnedElsewhere && ring.ClonesMemory)
+            return -1; // not recorded: the ring asks again with its next operation on this block
+
+        if (Record(ring, MemoryRegistration.Pinning, replace: false) == -1)
+            return -1; // disposed
+        int index = _address != 0 ? ring.RegisterMemory(_address, _length) : -1;
+        return Record(ring, index, replace: true);
+    }
+
+    /// <summary>Records this ring's answer (or replaces its <see cref="MemoryRegistration.Pinning"/> entry): its index, or -1 once disposed.</summary>
+    private int Record(RingThread ring, int index, bool replace)
+    {
         while (true)
         {
             MemoryRegistration[]? registrations = Volatile.Read(ref _registrations);
@@ -192,12 +213,18 @@ public sealed class RingMemory : MemoryManager<byte>
                 return -1;
             }
 
-            MemoryRegistration[] grown = registrations is null ? [new(ring, index)] : [.. registrations, new(ring, index)];
-            if (Interlocked.CompareExchange(ref _registrations, grown, registrations) == registrations)
+            MemoryRegistration[] next = replace
+                ? Array.ConvertAll(registrations!, r => r.Ring == ring ? new MemoryRegistration(ring, index) : r)
+                : registrations is null ? [new(ring, index)] : [.. registrations, new(ring, index)];
+            if (Interlocked.CompareExchange(ref _registrations, next, registrations) == registrations)
                 return index;
         }
     }
 }
 
 /// <summary>A <see cref="RingMemory"/>'s index among one ring's registered buffers (-1: refused).</summary>
-internal readonly record struct MemoryRegistration(RingThread Ring, int Index);
+internal readonly record struct MemoryRegistration(RingThread Ring, int Index)
+{
+    /// <summary>The ring is registering the block now (its pages being pinned): the others wait for it to clone.</summary>
+    public const int Pinning = -2;
+}
