@@ -906,9 +906,10 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
     /// <summary>
     /// Starts <paramref name="code"/> from the thread pool until its first continuation resumes inline on a service ring
-    /// (<paramref name="onRing"/>): one may go to the thread pool instead (the turn's budget spent, the backoff after an
-    /// overrun: the first runs of the load's code compile it, inline), and then it does not hold anything. The attempt that
-    /// did is returned.
+    /// (<paramref name="onRing"/>): one may go to the thread pool instead (the turn's budget spent by other continuations,
+    /// the backoff left by an earlier hold), and then it does not hold anything. The attempt that did is returned.
+    /// Compilations are no longer a cause (not charged since 10 December); measured then, 2 to 3 calls in 35 still took
+    /// more than one attempt (up to 4 on Linux): a placement that depends on time, which the tests cannot remove.
     /// </summary>
     private static async Task<Task> OnAServiceRing(Func<Task> code, Func<bool> onRing)
     {
