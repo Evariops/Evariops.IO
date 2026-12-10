@@ -1163,6 +1163,45 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsThroughACollection"));
     }
 
+    // Ordinary code resumed on a ring that waits synchronously for an operation of that very ring deadlocks it: only that
+    // thread could complete the operation. Nothing can end it; the pool's disposal no longer waits for it for ever: it
+    // returns with an exception that names the code (before, DisposeAsync never returned, and a hung test suite needed a
+    // dump to find why). The deadlocked ring's thread stays blocked for the rest of the process: a test of this kind leaks it.
+    [Fact]
+    public async Task Disposing_a_pool_whose_ring_is_deadlocked_by_ordinary_code_names_the_code_instead_of_hanging()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        string copy = Path.Combine(Path.GetTempPath(), "evariops-io-deadlock-" + Guid.NewGuid().ToString("N") + ".bin"); // stays open: outside the folder cleaned
+        File.Copy(_path, copy);
+        RingFile file = RingFile.Open(copy, pool: pool);
+        await Warm(file);
+
+        bool deadlocked = false;
+        async Task WaitsForItsOwnRing()
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (onRing)
+            {
+                Volatile.Write(ref deadlocked, true);
+#pragma warning disable EVA1001 // the defect this test is about
+                file.ReadAsync(4096, 4096).AsTask().Wait(); // issued on this ring, which waits here: never completes
+#pragma warning restore EVA1001
+            }
+        }
+
+        _ = OnAServiceRing(WaitsForItsOwnRing, () => Volatile.Read(ref deadlocked));
+        for (int i = 0; i < 500 && !Volatile.Read(ref deadlocked); i++)
+            await Task.Delay(10);
+        Assert.True(Volatile.Read(ref deadlocked), "the code did not resume on a service ring");
+
+        var stopwatch = Stopwatch.StartNew();
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await pool.DisposeAsync());
+        Assert.Contains("WaitsForItsOwnRing", error.Message);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15), $"the disposal took {stopwatch.Elapsed}");
+    }
+
     // The table of methods handed over after a long hold is the pool's: a method that held a ring of one pool is not
     // handed over by another pool (before, the table was the process's, and every pool handed it over for 100 times the hold)
     [Fact]

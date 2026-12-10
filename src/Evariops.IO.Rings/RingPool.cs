@@ -1165,11 +1165,40 @@ public sealed class RingPool : IAsyncDisposable
         {
             if (ring.IsCodeRing)
                 ring.ReportIfHeld(); // the disposal waits for code that holds its ring: said, not hidden
-            await ring.Exited.ConfigureAwait(false);
         }
+
+        // A ring held by code that never returns (a synchronous wait for an operation of that very ring) never exits.
+        // The disposal waits for it a while, then frees what it can and says which code holds which ring, rather than
+        // never returning (a test suite that hung on it needed a dump to find why). Nothing can end that code: its ring's
+        // thread stays blocked, with its engine.
+        Task exited = Task.WhenAll(rings.Select(r => r.Exited));
+        long start = Stopwatch.GetTimestamp();
+        while (!exited.IsCompleted && Stopwatch.GetElapsedTime(start) < HeldRingDisposeLimit)
+            await Task.WhenAny(exited, Task.Delay(100)).ConfigureAwait(false);
+
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
         if (s_shared == this)
             Interlocked.CompareExchange(ref s_shared, null, this);
+        if (!exited.IsCompleted)
+            throw new InvalidOperationException(DescribeRingsThatDidNotStop(rings));
+    }
+
+    /// <summary>How long the disposal waits for a ring that does not stop before it gives up and says why.</summary>
+    private static readonly TimeSpan HeldRingDisposeLimit = TimeSpan.FromSeconds(5);
+
+    private string DescribeRingsThatDidNotStop(List<RingThread> rings)
+    {
+        var held = rings.Where(r => !r.Exited.IsCompleted).Select(r =>
+        {
+            object? what = r.IsCodeRing ? r.HeldByNow : r.RunningNow;
+            string code = r.InDirectCall ? "a direct call of the ring (a device that does not answer)"
+                : what is null ? "no code of the application (the library's own work)" : RingEvents.Describe(what);
+            return $"ring {r.Index} runs {code}";
+        });
+        return $"Pool {Id} could not stop within {HeldRingDisposeLimit.TotalSeconds:N0} s: {string.Join("; ", held)}, which has not returned. "
+            + "Code that waits synchronously (.Wait(), .Result, GetAwaiter().GetResult()), even through methods of its own, for an operation "
+            + "of the ring it runs on is the usual cause: only that ring could complete it. The pool's other resources were released; "
+            + "that ring's thread stays blocked.";
     }
 }

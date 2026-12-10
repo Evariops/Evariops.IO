@@ -104,6 +104,9 @@ internal sealed partial class RingThread
     /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
     internal long HeldSince => Volatile.Read(ref _shared.HeldSince);
 
+    /// <summary>Code ring: the piece of ring code it runs now, or null (any thread: approximate).</summary>
+    internal object? HeldByNow => Volatile.Read(ref _shared.HeldSince) != 0 ? Volatile.Read(ref _shared.HeldBy) : null;
+
     /// <summary>Service ring: the continuation of ordinary code it runs inline now, or null (any thread: approximate).</summary>
     internal object? RunningNow => Volatile.Read(ref _shared.HeldBy);
 
