@@ -134,20 +134,17 @@ internal static partial class Quick
 
     private static readonly CancellationTokenSource s_sharedToken = new();
 
-    private enum Commit { Flush, WriteThrough, WriteThroughUnwritten, Net, Group }
+    private enum Commit { Flush, WriteThrough, WriteThroughUnwritten, Net }
 
     /// <summary>
     /// Committers, each one 4 KiB durable record after the other. Evariops.IO.Rings kinds: each committer on a ring
     /// (RingPool.Run), in its own region of the file. <see cref="Commit.Net"/>: the best .NET code, one thread per
     /// committer writing synchronously on a NoBuffering + WriteThrough handle (O_DIRECT | O_DSYNC on Linux).
-    /// <see cref="Commit.Group"/>: group commit, every committer appending to one <see cref="RingLog"/> (batches of at most
-    /// <paramref name="maxBatch"/> bytes, <paramref name="batchesInFlight"/> writes in flight); a log half full is replaced by a
-    /// new one over the same range.
     /// </summary>
     /// <param name="fromThreadPool">The committers are thread-pool code (the default: they are started on the rings).</param>
     /// <param name="starved">Every thread-pool worker is then blocked.</param>
     /// <param name="flushMode">The flush of <see cref="Commit.Flush"/> (default: that of RingFile.FlushAsync()).</param>
-    private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null, int maxBatch = 64 << 10, int batchesInFlight = 16,
+    private static Setup Commits(int writers, Commit kind, Func<RingPoolOptions, RingPoolOptions>? tweak = null,
         bool fromThreadPool = false, bool starved = false, FlushMode? flushMode = null)
     {
         const long Region = 1L << 20; // 256 records per committer, rewritten in turn: preparing 256 committers stays quick
@@ -167,10 +164,6 @@ internal static partial class Quick
         }
 
         var load = new Workload(writers);
-        RingLog? log = null;
-        long logSize = Math.Max(size, 256L << 20), logRecords = 0, logWrites = 0;
-        object rotation = new();
-        var retired = new List<RingLog>();
         Task all;
         if (kind == Commit.Net)
         {
@@ -192,12 +185,6 @@ internal static partial class Quick
         }
         else
         {
-            if (kind == Commit.Group)
-            {
-                if (logSize > size)
-                    MakeWritten(pool, file, logSize);
-                log = file.CreateLog(0, logSize, maxBatch, batchesInFlight);
-            }
             all = fromThreadPool
                 ? Task.WhenAll(Enumerable.Range(0, writers).Select(w => Task.Run(async () => await Committer(w))))
                 : Task.WhenAll(Enumerable.Range(0, writers).Select(w => pool.Run(() => Committer(w))));
@@ -239,14 +226,6 @@ internal static partial class Quick
                         await file.WriteAsync(offset, memory.Memory);
                         await file.FlushAsync(flushMode ?? RingFile.DefaultFlush);
                         break;
-                    case Commit.Group:
-                    {
-                        RingLog current = Volatile.Read(ref log)!;
-                        if (current.Position > current.Length / 2)
-                            Rotate(current);
-                        await current.AppendAsync(memory.GetSpan());
-                        break;
-                    }
                     default:
                         await file.WriteAsync(offset, memory.Memory, writeThrough: true);
                         break;
@@ -268,27 +247,10 @@ internal static partial class Quick
             load.Stop = true;
             gate?.Set();
             await all;
-            if (log is not null)
-                await log.DisposeAsync();
-            foreach (RingLog old in retired)
-                await old.DisposeAsync();
             file.Dispose();
             await pool.DisposeAsync();
             File.Delete(path);
-        }, note: log is null ? null : () => $", group commit: {(double)(logRecords + log.Records) / Math.Max(1, logWrites + log.Writes):F1} records per write");
-
-        void Rotate(RingLog full)
-        {
-            lock (rotation)
-            {
-                if (log != full)
-                    return;
-                log = file.CreateLog(0, logSize, maxBatch, batchesInFlight);
-                logRecords += full.Records;
-                logWrites += full.Writes;
-                retired.Add(full); // committers may still be appending to it: disposed with the last one
-            }
-        }
+        });
     }
 
     /// <summary>A writer creating 512 MiB files one after the other (two names, overwritten in turn).</summary>

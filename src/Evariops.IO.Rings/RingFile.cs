@@ -898,28 +898,6 @@ public sealed class RingFile : IDisposable
         new(this, default, chunkSize, start, end, scan: true, cancellationToken: default);
 
     /// <summary>
-    /// A durable append-only log over [<paramref name="start"/>, <paramref name="start"/> + <paramref name="length"/>)
-    /// of this file: concurrent appends share write-through writes (group commit). See <see cref="RingLog"/>.
-    /// </summary>
-    /// <param name="start">File offset where the log starts (aligned for unbuffered files).</param>
-    /// <param name="length">Bytes the log may fill.</param>
-    /// <param name="maxBatchSize">Bytes of records one write carries at most (default 64 KiB; a multiple of 4096).</param>
-    /// <param name="maxWritesInFlight">
-    /// Writes of the log in flight at once (default 16). Measured with 256 committers of 4 KiB records on an NVMe
-    /// drive: 1 write in flight 218K commits/s, 4 518K, 16 886K (when appends still took a lock; 1.36M with 16 since).
-    /// </param>
-    internal RingLog CreateLog(long start, long length, int maxBatchSize = 64 << 10, int maxWritesInFlight = 16)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(length, 0);
-        if (maxBatchSize < 4096 || maxBatchSize > 16 << 20 || (maxBatchSize & 4095) != 0)
-            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), maxBatchSize, "A batch is 4 KiB to 16 MiB, in multiples of 4096.");
-        ArgumentOutOfRangeException.ThrowIfLessThan(maxWritesInFlight, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxWritesInFlight, 1024);
-        CheckAligned(start, 0);
-        return new RingLog(this, start, length, maxBatchSize, maxWritesInFlight);
-    }
-
-    /// <summary>
     /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings
     /// (BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device: rewrite from
     /// thread-pool code 11.6 GB/s with 1 ring, 12.2 with 2 or 4).

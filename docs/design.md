@@ -53,7 +53,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   completion port.
 - **The public surface** holds what an application cannot do without: ten types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
-  diagnostics and group commit are internal: the tests and the benchmark reach them, applications get the measured
+  and diagnostics are internal: the tests and the benchmark reach them, applications get the measured
   defaults. Counters are published as .NET metrics (meter `Evariops.IO.Rings`) rather than through a type of the library.
 
 ## Where continuations run
@@ -163,7 +163,7 @@ belongs to its thread; other threads reach it through lock-free structures:
 
 Before this, callers could submit directly into a sleeping ring while holding its turn. That was a lock, and it
 went: in the mode where every continuation goes to the thread pool, light load lost 12 to 17 %, but next to a busy
-pool that mode went from 32K to 495K reads/s. The default mode did not move. Group commit at 256 committers gained 70 %.
+pool that mode went from 32K to 495K reads/s. The default mode did not move. Group commit (since removed) at 256 committers gained 70 %.
 
 A test reads the assembly's metadata and fails on any lock, monitor, blocking wait, concurrent collection, timer or
 thread-blocking primitive. It cannot see protocol races, so each race found in the lock-free code is replayed by a
@@ -210,10 +210,6 @@ direct call).
 - **`RingWriter`** writes behind in 1 MiB buffers spread over 2 rings. On Windows, BitLocker encrypts on the
   submitting thread, which makes a single ring the bottleneck of a fast device (1, 2 and 4 rings: 9.6, 11.0 and
   11.7 GB/s).
-- **Group commit** (`RingLog`, internal for now): records appended concurrently share write-through writes, up to 16
-  in flight, in batches of at most 64 KiB padded to the sector size. 256 committers: 1.36M commits/s at 10 µs of CPU
-  each, against 545K for the best .NET code. It stays internal until its public shape (record framing, recovery,
-  rotation) is settled with a real consumer.
 - **Shared flushes** (Windows): a flush issued while another flush of the same file runs waits for the next one,
   which serves every flush that waited. NTFS serializes concurrent flushes: committers doing write + flush went
   from 7.0K to 9.7K commits/s with 16 of them, from 11.7K to 37K with 64. On Linux, XFS already merges concurrent fsyncs, and sharing halved the throughput, so
@@ -337,7 +333,6 @@ The `def.*` benchmark cases redo the sweeps.
 | `RingWriter` rings | 2 | See above: one ring is the bottleneck on Windows. |
 | `FlushAsync` | FlushFileBuffers on Windows, fdatasync on Linux | Write + flush commits on XFS: fdatasync made 4 to 8 % more than fsync, for 8 to 10 % less CPU and half the p99. On NTFS the minimal-metadata flush made 7 % more with 64 committers and the same with 1 or 16, and FlushFileBuffers works on every file system. A data-only flush (`FILE_FLUSH_DATA`) does not empty the drive's cache: ten times the commits, and not durable. |
 | `QueueLimit` | None | The right bound is the latency the application accepts. |
-| Group commit (internal) | 16 writes in flight, batches of 64 KiB | 4 or 64 writes in flight measured worse. |
 
 ## Measured and dropped
 
@@ -365,6 +360,7 @@ The `def.*` benchmark cases redo the sweeps.
 | Spinning before sleeping with operations in flight (Linux, adaptive spin) | Default until 6 December: +22 % reads at 16 callers on the 50 µs bed for twice the CPU per read, nothing on a device that answers at once. Off: a ring that waits does not use a processor. |
 | Keeping a caller thread's burst of submissions on one ring (ordinary code, 50 µs window) | 16 flows with 32 reads in flight each: ×2.6 to ×3.4 on Linux (each flow on one ring, as `pool.Run` does). 16 callers with one read each on the device without latency: 8.3M → 3.6M reads/s, a thread-pool worker runs several of them in one burst and they all landed on one ring. No window separates the two. Not kept: deep ordinary flows are a documented limit (guide.md). |
 | Stopping the callers' direct calls (`ResumeMode.ThreadPool`) for a second when the thread pool stalls | The defect it answers, found by the final benchmarks: at 256 callers the callers' synchronous calls block the pool's workers, their rings go idle, which invites more of them; one pass in three ran 95 % of its reads as direct calls, 128K reads/s instead of 620K (Windows), and 256 flows computing 1 ms after each read read 20K instead of 29K with a p99 of 143 ms. Stopped at the first late start (1 ms): fixed on Windows (29.5K, p99 14.5 ms), but 16 callers on a device without latency fell from 4.9M to 0.85M reads/s, a pool kept busy by fast direct calls being late, not blocked. Stopped at a starvation (100 ms): no longer fixed (3 passes in 5 still collapsed). Not kept: a known defect, the first open item; until then, hundreds of flows are better served by the default mode or by ring code. |
+| Group commit (`RingLog`, internal): concurrent records sharing write-through writes, 16 in flight, batches of 64 KiB | 256 committers: 1.36M commits/s at 10 µs of CPU each, against 545K for the best .NET code. Removed on 10 December: a record was acknowledged once its own batch was durable, before an earlier batch could be (a replay that stops at the first hole would lose it), and the first consumer wrote its own journal on plain write-through writes (1.0 to 1.5M commits/s at 128 writers, `w.journal`). |
 | A batch across files: reads in several files issued together kept on one ring (one submission, one wake-up) | The bound, measured before any API: a page of 30 reads in 30 of 2,048 files (and 32 reads in 8 files), 128 callers, 16 rings, each request starting on the thread pool. Spread over the rings, the rings already submit 15 to 28 operations per call; kept on one ring: 8 % less CPU per read on Linux, none on Windows, 3 to 15 % more throughput, and a p99 three times longer (the ring that takes a page holds it all). The threshold set beforehand was 15 % less CPU: not reached. Fewer rings serve the same purpose (guide.md). |
 | Cloning a ring's table of registered buffers into the others (Linux 6.13), so that a block used by every ring is pinned once | The kernel refuses it between our rings (`EEXIST`): a ring set up with `SINGLE_ISSUER` lends its table only to its own thread. A ring kept aside for the table, without that flag, would do it: a mechanism more, for a gain seen only under a tight locked-memory limit. |
 | Not counting, for ring growth, the continuations handed over during an overrun's backoff (Linux) | 16 flows computing 500 µs after each read: +2 % (noise), the active rings fell from 16 to 1 and the reads still came back through a ring. The loss against .NET there is the thread hops, not the ring count. |

@@ -316,8 +316,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(mode));
             using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
-            await using RingLog log = file.CreateLog(2 << 20, 2 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
-            byte[] record = new byte[256];
+            using RingMemory record = RingMemory.Allocate(4096);
+            int appended = 0;
 
             await Parallel.ForAsync(0, 48, new ParallelOptions { MaxDegreeOfParallelism = 48 }, async (task, _) =>
             {
@@ -329,8 +329,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
                             Thread.SpinWait(20_000); // heavy enough to spend the ring's inline budget: the rest is handed over
                     }
 
-                    if (i % 16 == 0 && task % 4 == 0 && log.Position < log.Length - (64 << 10))
-                        await log.AppendAsync(record);
+                    if (i % 16 == 0 && task % 4 == 0) // a durable record now and then, as a journal writes them
+                        await file.WriteAsync((2 << 20) + (Interlocked.Increment(ref appended) % 512) * 4096L, record.Memory, writeThrough: true);
                 }
 
                 long read = 0;
@@ -346,7 +346,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
     }
 
-    // The consumer of a scan, the writers of a log, and every caller of a pool asked to resume them on the thread pool
+    // The consumer of a scan, a writer of durable records, and every caller of a pool asked to resume them on the thread pool
     // resume through the pool. With every worker blocked, they stopped with it (a new thread of the pool serves one
     // round of continuations, then takes a blocking item). A drainer, a thread of the library, now keeps them going.
     // Nothing is awaited while the pool is starved: the test must not need the pool it starves.
@@ -358,7 +358,6 @@ public sealed class ConsumptionTests : IAsyncLifetime
         RingPool onThePool = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
         RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: defaults);
         RingFile other = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: onThePool);
-        RingLog log = file.CreateLog(4 << 20, 4 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
         const int Blockers = 2048;
         var gate = new ManualResetEventSlim();
         var blockersDone = new CountdownEvent(Blockers);
@@ -388,9 +387,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             try
             {
-                byte[] record = new byte[512];
+                using RingMemory record = RingMemory.Allocate(4096);
                 for (int i = 0; i < 300; i++)
-                    appended += await log.AppendAsync(record) >= 0 ? 1 : 0;
+                    appended += await file.WriteAsync((4 << 20) + i * 4096L, record.Memory, writeThrough: true) == 4096 ? 1 : 0;
             }
             catch (Exception e)
             {
@@ -455,7 +454,6 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.Equal(300 * 4096, read);
         Assert.True(Volatile.Read(ref PoolContinuations.Drained) > drainedBefore, "no continuation went through a drainer");
 
-        await log.DisposeAsync();
         file.Dispose();
         other.Dispose();
         await defaults.DisposeAsync();

@@ -212,7 +212,7 @@ The prototype adds a fourth:
 - **Budget, overrun, block, debt**: 100 µs of ordinary code per turn of a ring; a continuation of more than 400 µs; one
   of more than 25 ms; a continuation over the budget on a busy ring.
 - **Unit**: several operations that the library runs on a ring as one request of the caller: a scan, a batch of
-  reads, a log's group commit, a writer's window.
+  reads, a writer's window.
 - **Held**: a ring is held while code it runs (ring code, or ordinary code resumed inline) has kept its thread longer
   than a threshold.
 
@@ -261,8 +261,7 @@ What protects the other callers of a service ring from the code it resumed:
   continuation, as the thread pool does for its workers; the runtime restores the `ExecutionContext` (culture,
   `AsyncLocal` values) itself.
 
-What a service ring also runs is the library's own: the pump of a scan, the group commit of a log, the window of a
-writer. That code is bounded, tested with the library, and blocks on nothing.
+What a service ring also runs is the library's own: the pump of a scan, the window of a writer. That code is bounded, tested with the library, and blocks on nothing.
 
 When the thread pool is starved by blocking code elsewhere in the application, the continuations handed to it run on
 a thread of the library, as today (`PoolContinuations`), never on a ring.
@@ -301,8 +300,7 @@ Rule 2 makes ordinary code pay a hop per completion it awaits. The way not to pa
 less often: a unit runs many operations on the ring and completes once, or hands its results over in batches.
 
 The units that exist are not changed: scans and batches of reads (`ScanAsync`, `ReadManyAsync`: the ring keeps a
-window of reads in flight and the consumer takes blocks as they come), `RingWriter`, and the log's group commit
-(records of many callers committed together; internal today). Measured with the prototype: a scan whose consumer
+window of reads in flight and the consumer takes blocks as they come) and `RingWriter`. Measured with the prototype: a scan whose consumer
 is *off* the ring delivers at the rate of one whose consumer lives on it (71.5K to 77K against 74K to 75K).
 
 New units are a matter for the API, in a later step: the log made public, a chain (write, then flush) submitted
