@@ -141,10 +141,10 @@ library's bench (the `w.` cases, `docs/benchmarks.md`).
   the async method that awaited its operation to the thread pool, everywhere, for a hundred times the hold. If your
   background work (a merge, a checkpoint) and your requests await the library through one method of yours, the
   requests pay for the background: give the background its own method, or move its computing off the ring.
-- **`ResumeMode.ThreadPool` and locks.** In that mode a single operation on an idle ring is made by your thread,
-  synchronously: an operation issued while you hold a lock holds the lock for the whole I/O, and a journal written
-  that way collapsed to a few percent of its rate. Until this is fixed, issue operations outside your locks in that
-  mode.
+- **Issuing under a lock.** An asynchronous call of the library returns before its I/O is over, in both modes, as
+  .NET's own: starting an operation while you hold a lock is fine. (Until 10 December, `ResumeMode.ThreadPool` made a
+  single operation on an idle ring synchronously on your thread, and a journal that issued its writes under its lock
+  collapsed to a few percent of its rate.)
 
 ## Where your code runs
 
@@ -228,11 +228,12 @@ The limits, which the library reports rather than hides (events below):
 
 When the code after your awaits is not yours to control, `Resume = ResumeMode.ThreadPool` resumes it on the thread
 pool every time, as .NET's own file I/O does: no caller can delay another and no ring can be deadlocked, for a thread
-hop per completion ([Options](#options)). The ring makes no synchronous call for one caller in this mode: a flow that
-reads one block at a time makes that call on its own thread when the ring is idle. A known defect: with hundreds of
-callers these calls can block the thread pool's workers and feed on each other (on Windows, one pass in three read
-128K blocks per second at 256 callers instead of 620K); hundreds of flows are better served by the default mode or by
-ring code until it is fixed. One consequence to know: a flow that keeps several
+hop per completion ([Options](#options)). Every operation goes through the I/O ring in this mode, and an asynchronous
+call never blocks its caller for the I/O. Until 10 December a flow that read one block at a time made a synchronous call
+on its own thread when the ring was idle: cheaper for one flow (11.8K reads per second at 20 µs of CPU per read, against
+10.0K at 59 µs now; 27.3K durable commits per second against 17.6K), but a caller that held a lock held it for the whole
+I/O, and with hundreds of callers these calls could block the thread pool's workers. At one flow, this mode now does
+less than a tuned .NET's synchronous calls ([performance.md](performance.md), Where it does not win). One consequence to know: a flow that keeps several
 operations in flight issues them from thread-pool threads, so they spread over the rings and over that many
 processors (one flow at queue depth 32 on Windows: 166K reads per second on 5 cores, where the default reads 137K on
 one); on Linux each completion then wakes a ring for the next operation, and such a flow reads less than a tuned .NET

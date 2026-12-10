@@ -313,9 +313,17 @@ pool and the next read comes back through a ring). With few rings, the default g
 - **`ResumeMode.ThreadPool` with a deep flow on Linux**: every completion goes to the thread pool, which wakes a ring
   for the next operation: 136K reads/s from one flow at 32 in flight against 193K for the tuned .NET, 68K writes
   against 168K.
-- **`ResumeMode.ThreadPool` with hundreds of callers**: a known defect (note ¹): the callers' synchronous calls can
-  block the thread pool's workers; 616K reads/s at 256 callers on Windows against 1.04M for the default, 0.54 to 0.86×
-  the tuned .NET with work after each read. Use the default mode or ring code there.
+- **`ResumeMode.ThreadPool` at one to sixteen flows** (since 10 December every operation of that mode goes through the
+  I/O ring, so that an asynchronous call never blocks its caller): one durable commit at a time, 17.6K commits/s
+  against 28.7K for a synchronous write-through write per thread; 16 readers, 153K reads/s against 172K, for 1.3 times
+  the CPU. The default mode keeps its direct calls, made by the ring.
+- **Measured with the first application's shapes (10 December, Windows, cases `w.`):** with 2,048 files kept open and
+  the default 32 rings, 0.91 to 0.95× the tuned .NET's reads, for 1.2 to 1.3 times its CPU per read and a long tail
+  (waits of 0.1 to 0.2 s; about 80,000 handles opened by the rings); with 16 rings and some work after each read, level
+  or better. Callers that share one async method with background work that holds rings lose up to 29 % (the method is
+  handed over for all). On Linux, a journal whose completions take a lock on the ring runs at 0.37 to 0.63× the tuned
+  .NET in the default mode. In a process confined to two processors, the default mode's p99 with work after each read
+  is 8 times the tuned .NET's. Each is a case for the protections of the default mode, under study.
 - **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
