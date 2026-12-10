@@ -58,7 +58,6 @@ internal sealed partial class RingThread
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
     private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
     private readonly bool _directIo;       // this ring's thread makes direct calls (code rings; service rings in the inline modes)
-    private readonly bool _callerDirect;   // ordinary callers make the direct calls of this ring themselves (RingThread.Direct)
     private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
     private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
@@ -107,10 +106,6 @@ internal sealed partial class RingThread
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
         [FieldOffset(128)] public RingWorkItem? InboxHead;
-
-        // Direct calls of callers (RingThread.Direct, CallerDirect): written by the thread in such a call
-        [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
-        [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
 
         // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
         // first: a hold is qualified against it (RingThread.Held)
@@ -203,12 +198,9 @@ internal sealed partial class RingThread
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
 
-    // Direct calls by kind (DirectKind) and by who made them, with their time in Stopwatch ticks: [kind] by the ring
-    // (single writer), [CallerSide + kind] by callers (one at a time per ring, on any thread: atomic). The callers'
-    // entries are 128 bytes from the ring's: never on a line the ring writes.
-    internal const int CallerSide = 16;
-    internal readonly long[] DirectCalls = new long[CallerSide + 4];
-    internal readonly long[] DirectTicks = new long[CallerSide + 4];
+    // Direct calls by kind (DirectKind), with their time in Stopwatch ticks (the ring is their single writer)
+    internal readonly long[] DirectCalls = new long[4];
+    internal readonly long[] DirectTicks = new long[4];
 
     /// <summary>The kinds of direct call, in the order of <see cref="DirectKind"/> (the values of the meter's tag).</summary>
     internal static readonly string[] DirectKindNames = ["read", "write", "write_through", "flush"];
@@ -253,10 +245,9 @@ internal sealed partial class RingThread
         _shared.WaitedAtSample = -1;
         // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
-        // service ring runs no ordinary code and must not hold its other operations behind one device: callers make their
-        // own calls on their threads. Code rings always make theirs.
+        // service ring runs no ordinary code and must not hold its other operations behind one device: no direct call (the
+        // callers' own, on their threads, blocked the thread pool's workers under load). Code rings always make theirs.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
-        _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Stopwatch.Frequency / 1000;
         _priority = options.Priority;

@@ -128,8 +128,6 @@ internal sealed partial class RingThread
             ThrowRecycledTwice(op);
         if (op.Direct)
             Interlocked.Decrement(ref _shared.UnconsumedDirect);
-        else
-            op.CallerGuard?.Consumed(); // its caller's direct result is read: that thread may call directly again
         op.Reset();
         if (IsCurrent)
         {
@@ -194,8 +192,7 @@ internal sealed partial class RingThread
         // An operation issued while nothing else is in flight, several times in a row, each one after the
         // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
         // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
-        // The streak saturates (a ring that runs only solo operations would otherwise wrap it after 2^31 of them). Callers
-        // read it too: on a service ring, they make the direct calls themselves (RingThread.TryBeginCallerDirect).
+        // The streak saturates (a ring that runs only solo operations would otherwise wrap it after 2^31 of them).
         if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0)
         {
             if ((_soloStreak > DirectAfter || ++_soloStreak > DirectAfter) && _directIo && TryDirect(op))

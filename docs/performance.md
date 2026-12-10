@@ -78,11 +78,10 @@ with BitLocker and an endpoint security agent (they take 7 to 16 µs of kernel C
 | Small files, 16 callers | 26.8K · 264 µs | 35.8K · 327 µs | **44.9K · 253 µs** | 39.7K · 342 µs | 43.3K · 299 µs |
 | Small files, 64 callers | 30.9K · 290 µs | 62.1K · 317 µs | **78.6K · 279 µs** | 72.5K · 296 µs | 78.4K · 288 µs |
 
-¹ A known defect of `ResumeMode.ThreadPool` with hundreds of callers: a caller makes a solo operation's synchronous
-call on its own thread when its ring is idle; with hundreds of callers these calls can block the thread pool's workers
-and feed on each other (one pass in three at 128K reads/s; 256 flows computing 1 ms after each read, passes from 12.6K
-to 29.8K and a p99 of 143 ms). Two fixes were tried and not kept ([design.md](design.md#measured-and-dropped)). Until
-it is fixed, hundreds of flows are better served by the default mode or by ring code.
+¹ Measured when `ResumeMode.ThreadPool` made a solo operation's synchronous call on the caller's own thread: with
+hundreds of callers these calls blocked the thread pool's workers and fed on each other (one pass in three at 128K
+reads/s; 256 flows computing 1 ms after each read, passes from 12.6K to 29.8K and a p99 of 143 ms). Those calls were
+removed on 10 December ([design.md](design.md#measured-and-dropped)); this column is not measured again yet.
 ² Bimodal (passes from 259K to 435K): deep flows of ordinary code gather on the rings where they resumed. Use
 `pool.Run`.
 ³ The standard ways write into the system cache and pay the drive at the final flush; the kernel threads that write

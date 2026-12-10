@@ -23,7 +23,7 @@ internal static class RingMetrics
     static RingMetrics()
     {
         // Each instrument sums its own counter over the rings, rather than taking a snapshot of all of them
-        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings, or by the callers that made their direct calls themselves.", r => Volatile.Read(ref r.Completions) + r.CallerDirectOps);
+        Counter("evariops.io.rings.operations", "{operation}", "Operations completed by the rings.", r => Volatile.Read(ref r.Completions));
         Gauge("evariops.io.rings.operations.in_flight", "{operation}", "Operations in the kernel right now.", r => r.InFlight);
         Gauge("evariops.io.rings.operations.waiting", "{operation}", "Operations waiting for a ring right now: the load beyond what the rings keep in the kernel.", r => r.Waiting);
         Counter("evariops.io.rings.operations.refused", "{operation}", "Operations refused by RingPoolOptions.QueueLimit.", r => r.Refused);
@@ -51,23 +51,19 @@ internal static class RingMetrics
             "Bytes of the RingMemory blocks allocated and not disposed, in the process: they belong to no pool.");
 
         // Files: what a file costs the pool beyond its own handle
-        PoolGauge("evariops.io.rings.files.handles", "{handle}", "Handles the rings opened for the pool's files beyond each file's own (Windows: a file object per ring that reaches a file after its first 256 operations, and one or two for direct calls), open now.", p => p.FileHandles);
-        Gauge("evariops.io.rings.files.registered", "{file}", "Files registered in the rings' tables now (Linux: each ring registers a file it reaches after its first 256 operations, 1,024 at most), counted once per ring.", r => r.RegisteredFiles);
+        PoolGauge("evariops.io.rings.files.handles", "{handle}", "Handles the rings opened for the pool's files beyond each file's own (Windows: a file object per ring for a file used a lot, 256 operations within 10 ms, and one or two per ring that makes direct calls on it), open now.", p => p.FileHandles);
+        Gauge("evariops.io.rings.files.registered", "{file}", "Files registered in the rings' tables now (Linux: each ring registers a file used a lot, 256 operations within 10 ms, 1,024 at most), counted once per ring.", r => r.RegisteredFiles);
         Counter("evariops.io.rings.files.registrations_refused", "{file}", "Files a ring could not register, every place of its table taken: their operations name their descriptor, as before, without the gain.", r => r.FileRegistrationsRefused);
 
-        // Direct calls: a single operation run as a synchronous system call, by the ring's thread or by the caller's own
-        // thread, instead of a round trip through the I/O ring. A write through made so lasts as long as the drive makes it.
-        string[] by = ["ring", "caller"];
+        // Direct calls: a single operation run as a synchronous system call by the ring's thread, instead of a round trip
+        // through the I/O ring. A write through made so lasts as long as the drive makes it.
         var directSeries = new List<(KeyValuePair<string, object?>[] Tags, int Index)>();
-        for (int side = 0; side < 2; side++)
-        {
-            for (int kind = 0; kind < RingThread.DirectKindNames.Length; kind++)
-                directSeries.Add(([new("evariops.io.rings.direct_call.by", by[side]), new("evariops.io.rings.direct_call.kind", RingThread.DirectKindNames[kind])], side * RingThread.CallerSide + kind));
-        }
+        for (int kind = 0; kind < RingThread.DirectKindNames.Length; kind++)
+            directSeries.Add(([new("evariops.io.rings.direct_call.kind", RingThread.DirectKindNames[kind])], kind));
 
-        TaggedCounter("evariops.io.rings.direct_calls", "{call}", "Single operations run as a synchronous system call instead of through the I/O ring, by who made the call (ring, caller) and kind (read, write, write_through, flush).",
+        TaggedCounter("evariops.io.rings.direct_calls", "{call}", "Single operations a ring ran as a synchronous system call instead of through the I/O ring, by kind (read, write, write_through, flush).",
             directSeries, (r, i) => Volatile.Read(ref r.DirectCalls[i]));
-        TaggedCounter("evariops.io.rings.direct_calls.time", "ms", "The time those calls took, by who made them and kind: the thread that made one waited for the device meanwhile.",
+        TaggedCounter("evariops.io.rings.direct_calls.time", "ms", "The time those calls took, by kind: the ring's thread waited for the device meanwhile.",
             directSeries, (r, i) => Volatile.Read(ref r.DirectTicks[i]) * 1000 / System.Diagnostics.Stopwatch.Frequency);
 
         // Ring code (RingPool.Run): the rings its pieces held

@@ -115,7 +115,7 @@ Two environment variables let one build measure variants of an internal option i
 `EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline` sets where ordinary code resumes for every case that
 does not name it (`Adaptive` measures the engine as it was before the code rings), and
 `EVARIOPS_IO_RINGS_BENCH_OPTIONS="Name=value;Name=value"` sets internal options of `RingPoolOptions` (for instance
-`CallerDirect=false;AdaptiveRings=true`, or `RegisteredBuffers=false`).
+`AdaptiveRings=true;LazySlab=false`, or `RegisteredBuffers=false`).
 
 The ceiling of the library on Linux, without the data file: `EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE=/dev/floor:24` sends the
 random reads to a block device of 24 GiB, unverified, and the `s1.rings.N` cases read it from N code rings at queue

@@ -156,16 +156,6 @@ public sealed record RingPoolOptions
     internal bool DirectIo { get; init; } = true;
 
     /// <summary>
-    /// Direct calls of ordinary code with <see cref="ResumeMode.ThreadPool"/>: a caller that is not on a ring makes the
-    /// synchronous call on its own thread. Off since 10 December: an asynchronous call then returned only once the I/O
-    /// was over, and an application that issues an operation while it holds a lock (a journal) held the lock for the
-    /// whole I/O: its writes went one at a time, 22,866 commits/s instead of 164,947 at 16 writers, with waits of up to
-    /// 0.7 s (bench w.journal.locked). What it bought, measured the same day: at one flow 11.8K reads/s at 20 µs per read
-    /// against 10.0K at 59 µs without, and 27.3K durable commits/s against 17.6K. Internal: for A/B measurements.
-    /// </summary>
-    internal bool CallerDirect { get; init; }
-
-    /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
     /// reads into them), and on Linux the RingMemory blocks its operations use. A ring whose registration is refused
     /// (locked memory) does without. Internal: on by default, off for A/B measurements.
@@ -1152,9 +1142,8 @@ public sealed class RingPool : IAsyncDisposable
             heldTicks += Volatile.Read(ref ring.HeldTicks);
             reports += ring.HoldReports;
             held += ring.IsHeld ? 1 : 0;
-            long callers = ring.CallerDirectOps; // completed on the callers' threads, not by the ring
-            operations += Volatile.Read(ref ring.Completions) + callers;
-            direct += Volatile.Read(ref ring.DirectOps) + callers;
+            operations += Volatile.Read(ref ring.Completions);
+            direct += Volatile.Read(ref ring.DirectOps);
             inline += Volatile.Read(ref ring.Inlined);
             handedOver += ring.HandedOver;
             overruns += Volatile.Read(ref ring.InlineOverruns);

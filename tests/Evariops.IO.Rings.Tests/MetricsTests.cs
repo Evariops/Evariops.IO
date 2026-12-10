@@ -312,27 +312,9 @@ public sealed class MetricsTests : IAsyncLifetime
             Assert.Equal(Sum(pool, r => Volatile.Read(ref r.Sleeps)), seen["evariops.io.rings.sleeps"]);
             Assert.True(seen["evariops.io.rings.submissions"] > 0, "no submission counted");
             Assert.True(seen["evariops.io.rings.operations.submitted"] >= seen["evariops.io.rings.submissions"], "fewer operations than submissions");
-            Assert.Equal(Sum(pool, r => Volatile.Read(ref r.DirectOps)), seen["evariops.io.rings.direct_calls|ring|read"]);
-            Assert.True(seen["evariops.io.rings.direct_calls|ring|read"] > 0, "no direct call of the ring");
-            Assert.Equal(0, seen["evariops.io.rings.direct_calls|caller|read"]);
-            Assert.True(seen.ContainsKey("evariops.io.rings.direct_calls.time|ring|read"));
-        }
-
-        // ResumeMode.ThreadPool with callers' direct calls (an internal option, off by default): a caller alone makes them
-        await using (var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = ResumeMode.ThreadPool, CallerDirect = true }))
-        {
-            using (RingFile file = RingFile.Open(path, pool: pool))
-            {
-                for (int i = 0; i < 300; i++)
-                {
-                    using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
-                }
-            }
-
-            Dictionary<string, long> seen = Collect(pool);
-            Assert.Equal(Sum(pool, r => r.CallerDirectOps), seen["evariops.io.rings.direct_calls|caller|read"]);
-            Assert.True(seen["evariops.io.rings.direct_calls|caller|read"] > 0, "no direct call of a caller");
-            Assert.Equal(0, seen["evariops.io.rings.direct_calls|caller|write"]);
+            Assert.Equal(Sum(pool, r => Volatile.Read(ref r.DirectOps)), seen["evariops.io.rings.direct_calls|read"]);
+            Assert.True(seen["evariops.io.rings.direct_calls|read"] > 0, "no direct call of the ring");
+            Assert.True(seen.ContainsKey("evariops.io.rings.direct_calls.time|read"));
         }
     }
 }
