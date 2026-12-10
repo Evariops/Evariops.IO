@@ -22,27 +22,33 @@ namespace Evariops.IO.Rings;
 /// </remarks>
 internal sealed class FaultyCode
 {
-    private sealed class Entry(Type type, long until)
+    private sealed class Entry(object key, long until)
     {
-        public readonly Type Type = type;
+        public readonly object Key = key; // the box's type, or the box itself (keyed by instance)
         public readonly long Until = until;
     }
+
+    // Measurements only (the study of the default mode, question 1): the key is the box itself, one invocation of the
+    // method, rather than its type, every invocation of it
+    private readonly bool _byInstance;
+
+    public FaultyCode(bool byInstance = false) => _byInstance = byInstance;
 
     private readonly Entry?[] _entries = new Entry?[16];
     private long _until; // the latest end of a backoff in the table: past it, the table holds nothing
 
     /// <summary>Ring thread, before an inline continuation: whether its async method is in its backoff.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Holds(object? state, long now) => now < Volatile.Read(ref _until) && state is not null && Lookup(state.GetType(), now);
+    public bool Holds(object? state, long now) => now < Volatile.Read(ref _until) && state is not null && Lookup(_byInstance ? Unwrap(state) : state.GetType(), now);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool Lookup(Type type, long now)
+    private bool Lookup(object key, long now)
     {
         Entry?[] entries = _entries;
         for (int i = 0; i < entries.Length; i++)
         {
             Entry? entry = Volatile.Read(ref entries[i]); // published whole by a CAS, never written after
-            if (entry is not null && ReferenceEquals(entry.Type, type))
+            if (entry is not null && ReferenceEquals(entry.Key, key))
                 return now < entry.Until;
         }
 
@@ -58,6 +64,7 @@ internal sealed class FaultyCode
         Type? type = KeyOf(state);
         if (type is null)
             return false;
+        object key = _byInstance ? Unwrap(state!) : type;
 
         bool added = false;
         for (int pass = 0; pass < 2 && !added; pass++)
@@ -66,11 +73,11 @@ internal sealed class FaultyCode
             {
                 Entry? entry = Volatile.Read(ref _entries[i]);
                 // First pass: its own entry, if it has one. Second pass: an empty slot, or a backoff that ended.
-                bool fits = pass == 0 ? entry is not null && ReferenceEquals(entry.Type, type) : entry is null || entry.Until <= now;
+                bool fits = pass == 0 ? entry is not null && ReferenceEquals(entry.Key, key) : entry is null || entry.Until <= now;
                 if (!fits)
                     continue;
                 long end = pass == 0 ? Math.Max(until, entry!.Until) : until;
-                if (Interlocked.CompareExchange(ref _entries[i], new Entry(type, end), entry) == entry)
+                if (Interlocked.CompareExchange(ref _entries[i], new Entry(key, end), entry) == entry)
                 {
                     added = true;
                     break;
@@ -96,6 +103,8 @@ internal sealed class FaultyCode
     /// The key of a continuation: the type of its async method's state machine box (the runtime's
     /// AsyncStateMachineBox&lt;TResult, TStateMachine&gt;), unwrapped from the library's own carriers; null for anything else.
     /// </summary>
+    private static object Unwrap(object state) => state is RingWorkItem { ContinuationState: { } inner } ? inner : state;
+
     internal static Type? KeyOf(object? state)
     {
         if (state is RingWorkItem item && item.ContinuationState is { } inner)

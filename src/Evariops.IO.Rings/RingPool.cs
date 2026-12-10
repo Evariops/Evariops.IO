@@ -200,6 +200,13 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool HandOffFaultyCode { get; init; } = true;
 
+    /// <summary>
+    /// Measurements only (docs: the study of the default mode, question 1): the table of methods handed over is keyed by
+    /// the invocation (the state machine box) rather than by the method (its type), so that the other callers of a method
+    /// shared with code that held a ring are not handed over with it.
+    /// </summary>
+    internal bool FaultyKeyByInstance { get; init; }
+
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 
@@ -428,6 +435,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         RingEngine.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
+        Faulty = new FaultyCode(Options.FaultyKeyByInstance);
         _nextRing.Value = -1;
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
@@ -955,7 +963,7 @@ public sealed class RingPool : IAsyncDisposable
     private long _scanCacheBytes;
 
     /// <summary>The async methods this pool's rings hand over after they held a ring for long (RingThread.NoteOverrun).</summary>
-    internal readonly FaultyCode Faulty = new();
+    internal readonly FaultyCode Faulty;
 
     // Native memory of this pool besides its rings' slabs: scan windows, writers' and logs' buffers (RingMetrics)
     private long _nativeBytes;
