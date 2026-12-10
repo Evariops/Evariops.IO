@@ -34,8 +34,8 @@ internal sealed partial class RingThread
                 nuint userData = cqe.UserData;
                 if (userData >= (nuint)inflight.Length)
                 {
-                    if (userData == CancelUserData)
-                        CancelDone();
+                    if (userData - CancelBase < (nuint)inflight.Length)
+                        CancelDone((int)(userData - CancelBase));
                     continue;
                 }
 
@@ -44,7 +44,7 @@ internal sealed partial class RingThread
                 if (op is null || op.InflightId != id)
                     ThrowUnexpectedCompletion(id, op);
                 inflight[id] = null;
-                _freeIds[_freeIdCount++] = id;
+                FreeId(id);
                 op.InflightId = -1;
                 Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }

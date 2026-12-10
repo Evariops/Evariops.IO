@@ -21,7 +21,7 @@ namespace Evariops.IO.Rings;
 /// </remarks>
 internal sealed partial class RingThread
 {
-    private const nuint CancelUserData = 0xFFFF_FFFE; // above any in-flight id
+    private const nuint CancelBase = 0x4000_0000; // a cancellation's id: this plus its target's (above any in-flight id, below the engines' own)
     private const int CancelReserve = 8;
     private const int ReapBatch = 32;
 
@@ -266,6 +266,7 @@ internal sealed partial class RingThread
         _inflight = new IoOp?[_depth];
         _inflightFiles = new nint[_depth];
         _freeIds = new int[_depth];
+        _cancelPending = new byte[_depth];
         for (int i = _depth - 1; i >= 0; i--)
             _freeIds[_freeIdCount++] = i;
         _freeBuffers = new int[options.Buffers];
