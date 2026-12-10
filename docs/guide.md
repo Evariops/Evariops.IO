@@ -316,7 +316,11 @@ or an overloaded host does not make your code look like it held a ring. On Windo
 **Far more callers than the device can serve.** A ring keeps at most `Depth` operations in the kernel; the others
 wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 873K reads/s on Windows, 36 bytes
 allocated per read (a tuned .NET: 708K, 141 bytes). Latency is the backlog divided by the throughput, as with any
-queue.
+queue. That holds for ring code (`pool.Run`) and for the default mode on Linux: every flow served about as often. In the
+default mode on Windows it does not always: when the async method every flow shares is handed to the thread pool
+after a long hold (a quarter of the runs or more at 100,000 flows on 32 rings), the pool falls behind and part of the
+flows waits seconds while the others go on (measured: from 0 to 64,000 flows of 100,000 served no read in 3 s). Code
+that keeps that many flows in flight on Windows is better served by ring code.
 
 **Requests that arrive faster than they are served** (a server, an open loop). Callers that wait for their previous
 operation limit themselves; requests that keep arriving do not, and the backlog becomes the latency. 1M requests
