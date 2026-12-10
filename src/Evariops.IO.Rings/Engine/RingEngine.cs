@@ -38,6 +38,7 @@ internal abstract class RingEngine : IDisposable
     internal long RegisteredBytes;      // memory registered with the kernel now: the slab, caller blocks (RingMemory)
     internal long RegistrationsRefused; // registrations the kernel or the engine refused (the slab at start, a caller block)
     internal string? RefusalReason;     // why the last one was refused, in terms an operator can act on
+    internal long FileRegistrationsRefused; // files the ring could not register (Linux: every place of its table taken)
 
     /// <summary>Ring's owner: a registration of <paramref name="bytes"/> was refused, for <paramref name="reason"/>.</summary>
     protected void CountRefused(long bytes, string reason)

@@ -328,12 +328,19 @@ internal sealed class UringEngine : RingEngine
     /// </summary>
     public override int RegisterFile(int fd)
     {
-        if (_fileFree is null || _fileFreeCount == 0)
+        if (_fileFree is null)
             return -1;
+        if (_fileFreeCount == 0)
+        {
+            FileRegistrationsRefused++; // every place taken: the file's operations name its descriptor, as before
+            return -1;
+        }
+
         int index = _fileFree[--_fileFreeCount];
         if (UpdateFile(index, fd) == 1)
             return index;
         _fileFree[_fileFreeCount++] = index;
+        FileRegistrationsRefused++;
         return -1;
     }
 

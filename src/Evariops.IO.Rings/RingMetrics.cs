@@ -50,6 +50,11 @@ internal static class RingMetrics
         s_meter.CreateObservableUpDownCounter("evariops.io.rings.memory.ring_memory", () => RingMemory.LiveBytes, "By",
             "Bytes of the RingMemory blocks allocated and not disposed, in the process: they belong to no pool.");
 
+        // Files: what a file costs the pool beyond its own handle
+        PoolGauge("evariops.io.rings.files.handles", "{handle}", "Handles the rings opened for the pool's files beyond each file's own (Windows: a file object per ring that reaches a file after its first 256 operations, and one or two for direct calls), open now.", p => p.FileHandles);
+        Gauge("evariops.io.rings.files.registered", "{file}", "Files registered in the rings' tables now (Linux: each ring registers a file it reaches after its first 256 operations, 1,024 at most), counted once per ring.", r => r.RegisteredFiles);
+        Counter("evariops.io.rings.files.registrations_refused", "{file}", "Files a ring could not register, every place of its table taken: their operations name their descriptor, as before, without the gain.", r => r.FileRegistrationsRefused);
+
         // Direct calls: a single operation run as a synchronous system call, by the ring's thread or by the caller's own
         // thread, instead of a round trip through the I/O ring. A write through made so lasts as long as the drive makes it.
         string[] by = ["ring", "caller"];

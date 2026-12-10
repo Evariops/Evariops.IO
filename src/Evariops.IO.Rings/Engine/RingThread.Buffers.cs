@@ -246,6 +246,9 @@ internal sealed partial class RingThread
     /// <summary>Files registered in this ring's table now (tests; any thread: approximate).</summary>
     internal int RegisteredFiles => _engine.RegisteredFiles;
 
+    /// <summary>Files this ring could not register (every place taken): they work through their descriptor (any thread).</summary>
+    internal long FileRegistrationsRefused => Volatile.Read(ref _engine.FileRegistrationsRefused);
+
     /// <summary>Any thread: the file registered at <paramref name="index"/> is closed: the ring empties its place (on its thread).</summary>
     internal void ForgetFile(int index)
     {

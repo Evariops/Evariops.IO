@@ -953,6 +953,13 @@ public sealed class RingPool : IAsyncDisposable
     // Native memory of this pool besides its rings' slabs: scan windows, writers' and logs' buffers (RingMetrics)
     private long _nativeBytes;
     private int _refusalReported; // the first refused registration of the pool was said (RingEvents)
+    private long _fileHandles;    // handles the rings opened for the pool's files, beyond each file's own (Windows)
+
+    /// <summary>Any thread: <paramref name="count"/> handles opened (or closed, negative) for this pool's files by its rings.</summary>
+    internal void AddFileHandles(int count) => Interlocked.Add(ref _fileHandles, count);
+
+    /// <summary>Handles the rings opened for the pool's files beyond each file's own, open now (Windows; 0 on Linux).</summary>
+    internal long FileHandles => Volatile.Read(ref _fileHandles);
 
     /// <summary>Ring thread: the kernel refused to register memory of ring <paramref name="ring"/>; the pool's first refusal is said.</summary>
     internal void RegistrationRefused(int ring, string? reason)

@@ -146,6 +146,38 @@ public sealed class MetricsTests : IAsyncLifetime
             Assert.True(RingMemory.LiveBytes >= 1 << 20, $"RingMemory bytes: {RingMemory.LiveBytes}");
     }
 
+    [Fact]
+    public async Task What_a_file_costs_the_pool_is_published_until_it_is_closed()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        File.WriteAllBytes(path, new byte[1 << 20]);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        RingFile file = RingFile.Open(path, pool: pool);
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(f => Task.Run(async () =>
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                using IoLease lease = await file.ReadAsync(((f + i) % 256) * 4096L, 4096);
+            }
+        })));
+
+        Dictionary<string, long> seen = Collect(pool);
+        Assert.Equal(file.OpenedHandles, seen["evariops.io.rings.files.handles"]);
+        Assert.Equal(pool.AllRings.Sum(r => (long)r.RegisteredFiles), seen["evariops.io.rings.files.registered"]);
+        if (OperatingSystem.IsWindows())
+            Assert.True(seen["evariops.io.rings.files.handles"] > 0, "no handle opened by a ring after 1,600 reads");
+        else if (pool.Backend.StartsWith("io_uring", StringComparison.Ordinal))
+            Assert.True(seen["evariops.io.rings.files.registered"] > 0, "no file registered after 1,600 reads");
+        Assert.Equal(0, seen["evariops.io.rings.files.registrations_refused"]);
+
+        file.Dispose();
+        for (int i = 0; i < 100 && Collect(pool)["evariops.io.rings.files.registered"] != 0; i++)
+            await Task.Delay(10); // each ring empties its place on its thread
+        seen = Collect(pool);
+        Assert.Equal(0, seen["evariops.io.rings.files.handles"]);
+        Assert.Equal(0, seen["evariops.io.rings.files.registered"]);
+    }
+
     private sealed class RefusalListener : System.Diagnostics.Tracing.EventListener
     {
         public readonly List<(int Pool, string Reason)> Refusals = [];

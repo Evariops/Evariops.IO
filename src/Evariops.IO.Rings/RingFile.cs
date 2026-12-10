@@ -152,6 +152,7 @@ public sealed class RingFile : IDisposable
 
         _ringHandles![ring.Index] = reopened;
         Interlocked.Increment(ref OpenedHandles);
+        ring.Pool.AddFileHandles(1);
         return handles[ring.Index] = reopened.DangerousGetHandle();
     }
 
@@ -228,6 +229,7 @@ public sealed class RingFile : IDisposable
 
         safeHandles[slot] = reopened;
         Interlocked.Increment(ref OpenedHandles);
+        ring.Pool.AddFileHandles(1);
         nint value = reopened.DangerousGetHandle();
         Volatile.Write(ref handles[slot], value); // after the safe handle: whoever sees the value sees it
         return value;
@@ -491,17 +493,33 @@ public sealed class RingFile : IDisposable
     {
         if (Interlocked.Exchange(ref _handlesClosed, 1) != 0)
             return;
+        int closed = 0;
         if (_ringHandles is { } handles)
         {
             foreach (SafeFileHandle? handle in handles)
-                handle?.Dispose();
+            {
+                if (handle is not null)
+                {
+                    handle.Dispose();
+                    closed++;
+                }
+            }
         }
 
         if (_directSafeHandles is { } direct)
         {
             foreach (SafeFileHandle? handle in direct)
-                handle?.Dispose();
+            {
+                if (handle is not null)
+                {
+                    handle.Dispose();
+                    closed++;
+                }
+            }
         }
+
+        if (closed > 0)
+            Pool.AddFileHandles(-closed); // exists: its rings opened them
 
         // Linux: each ring that registered the descriptor empties its place (the kernel keeps a reference to the file
         // until then, not to the descriptor: closing it first sends nothing to another file)
