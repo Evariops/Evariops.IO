@@ -701,7 +701,10 @@ public sealed class RingPool : IAsyncDisposable
     {
         RingThread ring = _rings[i];
         long turns = Volatile.Read(ref ring.Turns) + Volatile.Read(ref ring.DirectOps);
-        if (ring.IsWaitingForWork || turns != _watchTurns[i] || ring.IsStopping)
+        // _watchSince[i] == 0: the first look at this ring only notes it. Before, a ring whose thread had not made its first
+        // turn yet (a pool just started, on a loaded machine) matched the arrays' zeros and was reported held since the
+        // clock's origin (seen: 4,581,897 ms)
+        if (_watchSince[i] == 0 || ring.IsWaitingForWork || turns != _watchTurns[i] || ring.IsStopping)
         {
             _watchTurns[i] = turns;
             _watchSince[i] = now;

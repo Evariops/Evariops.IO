@@ -906,6 +906,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     private sealed class Listener : System.Diagnostics.Tracing.EventListener
     {
         public readonly List<(bool Ongoing, string Code, string Hint)> Held = [];
+        public readonly List<string> Details = []; // pool, ring, milliseconds of each report
 
         protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
         {
@@ -918,7 +919,10 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             if (e.EventName == "OrdinaryCodeHeld")
             {
                 lock (Held)
+                {
                     Held.Add(((bool)e.Payload![3]!, (string)e.Payload[4]!, (string)e.Payload[5]!));
+                    Details.Add($"pool {e.Payload[0]} ring {e.Payload[1]} {(double)e.Payload[2]!:F1} ms at {DateTime.UtcNow:HH:mm:ss.fff}");
+                }
             }
         }
     }
@@ -1148,24 +1152,25 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     {
         using var listener = new Listener();
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = mode });
-        using (RingFile file = RingFile.Open(_path, pool: pool))
+        await Task.Run(async () =>
         {
+            using RingFile file = RingFile.Open(_path, pool: pool);
             using IoLease lease = await file.ReadAsync(0, 4096); // the rings have worked once
-        }
+        }).ConfigureAwait(false); // the test goes on off the rings: a ring that runs it is not idle
 
-        long before = Volatile.Read(ref pool.ServiceRingHoldReports);
-        int heldSeen = 0;
+        var heldAt = new List<int>();
         for (int i = 0; i < 30; i++) // three seconds: each ring wakes from its sleep about three times
         {
-            heldSeen = Math.Max(heldSeen, pool.HeldServiceRings);
-            await Task.Delay(100);
+            if (pool.HeldServiceRings != 0)
+                heldAt.Add(i * 100);
+            await Task.Delay(100).ConfigureAwait(false);
         }
 
         string reports;
         lock (listener.Held)
-            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
-        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
-        Assert.Equal(0, heldSeen);
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}")) + " | " + string.Join(" ; ", listener.Details) + $" | this pool {pool.Id}";
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == 0, $"reported: {reports}");
+        Assert.True(heldAt.Count == 0, $"held seen at {string.Join(", ", heldAt)} ms; reported: {reports}");
     }
 
     [Fact]
