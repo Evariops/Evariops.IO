@@ -1090,6 +1090,35 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         Assert.True(Named(), "no OrdinaryCodeOverran event named the method");
     }
 
+    // A ring that wakes from its idle sleep (a second at most) is not held: before, it watched itself on its way out of
+    // the sleep, saw no turn since the watch that found it asleep, and reported itself held for up to a second
+    [Theory]
+    [InlineData(ResumeMode.Ring)]
+    [InlineData(ResumeMode.ThreadPool)]
+    public async Task An_idle_pool_reports_no_held_ring(ResumeMode mode)
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = mode });
+        using (RingFile file = RingFile.Open(_path, pool: pool))
+        {
+            using IoLease lease = await file.ReadAsync(0, 4096); // the rings have worked once
+        }
+
+        long before = Volatile.Read(ref pool.ServiceRingHoldReports);
+        int heldSeen = 0;
+        for (int i = 0; i < 30; i++) // three seconds: each ring wakes from its sleep about three times
+        {
+            heldSeen = Math.Max(heldSeen, pool.HeldServiceRings);
+            await Task.Delay(100);
+        }
+
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+        Assert.Equal(0, heldSeen);
+    }
+
     [Fact]
     public async Task A_healthy_load_holds_no_service_ring()
     {

@@ -231,12 +231,28 @@ internal sealed partial class RingThread
 
     private void Sleep()
     {
-        long t0 = Stopwatch.GetTimestamp();
-        Volatile.Write(ref _shared.IdleSince, t0);
-        WaitForWork();
-        long t1 = Stopwatch.GetTimestamp();
-        Volatile.Write(ref _shared.IdleSince, 0);
-        Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        // The last look at the completions before the wait runs the continuations it resumes: work, not a wait. Done
+        // with the ring marked as waiting, a continuation that held the ring from there was never seen held by the watch,
+        // nor routed around (a test of the held ring failed one run in a few under the load of the whole suite).
+        long t1;
+        if (_engine.PrepareSleep() && Reap() > 0)
+        {
+            t1 = Stopwatch.GetTimestamp();
+        }
+        else
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _shared.IdleSince, t0);
+            WaitForWork();
+            t1 = Stopwatch.GetTimestamp();
+            // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
+            // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
+            // last watch, up to the second a sleep lasts (seen by Cadastre: holds of 985 to 998 ms, a second apart)
+            Volatile.Write(ref Turns, Turns + 1);
+            Volatile.Write(ref _shared.IdleSince, 0);
+            Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        }
+
         if (_handedOver != _shedRunSeen)
             ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
         Regulate(t1);
@@ -246,12 +262,10 @@ internal sealed partial class RingThread
     /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and never polls for work (a
     /// ring that waits does not use a processor). The adaptive spin it had on Linux until 6 December (polling for about as
     /// long as the next event usually took) read 22 % more at 16 callers on the 50 µs test bed, for twice the CPU per read.
+    /// The engine was prepared for the sleep and the completions looked at once more (<see cref="Sleep"/>).
     /// </summary>
     private void WaitForWork()
     {
-        if (_engine.PrepareSleep() && Reap() > 0)
-            return;
-
         Sleeps++;
 
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
