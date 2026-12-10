@@ -35,13 +35,12 @@ internal static partial class Quick
         }
 
         // A page of a LIST (30 reads in 30 of 2,048 files) and the misses of a cohort (32 reads in 8 files), issued together by
-        // a request that starts on the thread pool (Cadastre's GET and LIST), 128 callers, 16 rings: spread over the rings
-        // as today, or all on one ring, as a batch across files would put them (the bound of 14.1)
+        // a request that starts on the thread pool (Cadastre's GET and LIST), 128 callers, 16 rings. Kept on one ring, as a
+        // batch across files would put them, a page cost 8 % less CPU per read on Linux and none on Windows, for a p99
+        // three times longer (14.1 of the plan after Cadastre's feedback, docs/design.md "Measured and dropped")
         foreach ((string shape, int perPage, int filesPerPage) in new[] { ("list", 30, 30), ("cohort", 32, 8) })
-            foreach (bool oneRing in new[] { false, true })
-                yield return new($"w.{shape}.c128.{(oneRing ? "one" : "spread")}.r16.ring",
-                    $"{perPage} reads in {filesPerPage} of 2048 files issued together, 128 callers, 16 rings, {(oneRing ? "all on one ring" : "spread over the rings")} · {WayName(Way.Ring)}",
-                    () => Pages(perPage, filesPerPage, oneRing));
+            yield return new($"w.{shape}.c128.r16.ring", $"{perPage} reads in {filesPerPage} of 2048 files issued together, 128 callers, 16 rings · {WayName(Way.Ring)}",
+                () => Pages(perPage, filesPerPage));
 
         // A merge's inputs: 150 files read in sequence, a window of 256 KiB in flight per file (Cadastre's merges)
         yield return new("w.merge.tuned", "150 inputs read in windows of 256 KiB, one in flight each · .NET tuned, RandomAccess.ReadAsync", () => MergeInputs(0));
@@ -227,7 +226,7 @@ internal static partial class Quick
     // Pages: reads issued together in several files
     // =============================================================================================
 
-    private static Setup Pages(int perPage, int filesPerPage, bool oneRing)
+    private static Setup Pages(int perPage, int filesPerPage)
     {
         const int FileCount = 2048, Callers = 128;
         string[] paths = ManyFilePaths(FileCount);
@@ -271,11 +270,8 @@ internal static partial class Quick
                     for (int f = 0; f < filesPerPage; f++)
                         picked[f] = random.Next(FileCount);
                     long t0 = Stopwatch.GetTimestamp();
-                    using (oneRing ? pool.OneRingForBurst() : default)
-                    {
-                        for (int k = 0; k < perPage; k++)
-                            reads[k] = files[picked[k % filesPerPage]].ReadAsync((long)random.Next(Blocks) * Small, memory.Memory.Slice(k * Small, Small));
-                    }
+                    for (int k = 0; k < perPage; k++)
+                        reads[k] = files[picked[k % filesPerPage]].ReadAsync((long)random.Next(Blocks) * Small, memory.Memory.Slice(k * Small, Small));
 
                     for (int k = 0; k < perPage; k++)
                         await reads[k];

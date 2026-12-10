@@ -866,30 +866,11 @@ public sealed class RingPool : IAsyncDisposable
     /// </summary>
     internal RingThread RingForCaller()
     {
-        if (t_burstRing is { } burst && burst.Pool == this)
-            return burst; // measurements: a burst of operations kept on one ring (OneRingForBurst)
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this
             && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
             return current;
         return NextRing();
-    }
-
-    [ThreadStatic] private static RingThread? t_burstRing;
-
-    /// <summary>
-    /// Measurements (the bound of a batch across files, 14.1 of the plan after Cadastre's feedback): until the scope is
-    /// disposed, the operations this thread issues go to one ring, as a batch would put them, instead of one ring each.
-    /// </summary>
-    internal BurstScope OneRingForBurst()
-    {
-        t_burstRing = NextRing();
-        return default;
-    }
-
-    internal readonly struct BurstScope : IDisposable
-    {
-        public void Dispose() => t_burstRing = null;
     }
 
     /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
