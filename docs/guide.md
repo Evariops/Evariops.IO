@@ -108,6 +108,44 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 - On Windows, `TrySetValidLength` needs an elevated process (`SeManageVolumePrivilege`), and the range then shows
   whatever the disk held before until it is written. It returns false when the privilege is not available.
 
+## A storage engine on the library
+
+What the first application built on the library (an object store's metadata layer) taught, each point measured in the
+library's bench (the `w.` cases, `docs/benchmarks.md`).
+
+- **Many files kept open (Windows).** Each ring opens its own handle of a file after the file's first 256
+  operations, and one or two more for direct calls: 2,048 files on 32 rings make about 80,000 handles. With that many
+  files the default rings cost up to a third more CPU per read than .NET and leave a long tail (waits of 0.1 to 0.2 s
+  were measured). Fewer rings (`Rings`) mean fewer handles; `evariops.io.rings.files.handles` counts them.
+- **Fewer rings when your code computes.** The default is a ring per logical processor, measured with nothing but
+  I/O beside the rings. When the application's own work after each I/O is a few µs or more, half as many rings (or
+  fewer) serve as much or more, with a shorter tail: measure with your load. Under a CPU quota (a container), leave
+  `Rings` to its default, which follows the quota: more rings than the quota stops them for tens of milliseconds.
+- **Scratch memory.** Read into your own memory (`ReadAsync(offset, memory)`), from a pool of yours. Make the pool one
+  `RingMemory` and hand out slices of it: on Linux a ring registers at most 1,024 blocks, and each block it uses costs a
+  system call to register and another when it is freed. If you never lease ring buffers, set `Buffers = 0`: no slab of
+  2 MiB per ring. Leases suit a few short-lived reads: their bound is per ring, and a read beyond it waits.
+- **A large arena on Linux** (a block cache) is registered by every ring that reads into it, and counted once per ring
+  against the locked-memory limit: 1 GiB on 16 rings is 16 GiB. Without `CAP_IPC_LOCK` only the first rings get it;
+  the others pin its pages for each read. `evariops.io.rings.memory.registrations_refused` and the event
+  `MemoryRegistrationRefused` say so.
+- **Writes through** (`writeThrough: true`) make their data durable in one request. What a file's growth needs (its
+  length, new extents) is not: write into a range made ready beforehand (`TrySetValidLength`), or make the length
+  durable once the file is complete (`FlushAsync` on Linux; on NTFS the directory's own log orders lengths and renames).
+- **Written extents on Windows.** `TrySetValidLength` needs `SeManageVolumePrivilege` and returns false without it;
+  no other call gives written extents. Write the range once with zeros, then keep the files and write over them.
+- **Locks and the default mode.** A continuation resumed on a ring that waits for a lock (one your thread-pool code
+  also takes) holds that ring meanwhile: on Linux a journal written this way ran at a third of .NET's rate. Keep the
+  code after an await short and lock-free, or hand it over (`Task.Run`).
+- **One I/O method for everything.** After code holds a ring for 25 ms or more, the library hands the continuations of
+  the async method that awaited its operation to the thread pool, everywhere, for a hundred times the hold. If your
+  background work (a merge, a checkpoint) and your requests await the library through one method of yours, the
+  requests pay for the background: give the background its own method, or move its computing off the ring.
+- **`ResumeMode.ThreadPool` and locks.** In that mode a single operation on an idle ring is made by your thread,
+  synchronously: an operation issued while you hold a lock holds the lock for the whole I/O, and a journal written
+  that way collapsed to a few percent of its rate. Until this is fixed, issue operations outside your locks in that
+  mode.
+
 ## Where your code runs
 
 Your code meets the library in one of three modes. Two are for *ordinary code* (code that runs on the thread pool, in
