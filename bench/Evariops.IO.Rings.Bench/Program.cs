@@ -10,6 +10,7 @@ using Evariops.IO.Rings.Bench;
 //   ab       dirA dirB [--out ab.md]                                              A/B of two builds, every JSON of each side pooled (tools/ab.ps1)
 //   diag     --dir D                                                              the NTFS cached/uncached trap
 //   idle     --dir D [--seconds 60]                                               what a pool costs while it does nothing
+//   soak     --dir D [--seconds 180] [--seed N]                                   endurance: every read verified, race windows open, invariants at the end
 // --dir (or EVARIOPS_IO_RINGS_BENCH_DIR): where the test files go, on the drive to measure. quick creates 56 GiB of them, bench
 // about 100 GiB (the two share some). quick --small makes its files 8 times smaller: a first look, where the device's
 // caches matter more. quick file sizes one by one: --data-gib 32 --write-gib 16 --stream-gib 8.
@@ -33,6 +34,8 @@ switch (command)
         break;
     case "idle":
         return Quick.Idle(Dir(), Num("--seconds", 60));
+    case "soak":
+        return await Soak.RunAsync(Dir(), Num("--seconds", 180), Arg("--seed") is { } seed ? int.Parse(seed, CultureInfo.InvariantCulture) : null);
     case "matrix":
         return Matrix.Run((Arg("--campaign") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries),
             (Arg("--quick") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries), Arg("--out") ?? "comparison.md");
