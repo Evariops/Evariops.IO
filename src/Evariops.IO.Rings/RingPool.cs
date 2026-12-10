@@ -198,6 +198,12 @@ public sealed record RingPoolOptions
     internal int InlineBackoffFactor { get; init; } = 100;
 
     /// <summary>
+    /// The longest an async method stays handed over by every ring after a hold (zero: 100 times the hold, however
+    /// long). Internal: for A/B measurements (study of the default mode, question 2).
+    /// </summary>
+    internal TimeSpan FaultyBackoffCap { get; init; }
+
+    /// <summary>
     /// Adaptive: the debt applies on a ring with more operations than this in flight or to submit, which wait behind a long
     /// continuation. With a threshold of 12, the same load on 16 rings lost 9 % of its reads (backoffs handed over flows
     /// that waited for nobody); with 16, nothing changed there, nor under a healthy load.
