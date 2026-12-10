@@ -26,6 +26,14 @@ internal static partial class Quick
                         yield return new($"{head}.r{rings}.ring", $"{what}, {(rings == 0 ? "default rings" : $"{rings} rings")} · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, callers, work, rings));
                 }
 
+        // The same with writes: what a ring's own handle of each file is for (writes through one file object serialize)
+        foreach (int files in new[] { 256, 2048 })
+        {
+            string what = $"4 KiB writes at random in {files} open files, 128 callers";
+            yield return new($"w.files.n{files}.c128.write.tuned", $"{what} · .NET tuned, a handle per file", () => ManyFiles(Way.Tuned, files, 128, 0, rings: 0, write: true));
+            yield return new($"w.files.n{files}.c128.write.r0.ring", $"{what}, default rings · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, 128, 0, rings: 0, write: true));
+        }
+
         // A merge's inputs: 150 files read in sequence, a window of 256 KiB in flight per file (Cadastre's merges)
         yield return new("w.merge.tuned", "150 inputs read in windows of 256 KiB, one in flight each · .NET tuned, RandomAccess.ReadAsync", () => MergeInputs(0));
         yield return new("w.merge.read", $"the same · {WayName(Way.Ring)}, ReadAsync into the caller's window", () => MergeInputs(1));
@@ -132,12 +140,13 @@ internal static partial class Quick
         return paths;
     }
 
-    private static Setup ManyFiles(Way way, int fileCount, int callers, int workMicroseconds, int rings)
+    private static Setup ManyFiles(Way way, int fileCount, int callers, int workMicroseconds, int rings, bool write = false)
     {
         string[] paths = ManyFilePaths(fileCount);
         RingPool? pool = way == Way.Tuned ? null : NewPool(new RingPoolOptions { Rings = rings });
-        RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, pool: pool)).ToArray();
-        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess | NoBuffering)).ToArray();
+        FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
+        RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, FileMode.Open, access, pool: pool)).ToArray();
+        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, access, write ? FileShare.ReadWrite : FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess | NoBuffering)).ToArray();
         int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
         const int Blocks = ManyFileSize / Small;
         var load = new Workload(callers);
@@ -179,7 +188,14 @@ internal static partial class Quick
                 int f = random.Next(fileCount);
                 long offset = (long)random.Next(Blocks) * Small;
                 long t0 = Stopwatch.GetTimestamp();
-                if (pool is not null)
+                if (write)
+                {
+                    if (pool is not null)
+                        await files[f].WriteAsync(offset, memory.Memory);
+                    else
+                        await RandomAccess.WriteAsync(handles[f], (ReadOnlyMemory<byte>)memory.Memory, offset);
+                }
+                else if (pool is not null)
                     await files[f].ReadAsync(offset, memory.Memory);
                 else
                     await RandomAccess.ReadAsync(handles[f], memory.Memory, offset);
