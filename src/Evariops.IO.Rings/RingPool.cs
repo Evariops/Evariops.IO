@@ -207,6 +207,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool FaultyKeyByInstance { get; init; }
 
+    /// <summary>
+    /// Windows: each ring opens its own file object of a file it reaches often, read-only files included. Measurements
+    /// (the study of what a file costs, 14.8): off, a read-only file keeps one handle for every ring.
+    /// </summary>
+    internal bool RingHandlesForReads { get; init; } = true;
+
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 

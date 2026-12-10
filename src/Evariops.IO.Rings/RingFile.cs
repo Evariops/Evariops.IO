@@ -135,6 +135,9 @@ public sealed class RingFile : IDisposable
             return handles[ring.Index] = (nint)(UringEngine.RegisteredFileTag | (long)place);
         }
 
+        if (_readOnly && !ring.Pool.Options.RingHandlesForReads)
+            return handles[ring.Index] = _handle; // measurements: reads do not serialize on one file object
+
         nint opened = ReopenFor(ring, handles);
         ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         return opened;
