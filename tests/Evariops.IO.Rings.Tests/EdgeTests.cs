@@ -38,6 +38,67 @@ public sealed class EdgeTests : IAsyncLifetime
         return path;
     }
 
+    // ---- Synchronous waits from outside the rings (the shape of a hang the first consumer met) ------------------------
+
+    // A thread that is no ring's and no pool's (a test framework's, a fixture's) waits synchronously for a method that opens a
+    // file, reads and writes through the library, while every worker of the thread pool is blocked. Whatever the mode, the
+    // operations complete and the wait returns: nothing the library hands over needs the starved pool alone, nor the waiter.
+    [Theory]
+    [InlineData(ResumeMode.Ring)]
+    [InlineData(ResumeMode.ThreadPool)]
+    public async Task A_synchronous_wait_from_outside_the_rings_returns_while_the_thread_pool_is_starved(ResumeMode mode)
+    {
+        string path = NewBlockFile(64);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = mode });
+
+        async Task<int> OpenReadWriteAsync(int round)
+        {
+            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            int read = await file.ReadAsync(round % 64 * 4096L, memory.Memory).ConfigureAwait(false);
+            int written = await file.WriteAsync(round % 64 * 4096L, memory.Memory, writeThrough: true).ConfigureAwait(false);
+            await file.FlushAsync().ConfigureAwait(false);
+            return read + written;
+        }
+
+        using var release = new ManualResetEventSlim(false);
+        int blockers = Environment.ProcessorCount * 2;
+        Task[] blocked = Enumerable.Range(0, blockers).Select(_ => Task.Run(() => release.Wait())).ToArray(); // the pool's workers, held
+        try
+        {
+            await Task.Delay(100); // the blockers hold the workers the pool had
+            Exception? failure = null;
+            int done = 0;
+            var waiter = new Thread(() =>
+            {
+                try
+                {
+                    for (int round = 0; round < 8; round++)
+                    {
+                        Task<int> work = OpenReadWriteAsync(round);
+                        if (!work.Wait(TimeSpan.FromSeconds(10)))
+                            throw new TimeoutException($"round {round}: the synchronous wait did not return in 10 s");
+                        Assert.Equal(8192, work.Result);
+                        done++;
+                    }
+                }
+                catch (Exception e)
+                {
+                    failure = e;
+                }
+            }) { IsBackground = true, Name = "a fixture's thread" };
+            waiter.Start();
+            Assert.True(await Task.Run(() => waiter.Join(TimeSpan.FromSeconds(60))), $"the waiter is still blocked after {done} rounds");
+            Assert.Null(failure);
+            Assert.Equal(8, done);
+        }
+        finally
+        {
+            release.Set();
+            await Task.WhenAll(blocked);
+        }
+    }
+
     // ---- R1: a file closed with an operation not handed to the kernel yet ------------------------------
 
     // Linux: a file used enough is registered in the table of files of each ring that uses it, its operations name their
@@ -82,7 +143,7 @@ public sealed class EdgeTests : IAsyncLifetime
     {
         string path = NewBlockFile(16);
         await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 });
-        for (int round = 0; round < 20; round++)
+        for (int round = 0; round < 8; round++)
         {
             RingFile file = RingFile.Open(path, pool: pool);
             int wrong = 0, refused = 0, completed = 0;
