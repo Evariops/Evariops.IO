@@ -341,9 +341,6 @@ internal sealed partial class RingThread
 
     public int Depth => _depth;
 
-    /// <summary>Operations waiting in this ring for a slot (any thread: approximate; one line of the ring read).</summary>
-    internal int Backlog => Volatile.Read(ref _slotWaits.Count);
-
     public Task Exited => _exited.Task;
 
     /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included). Linux: nanoseconds of CPU time.</summary>
