@@ -156,13 +156,14 @@ public sealed record RingPoolOptions
     internal bool DirectIo { get; init; } = true;
 
     /// <summary>
-    /// Direct calls of ordinary code (<see cref="DirectIo"/>): a caller that is not on a ring makes the synchronous call
-    /// on its own thread; service rings make none. The ring is never held by a device, and the result needs no thread
-    /// hop: with 1 and 16 callers, 10.8-11.0K and 171-174K reads/s at 26-30 and 18-20 µs per read, against 9.1-9.4K
-    /// and 137-141K at 68-72 and 40-44 µs when the ring makes the call and hands the continuation over. Code that lives
-    /// on a ring makes the call on its ring's thread.
+    /// Direct calls of ordinary code with <see cref="ResumeMode.ThreadPool"/>: a caller that is not on a ring makes the
+    /// synchronous call on its own thread. Off since 10 December: an asynchronous call then returned only once the I/O
+    /// was over, and an application that issues an operation while it holds a lock (a journal) held the lock for the
+    /// whole I/O: its writes went one at a time, 22,866 commits/s instead of 164,947 at 16 writers, with waits of up to
+    /// 0.7 s (bench w.journal.locked). What it bought, measured the same day: at one flow 11.8K reads/s at 20 µs per read
+    /// against 10.0K at 59 µs without, and 27.3K durable commits/s against 17.6K. Internal: for A/B measurements.
     /// </summary>
-    internal bool CallerDirect { get; init; } = true;
+    internal bool CallerDirect { get; init; }
 
     /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that

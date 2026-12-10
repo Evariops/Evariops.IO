@@ -620,10 +620,32 @@ public sealed class RingCodeTests : IAsyncLifetime
 
     // ---- Direct calls of ordinary code ---------------------------------------------------------------------
 
+    // Strict isolation: an asynchronous call never blocks its caller for the I/O. A caller that held a lock across the
+    // start of a write would otherwise hold it for the whole write (the defect found with the first application)
     [Fact]
-    public async Task Under_strict_isolation_a_solo_flow_of_ordinary_code_makes_its_direct_calls_on_its_own_thread()
+    public async Task Under_strict_isolation_a_solo_flow_never_blocks_its_own_thread_in_an_io()
     {
         await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }));
+        using RingFile file = RingFile.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        await Task.Run(async () =>
+        {
+            for (int i = 0; i < 400; i++)
+            {
+                Assert.Equal(4096, await file.ReadAsync(i % Blocks * 4096L, memory.Memory));
+                Assert.Equal(4096, await file.WriteAsync(i % Blocks * 4096L, memory.Memory, writeThrough: true));
+            }
+        });
+
+        Assert.Equal(0, pool.Rings[0].CallerDirectOps);
+        Assert.Equal(0, Volatile.Read(ref pool.Rings[0].DirectOps)); // nor the service ring
+    }
+
+    // The mechanism behind the option, off by default since 10 December, while it exists (A/B measurements)
+    [Fact]
+    public async Task Under_strict_isolation_with_callers_direct_calls_a_solo_flow_makes_them_on_its_own_thread()
+    {
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, CallerDirect = true }));
         using RingFile file = RingFile.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
 
@@ -666,7 +688,7 @@ public sealed class RingCodeTests : IAsyncLifetime
     [Fact]
     public async Task Under_strict_isolation_operations_that_ordinary_code_issues_together_are_not_run_one_after_the_other()
     {
-        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }));
+        await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, CallerDirect = true }));
         using RingFile file = RingFile.Open(_path, pool: pool);
         (long before, long after, long ringReads) = await Task.Run(async () =>
         {

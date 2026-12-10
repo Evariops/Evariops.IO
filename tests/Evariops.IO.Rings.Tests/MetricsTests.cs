@@ -279,8 +279,8 @@ public sealed class MetricsTests : IAsyncLifetime
             Assert.True(seen.ContainsKey("evariops.io.rings.direct_calls.time|ring|read"));
         }
 
-        // ResumeMode.ThreadPool: a caller alone makes its direct calls on its own thread
-        await using (var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = ResumeMode.ThreadPool }))
+        // ResumeMode.ThreadPool with callers' direct calls (an internal option, off by default): a caller alone makes them
+        await using (var pool = new RingPool(new RingPoolOptions { Rings = 2, Resume = ResumeMode.ThreadPool, CallerDirect = true }))
         {
             using (RingFile file = RingFile.Open(path, pool: pool))
             {
