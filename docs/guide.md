@@ -79,7 +79,7 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
   256 KiB in flight, so hundreds of them cost megabytes, not gigabytes. A range of at most 1 MiB is read in one
   request.
 - **Many small files** need nothing special: a file costs one open, whatever its access, and each ring opens its
-  own handle only after 256 operations of the file. Keep a `RingFile` open if you use the file again: the open and
+  own handle only for a file it uses a lot (256 operations within 10 ms). Keep a `RingFile` open if you use the file again: the open and
   the close are most of the cost of a small file.
 
 ## Writing
@@ -113,10 +113,13 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 What the first application built on the library (an object store's metadata layer) taught, each point measured in the
 library's bench (the `w.` cases, `docs/benchmarks.md`).
 
-- **Many files kept open (Windows).** Each ring opens its own handle of a file after the file's first 256
-  operations, and one or two more for direct calls: 2,048 files on 32 rings make about 80,000 handles. With that many
-  files the default rings cost up to a third more CPU per read than .NET and leave a long tail (waits of 0.1 to 0.2 s
-  were measured). Fewer rings (`Rings`) mean fewer handles; `evariops.io.rings.files.handles` counts them.
+- **Many files kept open (Windows).** Each ring opens its own handle of a file only when the file is used a lot
+  (256 operations within 10 ms: a file read or written by hundreds of flows); a file used less shares its own handle
+  between the rings. Until 10 December the rule was a count (after 256 operations), and over a long run every file
+  ended with a handle per ring: 2,048 files on 32 rings made 80,000 handles and read 776K blocks/s at 31.5 µs of CPU
+  each; with the rate, no handle of the rings, 978K at 23.5 µs, the p99 halved (written at random: 431K at 51 µs
+  before, 551K at 36.5 µs). `evariops.io.rings.files.handles` counts them. With that many files the default rings can
+  still leave a long tail (waits of 0.1 to 0.2 s were measured before): fewer rings (`Rings`) help.
 - **Fewer rings when your code computes.** The default is a ring per logical processor, measured with nothing but
   I/O beside the rings. When the application's own work after each I/O is a few µs or more, half as many rings (or
   fewer) serve as much or more, with a shorter tail: measure with your load. Under a CPU quota (a container), leave
@@ -407,7 +410,7 @@ nothing for them.
 | `evariops.io.rings.memory.allocated` | Native memory of the pool, in bytes: its rings' buffers (the leases' slab: `Buffers` × `BufferSize` per ring), its scans' windows, its writers' buffers. |
 | `evariops.io.rings.memory.registered`, `evariops.io.rings.memory.registrations_refused` | Memory the rings have registered with the kernel now, in bytes (their slabs, on Linux once a ring has lent a buffer; on Linux the `RingMemory` blocks they used, counted once per ring), and registrations refused (the locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event `MemoryRegistrationRefused` says why, once per pool. |
 | `evariops.io.rings.memory.ring_memory` | Bytes of `RingMemory` blocks allocated and not disposed, in the process (no pool tag: they belong to none). |
-| `evariops.io.rings.files.handles` | Windows: handles the rings opened for the pool's files beyond each file's own (a file object per ring that reaches a file after its first 256 operations, and one or two for direct calls), open now. Thousands of files kept open on 32 rings make tens of thousands of handles: fewer rings, fewer handles. |
+| `evariops.io.rings.files.handles` | Windows: handles the rings opened for the pool's files beyond each file's own (a file object per ring for a file used a lot, 256 operations within 10 ms, and one or two per ring that makes direct calls on it), open now. |
 | `evariops.io.rings.files.registered`, `evariops.io.rings.files.registrations_refused` | Linux: files registered in the rings' tables (1,024 places per ring), counted once per ring, and files a ring could not register (they work through their descriptor, without the gain). |
 
 The event source `Evariops-IO-Rings` (collect it with `dotnet-trace collect --providers Evariops-IO-Rings`, or an

@@ -257,8 +257,12 @@ direct call).
   against 117K). `RingFile` always opens overlapped handles with `CreateFileW`.
 - **One file object per ring**: writes through one file object serialize in the kernel (8 rings: 235K against
   338K writes/s). Each ring reopens the file for itself when the share mode allows it, which is why files opened
-  for writing default to `FileShare.ReadWrite`. Every file does it only after 256 operations, whatever its access:
-  a small file costs one open (100 writes from the thread pool over 8 rings cost 16 handles before).
+  for writing default to `FileShare.ReadWrite`. A file earns it by its rate, whatever its access: 256 operations
+  within 10 ms. A small file costs one open (100 writes from the thread pool over 8 rings cost 16 handles before),
+  and many files each used a little share their own handle: after a count of 256 operations, 2,048 files on 32 rings
+  held 80,000 handles and read 21 % slower (written at random: 22 % slower, 40 % more CPU per write). The handles of
+  direct calls keep the count: a flow alone on its ring is slower than that rate until its direct calls start. On
+  Linux the same rule decides which files a ring registers in its table (1,024 places).
 - **Completion event**: the ring's completion event is manual-reset and stays signaled while the ring works, so
   completions skip the kernel's event lock; the ring resets it before sleeping and looks at the queue once more.
   A busy ring spends 9 % less CPU per read. A sleep ends after a second at most, as on Linux: a lost wake-up costs a
