@@ -54,7 +54,6 @@ public sealed class RingFile : IDisposable
     private readonly uint _access;
     private readonly uint _share;
     private readonly uint _flags;
-    private readonly bool _readOnly;
     private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the file is hot (BecomesHot)
 
     /// <summary>Operations a file sees through its main handle before each ring opens its own (and its direct-call handles).</summary>
@@ -89,7 +88,6 @@ public sealed class RingFile : IDisposable
         _access = access;
         _share = share;
         _flags = flags;
-        _readOnly = OperatingSystem.IsLinux() ? access == (uint)FileAccess.Read : (access & GENERIC_WRITE) == 0;
         _positional = IsPositional(handle);
     }
 
@@ -134,9 +132,6 @@ public sealed class RingFile : IDisposable
             places[ring.Index] = place + 1; // before the operation completes: whoever closes the handles after it sees it
             return handles[ring.Index] = (nint)(UringEngine.RegisteredFileTag | (long)place);
         }
-
-        if (_readOnly && !ring.Pool.Options.RingHandlesForReads)
-            return handles[ring.Index] = _handle; // measurements: reads do not serialize on one file object
 
         nint opened = ReopenFor(ring, handles);
         ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation

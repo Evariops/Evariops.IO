@@ -198,19 +198,6 @@ public sealed record RingPoolOptions
     internal bool HandOffFaultyCode { get; init; } = true;
 
     /// <summary>
-    /// Measurements only (docs: the study of the default mode, question 1): the table of methods handed over is keyed by
-    /// the invocation (the state machine box) rather than by the method (its type), so that the other callers of a method
-    /// shared with code that held a ring are not handed over with it.
-    /// </summary>
-    internal bool FaultyKeyByInstance { get; init; }
-
-    /// <summary>
-    /// Windows: each ring opens its own file object of a file it reaches often, read-only files included. Measurements
-    /// (the study of what a file costs, 14.8): off, a read-only file keeps one handle for every ring.
-    /// </summary>
-    internal bool RingHandlesForReads { get; init; } = true;
-
-    /// <summary>
     /// Each ring opens its own handle of a file (Windows) or registers it (Linux) once the file has seen 256 operations at
     /// this rate or more, in operations per second (0: after its first 256 operations, whatever their pace). Windows,
     /// 32 rings, 128 callers: after 256 operations, 2,048 files read at random cost 80,000 handles and read 776K blocks/s
@@ -448,7 +435,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         RingEngine.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
-        Faulty = new FaultyCode(Options.FaultyKeyByInstance);
+        Faulty = new FaultyCode();
         _nextRing.Value = -1;
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
