@@ -261,20 +261,24 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// A continuation held the ring for more than four budgets. If the garbage collector ran since this ring last
-    /// looked (<see cref="Regulate"/>, a few turns ago at most), the time is its pause, during which every thread
-    /// was stopped, not the continuation's. Charged, each collection suspended inlining for 100 times its pause on
-    /// every ring that was running a continuation: with a 16 to 21 ms collection eight times per second, 256 callers
-    /// read 650K blocks per second instead of 921K (p50 266 to 381 µs instead of 168 to 178).
+    /// looked (<see cref="Regulate"/>, a few turns ago at most), every thread was stopped meanwhile: a hold that stays
+    /// short of the report mark once the pauses are taken off is the collection's, not the continuation's, and is not
+    /// charged. Charged, each collection suspended inlining for 100 times its pause on every ring that was running a
+    /// continuation: with a 16 to 21 ms collection eight times per second, 256 callers read 650K blocks per second
+    /// instead of 921K (p50 266 to 381 µs instead of 168 to 178). A longer hold is charged without the pauses: until
+    /// 10 December it was forgiven whole, so that a ring held for long by code that met a collection was neither
+    /// counted, nor backed off, nor named when it returned (seen by Cadastre, under a load that allocates).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteOverrun(long now, long burst, object? state)
     {
-        int collections = GC.CollectionCount(0);
-        if (collections != _collectionsSeen)
+        long paused = (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
+        if (paused > 0)
         {
-            _collectionsSeen = collections;
             InlinePauses++;
-            return;
+            if (burst - paused < ReportTicks)
+                return;
+            burst -= paused; // may take off a pause from before the continuation too: errs towards not charging
         }
 
         InlineOverruns++;

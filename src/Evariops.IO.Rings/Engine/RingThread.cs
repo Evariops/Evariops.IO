@@ -48,7 +48,6 @@ internal sealed partial class RingThread
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
     private long _noInlineUntil;
-    private int _collectionsSeen;          // garbage collections so far, as last read by this ring
     private int _collectionsObserved;      // the same, when this ring last thought the thread pool had stopped
     private long _handedOver;              // continuations this thread handed to the thread pool (every kind)
     private long _captureStamp;            // when this ring last asked for a drainer

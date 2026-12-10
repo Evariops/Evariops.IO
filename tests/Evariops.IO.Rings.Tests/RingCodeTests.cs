@@ -1090,6 +1090,55 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         Assert.True(Named(), "no OrdinaryCodeOverran event named the method");
     }
 
+    // A collection during a long hold is taken off it, not the whole hold forgiven: before, a hold during which the
+    // collector ran was neither counted, nor followed by a backoff, nor named when it returned
+    [Fact]
+    public async Task A_hold_during_which_a_collection_ran_is_still_counted_and_named()
+    {
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+        long overrunsBefore = pool.GetStatistics().InlineOverruns;
+
+        bool heldOnRing = false;
+        TimeSpan paused = default, heldFor = default;
+        async Task HoldsThroughACollection()
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (onRing)
+            {
+                Volatile.Write(ref heldOnRing, true);
+                var held = Stopwatch.StartNew();
+                Thread.Sleep(30);
+                TimeSpan pausedBefore = GC.GetTotalPauseDuration();
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                paused = GC.GetTotalPauseDuration() - pausedBefore;
+                Thread.Sleep(30);
+                heldFor = held.Elapsed;
+            }
+        }
+
+        await await OnAServiceRing(HoldsThroughACollection, () => Volatile.Read(ref heldOnRing));
+
+        // This await may resume inside the very continuation that held the ring, before the ring counts it: wait for it
+        bool Named()
+        {
+            lock (listener.Held)
+                return listener.Held.Exists(h => !h.Ongoing && h.Code.Contains("HoldsThroughACollection"));
+        }
+
+        for (int i = 0; i < 100 && (pool.GetStatistics().InlineOverruns == overrunsBefore || !Named()); i++)
+            await Task.Delay(10);
+
+        Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
+        Assert.True(pool.GetStatistics().InlineOverruns > overrunsBefore, $"the hold was not counted (held {heldFor.TotalMilliseconds:F1} ms, collection {paused.TotalMilliseconds:F1} ms)");
+        lock (listener.Held)
+            Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsThroughACollection"));
+    }
+
     // A ring that wakes from its idle sleep (a second at most) is not held: before, it watched itself on its way out of
     // the sleep, saw no turn since the watch that found it asleep, and reported itself held for up to a second
     [Theory]

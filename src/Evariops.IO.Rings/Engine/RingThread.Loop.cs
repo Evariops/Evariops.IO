@@ -17,9 +17,9 @@ internal sealed partial class RingThread
     /// </summary>
     private bool Regulate(long now)
     {
-        _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
-        if (_codeRing)
-            _pausedAtRegulate = GC.GetTotalPauseDuration(); // the same for a piece of ring code (RingThread.Held)
+        // The collector's pauses from now on are ones that an inline continuation or a piece of ring code may have sat
+        // through: taken off their time (RingThread.NoteOverrun, RingThread.Held)
+        _pausedAtRegulate = GC.GetTotalPauseDuration();
         bool worked = false;
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
         {
