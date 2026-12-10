@@ -123,6 +123,19 @@ depth 128 each, the shape of fio's jobs. The device is a `null_blk` that keeps n
 `irqmode=1`): the memory-backed one of `ramdisk.sh` serializes its requests under one lock and caps any program, fio
 included, at about 1.6M reads/s.
 
+`EVARIOPS_IO_RINGS_BENCH_COLD=1` measures the first case as the process starts, without the unmeasured warm-up run.
+
+## Endurance
+
+`soak --dir D [--seconds 180] [--seed N]` runs flows in the three modes on four shared files for the given time: reads
+into the caller's memory and leased, write-through writes, grouped reads, scans, ring code, cancellations, files opened
+and closed, a pool created and disposed every few seconds, reads on a device that never answers. Every 4 KiB block
+carries its offset and generation, and every read is checked (unless a writer was changing that block meanwhile). The
+library's race windows are open, with a random yield at each. It fails, printing the seed to replay, on a wrong read,
+an operation in flight for more than 10 s (the rings' state is printed), operations still out at rest, a slab not
+freed, or a working set that grew by half. `EVARIOPS_IO_RINGS_SOAK_SKIP=cancel,opens,pools,hung,races` leaves flows out
+to find a culprit (it found the cancellation of one ring's operation aborting another ring's, in ten seconds).
+
 ## Kernel traces on Windows
 
 `tools\trace.ps1 -Case <case id> -Dir <bench dir>` records an ETW trace of one case from an elevated terminal: CPU
