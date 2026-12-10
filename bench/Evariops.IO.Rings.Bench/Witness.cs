@@ -13,6 +13,19 @@ internal static partial class Quick
         // The journal: every writer of the process appends to one log; group commit, writes through in flight, the durable
         // prefix acknowledged (Cadastre's RingLogDisk)
         Way[] journal = [Way.Tuned, Way.Ring, Way.ThreadPool];
+        // Single 4 KiB reads at random in many files kept open (Cadastre's block reads of its strata), with or without
+        // some work after each read (10 µs of CPU and a small allocation), on a number of rings
+        foreach (int files in new[] { 256, 2048 })
+            foreach (int callers in new[] { 128, 1024 })
+                foreach (int work in new[] { 0, 10 })
+                {
+                    string head = $"w.files.n{files}.c{callers}.w{work}";
+                    string what = $"4 KiB reads at random in {files} open files, {callers} callers, {work} µs of work after each";
+                    yield return new($"{head}.tuned", $"{what} · .NET tuned, a handle per file", () => ManyFiles(Way.Tuned, files, callers, work, rings: 0));
+                    foreach (int rings in new[] { 0, 16, 8, 4 })
+                        yield return new($"{head}.r{rings}.ring", $"{what}, {(rings == 0 ? "default rings" : $"{rings} rings")} · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, callers, work, rings));
+                }
+
         foreach (int writers in new[] { 1, 16, 128, 1024 })
         {
             foreach (Way way in journal)
@@ -26,6 +39,98 @@ internal static partial class Quick
                     $"the same journal, each write issued under its lock · {WayName(way)}",
                     () => Journal(way, writers, issueUnderLock: true));
             }
+        }
+    }
+
+    // =============================================================================================
+    // Many files
+    // =============================================================================================
+
+    private const int ManyFileSize = 1 << 20;
+
+    /// <summary>Files of 1 MiB for the "w.files." cases, created once in a folder of their own.</summary>
+    private static string[] ManyFilePaths(int count)
+    {
+        string dir = Path.Combine(Path.GetDirectoryName(s_data)!, "w-files");
+        Directory.CreateDirectory(dir);
+        var paths = new string[count];
+        byte[] content = new byte[ManyFileSize];
+        for (int i = 0; i < count; i++)
+        {
+            paths[i] = Path.Combine(dir, $"f{i:D5}.bin");
+            if (!File.Exists(paths[i]) || new FileInfo(paths[i]).Length != ManyFileSize)
+            {
+                Random.Shared.NextBytes(content);
+                File.WriteAllBytes(paths[i], content);
+            }
+        }
+
+        return paths;
+    }
+
+    private static Setup ManyFiles(Way way, int fileCount, int callers, int workMicroseconds, int rings)
+    {
+        string[] paths = ManyFilePaths(fileCount);
+        RingPool? pool = way == Way.Tuned ? null : NewPool(new RingPoolOptions { Rings = rings });
+        RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, pool: pool)).ToArray();
+        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess | NoBuffering)).ToArray();
+        int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
+        const int Blocks = ManyFileSize / Small;
+        var load = new Workload(callers);
+        Task all = Task.WhenAll(Enumerable.Range(0, callers).Select(w => Task.Run(() => Caller(w))));
+        SteadyState(load, callers);
+        RingPoolStatistics before = pool?.GetStatistics() ?? default;
+        long submissionsBefore = pool?.AllRings.Sum(r => r.KernelSubmissions) ?? 0, submittedBefore = pool?.AllRings.Sum(r => r.SubmittedOperations) ?? 0;
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await all;
+            foreach (RingFile file in files)
+                file.Dispose();
+            foreach (SafeFileHandle handle in handles)
+                handle.Dispose();
+            if (pool is not null)
+                await pool.DisposeAsync();
+        }, note: () =>
+        {
+            if (pool is null)
+                return "";
+            RingPoolStatistics now = pool.GetStatistics();
+            long submissions = pool.AllRings.Sum(r => r.KernelSubmissions) - submissionsBefore;
+            long submitted = pool.AllRings.Sum(r => r.SubmittedOperations) - submittedBefore;
+            long ops = Math.Max(1, now.Operations - before.Operations);
+            return $" | {pool.RingCount} rings, {pool.FileHandles:N0} handles of the rings, {submitted / (double)Math.Max(1, submissions):F2} operations per submission, "
+                + $"{100.0 * (now.HandedOverContinuations - before.HandedOverContinuations) / ops:F0} % handed over, {now.InlineOverruns - before.InlineOverruns} overruns";
+        });
+
+        async Task Caller(int w)
+        {
+            using RingMemory memory = RingMemory.Allocate(Small);
+            var random = new Random(w);
+            Histogram? latency = load.LatencyFor(w);
+            long[] counts = load.Counts;
+            long sum = 0;
+            while (!load.Stop)
+            {
+                int f = random.Next(fileCount);
+                long offset = (long)random.Next(Blocks) * Small;
+                long t0 = Stopwatch.GetTimestamp();
+                if (pool is not null)
+                    await files[f].ReadAsync(offset, memory.Memory);
+                else
+                    await RandomAccess.ReadAsync(handles[f], memory.Memory, offset);
+                if (passes > 0)
+                {
+                    sum += Work(memory.GetSpan(), passes);
+                    sum += new byte[64].Length; // and an allocation, as an application makes one
+                }
+
+                if (latency is not null && load.Measuring)
+                    latency.Record(Stopwatch.GetTimestamp() - t0);
+                counts[w * 8]++;
+            }
+
+            Interlocked.Add(ref load.Checksum, sum);
         }
     }
 
