@@ -177,9 +177,14 @@ awaited it right there, on its own thread, within a budget:
   issued from the ring's thread, goes straight into that ring: a flow of short continuations never crosses threads.
 - **A continuation that holds the ring for more than 400 µs** (it blocks, or computes) makes that ring hand everything
   over for a hundred times as long: about 1 % of the ring's time, whatever the code does.
-- **One that holds it for more than 25 ms** has its async method handed to the thread pool by every ring for a
-  hundred times as long; the other code keeps resuming inline. Without that, the same blocking method came back to
-  the next ring and held it, several times a second with the default number of rings.
+- **One that holds it for more than 25 ms** has its async method handed to the thread pool by every ring of the pool
+  for a hundred times as long; the other code keeps resuming inline. Without that, the same blocking method came back
+  to the next ring and held it, several times a second with the default number of rings. The method is the one that
+  awaited the library's operation: if all your I/O goes through one method of yours, all of it is handed over (see
+  [A storage engine on the library](#a-storage-engine-on-the-library)).
+- **Under heavy load the default behaves like `ResumeMode.ThreadPool`.** With many callers per ring, each turn spends
+  its budget early and hands the rest over: at 1,024 callers an application measured 70 to 94 % of its continuations
+  handed over. Resuming inline pays at low and medium load; under heavy load it costs little and gains little.
 - **On a busy ring** (more than 16 operations in flight), a continuation that merely exceeds the budget (150 to
   400 µs of work) makes its ring hand over for a hundred times its excess: the others waited behind it.
 - **The `Post` of a `SynchronizationContext` or `TaskScheduler`** your code captured is made from the thread pool: a
