@@ -301,7 +301,9 @@ its throughput. Your continuations still run, on at most one library thread per 
 pool remains your bottleneck.
 
 **Garbage collections.** A collection stops the rings like every thread, but its pause is not held against the code
-it interrupted, nor taken for a held ring (a hold of 25 ms or more is still counted and named, without the pause). 256 readers next to a thread allocating 3 GB/s: 1.04M reads/s (Windows).
+it interrupted, nor taken for a held ring (a hold of 25 ms or more is still counted and named, without the pause). 256 readers next to a thread allocating 3 GB/s: 1.04M reads/s (Windows). The same goes for a compilation on
+the ring's thread and, on Linux, for the time the thread waited for a processor: a CPU quota (a container's `cpu.max`)
+or an overloaded host does not make your code look like it held a ring. On Windows a preempted ring still does.
 
 **Far more callers than the device can serve.** A ring keeps at most `Depth` operations in the kernel; the others
 wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 873K reads/s on Windows, 36 bytes

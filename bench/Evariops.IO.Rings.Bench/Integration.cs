@@ -385,6 +385,7 @@ internal static partial class Quick
                     ["InlineOverruns"] = s.InlineOverruns,
                     ["ThreadPoolStalls"] = s.ThreadPoolStalls,
                     ["InlinePauses"] = current.AllRings.Sum(r => r.InlinePauses),
+                    ["InlineExcused"] = current.AllRings.Sum(r => r.InlineExcused),
                     ["Drainers"] = PoolContinuations.Captures,
                     ["Drained"] = PoolContinuations.Drained,
                     ["ActiveRings"] = s.ActiveRings,

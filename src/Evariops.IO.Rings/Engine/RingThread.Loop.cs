@@ -20,8 +20,9 @@ internal sealed partial class RingThread
         // The collector's pauses from now on are ones that an inline continuation or a piece of ring code may have sat
         // through: taken off their time (RingThread.NoteOverrun, RingThread.Held)
         _pausedAtRegulate = GC.GetTotalPauseDuration();
+        _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true); // and the compilations on this thread
         bool worked = false;
-        if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
+        if (OperatingSystem.IsLinux() && now >= _nextContentionSample)
         {
             _nextContentionSample = now + Stopwatch.Frequency / 100;
             SampleContention();
@@ -35,9 +36,16 @@ internal sealed partial class RingThread
         return worked;
     }
 
+    /// <summary>
+    /// Linux, every 10 ms at most: how often the thread was preempted (the pool's adaptation), and how long it has waited
+    /// for a processor so far (a hold is qualified against it: RingThread.Held).
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleContention()
     {
+        Volatile.Write(ref _shared.WaitedAtSample, Linux.RunDelayNanoseconds(_tid));
+        if (!Pool.Options.AdaptiveRings)
+            return;
         long switches = Linux.InvoluntarySwitches();
         if (switches >= 0)
             Volatile.Write(ref _shared.Preemptions, switches);
@@ -83,6 +91,7 @@ internal sealed partial class RingThread
             _slabPending = _engine.SlabRegistrationPending;
             ReportRefusals(); // the slab's registration, refused (locked memory)
             _pausedAtRegulate = GC.GetTotalPauseDuration(); // before the first piece of ring code, which may come before any regulation
+            _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
             while (true)
             {
                 if ((++Turns & 63) == 0)
@@ -169,6 +178,7 @@ internal sealed partial class RingThread
     private void AttachLinuxThread()
     {
         _tid = Linux.gettid();
+        Volatile.Write(ref _shared.WaitedAtSample, Linux.RunDelayNanoseconds(_tid)); // what a hold is qualified against (RingThread.Held)
 
         // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
         // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.

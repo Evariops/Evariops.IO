@@ -268,18 +268,26 @@ internal sealed partial class RingThread
     /// instead of 921K (p50 266 to 381 µs instead of 168 to 178). A longer hold is charged without the pauses: until
     /// 10 December it was forgiven whole, so that a ring held for long by code that met a collection was neither
     /// counted, nor backed off, nor named when it returned (seen by Cadastre, under a load that allocates).
+    /// Compilations on the ring's thread, and on Linux the time it waited for a processor, are taken off too, strictly: a
+    /// continuation whose remainder is no overrun is not one (RingThread.Held, <see cref="NotTheCodes"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteOverrun(long now, long burst, object? state)
     {
-        long paused = (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
+        long charged = burst - NotTheCodes(out long paused); // may take off time from before the continuation too: errs towards not charging
         if (paused > 0)
         {
             InlinePauses++;
-            if (burst - paused < ReportTicks)
+            if (charged < ReportTicks)
                 return;
-            burst -= paused; // may take off a pause from before the continuation too: errs towards not charging
         }
+        else if (charged <= _overrunTicks)
+        {
+            InlineExcused++; // the thread compiled, or waited for a processor: not the code's time
+            return;
+        }
+
+        burst = charged;
 
         InlineOverruns++;
         OverrunTicks += burst;

@@ -376,6 +376,47 @@ internal static class Linux
     /// <summary>Times the calling thread was preempted (involuntary context switches), or -1.</summary>
     public static long InvoluntarySwitches() => getrusage(RUSAGE_THREAD, out RUsage usage) == 0 ? usage.ru_nivcsw : -1;
 
+    [DllImport(Libc, SetLastError = true, EntryPoint = "open")]
+    private static extern unsafe int OpenUtf8(byte* path, int flags, int mode);
+
+    [DllImport(Libc, SetLastError = true, EntryPoint = "read")]
+    private static extern unsafe nint ReadInto(int fd, byte* buffer, nuint count);
+
+    /// <summary>
+    /// The time thread <paramref name="tid"/> of this process has spent runnable but not running, in nanoseconds (the
+    /// second field of /proc/self/task/tid/schedstat: waiting for a processor, the cgroup's CPU quota included), or -1.
+    /// Any thread; three system calls, no allocation.
+    /// </summary>
+    public static long RunDelayNanoseconds(int tid)
+    {
+        Span<byte> path = stackalloc byte[48];
+        "/proc/self/task/"u8.CopyTo(path);
+        int length = 16;
+        if (!tid.TryFormat(path[length..], out int digits, provider: System.Globalization.CultureInfo.InvariantCulture))
+            return -1;
+        length += digits;
+        "/schedstat\0"u8.CopyTo(path[length..]);
+        Span<byte> text = stackalloc byte[96];
+        nint read;
+        unsafe
+        {
+            int fd;
+            fixed (byte* p = path)
+                fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
+            if (fd < 0)
+                return -1;
+            fixed (byte* t = text)
+                read = ReadInto(fd, t, (nuint)text.Length);
+            close(fd);
+        }
+
+        if (read <= 0)
+            return -1;
+        ReadOnlySpan<byte> fields = text[..(int)read];
+        int space = fields.IndexOf((byte)' ');
+        return space > 0 && System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out _) ? waited : -1;
+    }
+
     public const int PRIO_PROCESS = 0;
 
     /// <summary>On Linux a "process" priority given a thread id applies to that thread only (nice is per task).</summary>

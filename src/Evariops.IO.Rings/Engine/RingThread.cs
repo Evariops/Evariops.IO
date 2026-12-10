@@ -112,6 +112,10 @@ internal sealed partial class RingThread
         [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
         [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
 
+        // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
+        // first: a hold is qualified against it (RingThread.Held)
+        [FieldOffset(208)] public long WaitedAtSample;
+
         // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
         [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
         [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report; on a service ring, the inline continuation running now
@@ -194,6 +198,7 @@ internal sealed partial class RingThread
     internal long InlineDebts;            // continuations over the budget on a dense ring, which suspended inlining for 100 times their excess
     internal long FaultyHandOffs;         // continuations handed over because their async method overran (FaultyCode)
     internal long InlinePauses;          // long inline continuations that sat through a garbage collection: not charged
+    internal long InlineExcused;         // long inline continuations short of an overrun once compilations and waits for a processor are taken off
     internal long PoolStalls;
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
@@ -218,7 +223,7 @@ internal sealed partial class RingThread
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), debts {InlineDebts:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections, {InlineExcused:N0} compilations or waits for a processor not charged), debts {InlineDebts:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, waiting for a slot {_slotWaits.Count}, for a buffer {_bufferWaits.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
@@ -245,6 +250,7 @@ internal sealed partial class RingThread
         _debtFactor = options.InlineDebtFactor;
         _denseOps = options.InlineDenseOps;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
+        _shared.WaitedAtSample = -1;
         // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
         // service ring runs no ordinary code and must not hold its other operations behind one device: callers make their

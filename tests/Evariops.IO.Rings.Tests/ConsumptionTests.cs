@@ -489,6 +489,155 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(pool.Rings[0].InlinePauses > 0);
     }
 
+    // A compilation on the ring's thread (the first call of a method) is not the continuation's time either: charged to it,
+    // the first calls of an application's methods on a ring were overruns, and the ring stopped inlining for 100 times them
+    [Fact]
+    public async Task In_the_adaptive_mode_a_compilation_during_an_inline_continuation_is_not_charged_to_it()
+    {
+        Action[] methods = Enumerable.Range(0, 6).Select(LargeMethod).ToArray(); // built here: only compiled on the ring
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        int onRing = 0;
+        TimeSpan compiled = default, wall = default;
+        await Task.Run(async () =>
+        {
+            for (int i = 0; i < 64 && onRing < methods.Length; i++)
+            {
+                await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                if (RingPool.IsOnRingThread)
+                {
+                    TimeSpan before = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                    methods[onRing++](); // its first call: compiled now, on the ring's thread
+                    wall += System.Diagnostics.Stopwatch.GetElapsedTime(start);
+                    compiled += System.Runtime.JitInfo.GetCompilationTime(currentThread: true) - before;
+                }
+            }
+        });
+
+        Assert.True(onRing >= 4, $"only {onRing} continuations ran on the ring");
+        Assert.True(wall > TimeSpan.FromMilliseconds(1) && compiled > wall * 0.8, $"precondition: {compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms");
+        Assert.True(pool.GetStatistics().InlineOverruns == 0, $"{pool.Rings[0].DebugState} ({compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms)");
+        Assert.True(pool.Rings[0].InlineExcused > 0);
+    }
+
+    /// <summary>A method whose compilation takes milliseconds and whose run takes microseconds: a long chain of branches.</summary>
+    private static Action LargeMethod(int seed)
+    {
+        var method = new System.Reflection.Emit.DynamicMethod($"Large{seed}", typeof(void), Type.EmptyTypes, typeof(ConsumptionTests).Module);
+        System.Reflection.Emit.ILGenerator il = method.GetILGenerator();
+        il.DeclareLocal(typeof(int));
+        il.DeclareLocal(typeof(int));
+        for (int k = 0; k < 1500; k++)
+        {
+            System.Reflection.Emit.Label skip = il.DefineLabel();
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, k * 7 + seed);
+            il.Emit(System.Reflection.Emit.OpCodes.Add);
+            il.Emit(System.Reflection.Emit.OpCodes.Stloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, k * 13);
+            il.Emit(System.Reflection.Emit.OpCodes.Bgt, skip);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_1);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Xor);
+            il.Emit(System.Reflection.Emit.OpCodes.Stloc_1);
+            il.MarkLabel(skip);
+        }
+
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return method.CreateDelegate<Action>();
+    }
+
+    // Linux: a continuation whose thread is kept from the processor (five other threads share its CPU) is charged its own
+    // time only. Charged the wall clock, 12 ms of work stretched to 32 to 36 ms was a hold past the 25 ms that mark a method faulty
+    // and report the ring held: what a CPU quota did to rings that only loop (12.3 of the plan after Cadastre's feedback)
+    [LinuxFact]
+    public async Task In_the_adaptive_mode_a_continuation_kept_from_the_processor_is_charged_only_its_own_time()
+    {
+        int cpu = Environment.ProcessorCount - 1;
+        bool stop = false;
+        using var started = new CountdownEvent(5);
+        var hogs = Enumerable.Range(0, 5).Select(_ => new Thread(() =>
+        {
+            Pin(cpu, out ulong _);
+            started.Signal();
+            while (!Volatile.Read(ref stop))
+            {
+            }
+        }) { IsBackground = true }).ToArray();
+
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        TimeSpan wall = default;
+        try
+        {
+            foreach (Thread hog in hogs)
+                hog.Start();
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+            await Task.Run(async () =>
+            {
+                for (int i = 0; i < 64 && wall == default; i++)
+                {
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    if (!RingPool.IsOnRingThread)
+                        continue;
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Pin(cpu, out ulong previous);
+                    long cpuStart = ThreadCpuNanoseconds();
+                    while (ThreadCpuNanoseconds() - cpuStart < 12_000_000)
+                    {
+                        // 12 ms of the thread's own work, on a processor it shares with five others
+                    }
+
+                    Restore(previous);
+                    wall = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+                }
+            });
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            foreach (Thread hog in hogs)
+                hog.Join();
+        }
+
+        double charged = pool.Rings[0].MaxOverrunTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        Assert.True(wall > TimeSpan.FromMilliseconds(25), $"precondition: the continuation took {wall.TotalMilliseconds:F1} ms");
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == 0, $"reported held: {wall.TotalMilliseconds:F1} ms of wall clock, charged {charged:F1} ms");
+        Assert.True(charged < 25, $"charged {charged:F1} ms for {wall.TotalMilliseconds:F1} ms of wall clock");
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int sched_setaffinity(int pid, nint size, ref ulong mask);
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int sched_getaffinity(int pid, nint size, out ulong mask);
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern int clock_gettime(int clock, out TimeSpec time);
+
+    private struct TimeSpec
+    {
+        public long Seconds;
+        public long Nanoseconds;
+    }
+
+    /// <summary>The calling thread on processor <paramref name="cpu"/> only; its mask before, in <paramref name="previous"/>.</summary>
+    private static void Pin(int cpu, out ulong previous)
+    {
+        Assert.Equal(0, sched_getaffinity(0, sizeof(ulong), out previous));
+        ulong mask = 1UL << cpu;
+        Assert.Equal(0, sched_setaffinity(0, sizeof(ulong), ref mask));
+    }
+
+    private static void Restore(ulong mask) => sched_setaffinity(0, sizeof(ulong), ref mask);
+
+    private static long ThreadCpuNanoseconds() =>
+        clock_gettime(3, out TimeSpec t) == 0 ? t.Seconds * 1_000_000_000 + t.Nanoseconds : 0; // CLOCK_THREAD_CPUTIME_ID
+
     [Fact]
     public async Task Thread_pool_callers_wake_a_sleeping_ring_through_its_inbox()
     {

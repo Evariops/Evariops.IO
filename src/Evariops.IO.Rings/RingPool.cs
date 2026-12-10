@@ -740,6 +740,14 @@ public sealed class RingPool : IAsyncDisposable
         long held = now - _watchSince[i] - (paused - _watchPaused[i]);
         if (held < RingThread.ReportTicks)
             return;
+        if (!_watchReported[i])
+        {
+            // Nor while its thread waited for a processor (Linux: a CPU quota, an overloaded host): under a quota of two
+            // processors, 16 rings stopped for 40 to 80 ms by the quota looked held by the code they ran
+            held -= ring.WaitedSinceSample();
+            if (held < RingThread.ReportTicks)
+                return;
+        }
         MarkHeld(i, held: true);
         if (!_watchReported[i])
         {

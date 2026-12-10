@@ -77,6 +77,11 @@ callers of a ring, from the cheapest to the rarest case:
 - **An overrun** (a continuation of more than 400 µs, four budgets: a preemption is not one) makes its ring hand
   everything over for a hundred times its length. A collection that stopped the ring meanwhile is not charged: an
   overrun that stays under 25 ms without the collector's pauses is forgiven, a longer one is charged without them.
+  Nor are a compilation on the ring's thread (the first call of a method) and, on Linux, the time the thread waited
+  for a processor (its schedstat run delay: preempted on an overloaded host, or stopped by a CPU quota until the next
+  period): taken off strictly, a continuation whose remainder is under 400 µs is no overrun. Under a quota of two
+  processors, 16 rings stopped for 40 to 81 ms by the quota marked as faulty a method that only loops. Windows has
+  no such counter for a thread: there a preempted continuation still looks like its code.
 - **A block** (more than 25 ms) puts the continuation's async method in a table every ring reads (`FaultyCode`: the
   type of its state machine box, nothing read from the code): every ring hands that method over for a hundred times
   the block, and keeps running the rest inline. Shorter overruns stay the ring's: under a healthy load, preemptions
@@ -91,7 +96,8 @@ callers of a ring, from the cheapest to the rarest case:
   continuation it runs, so the report names it while the hold lasts, and says when a direct call (a device that does
   not answer) or the library itself holds the ring instead. A wake from a sleep counts as a turn, and the last look at
   the completions before a sleep runs as work: before both, an idle ring reported itself held after each sleep, and a
-  hold that began in that last look was never seen.
+  hold that began in that last look was never seen. On Linux, the time the held ring's thread waited for a processor
+  is taken off before it is reported.
 - **The thread's state** (name, priority, background) is put back after each continuation, as the thread pool does:
   the runtime flags the change, the ring reads the flag.
 
@@ -113,7 +119,7 @@ the ring is idle (`DirectGuard`, a claim per ring).
   of a thread-pool worker: code rings run callers' code. An awaiter that flows its context gets it wrapped around the
   continuation wherever that runs.
 - A garbage collection that stops a ring in the middle of a piece of ring code is not held against that code, nor
-  taken for a pool stall.
+  taken for a pool stall; nor are a compilation on the ring's thread and, on Linux, its waits for a processor.
 
 Every handover to the thread pool goes through one place in the code, which is what lets the rings count handovers
 and starts. A new kind of awaitable that queued to the pool directly would stop with a starved pool again.
@@ -368,7 +374,8 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
 | Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
 | Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
-| Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
+| Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay read with the preemption sample, and again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
+| Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses (and on Linux the thread's waits for a processor) not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
 | Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
 | Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
