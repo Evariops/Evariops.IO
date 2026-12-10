@@ -132,14 +132,21 @@ public sealed class MetricsTests : IAsyncLifetime
 
             Assert.Equal(Slabs, Collect(pool)["evariops.io.rings.memory.allocated"]);
 
-            // The rings register their slab as they start (on their threads): the meter says what they did
+            // The rings register their slab (Windows: as they start; Linux: as they lend their first buffer, on their
+            // threads): the meter says what they did
             using IoLease lease = await file.ReadAsync(0, 4096);
         }
 
         seen = Collect(pool);
         Assert.Equal(pool.AllRings.Sum(r => r.RegisteredBytes), seen["evariops.io.rings.memory.registered"]);
         if (pool.Backend.Contains("registered buffers", StringComparison.Ordinal) && !pool.Backend.Contains("rings:", StringComparison.Ordinal))
-            Assert.Equal(Slabs, seen["evariops.io.rings.memory.registered"]);
+        {
+            long registered = seen["evariops.io.rings.memory.registered"];
+            if (OperatingSystem.IsWindows())
+                Assert.Equal(Slabs, registered);
+            else // the ring that lent the lease, or both
+                Assert.True(registered is Slabs / 2 or Slabs, $"registered: {registered:N0} bytes");
+        }
         Assert.Equal(0, seen["evariops.io.rings.memory.registrations_refused"]);
 
         using (var block = RingMemory.Allocate(1 << 20))
@@ -216,10 +223,9 @@ public sealed class MetricsTests : IAsyncLifetime
             using (RingFile file = RingFile.Open(path, pool: pool))
                 await Task.WhenAll(blocks.Select((b, i) => file.ReadAsync((i % 256) * 4096L, b.Memory, cts.Token).AsTask()));
 
-            long slab = pool.AllRings.Sum(r => r.SlabBytes);
             Dictionary<string, long> seen = Collect(pool);
             Assert.Equal(1, seen["evariops.io.rings.memory.registrations_refused"]);
-            Assert.Equal(slab + 1024L * 4096, seen["evariops.io.rings.memory.registered"]);
+            Assert.Equal(1024L * 4096, seen["evariops.io.rings.memory.registered"]); // no buffer lent: no slab registered
             lock (listener.Refusals)
             {
                 var mine = listener.Refusals.Where(r => r.Pool == pool.Id).ToList();
@@ -233,11 +239,40 @@ public sealed class MetricsTests : IAsyncLifetime
                 ((IDisposable)block).Dispose();
         }
 
-        // The ring forgets each block on its thread: the registered bytes go back to the slab
-        long expected = pool.AllRings.Sum(r => r.SlabBytes);
-        for (int i = 0; i < 100 && Collect(pool)["evariops.io.rings.memory.registered"] != expected; i++)
+        // The ring forgets each block on its thread: nothing stays registered
+        for (int i = 0; i < 100 && Collect(pool)["evariops.io.rings.memory.registered"] != 0; i++)
             await Task.Delay(10);
-        Assert.Equal(expected, Collect(pool)["evariops.io.rings.memory.registered"]);
+        Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
+    }
+
+    // Linux, io_uring: an application that reads only into its own memory pins no slab; the first buffer a ring lends
+    // registers its slab, and reads into the slab use it from then on
+    [LinuxFact]
+    public async Task A_ring_registers_its_slab_when_it_lends_its_first_buffer()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        byte[] data = new byte[1 << 20];
+        Random.Shared.NextBytes(data);
+        File.WriteAllBytes(path, data);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Buffers = 32, BufferSize = 64 * 1024 });
+        if (!pool.Backend.StartsWith("io_uring", StringComparison.Ordinal) || !pool.Backend.Contains("registered buffers", StringComparison.Ordinal))
+            return;
+
+        using var cts = new CancellationTokenSource(); // a cancellable token: through the I/O ring, never a direct call
+        using RingFile file = RingFile.Open(path, pool: pool);
+        byte[] mine = new byte[4096];
+        for (int i = 0; i < 16; i++)
+            await file.ReadAsync(i * 4096L, mine, cts.Token);
+        Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
+
+        for (int i = 0; i < 16; i++)
+        {
+            using IoLease lease = await file.ReadAsync(i * 4096L, 4096, cts.Token);
+            Assert.True(lease.Span.SequenceEqual(data.AsSpan(i * 4096, 4096)), $"block {i}");
+        }
+
+        Assert.Equal(32L * 64 * 1024, Collect(pool)["evariops.io.rings.memory.registered"]);
+        Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registrations_refused"]);
     }
 
     [Fact]

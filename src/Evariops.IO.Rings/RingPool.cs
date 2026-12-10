@@ -172,6 +172,13 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool RegisteredBuffers { get; init; } = true;
 
+    /// <summary>
+    /// Linux: a ring registers its slab when it lends its first buffer (a lease, a read of many blocks) rather than when it
+    /// starts, so that an application that reads only into its own memory pins no slab (2 MiB of locked memory per ring by
+    /// default) and keeps the locked-memory limit for its own blocks. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool LazySlab { get; init; } = true;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 

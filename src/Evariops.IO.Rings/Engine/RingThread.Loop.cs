@@ -80,6 +80,7 @@ internal sealed partial class RingThread
         try
         {
             _engine.Attach();
+            _slabPending = _engine.SlabRegistrationPending;
             ReportRefusals(); // the slab's registration, refused (locked memory)
             _pausedAtRegulate = GC.GetTotalPauseDuration(); // before the first piece of ring code, which may come before any regulation
             while (true)

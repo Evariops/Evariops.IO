@@ -207,6 +207,14 @@ internal abstract class RingEngine : IDisposable
     /// </summary>
     public virtual int RegisterCallerBuffer(nint address, int length) => -1;
 
+    /// <summary>Whether the slab waits for the first buffer lent to be registered (<see cref="RegisterSlabNow"/>; set by <see cref="Attach"/>).</summary>
+    public virtual bool SlabRegistrationPending => false;
+
+    /// <summary>Ring thread, before it lends its first buffer: registers the slab, if it waits for that.</summary>
+    public virtual void RegisterSlabNow()
+    {
+    }
+
     /// <summary>Whether this engine registers caller memory (any thread: set once, as the ring starts).</summary>
     public virtual bool RegistersCallerBuffers => false;
 

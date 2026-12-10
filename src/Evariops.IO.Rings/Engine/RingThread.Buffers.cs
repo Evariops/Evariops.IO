@@ -63,10 +63,27 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int TakeBuffer()
     {
+        if (_slabPending)
+            RegisterSlab();
         int buffer = _freeBuffers[--_freeBufferCount];
         ref int state = ref _view.BufferStates[buffer];
         Volatile.Write(ref state, (((state >> GenerationShift) + 1) << GenerationShift) | Lent); // a new lending
         return buffer;
+    }
+
+    private bool _slabPending; // ring thread: the slab is registered when the first buffer is lent (Linux)
+
+    /// <summary>
+    /// Ring thread, lending its first buffer: the slab goes into the kernel's table now (pinned once, for the ring's
+    /// life). An application that never lends a buffer pins no slab.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RegisterSlab()
+    {
+        _slabPending = false;
+        _engine.RegisterSlabNow();
+        ExcludeFromInline(); // pinning the slab is the library's work, not the time of the continuation that asked for a buffer
+        ReportRefusals();
     }
 
     private void FreeBuffer(int buffer) => _freeBuffers[_freeBufferCount++] = buffer;

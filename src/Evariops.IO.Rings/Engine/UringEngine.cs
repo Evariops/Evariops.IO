@@ -104,6 +104,7 @@ internal sealed class UringEngine : RingEngine
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _ioWorkers = options.IoWorkersPerRing;
         _registerBuffers = options.RegisteredBuffers;
+        _lazySlab = options.LazySlab;
         try
         {
             if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
@@ -253,7 +254,7 @@ internal sealed class UringEngine : RingEngine
         "io_uring (SINGLE_ISSUER | DEFER_TASKRUN"
         + ((_setupFlags & IORING_SETUP_NO_SQARRAY) != 0 ? ", NO_SQARRAY" : "")
         + (_ringRegistered ? ", registered ring" : "")
-        + (_buffersPerChunk > 0 ? ", registered buffers" : "")
+        + (_buffersPerChunk > 0 || _slabPending ? ", registered buffers" : "") // pending: at the first buffer lent
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
     /// <summary>The ring submits in the same system call as it sleeps: one call per cycle instead of two.</summary>
@@ -396,6 +397,21 @@ internal sealed class UringEngine : RingEngine
 
         int slabRegions = chunks;
         long slabBytes = (long)BufferCount * BufferSize;
+        if (_lazySlab && chunks > 0)
+        {
+            // The slab's places stay empty until the ring lends its first buffer (RegisterSlabNow): an application that
+            // never leases (it reads into its own memory) pins no slab, and keeps its locked memory for its own blocks
+            _slabTable = table[..chunks];
+            _slabPerChunk = perChunk;
+            for (int c = 0; c < chunks; c++)
+                table[c] = default;
+            if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
+                return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
+            _slabPending = true;
+            InitCallerSlots(chunks);
+            return;
+        }
+
         if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
         {
             int errno = Marshal.GetLastPInvokeError();
@@ -411,12 +427,48 @@ internal sealed class UringEngine : RingEngine
         }
 
         _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
+        InitCallerSlots(slabRegions);
+    }
+
+    /// <summary>The places of caller memory, after the <paramref name="slabRegions"/> places of the slab.</summary>
+    private void InitCallerSlots(int slabRegions)
+    {
         _callerLengths = new int[slabRegions + CallerSlots];
         int[] free = new int[CallerSlots];
         for (int i = 0; i < CallerSlots; i++)
             free[i] = slabRegions + CallerSlots - 1 - i; // the lowest index on top
         _callerFreeCount = CallerSlots;
         _callerFree = free;
+    }
+
+    private readonly bool _lazySlab;
+    private bool _slabPending;     // the slab's places are empty until the first lent buffer (RegisterSlabNow)
+    private IoVec[]? _slabTable;   // the slab's regions, to register then
+    private int _slabPerChunk;
+
+    public override bool SlabRegistrationPending => _slabPending;
+
+    /// <summary>Ring thread, before it lends its first buffer: the slab's regions go into their empty places.</summary>
+    public override void RegisterSlabNow()
+    {
+        if (!_slabPending || _slabTable is not { } regions)
+            return;
+        _slabPending = false;
+        long slabBytes = (long)BufferCount * BufferSize;
+        for (int c = 0; c < regions.Length; c++)
+        {
+            int r = UpdateBuffer(c, regions[c].iov_base, (int)regions[c].iov_len);
+            if (r != 1)
+            {
+                for (int done = 0; done < c; done++)
+                    UpdateBuffer(done, 0, 0); // all or nothing: a slab half registered would mix fixed and plain reads
+                CountRefused(slabBytes, $"the ring's buffers: {RegistrationFailure(-r)}");
+                return;
+            }
+        }
+
+        CountRegistered(slabBytes);
+        _buffersPerChunk = _slabPerChunk; // from now on, reads into the slab name their region (READ_FIXED)
     }
 
     /// <summary>
