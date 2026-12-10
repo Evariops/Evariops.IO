@@ -337,11 +337,15 @@ internal static partial class Quick
     {
         long allocated = 0, ops = 1;
         var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
+        long[]? perFlowBefore = null;
+        string? fairness = null;
         return new Setup(() =>
         {
             long allocated0 = GC.GetTotalAllocatedBytes();
             load.Measuring = true;
             long before = load.Total();
+            if (load.Counts.Length >= 8 * 1000)
+                perFlowBefore = (long[])load.Counts.Clone(); // thousands of flows: how evenly the window served them
             beforeSleep?.Invoke();
             if (finished is null)
             {
@@ -357,6 +361,15 @@ internal static partial class Quick
             afterSleep?.Invoke();
             long n = load.Total() - before;
             load.Measuring = false;
+            if (perFlowBefore is not null)
+            {
+                long[] done = new long[perFlowBefore.Length / 8];
+                for (int f = 0; f < done.Length; f++)
+                    done[f] = Volatile.Read(ref load.Counts[f * 8]) - perFlowBefore[f * 8];
+                Array.Sort(done);
+                long At(double q) => done[Math.Min(done.Length - 1, (int)(q * done.Length))];
+                fairness = $"           operations per flow in the window: min {done[0]}, p1 {At(0.01)}, p10 {At(0.10)}, median {At(0.5)}, p90 {At(0.90)}, p99 {At(0.99)}, max {done[^1]}; flows served none: {done.Count(d => d == 0):N0}";
+            }
             allocated = GC.GetTotalAllocatedBytes() - allocated0;
             ops = Math.Max(unit > 0 ? n / unit : n, 1);
             if (unit > 0)
@@ -366,6 +379,8 @@ internal static partial class Quick
         {
             s_allocatedPerOp = allocated / (double)ops;
             latency.Merge(load.MergedLatency());
+            if (fairness is not null)
+                Console.WriteLine(fairness);
             if (s_currentPool is { } current)
             {
                 Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
