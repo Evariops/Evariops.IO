@@ -196,6 +196,9 @@ internal sealed partial class RingThread
     {
         Debug.Assert(IsCurrent);
         int index = _engine.RegisterCallerBuffer(address, length);
+        // Pinning the block's pages is the library's work (milliseconds for an arena of a gigabyte), not the time of the
+        // continuation that issued the operation: excluded, as the open of a ring's handle is
+        ExcludeFromInline();
         if (index < 0)
             ReportRefusals();
         return index;
