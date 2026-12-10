@@ -369,6 +369,13 @@ internal static partial class Quick
                 Array.Sort(done);
                 long At(double q) => done[Math.Min(done.Length - 1, (int)(q * done.Length))];
                 fairness = $"           operations per flow in the window: min {done[0]}, p1 {At(0.01)}, p10 {At(0.10)}, median {At(0.5)}, p90 {At(0.90)}, p99 {At(0.99)}, max {done[^1]}; flows served none: {done.Count(d => d == 0):N0}";
+                if (s_currentPool is { } pool)
+                {
+                    int[] waiting = pool.AllRings.Select(r => r.Waiting).Order().ToArray();
+                    int[] inFlight = pool.AllRings.Select(r => r.InFlight).Order().ToArray();
+                    RingPoolStatistics now = pool.GetStatistics();
+                    fairness += $"; thread pool pending {ThreadPool.PendingWorkItemCount:N0}; waiting in the rings {waiting.Sum():N0} (per ring min {waiting[0]:N0}, median {waiting[waiting.Length / 2]:N0}, max {waiting[^1]:N0}), in flight {inFlight.Sum():N0}; handed over {100.0 * now.HandedOverContinuations / Math.Max(1, now.HandedOverContinuations + now.InlineContinuations):F0} %, faulty methods {pool.Faulty.Count()}, held rings {pool.HeldServiceRings}";
+                }
             }
             allocated = GC.GetTotalAllocatedBytes() - allocated0;
             ops = Math.Max(unit > 0 ? n / unit : n, 1);

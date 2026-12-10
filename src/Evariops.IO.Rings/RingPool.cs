@@ -163,6 +163,12 @@ public sealed record RingPoolOptions
     internal int DirectSlowMicroseconds { get; init; } = 1000;
 
     /// <summary>
+    /// An outside caller whose round-robin ring is behind goes to the next ring when fewer operations wait there
+    /// (RingPool.LessBehind). Internal: for A/B measurements.
+    /// </summary>
+    internal bool BalanceBacklog { get; init; } = true;
+
+    /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
     /// reads into them), and on Linux the RingMemory blocks its operations use. A ring whose registration is refused
     /// (locked memory) does without. Internal: on by default, off for A/B measurements.
@@ -454,6 +460,7 @@ public sealed class RingPool : IAsyncDisposable
         _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
+        _balanceBacklog = Options.BalanceBacklog;
         _regulationPeriod = Stopwatch.Frequency / 50;
         _regulation = new Regulation(_rings.Length) { Time = Stopwatch.GetTimestamp() };
         _regulationSnapshots = new Regulation[_rings.Length];
@@ -1076,7 +1083,25 @@ public sealed class RingPool : IAsyncDisposable
         long held = Volatile.Read(ref _heldServiceRings); // a line nobody writes while every ring serves
         if (held != 0 && k < 64 && (held & (1L << k)) != 0)
             k = NextUnheld(k, active, _rings.Length, held);
-        return _rings[k];
+        RingThread ring = _rings[k];
+        if (_balanceBacklog && active > 1 && ring.Backlog > ring.Depth)
+            ring = LessBehind(ring, k, active);
+        return ring;
+    }
+
+    private readonly bool _balanceBacklog;
+
+    /// <summary>
+    /// The ring the round robin gave is behind (more operations wait in it than it keeps in the kernel): the next active
+    /// ring takes the operation if fewer wait there. Flows resumed inline stay on their ring, and a ring that many of them
+    /// share falls behind while the round robin keeps sending it new work: at 100,000 flows on Windows, one ring had
+    /// 8,705 operations waiting and another 96, and thousands of flows went seconds without a read.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingThread LessBehind(RingThread ring, int k, int active)
+    {
+        RingThread next = _rings[(k + 1) % active];
+        return next.Backlog < ring.Backlog ? next : ring;
     }
 
     /// <summary>
