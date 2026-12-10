@@ -104,6 +104,12 @@ internal sealed partial class RingThread
     /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
     internal long HeldSince => Volatile.Read(ref _shared.HeldSince);
 
+    /// <summary>Service ring: the continuation of ordinary code it runs inline now, or null (any thread: approximate).</summary>
+    internal object? RunningNow => Volatile.Read(ref _shared.HeldBy);
+
+    /// <summary>Whether the ring's thread is in a direct call now: waiting for the device (any thread: approximate).</summary>
+    internal bool InDirectCall => Volatile.Read(ref _shared.InDirectCall) != 0;
+
     /// <summary>
     /// Any thread: reports this code ring if a piece of ring code has held it for longer than <see cref="ReportTicks"/>,
     /// once per piece (whoever looks first), the collector's pauses since the ring's last regulation not counted (as

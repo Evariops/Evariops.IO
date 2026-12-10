@@ -1004,8 +1004,8 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
         bool ReportedWhileHeld()
         {
-            lock (listener.Held)
-                return listener.Held.Exists(h => h.Ongoing);
+            lock (listener.Held) // the listener hears every pool of the process: wait for this code's report
+                return listener.Held.Exists(h => h.Ongoing && h.Code.Contains("HoldsItsServiceRing"));
         }
 
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1021,7 +1021,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         Assert.Equal(0, pool.HeldServiceRings);
         lock (listener.Held)
         {
-            Assert.Contains(listener.Held, h => h.Ongoing);                                         // while it lasted, by a peer
+            Assert.Contains(listener.Held, h => h.Ongoing && h.Code.Contains("HoldsItsServiceRing"));  // while it lasted, by a peer, named
             Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsItsServiceRing")); // and named when it returned
         }
     }

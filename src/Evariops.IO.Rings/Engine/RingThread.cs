@@ -115,7 +115,8 @@ internal sealed partial class RingThread
 
         // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
         [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
-        [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report
+        [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report; on a service ring, the inline continuation running now
+        [FieldOffset(288)] public int InDirectCall;     // 1 while the ring's thread is in a direct call (it waits for the device)
         [FieldOffset(272)] public long ReportedSince;   // the start of the last piece reported while it lasted (once per piece)
         [FieldOffset(280)] public long HoldReports;     // holds reported, by whoever saw them
     }

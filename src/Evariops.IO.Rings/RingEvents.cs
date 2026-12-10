@@ -32,21 +32,38 @@ internal sealed class RingEvents : EventSource
         WriteEvent(1, pool, ring, milliseconds, ongoing, code);
 
     /// <summary>
-    /// Ordinary code resumed on a ring (ResumeMode.Ring) held that ring's thread: the ring's other callers and operations
-    /// waited for it, and the pool routes new operations to the other rings meanwhile. Reported by another ring while it
-    /// lasts (the code is not known then), and by the ring itself, with the code's name, when it returns.
+    /// A service ring's thread was held: the ring's other callers and operations waited, and the pool routes new
+    /// operations to the other rings meanwhile. Reported by another ring while it lasts, and by the ring itself when the
+    /// code returns. What held it: ordinary code resumed on the ring (ResumeMode.Ring), named while it lasts and when it
+    /// returns; a direct call of the ring (a synchronous read or write on a device that does not answer); or no code of the
+    /// application (the library's own work).
     /// <paramref name="issued"/>: operations that code issued on the ring meanwhile; with the ring still held, a synchronous
     /// wait for one of them is likely, which never ends (the ring that would complete it is the one held).
     /// </summary>
     [NonEvent]
-    public void OrdinaryCodeHeld(int pool, int ring, double milliseconds, bool ongoing, object? what, int issued)
+    public void OrdinaryCodeHeld(int pool, int ring, double milliseconds, bool ongoing, object? what, int issued, bool directCall = false)
     {
         if (IsEnabled(EventLevel.Warning, EventKeywords.All))
         {
-            string code = ongoing ? "code, or a direct call of the ring, that has not returned yet (code is named when it returns)" : Describe(what);
-            string hint = ongoing && issued > 0
-                ? $"it issued {issued} operation(s) on this ring meanwhile: a synchronous wait for one of them (.Wait(), .Result) would never end"
-                : "ordinary code must not block nor compute for long after an await, or use ResumeMode.ThreadPool";
+            string code, hint;
+            if (directCall)
+            {
+                code = "a direct call of the ring (a synchronous read or write: the device has not answered yet)";
+                hint = "the device is slow or does not answer; the ring's other operations wait behind it";
+            }
+            else if (what is null)
+            {
+                code = "no code of the application (the library's own work on the ring)";
+                hint = "not a fault of the application's code";
+            }
+            else
+            {
+                code = Describe(what);
+                hint = ongoing && issued > 0
+                    ? $"it issued {issued} operation(s) on this ring meanwhile: a synchronous wait for one of them (.Wait(), .Result) would never end"
+                    : "ordinary code must not block nor compute for long after an await, or use ResumeMode.ThreadPool";
+            }
+
             OrdinaryCodeHeld(pool, ring, milliseconds, ongoing, code, hint);
         }
     }

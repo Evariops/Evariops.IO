@@ -33,7 +33,9 @@ internal sealed partial class RingThread
         if (op.WantsBuffer && op.Buffer < 0)
             op.Buffer = TakeBuffer();
         nint memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
+        Volatile.Write(ref _shared.InDirectCall, 1); // a ring held meanwhile waits for the device, not for code (the watch says so)
         (int hr, int transferred) = Call(op.Kind, handle, memory, op.Offset, op.Length, op.WriteThrough, op.FlushMode);
+        Volatile.Write(ref _shared.InDirectCall, 0);
         ReleaseDirectClaim(); // before the completion: the awaiter it resumes may issue the next direct call
 
         long t1 = Stopwatch.GetTimestamp();

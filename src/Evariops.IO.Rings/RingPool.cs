@@ -720,7 +720,7 @@ public sealed class RingPool : IAsyncDisposable
         {
             _watchReported[i] = true;
             Interlocked.Increment(ref ServiceRingHoldReports);
-            RingEvents.Log.OrdinaryCodeHeld(Id, i, held * 1000.0 / Stopwatch.Frequency, ongoing: true, null, ring.NotSubmitted);
+            RingEvents.Log.OrdinaryCodeHeld(Id, i, held * 1000.0 / Stopwatch.Frequency, ongoing: true, ring.RunningNow, ring.NotSubmitted, ring.InDirectCall);
         }
     }
 

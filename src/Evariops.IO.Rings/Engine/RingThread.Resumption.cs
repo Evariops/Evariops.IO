@@ -131,6 +131,10 @@ internal sealed partial class RingThread
     public void RunInline(Action<object?> continuation, object? state)
     {
         Inlined++;
+        // What runs, for the watch: a ring held by this continuation is reported with its name while it lasts
+        // (RingPool.WatchServiceRing), not only when it returns, which a deadlock never does
+        object? outer = _shared.HeldBy;
+        _shared.HeldBy = state;
         SynchronizationContext.SetSynchronizationContext(null);
         try
         {
@@ -139,6 +143,7 @@ internal sealed partial class RingThread
         finally
         {
             SynchronizationContext.SetSynchronizationContext(_context);
+            _shared.HeldBy = outer;
         }
 
         ResetThreadIfChanged();
