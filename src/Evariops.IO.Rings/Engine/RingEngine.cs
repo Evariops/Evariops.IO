@@ -33,6 +33,19 @@ internal abstract class RingEngine : IDisposable
     internal long KernelCalls;  // system calls that submit or wait
     internal long WaitTimeouts; // waits that ended on their safety timeout instead of a completion or a wake-up
     internal long WakesSent;    // wake-ups sent by other threads (one system call each)
+    internal long SubmitCalls;  // system calls that handed at least one operation to the kernel (worker threads: one per operation)
+    internal long SubmittedOps; // the operations they handed over
+
+    /// <summary>Ring's owner: the kernel took <paramref name="operations"/> operations in one call (none: not a submission).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected void CountSubmitted(int operations)
+    {
+        if (operations > 0)
+        {
+            SubmitCalls++;
+            SubmittedOps += operations;
+        }
+    }
 
     protected RingEngine(int bufferCount, int bufferSize)
     {

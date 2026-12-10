@@ -117,6 +117,9 @@ internal sealed partial class ThreadEngine : RingEngine
 
     public override void Submit()
     {
+        // Each operation is a system call of its own, on a worker: one submission per operation
+        SubmitCalls += _built.Count;
+        SubmittedOps += _built.Count;
         foreach (Work w in _built)
             Workers.Enqueue(_submissions, w);
         _built.Clear();

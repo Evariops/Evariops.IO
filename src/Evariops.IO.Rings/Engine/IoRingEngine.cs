@@ -182,6 +182,7 @@ internal sealed class IoRingEngine : RingEngine
         KernelCalls++;
         int hr = SubmitIoRing(_handle, 0, 0, ref submitted);
         _unsubmitted -= (int)submitted;
+        CountSubmitted((int)submitted);
         ThrowIfFailed(hr);
     }
 

@@ -37,6 +37,9 @@ internal sealed partial class RingThread
         ReleaseDirectClaim(); // before the completion: the awaiter it resumes may issue the next direct call
 
         long t1 = Stopwatch.GetTimestamp();
+        int kind = DirectKind(op.Kind, op.WriteThrough);
+        Volatile.Write(ref DirectCalls[kind], DirectCalls[kind] + 1);
+        Volatile.Write(ref DirectTicks[kind], DirectTicks[kind] + (t1 - t0));
         ExcludeFromCode(t1); // waiting for its own operation, alone on the ring, is not holding the ring (one that never returns shows)
         if (t1 - t0 > _directSlowTicks)
             _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
@@ -120,14 +123,18 @@ internal sealed partial class RingThread
         long t1 = Stopwatch.GetTimestamp();
         if (t1 - t0 > _directSlowTicks)
             Volatile.Write(ref _shared.DirectOffUntil, t1 + Stopwatch.Frequency); // a slow device: the I/O ring for a second
-        Interlocked.Increment(ref _shared.CallerDirectOps);
+        int k = CallerSide + DirectKind(kind, writeThrough);
+        Interlocked.Increment(ref DirectCalls[k]);
+        Interlocked.Add(ref DirectTicks[k], t1 - t0);
         return result;
     }
 
     internal void EndCallerDirect() => Volatile.Write(ref _shared.DirectClaim, 0);
 
     /// <summary>Single operations that callers ran on their own threads (<see cref="CallerDirect"/>).</summary>
-    internal long CallerDirectOps => Volatile.Read(ref _shared.CallerDirectOps);
+    internal long CallerDirectOps =>
+        Volatile.Read(ref DirectCalls[CallerSide]) + Volatile.Read(ref DirectCalls[CallerSide + 1])
+        + Volatile.Read(ref DirectCalls[CallerSide + 2]) + Volatile.Read(ref DirectCalls[CallerSide + 3]);
 
     /// <summary>Whether ordinary callers make the direct calls of this ring themselves.</summary>
     internal bool CallerDirectEnabled => _callerDirect;

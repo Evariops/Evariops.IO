@@ -36,6 +36,28 @@ internal static class RingMetrics
         Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", r => Volatile.Read(ref r.PoolStalls));
         Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", r => r.WaitTimeouts);
 
+        // What the rings ask of the kernel: operations per submission is operations.submitted / submissions
+        Counter("evariops.io.rings.submissions", "{submission}", "System calls that handed operations to the kernel (on worker threads, when io_uring is unavailable: one per operation).", r => r.KernelSubmissions);
+        Counter("evariops.io.rings.operations.submitted", "{operation}", "Operations handed to the kernel by those submissions (direct calls are not among them).", r => r.SubmittedOperations);
+        Counter("evariops.io.rings.kernel_calls", "{call}", "System calls the rings made to submit operations or to wait for them.", r => r.KernelCalls);
+        Counter("evariops.io.rings.wakeups", "{wakeup}", "Wake-ups other threads sent to a sleeping ring (a system call each).", r => r.WakesSent);
+        Counter("evariops.io.rings.sleeps", "{sleep}", "Times a ring thread went to sleep with nothing to do.", r => Volatile.Read(ref r.Sleeps));
+
+        // Direct calls: a single operation run as a synchronous system call, by the ring's thread or by the caller's own
+        // thread, instead of a round trip through the I/O ring. A write through made so lasts as long as the drive makes it.
+        string[] by = ["ring", "caller"];
+        var directSeries = new List<(KeyValuePair<string, object?>[] Tags, int Index)>();
+        for (int side = 0; side < 2; side++)
+        {
+            for (int kind = 0; kind < RingThread.DirectKindNames.Length; kind++)
+                directSeries.Add(([new("evariops.io.rings.direct_call.by", by[side]), new("evariops.io.rings.direct_call.kind", RingThread.DirectKindNames[kind])], side * RingThread.CallerSide + kind));
+        }
+
+        TaggedCounter("evariops.io.rings.direct_calls", "{call}", "Single operations run as a synchronous system call instead of through the I/O ring, by who made the call (ring, caller) and kind (read, write, write_through, flush).",
+            directSeries, (r, i) => Volatile.Read(ref r.DirectCalls[i]));
+        TaggedCounter("evariops.io.rings.direct_calls.time", "ms", "The time those calls took, by who made them and kind: the thread that made one waited for the device meanwhile.",
+            directSeries, (r, i) => Volatile.Read(ref r.DirectTicks[i]) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+
         // Ring code (RingPool.Run): the rings its pieces held
         Counter("evariops.io.rings.ring_code.holds", "{hold}", "Pieces of ring code (started with RingPool.Run) that held their ring for more than 400 µs: blocking or CPU-heavy code.", r => Volatile.Read(ref r.Holds));
         Counter("evariops.io.rings.ring_code.held_time", "ms", "The time ring code held its ring, in pieces of more than 400 µs.", r => Volatile.Read(ref r.HeldTicks) * 1000 / System.Diagnostics.Stopwatch.Frequency);
@@ -86,6 +108,27 @@ internal static class RingMetrics
             var measurements = new Measurement<long>[pools.Length];
             for (int i = 0; i < pools.Length; i++)
                 measurements[i] = new Measurement<long>(value(pools[i]), new KeyValuePair<string, object?>(PoolTag, pools[i].Id));
+            return measurements;
+        }, unit, description);
+
+    /// <summary>A counter with one series per pool and per entry of <paramref name="series"/> (its tags, and the index its value reads).</summary>
+    private static void TaggedCounter(string name, string unit, string description, List<(KeyValuePair<string, object?>[] Tags, int Index)> series, Func<RingThread, int, long> value) =>
+        s_meter.CreateObservableCounter(name, () =>
+        {
+            RingPool[] pools = Volatile.Read(ref s_pools);
+            var measurements = new Measurement<long>[pools.Length * series.Count];
+            int m = 0;
+            foreach (RingPool pool in pools)
+            {
+                foreach ((KeyValuePair<string, object?>[] tags, int index) in series)
+                {
+                    long sum = 0;
+                    foreach (RingThread ring in pool.AllRings)
+                        sum += value(ring, index);
+                    measurements[m++] = new Measurement<long>(sum, [new KeyValuePair<string, object?>(PoolTag, pool.Id), .. tags]);
+                }
+            }
+
             return measurements;
         }, unit, description);
 

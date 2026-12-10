@@ -112,7 +112,6 @@ internal sealed partial class RingThread
         // Direct calls of callers (RingThread.Direct, CallerDirect): written by the thread in such a call
         [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
         [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
-        [FieldOffset(208)] public long CallerDirectOps; // single operations callers ran on their own threads
 
         // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
         [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
@@ -198,6 +197,23 @@ internal sealed partial class RingThread
     internal long PoolStalls;
     internal long DirectOps;
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
+
+    // Direct calls by kind (DirectKind) and by who made them, with their time in Stopwatch ticks: [kind] by the ring
+    // (single writer), [CallerSide + kind] by callers (one at a time per ring, on any thread: atomic). The callers'
+    // entries are 128 bytes from the ring's: never on a line the ring writes.
+    internal const int CallerSide = 16;
+    internal readonly long[] DirectCalls = new long[CallerSide + 4];
+    internal readonly long[] DirectTicks = new long[CallerSide + 4];
+
+    /// <summary>The kinds of direct call, in the order of <see cref="DirectKind"/> (the values of the meter's tag).</summary>
+    internal static readonly string[] DirectKindNames = ["read", "write", "write_through", "flush"];
+
+    internal static int DirectKind(OpKind kind, bool writeThrough) => kind switch
+    {
+        OpKind.Read => 0,
+        OpKind.Write => writeThrough ? 2 : 1,
+        _ => 3,
+    };
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
@@ -294,6 +310,12 @@ internal sealed partial class RingThread
     internal long KernelCalls => Volatile.Read(ref _engine.KernelCalls);
 
     internal long WakesSent => Volatile.Read(ref _engine.WakesSent);
+
+    /// <summary>System calls that handed operations to the kernel (worker threads: one per operation).</summary>
+    internal long KernelSubmissions => Volatile.Read(ref _engine.SubmitCalls);
+
+    /// <summary>The operations those calls handed over.</summary>
+    internal long SubmittedOperations => Volatile.Read(ref _engine.SubmittedOps);
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
 

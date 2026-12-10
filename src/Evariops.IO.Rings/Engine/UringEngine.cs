@@ -558,7 +558,9 @@ internal sealed class UringEngine : RingEngine
     private unsafe void Submitted(int r)
     {
         // What the kernel has not taken yet, read from the ring itself rather than counted: it cannot drift.
+        int before = _unsubmitted;
         _unsubmitted = (int)(_sqLocalTail - Volatile.Read(ref *_sqHead));
+        CountSubmitted(before - _unsubmitted); // a submission in a call that also sleeps or reaps counts too
         if (r == -ETIME)
             return;
         if (r < 0 && r is not (-EAGAIN or -EBUSY or -EINTR))
