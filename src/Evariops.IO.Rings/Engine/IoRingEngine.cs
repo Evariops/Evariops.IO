@@ -141,7 +141,7 @@ internal sealed class IoRingEngine : RingEngine
             {
                 _slabRegistered = cqe.ResultCode >= 0;
                 if (_slabRegistered)
-                    CountRegistered(bytes);
+                    CountSlabRegistered(bytes);
                 else
                     CountRefused(bytes, $"the system refused to register the ring's buffers (0x{cqe.ResultCode:X8})");
             }

@@ -239,6 +239,9 @@ internal sealed partial class RingThread
     /// <summary>Memory this ring has registered with the kernel now (any thread: approximate).</summary>
     internal long RegisteredBytes => Volatile.Read(ref _engine.RegisteredBytes);
 
+    /// <summary>The part of <see cref="RegisteredBytes"/> that is the slab: 0 until it is registered (any thread).</summary>
+    internal long RegisteredSlabBytes => Volatile.Read(ref _engine.RegisteredSlabBytes);
+
     /// <summary>Registrations refused on this ring (any thread).</summary>
     internal long RegistrationsRefused => Volatile.Read(ref _engine.RegistrationsRefused);
 

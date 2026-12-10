@@ -285,8 +285,9 @@ direct call).
   completion usually takes, while rings and processors are to spare. 16 callers: the same throughput as with every
   ring, at a fifth of the CPU. On Windows light load is already served by direct calls, and this brought nothing,
   so it is on for Linux only. The rings it leaves aside are idle: callers' direct calls look for one there.
-- **Registered buffers**: each ring registers a table with the kernel when it starts: its slab, then 1,024 places for
-  caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there, and frees it
+- **Registered buffers**: each ring registers a table with the kernel when it starts: places for its slab, filled when
+  it lends its first buffer (an application that reads only into its own memory pins no slab, and keeps the
+  locked-memory limit for its own blocks), then 1,024 places for caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there, and frees it
   when disposed; reads and writes into registered memory are `READ_FIXED` and `WRITE_FIXED`, whose pages are not
   pinned again for each operation (+29 % for leased reads, +24 % into a `RingMemory`, on a device that answers at
   once). A refusal (locked memory) leaves that ring as it was. The Windows rings register their slab too (+3 to +4 %

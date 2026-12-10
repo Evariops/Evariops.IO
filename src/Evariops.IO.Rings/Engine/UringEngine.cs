@@ -423,7 +423,7 @@ internal sealed class UringEngine : RingEngine
         }
         else if (chunks > 0)
         {
-            CountRegistered(slabBytes);
+            CountSlabRegistered(slabBytes);
         }
 
         _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
@@ -467,7 +467,7 @@ internal sealed class UringEngine : RingEngine
             }
         }
 
-        CountRegistered(slabBytes);
+        CountSlabRegistered(slabBytes);
         _buffersPerChunk = _slabPerChunk; // from now on, reads into the slab name their region (READ_FIXED)
     }
 

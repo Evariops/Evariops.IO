@@ -285,7 +285,7 @@ internal static partial class Quick
                 ((IDisposable)m).Dispose();
         }, note: () =>
         {
-            long registered = pool.AllRings.Sum(r => r.RegisteredBytes), slabs = pool.AllRings.Sum(r => r.SlabBytes);
+            long registered = pool.AllRings.Sum(r => r.RegisteredBytes), slabs = pool.AllRings.Sum(r => r.RegisteredSlabBytes);
             return $" | {pool.RingCount} rings, {pool.Backend.Split('(')[0].Trim()}, registered {registered >> 20} MiB ({(registered - slabs) >> 20} MiB of caller memory), "
                 + $"{pool.AllRings.Sum(r => r.RegistrationsRefused):N0} registrations refused, first operation of every reader within {toSteady:F0} ms";
         });

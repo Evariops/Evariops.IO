@@ -264,6 +264,7 @@ public sealed class MetricsTests : IAsyncLifetime
         for (int i = 0; i < 16; i++)
             await file.ReadAsync(i * 4096L, mine, cts.Token);
         Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
+        Assert.Equal(0, pool.AllRings.Sum(r => r.RegisteredSlabBytes));
 
         for (int i = 0; i < 16; i++)
         {
@@ -272,6 +273,7 @@ public sealed class MetricsTests : IAsyncLifetime
         }
 
         Assert.Equal(32L * 64 * 1024, Collect(pool)["evariops.io.rings.memory.registered"]);
+        Assert.Equal(32L * 64 * 1024, pool.AllRings.Sum(r => r.RegisteredSlabBytes));
         Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registrations_refused"]);
     }
 

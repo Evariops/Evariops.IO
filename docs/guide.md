@@ -124,7 +124,7 @@ library's bench (the `w.` cases, `docs/benchmarks.md`).
 - **Scratch memory.** Read into your own memory (`ReadAsync(offset, memory)`), from a pool of yours. Make the pool one
   `RingMemory` and hand out slices of it: on Linux a ring registers at most 1,024 blocks, and each block it uses costs a
   system call to register and another when it is freed. If you never lease ring buffers, set `Buffers = 0`: no slab of
-  2 MiB per ring. Leases suit a few short-lived reads: their bound is per ring, and a read beyond it waits.
+  2 MiB per ring (on Linux a ring pins its slab only when it lends its first buffer: without leases, none is pinned). Leases suit a few short-lived reads: their bound is per ring, and a read beyond it waits.
 - **A large arena on Linux** (a block cache) is registered by every ring that reads into it, and counted once per ring
   against the locked-memory limit: 1 GiB on 16 rings is 16 GiB. Without `CAP_IPC_LOCK` only the first rings get it;
   the others pin its pages for each read. `evariops.io.rings.memory.registrations_refused` and the event
@@ -403,7 +403,7 @@ nothing for them.
 | `evariops.io.rings.kernel_calls`, `evariops.io.rings.wakeups`, `evariops.io.rings.sleeps` | System calls the rings made to submit or to wait; wake-ups other threads sent to a sleeping ring (a system call each); times a ring went to sleep. |
 | `evariops.io.rings.direct_calls`, `evariops.io.rings.direct_calls.time` | Single operations run as a synchronous system call instead of through the I/O ring, and their time in ms, tagged `evariops.io.rings.direct_call.by` (`ring`: the ring's thread made it; `caller`: your thread did, with `ResumeMode.ThreadPool`) and `evariops.io.rings.direct_call.kind` (`read`, `write`, `write_through`, `flush`). The thread that made one waited for the device meanwhile: a write through made so lasts as long as the drive makes it. |
 | `evariops.io.rings.memory.allocated` | Native memory of the pool, in bytes: its rings' buffers (the leases' slab: `Buffers` × `BufferSize` per ring), its scans' windows, its writers' buffers. |
-| `evariops.io.rings.memory.registered`, `evariops.io.rings.memory.registrations_refused` | Memory the rings have registered with the kernel now, in bytes (their slabs; on Linux the `RingMemory` blocks they used, counted once per ring), and registrations refused (the locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event `MemoryRegistrationRefused` says why, once per pool. |
+| `evariops.io.rings.memory.registered`, `evariops.io.rings.memory.registrations_refused` | Memory the rings have registered with the kernel now, in bytes (their slabs, on Linux once a ring has lent a buffer; on Linux the `RingMemory` blocks they used, counted once per ring), and registrations refused (the locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event `MemoryRegistrationRefused` says why, once per pool. |
 | `evariops.io.rings.memory.ring_memory` | Bytes of `RingMemory` blocks allocated and not disposed, in the process (no pool tag: they belong to none). |
 | `evariops.io.rings.files.handles` | Windows: handles the rings opened for the pool's files beyond each file's own (a file object per ring that reaches a file after its first 256 operations, and one or two for direct calls), open now. Thousands of files kept open on 32 rings make tens of thousands of handles: fewer rings, fewer handles. |
 | `evariops.io.rings.files.registered`, `evariops.io.rings.files.registrations_refused` | Linux: files registered in the rings' tables (1,024 places per ring), counted once per ring, and files a ring could not register (they work through their descriptor, without the gain). |
@@ -481,7 +481,7 @@ With no listener at all, a dump shows the same: a thread named `Evariops.IO ring
   `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
   to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,
   `io_uring_enter` and `io_uring_register` to get the rings.
-- Linux, locked memory: each ring pins its buffers (`Buffers` × `BufferSize`, 2 MiB by default) and the `RingMemory`
-  blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
+- Linux, locked memory: each ring pins its buffers (`Buffers` × `BufferSize`, 2 MiB by default) when it lends the
+  first of them, and the `RingMemory` blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
   without registration (`RingPool.Backend` says "registered buffers" when it has them), and its reads cost a little
   more. Raise the limit (`LimitMEMLOCK=` in systemd, `--ulimit memlock=` in Docker) for many rings.

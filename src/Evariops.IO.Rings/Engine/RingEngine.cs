@@ -50,6 +50,15 @@ internal abstract class RingEngine : IDisposable
     /// <summary>Ring's owner: <paramref name="bytes"/> more (or fewer) are registered with the kernel.</summary>
     protected void CountRegistered(long bytes) => Volatile.Write(ref RegisteredBytes, RegisteredBytes + bytes);
 
+    /// <summary>Ring's owner: the slab is registered (<paramref name="bytes"/>), counted with the rest and on its own.</summary>
+    protected void CountSlabRegistered(long bytes)
+    {
+        CountRegistered(bytes);
+        Volatile.Write(ref RegisteredSlabBytes, bytes);
+    }
+
+    internal long RegisteredSlabBytes; // the part of RegisteredBytes that is the slab (0 until it is registered)
+
     /// <summary>The bytes of the slab while it is allocated (any thread).</summary>
     public long SlabBytes => Volatile.Read(ref _slab) != 0 ? (long)_bufferCount * _bufferSize : 0;
 
