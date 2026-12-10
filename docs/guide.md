@@ -170,6 +170,7 @@ block of code with `pool.Run` ([spec-ring-code.md](spec-ring-code.md)):
 | A synchronous wait for an operation of the same pool | can deadlock that ring: detected, routed around, reported; the flows already on it stay blocked | harmless | deadlocks its ring: never write it (`EVA1003` catches what it sees) |
 | Reported by | `OrdinaryCodeHeld`, `ordinary_code.*` | `ordinary_code.handed_over`, `thread_pool.stalls` | `RingCodeHeld`, `ring_code.*` |
 | For | all code, by default | code after its awaits that the application does not control, or a latency that must not depend on the neighbours | hot paths that only await I/O |
+| By the shape of the load | many light flows | any load, at a thread hop per completion | a flow that keeps many operations in flight, a device that answers at once, a very large number of flows on Windows; not medium concurrency on Linux (23 µs of CPU per read against 4.8 at 16 flows) |
 
 `RingPool.Shared` resumes ordinary code on the ring. To choose the thread pool, create a pool with that option and
 pass it to `RingFile.Open(..., pool: pool)`. `pool.Run` exists in both kinds of pool, and its code behaves the same in

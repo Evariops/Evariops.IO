@@ -56,9 +56,11 @@ operation.
 Windows: an NVMe drive (PCIe 5.0) with BitLocker and an endpoint security agent. Linux: WSL 2 on the same machine,
 with a RAM-backed device that has a 50 µs latency, so those numbers show the software path rather than a drive.
 Against DiskSpd, the native tool, on the same file: the same CPU per read within a few µs, and as much throughput or
-more. Evariops.IO.Rings does not win everywhere: durable commits on Windows (1 to 11 % below a tuned .NET), several
-deep flows of ordinary code (start them with `pool.Run`), a pool limited to a few rings with code that computes after
-its awaits. [docs/performance.md](docs/performance.md) has every method, both tables per system, the losses and the
+more. At one and sixteen callers the CPU saved comes mostly from not taking .NET's asynchronous path (the library makes
+a synchronous call for a caller alone on its ring), not from the ring itself. Evariops.IO.Rings does not win everywhere:
+its latency tail on Windows (p99 at 100,000 callers 609 ms against 298 ms, and some of those callers wait seconds;
+ring code serves them evenly), durable commits on Windows (1 to 11 % below a tuned .NET), several deep flows of
+ordinary code (start them with `pool.Run`), a pool limited to a few rings with code that computes after its awaits. [docs/performance.md](docs/performance.md) has every method, both tables per system, the losses and the
 method; [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
 
 ## Is it for you?
@@ -66,6 +68,10 @@ method; [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code
 Evariops.IO.Rings pays off for code that does a lot of disk I/O: a database or a storage engine, an index, a log, a file
 server, a pipeline that reads large files. It also helps any service whose thread pool is under pressure, since its
 I/O no longer waits for a pool worker.
+
+Which mode for which load: many light flows, the default; a flow that keeps many operations in flight, or a device that
+answers at once, ring code (`pool.Run`); code after its awaits that you do not control, `ResumeMode.ThreadPool`. It is
+built for unbuffered I/O into aligned memory: data that is already in the system cache is off target.
 
 It is not for you if:
 
@@ -79,7 +85,7 @@ It is not for you if:
 
 - .NET 8, 10 or 11, 64-bit.
 - Windows 11 24H2 or later, or Windows Server 2025 (I/O ring version 4).
-- Linux 6.1 or later, on x64 or arm64; 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
+- Linux 6.1 or later, on x64 (arm64 builds but has not run yet); 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.
 

@@ -29,6 +29,15 @@ the p50 of an operation.
 | Ordinary code, resumed on the thread pool | `new RingPoolOptions { Resume = ResumeMode.ThreadPool }` | always on the thread pool, as .NET's own file I/O |
 | Ring code | `pool.Run(async () => ...)` | always on the same ring |
 
+Which mode for which load: many light flows, the default; a flow that keeps many operations in flight, or a device that
+answers at once, ring code. Ring code is not best everywhere: on Linux at medium concurrency it costs more CPU per read
+(23 µs against 4.8 for the default at 16 flows), and on Windows its p99 is higher where cores are shared (see the
+losses). The library is built for unbuffered I/O into aligned memory: data already in the system cache is off target.
+
+**Where the CPU saved at one and sixteen flows comes from**: the library makes a synchronous call for a flow alone on
+its ring (Windows), or gathers the flows on few rings (Linux, adaptive rings). The gain measures what .NET's asynchronous
+path costs, not the ring: on the ring's own path, at 256 flows on Windows, the library saves 8 % of the CPU per read.
+
 ## How each column makes its call
 
 A *flow* keeps Q operations in flight: it issues them, awaits the oldest, checks the block (its first 8 bytes are its
@@ -296,6 +305,14 @@ pool and the next read comes back through a ring). With few rings, the default g
 
 ## Where Evariops.IO.Rings does not win
 
+- **Latency tails on Windows, the default mode against the tuned .NET** (p99, µs): 100,000 flows 609,000 against
+  298,000; 256 writers 4,659 against 2,842; 256 committers 4,659 against 1,037; 64 committers 317 against 214. At
+  100,000 flows the flows are not served evenly either: when the async method they share is handed to the thread pool
+  after a long hold, the pool falls behind and part of the flows waits seconds (from none to 64,000 flows of 100,000
+  without a read in 3 s, over eight runs); ring code serves every flow about as often (p99 1.4 to 1.6 times the mean
+  cycle). On Linux the default mode is even (1.5 to 1.8 times).
+- **Ring code is not the best mode everywhere**: on Windows at 256 flows its p99 is 2.5 to 2.8 times the tuned .NET's
+  with no work at all (3,098 µs against 1,267; the default mode 858). The cause is not established yet.
 - **Several deep flows of ordinary code** (16 flows keeping 32 reads in flight each): 352K reads/s on Windows (bimodal)
   against 776K for the tuned .NET; 563K against 289K on Linux, but 3.3M against 5.6M on a device without latency.
   As ring code (`pool.Run`): 869K, 1.33M and 17.6M.
@@ -342,6 +359,12 @@ pool and the next read comes back through a ring). With few rings, the default g
   workers on Linux) plus the machine's interrupt time, measured from a thread at the highest priority.
 - **Native tools**: DiskSpd 2.x (from CrystalDiskMark 9.0.1) on Windows, fio 3.36 on Linux, with the same shapes; their
   CPU is their process's, measured from outside.
+- **How the references are built, and what that does to the comparison** (until the references of the next campaign):
+  the tuned .NET writes through one handle shared by its flows, and NTFS serializes writes per file object, which
+  lowers it at 256 writers; on Linux the tuned .NET is bound by its thread pool at 256 flows; fio submits one request
+  per system call here, where the library batches; the work-table cells at 1.00× were measured on a machine saturated
+  by the case itself (29 to 31 cores busy of 32); on Linux the CPU per operation includes what a sleep and a wake-up
+  cost in the VM (about 20 µs); two runs from files in a different state (cached, preallocated) differed by up to 40 %.
 - **Reproduce**: `tools\options.ps1 -Variants "w=" -Cases m. -Passes 3 -Seconds 3` (Windows) or
   `CASES=m. VARIANTS='w=' tools/linux/options.sh` (Linux), then `tools\tables.ps1` on the result folders;
   `tools\diskspd.ps1 -Shapes m` and `SHAPES=m tools/linux/fio-shapes.sh` for the native rows.

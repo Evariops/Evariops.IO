@@ -178,6 +178,10 @@ lookups), gets nothing from an I/O ring: there is nothing to batch it with. Such
 a file handle of a ring. The thread is woken by the kernel inside the call, as a thread blocked in `WriteFile` would
 be, instead of going through the ring and two wake-ups.
 
+What it is worth, read right: at one and sixteen flows, most of the CPU the library saves against .NET comes from this
+synchronous call on the thread that waits (Windows), or from gathering the flows on few rings (Linux): it measures what
+.NET's asynchronous path costs, not the ring. On the ring's own path, at 256 flows on Windows, the saving is 8 %.
+
 - **Code on a ring**: its ring makes the call on its thread, after five such operations in a row. Durable 4 KiB
   commits from one writer went from 22.7K/s at a p50 of 43 µs to 25.0K/s at 33 µs, against 26.6K/s for the
   synchronous .NET API.
@@ -275,7 +279,8 @@ direct call).
 
 - **Raw system calls**: io_uring is driven directly, with the rings mapped into the process: no liburing, no
   native dependency. The rings are the only place of the library that dereferences pointers on the I/O path.
-  x64 and arm64 only: the io_uring calls have the same numbers everywhere, but futex and `O_DIRECT` do not.
+  x64 and arm64 only: the io_uring calls have the same numbers everywhere, but futex and `O_DIRECT` do not. arm64 builds and has
+  not run yet.
 - **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN`, plus `NO_SQARRAY` when the kernel has it. Completions are posted only
   when the ring thread asks for them, in batches, on its own processor. The cooperative and interrupt-driven modes
   measured the same in a VM.
@@ -304,7 +309,7 @@ direct call).
   above normal; silently refused without `CAP_SYS_NICE`).
 - **Writes that extend a file** cannot be issued without blocking: the kernel hands them to a worker thread.
   `RingWriter` extends a growing file ahead of its writes and sets the exact length at the end (new 512 MiB files:
-  10.6 to 11.1 GB/s against 6.7). `TrySetValidLength` writes zeroed extents so that later write-through writes are
+  10.6 to 11.1 GB/s against 6.7; punts to a worker from 1.00 to 0.11 per write, +31 to +83 % throughput). `TrySetValidLength` writes zeroed extents so that later write-through writes are
   single FUA writes.
 - **Errors** keep their Windows HRESULTs where the library gives them a meaning (end of file, cancellation); other
   `errno` values arrive as `0xA000xxxx` with the Linux message.
@@ -329,10 +334,12 @@ The `def.*` benchmark cases redo the sweeps.
 | Ring thread priority | Above normal | Next to a busy thread pool, 716K against 601K reads/s; p99 with CPU-heavy consumers halved; no difference on an idle machine. |
 | Routing of outside callers | Round robin | Binding a caller's thread to a ring loads rings unequally (157K against 53K completions on two rings): round robin had 1.7 to 3.7 times the throughput. |
 | Share mode of a written file | `ReadWrite` | Lets each ring have its own file object: 484K against 237K writes/s from 256 writers. |
-| Scan read-ahead | Adaptive, 128 KiB to 4 x 4 MiB | Fast consumers get large requests, slow ones keep memory low. |
+| Scan read-ahead | Adaptive, 128 KiB to 4 x 4 MiB | Fast consumers get large requests, slow ones keep memory low: a fast consumer pays 60 µs of CPU per MiB with the large chunks against 150 with 256 KiB ones; a slow one keeps a quarter of a megabyte. |
+| Scatter reads (`ReadScatterAsync`) | One request for contiguous pages into separate buffers | 16 pages read 8 times faster than 16 separate reads, at a sixth of the CPU per page, without the copy of one large read. |
 | `RingWriter` rings | 2 | See above: one ring is the bottleneck on Windows. |
 | `FlushAsync` | FlushFileBuffers on Windows, fdatasync on Linux | Write + flush commits on XFS: fdatasync made 4 to 8 % more than fsync, for 8 to 10 % less CPU and half the p99. On NTFS the minimal-metadata flush made 7 % more with 64 committers and the same with 1 or 16, and FlushFileBuffers works on every file system. A data-only flush (`FILE_FLUSH_DATA`) does not empty the drive's cache: ten times the commits, and not durable. |
-| `QueueLimit` | None | The right bound is the latency the application accepts. |
+| `QueueLimit` | None | The right bound is the latency the application accepts. Without one, 100,000 waiting callers cost about 20 MB and no throughput, and each waits about 100 ms. |
+| `Resume` | `ResumeMode.Ring` | Short code after an await runs without a thread hop. `ResumeMode.ThreadPool` pays one per completion: 29 % fewer reads at 256 callers on Windows (NVMe), 14 to 18 % on Linux, about 40 % at 16 callers on a device that answers at once. |
 
 ## Measured and dropped
 

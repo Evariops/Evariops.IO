@@ -68,10 +68,9 @@ internal enum ExternalContinuations
 public sealed record RingPoolOptions
 {
     /// <summary>
-    /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32. The kernel
-    /// path of an I/O costs several µs, so throughput scales with rings, not with queue depth (measured from
-    /// thread-pool callers on 16 cores / 32 threads: 881K reads/s with 16 rings, 1.10M with 32, at the same
-    /// CPU per read). An idle ring costs a sleeping thread. At most 64.
+    /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32: the kernel path of an
+    /// I/O costs several microseconds, so throughput scales with rings rather than with queue depth. An idle ring costs a
+    /// sleeping thread. Use fewer when the application computes beside its I/O (docs/guide.md). At most 64.
     /// </summary>
     public int Rings { get; init; }
 
@@ -83,9 +82,8 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Maximum operations a ring keeps in the kernel; the rest wait their turn in the ring, first in first out.
-    /// Default 64. Deeper queues did not add throughput on a fast NVMe (a ring is bound by its thread: 142K
-    /// reads/s from depth 32 to 128) and made overload worse (4096 callers: p99 of 29 ms at 32, 48 ms at 128,
-    /// 123 ms at 256). Raise it for devices with a latency of a millisecond or more.
+    /// Default 64: deeper queues add no throughput on a fast drive and lengthen the tail under overload
+    /// (docs/design.md, Defaults). Raise it for devices with a latency of a millisecond or more.
     /// </summary>
     public int Depth { get; init; } = 64;
 
@@ -94,8 +92,8 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Ring-owned buffers per ring, the memory behind leases: how many leases a ring can have out at once.
-    /// Default 32 (16 to 128 measured the same; with 8, callers wait for buffers). Their pages are only
-    /// committed when first used.
+    /// Default 32 (docs/design.md, Defaults). Their pages are only committed when first used. Set 0 if you never
+    /// lease a buffer.
     /// </summary>
     public int Buffers { get; init; } = 32;
 
@@ -103,7 +101,7 @@ public sealed record RingPoolOptions
     /// Admission control: operations that may wait for one ring, beyond the <see cref="Depth"/> it keeps in
     /// the kernel. An operation issued while that many already wait is refused with
     /// <see cref="RingOverloadedException"/> instead of queued. Default 0: no limit, every operation waits its
-    /// turn (100,000 waiting callers cost about 20 MB and no throughput, but each waits 100 ms). With a limit,
+    /// turn, and the wait grows with the backlog (docs/design.md, Defaults). With a limit,
     /// the latency of what is accepted stays near (Depth + QueueLimit) / throughput of a ring. Scans and
     /// writers are not subject to it: their windows bound them.
     /// </summary>
@@ -115,8 +113,7 @@ public sealed record RingPoolOptions
     /// long is moved to the thread pool and reported, after it held that ring once (docs/guide.md, "Where your code
     /// runs"). <see cref="ResumeMode.ThreadPool"/>: always on the thread pool, as .NET's own file I/O does; no caller can
     /// then delay another, and code that waits synchronously for an operation of this pool cannot deadlock a ring; each
-    /// completion costs a thread hop: measured, 29 % fewer reads at 256 callers on Windows (NVMe), 14 % to 18 % on Linux,
-    /// about 40 % at 16 callers on a device that answers at once. <see cref="RingPool.Shared"/> uses the default: to
+    /// completion costs a thread hop (what it costs: docs/design.md, Defaults). <see cref="RingPool.Shared"/> uses the default: to
     /// choose, create a pool and pass it to <see cref="RingFile.Open"/>. Code started with
     /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its own ring, in both modes.
     /// </summary>

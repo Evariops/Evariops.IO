@@ -28,10 +28,10 @@ internal enum FlushMode
 
 /// <summary>
 /// A file driven by a <see cref="RingPool"/>. Every data operation is asynchronous and allocation-free in
-/// steady state. Called from code that lives on a ring (see <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>), an
-/// operation is built directly into that ring and its awaiter resumes inline on completion; called from any other
-/// thread, it is handed to a ring and resumes on the thread pool, or, alone on an idle ring, it is a synchronous
-/// call on the calling thread that completes before it returns.
+/// steady state. Where the code after an <c>await</c> resumes depends on the mode: code that lives on a ring (see
+/// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>) always resumes on its ring; ordinary code resumes on the ring that
+/// completed the operation while it is short, and on the thread pool otherwise (<see cref="ResumeMode.Ring"/>, the
+/// default), or always on the thread pool (<see cref="ResumeMode.ThreadPool"/>).
 /// </summary>
 /// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
 public sealed class RingFile : IDisposable
@@ -277,9 +277,8 @@ public sealed class RingFile : IDisposable
     /// <param name="share">
     /// What other handles may do. Default: <see cref="FileShare.Read"/> for a file opened for reading,
     /// <see cref="FileShare.ReadWrite"/> for a file opened for writing. A ring can only have its own file
-    /// object when the share mode allows the file's own access, and writes through one file object serialize
-    /// in the kernel (measured with 256 writers: 484K writes/s with ReadWrite, 237K with Read).
-    /// Linux has no share modes: ignored there (every ring uses the descriptor of the file: measured as fast as one per ring).
+    /// object when the share mode allows the file's own access, and writes through one file object serialize in the
+    /// kernel (docs/design.md, Defaults). Linux has no share modes: ignored there.
     /// </param>
     /// <param name="buffered">
     /// Use the OS file cache. Default false: the cache is bypassed (FILE_FLAG_NO_BUFFERING, O_DIRECT on Linux), and
@@ -582,7 +581,7 @@ public sealed class RingFile : IDisposable
     /// (an elevated administrator), returns false when it is not available. Linux: the new range is written with
     /// zeros (FALLOC_FL_WRITE_ZEROES when the kernel and the device offer it, otherwise an actual pass of zeros,
     /// about a second per few GB): write-through writes into it then complete as a single FUA write, without
-    /// a flush or a worker thread (measured: 1.5 to 1.8 times the commits of a write followed by FlushAsync).
+    /// a flush or a worker thread (docs/guide.md, Durable writes on Linux).
     /// </summary>
     /// <remarks>
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.
@@ -769,8 +768,8 @@ public sealed class RingFile : IDisposable
 
     /// <summary>
     /// Reads <c>pages.Length</c> contiguous 4 KiB pages starting at <paramref name="offset"/>, each into its own
-    /// page buffer, in one operation (scatter). Measured: 16 pages read 8x faster, at 6x less CPU per page, than
-    /// 16 separate reads, and without the copy of a single large read. Unbuffered files only.
+    /// page buffer, in one operation (scatter): far cheaper than separate reads, and without the copy of a single large
+    /// read. Unbuffered files only.
     /// </summary>
     /// <param name="offset">File offset of the first page (sector-aligned).</param>
     /// <param name="pages">Destination pages: exactly 4096 bytes each and 4 KiB-aligned (slices of <see cref="RingMemory"/>).</param>
@@ -837,8 +836,8 @@ public sealed class RingFile : IDisposable
     /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until the next
     /// iteration. The scan reads into its own window of chunks, not into the pool's lease buffers, and its read-ahead
     /// follows the consumer: chunks grow from 128 KiB to 4 MiB, and from one to four in flight, each time the consumer
-    /// has to wait for the device (a fast consumer pays 60 µs of CPU per MiB instead of 150 with 256 KiB chunks; a slow
-    /// one keeps a quarter of a megabyte). A range of at most 1 MiB (a small file) is read in one request.
+    /// has to wait for the device: a fast consumer gets large requests, a slow one keeps little memory in flight. A range
+    /// of at most 1 MiB (a small file) is read in one request.
     /// </summary>
     /// <param name="offset">File offset of the first byte (sector-aligned for unbuffered files).</param>
     /// <param name="length">Bytes to read (default: up to the end of the file).</param>
@@ -853,9 +852,8 @@ public sealed class RingFile : IDisposable
         new(this, default, chunkSize, start, end, scan: true, cancellationToken: default);
 
     /// <summary>
-    /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings
-    /// (BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device: rewrite from
-    /// thread-pool code 11.6 GB/s with 1 ring, 12.2 with 2 or 4).
+    /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings (on
+    /// Windows, BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device).
     /// </summary>
     /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
     public RingWriter CreateWriter(long offset = 0) => new(this, offset, parallelism: 2, bufferCount: 8, bufferSize: 0);
