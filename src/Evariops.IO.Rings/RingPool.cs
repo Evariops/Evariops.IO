@@ -222,9 +222,13 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Each ring opens its own handle of a file (Windows) or registers it (Linux) once the file has seen 256 operations at
-    /// this rate or more, in operations per second (0: after its first 256 operations, whatever their pace).
+    /// this rate or more, in operations per second (0: after its first 256 operations, whatever their pace). Windows,
+    /// 32 rings, 128 callers: after 256 operations, 2,048 files read at random cost 80,000 handles and read 776K blocks/s
+    /// at 31.5 µs of CPU each; at 25,600/s none of them earns its handles, 978K at 23.5 µs; written at random, 431K at
+    /// 51 µs against 551K at 36.5 µs. A single file read or written by 256 flows still gets them at once. Internal: for
+    /// A/B measurements.
     /// </summary>
-    internal int OwnHandlesRate { get; init; }
+    internal int OwnHandlesRate { get; init; } = 25_600;
 
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }

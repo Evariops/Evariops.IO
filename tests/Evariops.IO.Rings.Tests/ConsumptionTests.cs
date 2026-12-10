@@ -494,27 +494,41 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task In_the_adaptive_mode_a_compilation_during_an_inline_continuation_is_not_charged_to_it()
     {
-        Action[] methods = Enumerable.Range(0, 6).Select(LargeMethod).ToArray(); // built here: only compiled on the ring
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
-        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
-        using RingMemory memory = RingMemory.Allocate(4096);
+        string path = NewContentFile(1 << 20);
         int onRing = 0;
         TimeSpan compiled = default, wall = default;
-        await Task.Run(async () =>
+
+        // The same code once first, on a pool of its own: the first resumption of this code on a ring does more than
+        // compile (types to load), which is not what this test is about
+        await using (RingPool warm = new(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive)))
+            await CompileOnTheRing(warm, [LargeMethod(-1)]);
+        onRing = 0;
+        compiled = wall = default;
+
+        Action[] methods = Enumerable.Range(0, 6).Select(LargeMethod).ToArray(); // built here: only compiled on the ring
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        await CompileOnTheRing(pool, methods);
+
+        async Task CompileOnTheRing(RingPool on, Action[] toCompile)
         {
-            for (int i = 0; i < 64 && onRing < methods.Length; i++)
+            using RingFile file = RingFile.Open(path, pool: on);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            await Task.Run(async () =>
             {
-                await file.ReadAsync(i % 256 * 4096L, memory.Memory);
-                if (RingPool.IsOnRingThread)
+                for (int i = 0; i < 64 && onRing < toCompile.Length; i++)
                 {
-                    TimeSpan before = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
-                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                    methods[onRing++](); // its first call: compiled now, on the ring's thread
-                    wall += System.Diagnostics.Stopwatch.GetElapsedTime(start);
-                    compiled += System.Runtime.JitInfo.GetCompilationTime(currentThread: true) - before;
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    if (RingPool.IsOnRingThread)
+                    {
+                        TimeSpan before = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
+                        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                        toCompile[onRing++](); // its first call: compiled now, on the ring's thread
+                        wall += System.Diagnostics.Stopwatch.GetElapsedTime(start);
+                        compiled += System.Runtime.JitInfo.GetCompilationTime(currentThread: true) - before;
+                    }
                 }
-            }
-        });
+            });
+        }
 
         Assert.True(onRing >= 4, $"only {onRing} continuations ran on the ring");
         Assert.True(wall > TimeSpan.FromMilliseconds(1) && compiled > wall * 0.8, $"precondition: {compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms");

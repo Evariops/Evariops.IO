@@ -47,8 +47,10 @@ public sealed class RingFile : IDisposable
     // open per ring on a file that stays, not on one that is read once (an open per ring and per file made a
     // 64 KiB file cost up to 31 % more than with .NET). So a file keeps one handle for its first operations, and
     // each ring opens its own after that: a file read or written a little (a small file written once from the thread
-    // pool) pays no open per ring, and one written a lot gets the measured gain. When the share mode forbids
-    // reopening, every ring uses the main handle.
+    // pool) pays no open per ring, and one written a lot gets the measured gain. "A lot" is a rate, not a count: after a
+    // count, every file of a long run ends with a handle per ring (Cadastre: 80,000), and many files each used a little
+    // read and wrote slower that way (RingPoolOptions.OwnHandlesRate). When the share mode forbids reopening, every ring
+    // uses the main handle.
     private readonly uint _access;
     private readonly uint _share;
     private readonly uint _flags;
@@ -142,12 +144,15 @@ public sealed class RingFile : IDisposable
     }
 
     private bool _hot;            // the file earned the rings' own handles (counted without care for other rings, as below)
+    private bool _used;           // the file has seen OwnHandlesAfter operations, at any pace: the rings' direct calls may open their handles
     private long _windowStart;    // when the current count of OwnHandlesAfter operations began
 
     /// <summary>
     /// One more operation through the main handle: true when it makes the file hot, its rings then opening their own
     /// handles. <paramref name="rate"/> 0: after <see cref="OwnHandlesAfter"/> operations; otherwise only if they came at
     /// <paramref name="rate"/> per second or more (the count starts again otherwise). One clock read per count.
+    /// A direct call needs only the count: a flow alone on its ring reads one block at a time, slower than any rate of a
+    /// hot file until its direct calls start, and it is the one that needs them.
     /// </summary>
     private bool BecomesHot(int rate)
     {
@@ -156,6 +161,8 @@ public sealed class RingFile : IDisposable
             _windowStart = Stopwatch.GetTimestamp();
         if (seen <= OwnHandlesAfter)
             return false;
+        if (!_used)
+            Volatile.Write(ref _used, true);
         if (rate > 0 && Stopwatch.GetTimestamp() - _windowStart > Stopwatch.Frequency * OwnHandlesAfter / rate)
         {
             _operationsBeforeOwnHandles = 0;
@@ -197,7 +204,7 @@ public sealed class RingFile : IDisposable
         // a file-system filter). Not for a file that sees few operations: until the rings open their own handles, the
         // I/O ring. A direct call counts towards that too (HandleFor), so the opens happen at a known point.
         HandleFor(ring);
-        if (!_hot)
+        if (!_used)
             return 0;
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
@@ -219,7 +226,7 @@ public sealed class RingFile : IDisposable
             return 0;
         if (OperatingSystem.IsLinux())
             return _access == 0 || ring.Pool != Pool ? 0 : _handle; // positional calls on any descriptor, from any thread
-        if (!Volatile.Read(ref _hot))
+        if (!Volatile.Read(ref _used))
             return 0;
         nint[]? handles = Volatile.Read(ref _directHandles);
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
