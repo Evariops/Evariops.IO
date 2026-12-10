@@ -397,12 +397,22 @@ public sealed class RingFileTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096 }.With(ExternalContinuations.Inline));
         using RingFile file = RingFile.Open(NewContentFile(64 * 1024), pool: pool);
-        bool onRing = await Task.Run(async () =>
+        // Only a read that the caller waited for has a continuation to move: one complete before its await (the ring was
+        // faster than the caller, seen once under the full suite's load) goes on synchronously where it started
+        bool? onRing = await Task.Run(async () =>
         {
-            using IoLease lease = await file.ReadAsync(0, 4096);
-            return RingPool.IsOnRingThread;
+            for (int i = 0; i < 100; i++)
+            {
+                ValueTask<IoLease> read = file.ReadAsync(0, 4096);
+                bool waits = !read.IsCompleted;
+                using IoLease lease = await read;
+                if (waits)
+                    return RingPool.IsOnRingThread;
+            }
+
+            return (bool?)null;
         });
-        Assert.True(onRing);
+        Assert.True(onRing == true, $"on the ring: {onRing?.ToString() ?? "no read waited"}");
     }
 
     [Fact]
