@@ -26,6 +26,16 @@ internal static partial class Quick
                         yield return new($"{head}.r{rings}.ring", $"{what}, {(rings == 0 ? "default rings" : $"{rings} rings")} · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, callers, work, rings));
                 }
 
+        // Rare long continuations behind a shared I/O port: 256 callers read through one async method; a background flow
+        // reads through the same method (or one of its own) and computes 0.6 ms after each read, 30 ms once in a hundred
+        foreach (int rings in new[] { 0, 16, 4 })
+        {
+            string r = rings == 0 ? "default rings" : $"{rings} rings";
+            yield return new($"w.port.r{rings}.alone", $"256 callers through one I/O method, {r}, nothing else · {WayName(Way.Ring)}", () => SharedPort(rings, background: 0));
+            yield return new($"w.port.r{rings}.shared", $"the same, and a background flow through that method that computes 0.6 ms (30 ms once in 100) · {WayName(Way.Ring)}", () => SharedPort(rings, background: 1));
+            yield return new($"w.port.r{rings}.own", $"the same, the background flow through a method of its own · {WayName(Way.Ring)}", () => SharedPort(rings, background: 2));
+        }
+
         foreach (int writers in new[] { 1, 16, 128, 1024 })
         {
             foreach (Way way in journal)
@@ -131,6 +141,77 @@ internal static partial class Quick
             }
 
             Interlocked.Add(ref load.Checksum, sum);
+        }
+    }
+
+    // =============================================================================================
+    // A shared I/O port
+    // =============================================================================================
+
+    /// <summary>An application's I/O port: every read of the application goes through it (Cadastre's blob store).</summary>
+    private static async ValueTask<int> ReadThroughPort(RingFile file, long offset, Memory<byte> destination) =>
+        await file.ReadAsync(offset, destination);
+
+    /// <summary>The same port, another method: another key for the library's table of methods handed over.</summary>
+    private static async ValueTask<int> ReadThroughOwnPort(RingFile file, long offset, Memory<byte> destination) =>
+        await file.ReadAsync(offset, destination);
+
+    /// <param name="background">0: none; 1: through the callers' method; 2: through a method of its own.</param>
+    private static Setup SharedPort(int rings, int background)
+    {
+        const int Callers = 256;
+        RingPool pool = NewPool(new RingPoolOptions { Rings = rings });
+        RingFile file = RingFile.Open(s_data, pool: pool);
+        var load = new Workload(Callers);
+        long[] offsets = s_offsets;
+        Task all = Task.WhenAll(Enumerable.Range(0, Callers).Select(w => Task.Run(() => Caller(w))));
+        Task back = background == 0 ? Task.CompletedTask : Task.Run(Background);
+        SteadyState(load, Callers);
+        RingPoolStatistics before = pool.GetStatistics();
+        long faultyBefore = pool.AllRings.Sum(r => r.FaultyHandOffs);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await all;
+            await back;
+            file.Dispose();
+            await pool.DisposeAsync();
+        }, note: () =>
+        {
+            RingPoolStatistics now = pool.GetStatistics();
+            double continuations = Math.Max(1, now.InlineContinuations + now.HandedOverContinuations - before.InlineContinuations - before.HandedOverContinuations);
+            return $" | {pool.RingCount} rings, {100.0 * (now.HandedOverContinuations - before.HandedOverContinuations) / continuations:F0} % handed over, "
+                + $"{pool.AllRings.Sum(r => r.FaultyHandOffs) - faultyBefore:N0} handed over as a faulty method, {now.InlineOverruns - before.InlineOverruns} overruns";
+        });
+
+        async Task Caller(int w)
+        {
+            using RingMemory memory = RingMemory.Allocate(Small);
+            Histogram? latency = load.LatencyFor(w);
+            long[] counts = load.Counts;
+            int i = w * 997;
+            while (!load.Stop)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                await ReadThroughPort(file, offsets[i++ % offsets.Length], memory.Memory);
+                if (latency is not null && load.Measuring)
+                    latency.Record(Stopwatch.GetTimestamp() - t0);
+                counts[w * 8]++;
+            }
+        }
+
+        async Task Background()
+        {
+            using RingMemory memory = RingMemory.Allocate(Small);
+            for (int i = 0; !load.Stop; i++)
+            {
+                long offset = offsets[(i * 7919) % offsets.Length];
+                if (background == 1)
+                    await ReadThroughPort(file, offset, memory.Memory);
+                else
+                    await ReadThroughOwnPort(file, offset, memory.Memory);
+                Burn(TimeSpan.FromMicroseconds(i % 100 == 99 ? 30_000 : 600)); // where the ring resumed it: a merge's work
+            }
         }
     }
 
