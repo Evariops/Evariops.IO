@@ -158,7 +158,9 @@ public sealed class MetricsTests : IAsyncLifetime
     {
         string path = Path.Combine(_dir, "data.bin");
         File.WriteAllBytes(path, new byte[1 << 20]);
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        // The rings open their own handles after 256 operations whatever their pace: the test is about what is published,
+        // not about when a file earns them (by default, 256 operations within 10 ms)
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, OwnHandlesRate = 0 });
         RingFile file = RingFile.Open(path, pool: pool);
         await Task.WhenAll(Enumerable.Range(0, 16).Select(f => Task.Run(async () =>
         {
