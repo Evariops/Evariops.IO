@@ -34,6 +34,15 @@ internal static partial class Quick
             yield return new($"w.files.n{files}.c128.write.r0.ring", $"{what}, default rings · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, 128, 0, rings: 0, write: true));
         }
 
+        // A page of a LIST (30 reads in 30 of 2,048 files) and the misses of a cohort (32 reads in 8 files), issued together by
+        // a request that starts on the thread pool (Cadastre's GET and LIST), 128 callers, 16 rings: spread over the rings
+        // as today, or all on one ring, as a batch across files would put them (the bound of 14.1)
+        foreach ((string shape, int perPage, int filesPerPage) in new[] { ("list", 30, 30), ("cohort", 32, 8) })
+            foreach (bool oneRing in new[] { false, true })
+                yield return new($"w.{shape}.c128.{(oneRing ? "one" : "spread")}.r16.ring",
+                    $"{perPage} reads in {filesPerPage} of 2048 files issued together, 128 callers, 16 rings, {(oneRing ? "all on one ring" : "spread over the rings")} · {WayName(Way.Ring)}",
+                    () => Pages(perPage, filesPerPage, oneRing));
+
         // A merge's inputs: 150 files read in sequence, a window of 256 KiB in flight per file (Cadastre's merges)
         yield return new("w.merge.tuned", "150 inputs read in windows of 256 KiB, one in flight each · .NET tuned, RandomAccess.ReadAsync", () => MergeInputs(0));
         yield return new("w.merge.read", $"the same · {WayName(Way.Ring)}, ReadAsync into the caller's window", () => MergeInputs(1));
@@ -211,6 +220,70 @@ internal static partial class Quick
             }
 
             Interlocked.Add(ref load.Checksum, sum);
+        }
+    }
+
+    // =============================================================================================
+    // Pages: reads issued together in several files
+    // =============================================================================================
+
+    private static Setup Pages(int perPage, int filesPerPage, bool oneRing)
+    {
+        const int FileCount = 2048, Callers = 128;
+        string[] paths = ManyFilePaths(FileCount);
+        RingPool pool = NewPool(new RingPoolOptions { Rings = 16 });
+        RingFile[] files = paths.Select(p => RingFile.Open(p, pool: pool)).ToArray();
+        const int Blocks = ManyFileSize / Small;
+        var load = new Workload(Callers);
+        Task all = Task.WhenAll(Enumerable.Range(0, Callers).Select(w => Task.Run(() => Caller(w))));
+        SteadyState(load, Callers);
+        RingPoolStatistics before = pool.GetStatistics();
+        long submissionsBefore = pool.AllRings.Sum(r => r.KernelSubmissions), submittedBefore = pool.AllRings.Sum(r => r.SubmittedOperations);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await all;
+            foreach (RingFile file in files)
+                file.Dispose();
+            await pool.DisposeAsync();
+        }, note: () =>
+        {
+            RingPoolStatistics now = pool.GetStatistics();
+            long submissions = pool.AllRings.Sum(r => r.KernelSubmissions) - submissionsBefore;
+            long submitted = pool.AllRings.Sum(r => r.SubmittedOperations) - submittedBefore;
+            long ops = Math.Max(1, now.Operations - before.Operations);
+            return $" | {pool.RingCount} rings, {submitted / (double)Math.Max(1, submissions):F2} operations per submission, "
+                + $"{100.0 * (now.HandedOverContinuations - before.HandedOverContinuations) / ops:F0} % handed over";
+        });
+
+        async Task Caller(int w)
+        {
+            using RingMemory memory = RingMemory.Allocate(perPage * Small);
+            var random = new Random(w);
+            Histogram? latency = load.LatencyFor(w);
+            long[] counts = load.Counts;
+            int[] picked = new int[filesPerPage];
+            var reads = new ValueTask<int>[perPage];
+            while (!load.Stop)
+            {
+                await Task.Run(async () => // a request: it starts on the thread pool
+                {
+                    for (int f = 0; f < filesPerPage; f++)
+                        picked[f] = random.Next(FileCount);
+                    long t0 = Stopwatch.GetTimestamp();
+                    using (oneRing ? pool.OneRingForBurst() : default)
+                    {
+                        for (int k = 0; k < perPage; k++)
+                            reads[k] = files[picked[k % filesPerPage]].ReadAsync((long)random.Next(Blocks) * Small, memory.Memory.Slice(k * Small, Small));
+                    }
+
+                    for (int k = 0; k < perPage; k++)
+                        await reads[k];
+                    if (latency is not null && load.Measuring)
+                        latency.Record(Stopwatch.GetTimestamp() - t0);
+                });
+                counts[w * 8] += perPage;
+            }
         }
     }
 
