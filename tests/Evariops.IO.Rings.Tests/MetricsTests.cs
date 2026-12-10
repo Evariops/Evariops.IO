@@ -245,6 +245,46 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
     }
 
+    // Linux 6.13, io_uring: a block used by several rings is registered by the first and cloned by the others: pinned and
+    // counted once (an arena of 1 GiB on 16 rings counted 16 GiB before), and every ring reads into it with READ_FIXED
+    [LinuxFact]
+    public async Task A_block_used_by_several_rings_is_registered_once()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        byte[] data = new byte[1 << 20];
+        Random.Shared.NextBytes(data);
+        File.WriteAllBytes(path, data);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Buffers = 0 });
+        if (!pool.Backend.StartsWith("io_uring", StringComparison.Ordinal))
+            return;
+
+        using var arena = RingMemory.Allocate(1 << 20);
+        using var cts = new CancellationTokenSource(); // a cancellable token: through the I/O rings, never a direct call
+        using (RingFile file = RingFile.Open(path, pool: pool))
+        {
+            await Task.WhenAll(Enumerable.Range(0, 64).Select(t => Task.Run(async () =>
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    int block = (t * 16 + i) % 256;
+                    await file.ReadAsync(block * 4096L, arena.Memory.Slice(block * 4096, 4096), cts.Token);
+                }
+            })));
+        }
+
+        Assert.True(arena.Memory.Span.SequenceEqual(data), "the bytes read into the shared block");
+        int rings = pool.AllRings.Count(r => r.RegisteredBytes > 0 || r.ClonedBlocks > 0);
+        long cloned = pool.AllRings.Sum(r => r.ClonedBlocks);
+        Assert.True(rings >= 2, $"the block reached {rings} ring(s)");
+        if (cloned == 0)
+            Assert.Equal(rings * (long)(1 << 20), Collect(pool)["evariops.io.rings.memory.registered"]); // a kernel before 6.13: each ring registers it
+        else
+        {
+            Assert.Equal(rings - 1, cloned);
+            Assert.Equal(1L << 20, Collect(pool)["evariops.io.rings.memory.registered"]);
+        }
+    }
+
     // Linux, io_uring: an application that reads only into its own memory pins no slab; the first buffer a ring lends
     // registers its slab, and reads into the slab use it from then on
     [LinuxFact]

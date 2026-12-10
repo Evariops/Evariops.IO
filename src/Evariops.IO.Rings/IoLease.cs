@@ -171,7 +171,17 @@ public sealed class RingMemory : MemoryManager<byte>
 
     private int Register(RingThread ring)
     {
-        int index = _address != 0 ? ring.RegisterMemory(_address, _length) : -1;
+        // Another ring of the pool registered it: its entry is cloned (the same pinned pages, counted once) when the kernel
+        // can; otherwise this ring registers it too
+        int index = -1;
+        foreach (MemoryRegistration other in Volatile.Read(ref _registrations) ?? [])
+        {
+            if (other.Index >= 0 && other.Ring != ring && (index = ring.CloneMemory(other.Ring, other.Index, _length)) >= 0)
+                break;
+        }
+
+        if (index < 0)
+            index = _address != 0 ? ring.RegisterMemory(_address, _length) : -1;
         while (true)
         {
             MemoryRegistration[]? registrations = Volatile.Read(ref _registrations);

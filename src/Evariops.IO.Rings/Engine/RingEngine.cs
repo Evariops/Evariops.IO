@@ -224,6 +224,12 @@ internal abstract class RingEngine : IDisposable
     {
     }
 
+    /// <summary>
+    /// Ring thread: takes the block that <paramref name="source"/> registered as <paramref name="sourceIndex"/> into this
+    /// ring's table without pinning it again. Its index, or -1 (the caller registers it instead).
+    /// </summary>
+    public virtual int CloneCallerBuffer(RingEngine source, int sourceIndex, int length) => -1;
+
     /// <summary>Whether this engine registers caller memory (any thread: set once, as the ring starts).</summary>
     public virtual bool RegistersCallerBuffers => false;
 

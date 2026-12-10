@@ -91,6 +91,7 @@ internal sealed class UringEngine : RingEngine
         }
 
         _enterFd = _fd;
+        _ringFd = _fd;
         if (p.sq_entries < entries)
         {
             // IORING_SETUP_CLAMP cut the queue to the kernel's maximum: the ring could not hold its depth
@@ -505,6 +506,72 @@ internal sealed class UringEngine : RingEngine
         return -1;
     }
 
+    // ---- Cloning another ring's entry (Linux 6.13): a block used by several rings is pinned once ----
+    // Registered by each ring, an arena of 1 GiB used by 16 rings was pinned 16 times and counted 16 GiB against the
+    // locked-memory limit (12.5 of the plan after Cadastre's feedback: 3 rings of 16 got it under a limit of 3.9 GiB). A
+    // ring that meets a block another ring of its pool registered clones that ring's entry into a free place of its own
+    // table instead: the same pinned pages, counted once. The other ring is named by its descriptor, which another thread
+    // must not see closed and reused meanwhile: a cloning ring holds a reference on it for the call, and the last
+    // reference closes it (as the wake-up's descriptor, RingEngine.Wake).
+
+    private int _ringFd = -1;  // the ring's descriptor, for the rings that clone from its table (closed by the last reference)
+    private int _ringFdRefs = 1; // the engine's own reference and those of the rings cloning from it right now
+
+    private bool TryReferenceRingFd()
+    {
+        int refs = Volatile.Read(ref _ringFdRefs);
+        while (refs > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _ringFdRefs, refs + 1, refs);
+            if (seen == refs)
+                return true;
+            refs = seen;
+        }
+
+        return false;
+    }
+
+    private void ReleaseRingFd()
+    {
+        if (Interlocked.Decrement(ref _ringFdRefs) == 0)
+            close(_ringFd);
+    }
+
+    /// <summary>
+    /// Ring thread: puts in a free place of this ring's table the entry <paramref name="sourceIndex"/> of
+    /// <paramref name="source"/>'s table (a block of <paramref name="length"/> bytes that ring registered). Its place, or
+    /// -1 (no place left, another engine, a kernel before 6.13, the source closing): the caller registers it instead.
+    /// </summary>
+    public override int CloneCallerBuffer(RingEngine source, int sourceIndex, int length)
+    {
+        if (_callerFree is null || _callerFreeCount == 0 || source is not UringEngine from || from == this || !from.TryReferenceRingFd())
+            return -1;
+        int index = _callerFree[--_callerFreeCount];
+        int r;
+        try
+        {
+            Span<io_uring_clone_buffers> clone = stackalloc io_uring_clone_buffers[1];
+            clone[0] = new() { src_fd = (uint)from._ringFd, flags = IORING_REGISTER_DST_REPLACE, src_off = (uint)sourceIndex, dst_off = (uint)index, nr = 1 };
+            r = io_uring_register(_fd, IORING_REGISTER_CLONE_BUFFERS, clone);
+        }
+        finally
+        {
+            from.ReleaseRingFd();
+        }
+
+        if (r < 0)
+        {
+            _callerFree[_callerFreeCount++] = index;
+            return -1;
+        }
+
+        _callerLengths![index] = 0; // pinned and counted by the ring that registered it: not again here
+        ClonedBlocks++;
+        return index;
+    }
+
+    internal long ClonedBlocks; // blocks this ring took from another ring's table (tests, the bench)
+
     public override void UnregisterCallerBuffer(int index)
     {
         if (_callerFree is null || _fd < 0)
@@ -794,8 +861,8 @@ internal sealed class UringEngine : RingEngine
         if (_rings != 0)
             munmap(_rings, _ringsSize);
         _rings = 0;
-        close(_fd);
         _fd = -1;
+        ReleaseRingFd(); // the engine's reference: closed now, or by the last ring still cloning from this one's table
         ReleaseWake(); // the engine's reference: the eventfd is closed now, or by the last thread still inside Wake
         SlabReleasable = idle;
         if (idle)

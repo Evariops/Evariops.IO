@@ -221,6 +221,23 @@ internal sealed partial class RingThread
         return index;
     }
 
+    /// <summary>
+    /// Ring thread: takes into this ring's table the block that <paramref name="source"/> (a ring of the same pool)
+    /// registered as <paramref name="sourceIndex"/>, without pinning it again (Linux 6.13). Its index, or -1.
+    /// </summary>
+    internal int CloneMemory(RingThread source, int sourceIndex, int length)
+    {
+        Debug.Assert(IsCurrent);
+        if (!Pool.Options.CloneRegisteredMemory || source.Pool != Pool || source.IsStopping)
+            return -1;
+        int index = _engine.CloneCallerBuffer(source._engine, sourceIndex, length);
+        ExcludeFromInline(); // a system call of the library, as a registration
+        return index;
+    }
+
+    /// <summary>Blocks this ring took from another ring's table instead of registering them (tests, the bench).</summary>
+    internal long ClonedBlocks => _engine is UringEngine uring ? Volatile.Read(ref uring.ClonedBlocks) : 0;
+
     private long _refusalsReported; // ring thread: the engine's refusals already passed on to the pool
 
     /// <summary>Ring thread: a registration the engine refused since the last look goes to the pool, which says the first.</summary>

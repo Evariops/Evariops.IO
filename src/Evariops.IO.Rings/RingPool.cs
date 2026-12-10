@@ -179,6 +179,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool LazySlab { get; init; } = true;
 
+    /// <summary>
+    /// Linux 6.13: a ring that meets a RingMemory block another ring of the pool registered clones that ring's entry
+    /// instead of registering it again (the pages pinned and counted once). Internal: on by default, off for A/B.
+    /// </summary>
+    internal bool CloneRegisteredMemory { get; init; } = true;
+
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
 

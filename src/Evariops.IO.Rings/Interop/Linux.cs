@@ -105,6 +105,24 @@ internal struct io_uring_rsrc_update2
     public uint resv2;
 }
 
+/// <summary>
+/// struct io_uring_clone_buffers (IORING_REGISTER_CLONE_BUFFERS, Linux 6.12; ranges and DST_REPLACE 6.13), 32 bytes:
+/// <see cref="nr"/> entries of the table of ring <see cref="src_fd"/> from <see cref="src_off"/>, into this ring's
+/// table at <see cref="dst_off"/>. The pages stay pinned once, by whichever ring registered them.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_clone_buffers
+{
+    public uint src_fd;
+    public uint flags;
+    public uint src_off;
+    public uint dst_off;
+    public uint nr;
+    public uint pad0;
+    public uint pad1;
+    public uint pad2;
+}
+
 /// <summary>struct io_uring_rsrc_update (IORING_REGISTER_RING_FDS).</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct io_uring_rsrc_update
@@ -180,6 +198,8 @@ internal static class Linux
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
+    public const uint IORING_REGISTER_CLONE_BUFFERS = 30;
+    public const uint IORING_REGISTER_DST_REPLACE = 1u << 1;
 
     public static int io_uring_setup(uint entries, ref io_uring_params p)
     {
