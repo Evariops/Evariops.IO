@@ -388,14 +388,23 @@ internal sealed class UringEngine : RingEngine
         }
 
         int slabRegions = chunks;
+        long slabBytes = (long)BufferCount * BufferSize;
         if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
         {
+            int errno = Marshal.GetLastPInvokeError();
             slabRegions = 0;
+            if (chunks > 0)
+                CountRefused(slabBytes, $"the ring's buffers: {RegistrationFailure(errno)}");
             if (chunks == 0 || io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan(chunks)) != 0)
                 return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
         }
+        else if (chunks > 0)
+        {
+            CountRegistered(slabBytes);
+        }
 
         _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
+        _callerLengths = new int[slabRegions + CallerSlots];
         int[] free = new int[CallerSlots];
         for (int i = 0; i < CallerSlots; i++)
             free[i] = slabRegions + CallerSlots - 1 - i; // the lowest index on top
@@ -409,12 +418,31 @@ internal sealed class UringEngine : RingEngine
     /// </summary>
     public override int RegisterCallerBuffer(nint address, int length)
     {
-        if (_callerFree is null || _callerFreeCount == 0 || length <= 0)
+        if (_callerFree is null || length <= 0)
             return -1;
+        if (_callerFreeCount == 0)
+        {
+            CountRefused(length, $"no place left: a ring registers {CallerSlots:N0} blocks of caller memory at most (allocate one RingMemory and use slices of it)");
+            return -1;
+        }
+
+        if (length > MaxRegisteredRegion)
+        {
+            CountRefused(length, "a block over 1 GiB, the kernel's limit for one registered region");
+            return -1;
+        }
+
         int index = _callerFree[--_callerFreeCount];
-        if (UpdateBuffer(index, address, length) == 1)
+        int r = UpdateBuffer(index, address, length);
+        if (r == 1)
+        {
+            _callerLengths![index] = length;
+            CountRegistered(length);
             return index;
+        }
+
         _callerFree[_callerFreeCount++] = index;
+        CountRefused(length, RegistrationFailure(-r));
         return -1;
     }
 
@@ -423,8 +451,17 @@ internal sealed class UringEngine : RingEngine
         if (_callerFree is null || _fd < 0)
             return; // the ring closed: its table went with it
         UpdateBuffer(index, 0, 0); // an empty entry again: the kernel lets the pages go once no operation uses them
+        CountRegistered(-_callerLengths![index]);
+        _callerLengths[index] = 0;
         _callerFree[_callerFreeCount++] = index;
     }
+
+    private int[]? _callerLengths; // the length registered at each index of the table (0: empty), for the count of registered bytes
+
+    /// <summary>Why the kernel refused a registration, in terms an operator can act on.</summary>
+    private static string RegistrationFailure(int errno) => errno == ENOMEM
+        ? $"the locked-memory limit (RLIMIT_MEMLOCK is {MemlockLimit()}): raise it (systemd LimitMEMLOCK=, docker --ulimit memlock=, ulimit -l) or grant CAP_IPC_LOCK"
+        : $"the kernel refused it: {ErrorMessage(errno)}";
 
     /// <summary>Replaces entry <paramref name="index"/> of the table: the count of entries updated (1), or -errno.</summary>
     private int UpdateBuffer(int index, nint address, int length)

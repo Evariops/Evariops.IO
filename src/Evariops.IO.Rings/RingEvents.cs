@@ -73,6 +73,18 @@ internal sealed class RingEvents : EventSource
         WriteEvent(3, pool, ring, state, exceptionType, message);
 
     /// <summary>
+    /// The kernel (or the engine) refused to register memory of a ring: the first refusal of a pool, once. Operations on
+    /// that memory still work, its pages are pinned for each of them instead (about a quarter of the kernel's work on a
+    /// 4 KiB read with O_DIRECT). The count of every refusal is the meter's evariops.io.rings.memory.registrations_refused.
+    /// </summary>
+    [Event(4, Level = EventLevel.Warning, Message = "Pool {0}, ring {1}: memory not registered with the kernel: {2}. Operations on it still work, at a higher cost each.")]
+    public void MemoryRegistrationRefused(int pool, int ring, string reason)
+    {
+        if (IsEnabled(EventLevel.Warning, EventKeywords.All))
+            WriteEvent(4, pool, ring, reason);
+    }
+
+    /// <summary>
     /// What holds a ring, in the words of the code: the async method whose state machine the ring resumed (the first link
     /// of an await chain, which is not always the one that blocks), or the method of a delegate.
     /// </summary>

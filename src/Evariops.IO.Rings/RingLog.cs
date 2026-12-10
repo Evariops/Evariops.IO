@@ -408,6 +408,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
             return _batches[index];
         var batch = new Batch(_maxBatch);
         batch.Index = _batches.Register(batch);
+        _file.Pool.AddNativeBytes(_maxBatch);
         return batch;
     }
 
@@ -453,6 +454,7 @@ internal sealed class RingLog : IAsyncDisposable, IOpTarget
             return;
         for (int i = 0; i < _batches.Count; i++)
             RawMemory.AlignedFree(_batches[i].Memory);
+        _file.Pool.AddNativeBytes(-(long)_batches.Count * _maxBatch);
         _drain.Core.SetResult(_drain);
     }
 

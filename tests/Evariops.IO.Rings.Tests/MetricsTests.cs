@@ -111,6 +111,104 @@ public sealed class MetricsTests : IAsyncLifetime
     private static long Sum(RingPool pool, Func<RingThread, long> value) => pool.AllRings.Sum(value);
 
     [Fact]
+    public async Task The_native_memory_of_a_pool_is_published_allocated_and_registered()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        File.WriteAllBytes(path, new byte[4 << 20]);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Buffers = 32, BufferSize = 64 * 1024 });
+        const long Slabs = 2 * 32 * 64 * 1024;
+
+        Dictionary<string, long> seen = Collect(pool);
+        Assert.Equal(Slabs, seen["evariops.io.rings.memory.allocated"]);
+
+        // A writer's buffers count while it lives (8 buffers of 1 MiB)
+        using (RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool))
+        {
+            await using (RingWriter writer = file.CreateWriter())
+            {
+                Assert.Equal(Slabs + (8 << 20), Collect(pool)["evariops.io.rings.memory.allocated"]);
+                await writer.WriteAsync(new byte[1 << 20]);
+            }
+
+            Assert.Equal(Slabs, Collect(pool)["evariops.io.rings.memory.allocated"]);
+
+            // The rings register their slab as they start (on their threads): the meter says what they did
+            using IoLease lease = await file.ReadAsync(0, 4096);
+        }
+
+        seen = Collect(pool);
+        Assert.Equal(pool.AllRings.Sum(r => r.RegisteredBytes), seen["evariops.io.rings.memory.registered"]);
+        if (pool.Backend.Contains("registered buffers", StringComparison.Ordinal) && !pool.Backend.Contains("rings:", StringComparison.Ordinal))
+            Assert.Equal(Slabs, seen["evariops.io.rings.memory.registered"]);
+        Assert.Equal(0, seen["evariops.io.rings.memory.registrations_refused"]);
+
+        using (var block = RingMemory.Allocate(1 << 20))
+            Assert.True(RingMemory.LiveBytes >= 1 << 20, $"RingMemory bytes: {RingMemory.LiveBytes}");
+    }
+
+    private sealed class RefusalListener : System.Diagnostics.Tracing.EventListener
+    {
+        public readonly List<(int Pool, string Reason)> Refusals = [];
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Warning);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName == "MemoryRegistrationRefused")
+            {
+                lock (Refusals)
+                    Refusals.Add(((int)e.Payload![0]!, (string)e.Payload[2]!));
+            }
+        }
+    }
+
+    // Linux, io_uring: a ring registers 1,024 RingMemory blocks; the next is refused, counted, and said once
+    [LinuxFact]
+    public async Task A_registration_refused_is_counted_and_said_once()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        File.WriteAllBytes(path, new byte[1 << 20]);
+        using var listener = new RefusalListener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        if (!pool.Backend.StartsWith("io_uring", StringComparison.Ordinal) || !pool.Backend.Contains("registered buffers", StringComparison.Ordinal))
+            return; // worker threads, or a ring that registers nothing: no table of caller memory to fill
+
+        var blocks = Enumerable.Range(0, 1025).Select(_ => RingMemory.Allocate(4096)).ToArray();
+        try
+        {
+            using var cts = new CancellationTokenSource(); // a cancellable token: never a direct call, which registers nothing
+            using (RingFile file = RingFile.Open(path, pool: pool))
+                await Task.WhenAll(blocks.Select((b, i) => file.ReadAsync((i % 256) * 4096L, b.Memory, cts.Token).AsTask()));
+
+            long slab = pool.AllRings.Sum(r => r.SlabBytes);
+            Dictionary<string, long> seen = Collect(pool);
+            Assert.Equal(1, seen["evariops.io.rings.memory.registrations_refused"]);
+            Assert.Equal(slab + 1024L * 4096, seen["evariops.io.rings.memory.registered"]);
+            lock (listener.Refusals)
+            {
+                var mine = listener.Refusals.Where(r => r.Pool == pool.Id).ToList();
+                Assert.Single(mine);
+                Assert.Contains("1,024", mine[0].Reason, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            foreach (RingMemory block in blocks)
+                ((IDisposable)block).Dispose();
+        }
+
+        // The ring forgets each block on its thread: the registered bytes go back to the slab
+        long expected = pool.AllRings.Sum(r => r.SlabBytes);
+        for (int i = 0; i < 100 && Collect(pool)["evariops.io.rings.memory.registered"] != expected; i++)
+            await Task.Delay(10);
+        Assert.Equal(expected, Collect(pool)["evariops.io.rings.memory.registered"]);
+    }
+
+    [Fact]
     public async Task Submissions_kernel_calls_and_direct_calls_are_published_as_the_rings_count_them()
     {
         string path = Path.Combine(_dir, "data.bin");

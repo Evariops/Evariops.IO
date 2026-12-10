@@ -35,6 +35,22 @@ internal abstract class RingEngine : IDisposable
     internal long WakesSent;    // wake-ups sent by other threads (one system call each)
     internal long SubmitCalls;  // system calls that handed at least one operation to the kernel (worker threads: one per operation)
     internal long SubmittedOps; // the operations they handed over
+    internal long RegisteredBytes;      // memory registered with the kernel now: the slab, caller blocks (RingMemory)
+    internal long RegistrationsRefused; // registrations the kernel or the engine refused (the slab at start, a caller block)
+    internal string? RefusalReason;     // why the last one was refused, in terms an operator can act on
+
+    /// <summary>Ring's owner: a registration of <paramref name="bytes"/> was refused, for <paramref name="reason"/>.</summary>
+    protected void CountRefused(long bytes, string reason)
+    {
+        Volatile.Write(ref RefusalReason, $"{bytes / 1024:N0} KiB refused: {reason}");
+        Volatile.Write(ref RegistrationsRefused, RegistrationsRefused + 1);
+    }
+
+    /// <summary>Ring's owner: <paramref name="bytes"/> more (or fewer) are registered with the kernel.</summary>
+    protected void CountRegistered(long bytes) => Volatile.Write(ref RegisteredBytes, RegisteredBytes + bytes);
+
+    /// <summary>The bytes of the slab while it is allocated (any thread).</summary>
+    public long SlabBytes => Volatile.Read(ref _slab) != 0 ? (long)_bufferCount * _bufferSize : 0;
 
     /// <summary>Ring's owner: the kernel took <paramref name="operations"/> operations in one call (none: not a submission).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

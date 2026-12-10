@@ -30,6 +30,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private readonly int _bufferSize;
     private readonly NativeMemoryManager[] _managers;
     private readonly nint _memory;
+    private readonly long _nativeBytes; // counted in the pool's native memory until freed
     private int _freed;
     private int _nextRing;
 
@@ -94,6 +95,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
 
         _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
+        _nativeBytes = (long)bufferCount * bufferSize;
+        pool.AddNativeBytes(_nativeBytes);
         _managers = new NativeMemoryManager[bufferCount];
         _freeBits = new long[(bufferCount + 63) / 64];
         for (int i = 0; i < bufferCount; i++)
@@ -273,6 +276,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
         RawMemory.AlignedFree(_memory);
+        _file.Pool.AddNativeBytes(-_nativeBytes);
     }
 
     // =============================================================================================

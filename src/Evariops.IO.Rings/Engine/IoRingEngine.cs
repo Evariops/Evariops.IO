@@ -112,10 +112,18 @@ internal sealed class IoRingEngine : RingEngine
     {
         long bytes = (long)BufferCount * BufferSize;
         if (bytes > uint.MaxValue)
+        {
+            CountRefused(bytes, "a slab over 4 GiB cannot be registered as one buffer");
             return;
+        }
+
         IORING_BUFFER_INFO slab = new() { Address = Buffer(0), Length = (uint)bytes };
-        if (BuildIoRingRegisterBuffers(_handle, 1, &slab, RegisterUserData) < 0)
+        int built = BuildIoRingRegisterBuffers(_handle, 1, &slab, RegisterUserData);
+        if (built < 0)
+        {
+            CountRefused(bytes, $"the system refused to register the ring's buffers (0x{built:X8})");
             return;
+        }
 
         _inFlight++;
         uint submitted = 0;
@@ -130,7 +138,13 @@ internal sealed class IoRingEngine : RingEngine
         {
             _inFlight--;
             if (cqe.UserData == RegisterUserData)
+            {
                 _slabRegistered = cqe.ResultCode >= 0;
+                if (_slabRegistered)
+                    CountRegistered(bytes);
+                else
+                    CountRefused(bytes, $"the system refused to register the ring's buffers (0x{cqe.ResultCode:X8})");
+            }
         }
     }
 

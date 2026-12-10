@@ -950,6 +950,32 @@ public sealed class RingPool : IAsyncDisposable
     private readonly ScanWindow?[] _scanWindows;
     private long _scanCacheBytes;
 
+    // Native memory of this pool besides its rings' slabs: scan windows, writers' and logs' buffers (RingMetrics)
+    private long _nativeBytes;
+    private int _refusalReported; // the first refused registration of the pool was said (RingEvents)
+
+    /// <summary>Ring thread: the kernel refused to register memory of ring <paramref name="ring"/>; the pool's first refusal is said.</summary>
+    internal void RegistrationRefused(int ring, string? reason)
+    {
+        if (Interlocked.Exchange(ref _refusalReported, 1) == 0)
+            RingEvents.Log.MemoryRegistrationRefused(Id, ring, reason ?? "unknown");
+    }
+
+    /// <summary>Any thread: <paramref name="bytes"/> of native memory allocated (or freed, negative) for this pool's files.</summary>
+    internal void AddNativeBytes(long bytes) => Interlocked.Add(ref _nativeBytes, bytes);
+
+    /// <summary>Native memory of this pool: its rings' slabs, its scan windows, its writers' and logs' buffers (any thread).</summary>
+    internal long NativeBytes
+    {
+        get
+        {
+            long bytes = Volatile.Read(ref _nativeBytes);
+            foreach (RingThread ring in AllRings)
+                bytes += ring.SlabBytes;
+            return bytes;
+        }
+    }
+
     private int ScanSlotHint => RingThread.Current is { } ring && ring.Pool == this ? ring.Index : 0;
 
     internal ScanWindow RentScanWindow(int chunks)
@@ -970,7 +996,7 @@ public sealed class RingPool : IAsyncDisposable
             cached.Free();
         }
 
-        return new ScanWindow(chunks);
+        return new ScanWindow(chunks, this);
     }
 
     internal void ReturnScanWindow(ScanWindow window)

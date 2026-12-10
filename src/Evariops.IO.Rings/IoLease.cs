@@ -94,7 +94,13 @@ public sealed class RingMemory : MemoryManager<byte>
         _address = RawMemory.AlignedAlloc((nuint)Math.Max(length, 1), 4096);
         _length = length;
         RawMemory.Clear(_address, (nuint)length);
+        Interlocked.Add(ref s_liveBytes, length);
     }
+
+    private static long s_liveBytes;
+
+    /// <summary>Bytes of the blocks allocated and not disposed yet, in the process (RingMetrics).</summary>
+    internal static long LiveBytes => Volatile.Read(ref s_liveBytes);
 
     /// <summary>Allocates <paramref name="length"/> bytes aligned on 4 KiB. Dispose to free them.</summary>
     public static RingMemory Allocate(int length)
@@ -134,6 +140,7 @@ public sealed class RingMemory : MemoryManager<byte>
         {
             RawMemory.AlignedFree(_address);
             _address = 0;
+            Interlocked.Add(ref s_liveBytes, -_length);
         }
     }
 

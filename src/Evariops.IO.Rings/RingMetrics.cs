@@ -43,6 +43,13 @@ internal static class RingMetrics
         Counter("evariops.io.rings.wakeups", "{wakeup}", "Wake-ups other threads sent to a sleeping ring (a system call each).", r => r.WakesSent);
         Counter("evariops.io.rings.sleeps", "{sleep}", "Times a ring thread went to sleep with nothing to do.", r => Volatile.Read(ref r.Sleeps));
 
+        // Native memory, to account for a process's working set beside the GC heap
+        PoolGauge("evariops.io.rings.memory.allocated", "By", "Native memory of the pool: its rings' buffers (the leases' slab), its scans' windows, its writers' buffers.", p => p.NativeBytes);
+        Gauge("evariops.io.rings.memory.registered", "By", "Memory the pool's rings have registered with the kernel now (pinned once instead of for each operation): their slabs, and RingMemory blocks counted once per ring.", r => r.RegisteredBytes);
+        Counter("evariops.io.rings.memory.registrations_refused", "{registration}", "Registrations of memory the kernel refused (locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event MemoryRegistrationRefused says why.", r => r.RegistrationsRefused);
+        s_meter.CreateObservableUpDownCounter("evariops.io.rings.memory.ring_memory", () => RingMemory.LiveBytes, "By",
+            "Bytes of the RingMemory blocks allocated and not disposed, in the process: they belong to no pool.");
+
         // Direct calls: a single operation run as a synchronous system call, by the ring's thread or by the caller's own
         // thread, instead of a round trip through the I/O ring. A write through made so lasts as long as the drive makes it.
         string[] by = ["ring", "caller"];

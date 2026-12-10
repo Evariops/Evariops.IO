@@ -195,8 +195,32 @@ internal sealed partial class RingThread
     internal int RegisterMemory(nint address, int length)
     {
         Debug.Assert(IsCurrent);
-        return _engine.RegisterCallerBuffer(address, length);
+        int index = _engine.RegisterCallerBuffer(address, length);
+        if (index < 0)
+            ReportRefusals();
+        return index;
     }
+
+    private long _refusalsReported; // ring thread: the engine's refusals already passed on to the pool
+
+    /// <summary>Ring thread: a registration the engine refused since the last look goes to the pool, which says the first.</summary>
+    private void ReportRefusals()
+    {
+        long refused = Volatile.Read(ref _engine.RegistrationsRefused);
+        if (refused == _refusalsReported)
+            return;
+        _refusalsReported = refused;
+        Pool.RegistrationRefused(Index, Volatile.Read(ref _engine.RefusalReason));
+    }
+
+    /// <summary>The ring's slab while it is allocated (any thread).</summary>
+    internal long SlabBytes => _engine.SlabBytes;
+
+    /// <summary>Memory this ring has registered with the kernel now (any thread: approximate).</summary>
+    internal long RegisteredBytes => Volatile.Read(ref _engine.RegisteredBytes);
+
+    /// <summary>Registrations refused on this ring (any thread).</summary>
+    internal long RegistrationsRefused => Volatile.Read(ref _engine.RegistrationsRefused);
 
     /// <summary>Any thread: the memory registered as <paramref name="index"/> is freed: the ring forgets it (on its thread).</summary>
     internal void ForgetMemory(int index)
