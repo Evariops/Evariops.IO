@@ -128,6 +128,11 @@ library's bench (the `w.` cases, `docs/benchmarks.md`).
   `RingMemory` and hand out slices of it: on Linux a ring registers at most 1,024 blocks, and each block it uses costs a
   system call to register and another when it is freed. If you never lease ring buffers, set `Buffers = 0`: no slab of
   2 MiB per ring (on Linux a ring pins its slab only when it lends its first buffer: without leases, none is pinned). Leases suit a few short-lived reads: their bound is per ring, and a read beyond it waits.
+- **One read in flight per piece of memory.** Two reads into the same memory at once (two readers filling one slot
+  of a cache) may leave bytes of neither on a virtual machine whose disk copies data through bounce buffers: seen on
+  WSL's virtual disk with io_uring, four reads of one block into one buffer, a tenth of the blocks wrong. On a disk of
+  its own (the RAM disk of the measurements) the same reads were right. Give each read its own memory, or let one
+  reader fill a slot while the others wait for it.
 - **A large arena on Linux** (a block cache) is registered by every ring that reads into it, and counted once per ring
   against the locked-memory limit: 1 GiB on 16 rings is 16 GiB. Without `CAP_IPC_LOCK` only the first rings get it;
   the others pin its pages for each read. `evariops.io.rings.memory.registrations_refused` and the event
