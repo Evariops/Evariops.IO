@@ -240,9 +240,8 @@ The limits, which the library reports rather than hides (events below):
   method that held a ring by the box the compiler makes for it; under runtime async there is no such box, and the
   runtime does not describe its continuations. What changes: a method that blocks is no longer handed over by every
   ring, its ring backs off instead (the protection of the first version: measured, 186 slow reads per second next to
-  blocking code on 32 rings, instead of 2.1); the events and reports cannot name the method; and with
-  `ExternalContinuations.Inline` a continuation does not move onto the ring. Everything else works (the suite: 229
-  tests of 240 unchanged). Keep compiler async for code that runs on the rings until a runtime names its continuations.
+  blocking code on 32 rings, instead of 2.1); and the events and reports cannot name the method. Keep compiler async
+  for code that runs on the rings until a runtime names its continuations.
 
 ### Ordinary code, resumed on the thread pool
 
