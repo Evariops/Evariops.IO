@@ -1156,14 +1156,14 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         {
             using RingFile file = RingFile.Open(_path, pool: pool);
             using IoLease lease = await file.ReadAsync(0, 4096); // the rings have worked once
-        }).ConfigureAwait(false); // the test goes on off the rings: a ring that runs it is not idle
+        }); // in a task of its own: the test goes on off the rings (xunit's context), and a ring that ran it would not be idle
 
         var heldAt = new List<int>();
         for (int i = 0; i < 30; i++) // three seconds: each ring wakes from its sleep about three times
         {
             if (pool.HeldServiceRings != 0)
                 heldAt.Add(i * 100);
-            await Task.Delay(100).ConfigureAwait(false);
+            await Task.Delay(100);
         }
 
         string reports;
