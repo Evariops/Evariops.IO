@@ -239,8 +239,10 @@ The limits, which the library reports rather than hides (events below):
 - **Runtime async** (.NET 11, opt-in: `<Features>runtime-async=on</Features>`). The library recognizes the async
   method that held a ring by the box the compiler makes for it; under runtime async there is no such box, and the
   runtime does not describe its continuations. What changes: a method that blocks is no longer handed over by every
-  ring, its ring backs off instead (the protection of the first version: measured, 186 slow reads per second next to
-  blocking code on 32 rings, instead of 2.1); and the events and reports cannot name the method. Keep compiler async
+  ring, its ring backs off instead, and every ring it reaches hands everyone's continuations to the thread pool for 100
+  times the hold (measured on Windows, 64 good consumers next to 4 that block 50 ms after each read: 98 to 99 % of their
+  continuations handed over instead of none, 11 to 20 % fewer reads, two to three times the CPU per read; with no such
+  neighbour, no difference); and the events and reports cannot name the method. Keep compiler async
   for code that runs on the rings until a runtime names its continuations.
 
 ### Ordinary code, resumed on the thread pool
