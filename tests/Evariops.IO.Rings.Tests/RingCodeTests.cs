@@ -1026,6 +1026,70 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         }
     }
 
+    private sealed class OverrunListener : System.Diagnostics.Tracing.EventListener
+    {
+        public readonly List<(int Pool, string Code, double Milliseconds)> Overruns = [];
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Informational);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName == "OrdinaryCodeOverran")
+            {
+                lock (Overruns)
+                    Overruns.Add(((int)e.Payload![0]!, (string)e.Payload[3]!, (double)e.Payload[2]!));
+            }
+        }
+    }
+
+    // An overrun far below the 25 ms of OrdinaryCodeHeld: counted by the meter, and named by an informational event
+    [Fact]
+    public async Task An_overrun_shorter_than_a_held_ring_is_named()
+    {
+        using var listener = new OverrunListener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+
+        bool computedOnRing = false;
+        async Task OverrunsItsRing()
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (onRing)
+            {
+                var spent = Stopwatch.StartNew();
+                while (spent.Elapsed.TotalMilliseconds < 2)
+                {
+                    // computes 2 ms on the ring
+                }
+
+                Volatile.Write(ref computedOnRing, true);
+            }
+        }
+
+        bool Named()
+        {
+            lock (listener.Overruns)
+                return listener.Overruns.Exists(o => o.Pool == pool.Id && o.Code.Contains("OverrunsItsRing") && o.Milliseconds >= 2);
+        }
+
+        // A collection during the 2 ms makes the overrun not charged: try again (a few times at most)
+        for (int k = 0; k < 10 && !Named(); k++)
+        {
+            Volatile.Write(ref computedOnRing, false);
+            await await OnAServiceRing(OverrunsItsRing, () => Volatile.Read(ref computedOnRing));
+            await Task.Delay(300); // the backoff after an overrun: 100 times 2 ms
+        }
+
+        Assert.True(Named(), "no OrdinaryCodeOverran event named the method");
+    }
+
     [Fact]
     public async Task A_healthy_load_holds_no_service_ring()
     {

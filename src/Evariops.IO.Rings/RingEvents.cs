@@ -90,6 +90,24 @@ internal sealed class RingEvents : EventSource
         WriteEvent(3, pool, ring, state, exceptionType, message);
 
     /// <summary>
+    /// Ordinary code resumed on a ring (ResumeMode.Ring) held it for more than 400 µs, an overrun: counted by the meter
+    /// (evariops.io.rings.ordinary_code.overruns), and the ring then hands that code (or its own continuations, for a
+    /// shorter one) to the thread pool for a while. Named here, at level Informational, for every overrun: OrdinaryCodeHeld
+    /// names only those of 25 ms and more. Written by the ring when the code returns; nothing is written without a listener
+    /// at that level.
+    /// </summary>
+    [NonEvent]
+    public void OrdinaryCodeOverran(int pool, int ring, double milliseconds, object? what)
+    {
+        if (IsEnabled(EventLevel.Informational, EventKeywords.All))
+            OrdinaryCodeOverran(pool, ring, milliseconds, Describe(what));
+    }
+
+    [Event(5, Level = EventLevel.Informational, Message = "Ordinary code resumed on ring {1} of pool {0} held it for {2:N2} ms: {3}.")]
+    private void OrdinaryCodeOverran(int pool, int ring, double milliseconds, string code) =>
+        WriteEvent(5, pool, ring, milliseconds, code);
+
+    /// <summary>
     /// The kernel (or the engine) refused to register memory of a ring: the first refusal of a pool, once. Operations on
     /// that memory still work, its pages are pinned for each of them instead (about a quarter of the kernel's work on a
     /// 4 KiB read with O_DIRECT). The count of every refusal is the meter's evariops.io.rings.memory.registrations_refused.

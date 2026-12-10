@@ -280,6 +280,7 @@ internal sealed partial class RingThread
         InlineOverruns++;
         OverrunTicks += burst;
         MaxOverrunTicks = Math.Max(MaxOverrunTicks, burst);
+        RingEvents.Log.OrdinaryCodeOverran(Pool.Id, Index, burst * 1000.0 / Stopwatch.Frequency, state); // named, whatever its length
 
         // Held beyond the report mark (blocking code): its async method is handed over by every ring for as long as this
         // ring would have backed off, and this ring goes on running the others' code inline. Shorter, or code without a
