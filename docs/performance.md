@@ -316,7 +316,9 @@ pool and the next read comes back through a ring). With few rings, the default g
 - **`ResumeMode.ThreadPool` at one to sixteen flows** (since 10 December every operation of that mode goes through the
   I/O ring, so that an asynchronous call never blocks its caller): one durable commit at a time, 17.6K commits/s
   against 28.7K for a synchronous write-through write per thread; 16 readers, 153K reads/s against 172K, for 1.3 times
-  the CPU. The default mode keeps its direct calls, made by the ring.
+  the CPU. On Linux, where each operation of that mode now pays two thread wake-ups, one flow reads 7.0K blocks/s at
+  184 µs of CPU per read (13.3K at 15 µs before), and a group-commit journal does 0.6 to 0.7× the tuned .NET. The
+  default mode keeps its direct calls, made by the ring.
 - **Measured with the first application's shapes (10 December, Windows, cases `w.`):** with 2,048 files kept open and
   the default 32 rings, 0.91 to 0.95× the tuned .NET's reads, for 1.2 to 1.3 times its CPU per read and a long tail
   (waits of 0.1 to 0.2 s; about 80,000 handles opened by the rings); with 16 rings and some work after each read, level
