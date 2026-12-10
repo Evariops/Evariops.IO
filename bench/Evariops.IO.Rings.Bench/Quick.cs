@@ -104,7 +104,7 @@ internal static partial class Quick
         if (s_rawDevice is null && cases.Any(c => c.Id.StartsWith("m.warm.")))
             PrepareWarm(dir);
 
-        if (Wants("m.cm"))
+        if (Wants("m.cm", "w.journal"))
         {
             TestData.Ensure(s_walCached, WalBytes);
             TestData.Ensure(s_walUncached, WalBytes);
@@ -173,7 +173,7 @@ internal static partial class Quick
         }
 
         Console.WriteLine("\n");
-        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"p50/p99 µs",14}");
+        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"p50/p99/p99.9/max µs",26}");
         var report = new List<object>();
         foreach (QuickCase c in cases)
         {
@@ -185,8 +185,8 @@ internal static partial class Quick
             (double gbps, _) = MeanSd(s.Select(x => x.GBps));
             Histogram h = latencies[c.Id];
             string throughput = IsBandwidth(c.Id) ? $"{gbps:F2} GB/s" : $"{iops,10:N0}";
-            string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}" : "";
-            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,14}");
+            string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}/{h.PercentileMicroseconds(99.9):F0}/{h.PercentileMicroseconds(100):F0}" : "";
+            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,26}");
             report.Add(new
             {
                 c.Id,
@@ -200,6 +200,8 @@ internal static partial class Quick
                 TotalUsPerOpSd = totalSd,
                 P50Us = h.Count > 0 ? h.PercentileMicroseconds(50) : 0,
                 P99Us = h.Count > 0 ? h.PercentileMicroseconds(99) : 0,
+                P999Us = h.Count > 0 ? h.PercentileMicroseconds(99.9) : 0,
+                MaxUs = h.Count > 0 ? h.PercentileMicroseconds(100) : 0,
                 Counters = counters[c.Id].Count == 0 ? null : counters[c.Id].SelectMany(d => d).GroupBy(kv => kv.Key).ToDictionary(g => g.Key, g => g.Average(kv => kv.Value)),
                 Samples = s,
             });
@@ -364,6 +366,8 @@ internal static partial class Quick
         foreach (QuickCase c in CdmCases())
             yield return c;
         foreach (QuickCase c in MethodCases())
+            yield return c;
+        foreach (QuickCase c in WitnessCases())
             yield return c;
     }
 
