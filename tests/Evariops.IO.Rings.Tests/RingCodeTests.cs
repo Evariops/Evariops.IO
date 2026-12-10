@@ -192,6 +192,16 @@ public sealed class RingCodeTests : IAsyncLifetime
     /// <summary>ResumeMode.ThreadPool, through its public option: a service ring runs no application code.</summary>
     private static RingPoolOptions Strict(RingPoolOptions options) => options with { Resume = ResumeMode.ThreadPool };
 
+    // The pool knows which service rings are held by one bit each, in a 64-bit word: beyond 64 rings a held ring was
+    // neither marked nor avoided. Refused, rather than half protected
+    [Fact]
+    public async Task A_pool_has_at_most_64_rings()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RingPool(new RingPoolOptions { Rings = 65 }));
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 64, Buffers = 0 });
+        Assert.Equal(64, pool.RingCount);
+    }
+
     [Fact]
     public async Task The_resume_mode_is_the_ring_by_default_and_only_a_named_mode_is_accepted()
     {

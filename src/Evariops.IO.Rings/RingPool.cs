@@ -71,9 +71,15 @@ public sealed record RingPoolOptions
     /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32. The kernel
     /// path of an I/O costs several µs, so throughput scales with rings, not with queue depth (measured from
     /// thread-pool callers on 16 cores / 32 threads: 881K reads/s with 16 rings, 1.10M with 32, at the same
-    /// CPU per read). An idle ring costs a sleeping thread.
+    /// CPU per read). An idle ring costs a sleeping thread. At most 64.
     /// </summary>
     public int Rings { get; init; }
+
+    /// <summary>
+    /// The pool marks the rings that ordinary code holds with one bit each, in a 64-bit word, to route new callers
+    /// around them: beyond 64 rings, a held ring would be neither marked nor avoided.
+    /// </summary>
+    internal const int MaxRings = 64;
 
     /// <summary>
     /// Maximum operations a ring keeps in the kernel; the rest wait their turn in the ring, first in first out.
@@ -292,6 +298,8 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         if (!Enum.IsDefined(Resume))
             throw new ArgumentOutOfRangeException(nameof(Resume));
+        if (Rings > MaxRings)
+            throw new ArgumentOutOfRangeException(nameof(Rings), Rings, $"A pool has at most {MaxRings} rings.");
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
         return this with { Rings = rings };
     }
