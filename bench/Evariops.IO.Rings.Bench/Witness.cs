@@ -53,6 +53,50 @@ internal static partial class Quick
     }
 
     // =============================================================================================
+    // The overruns, named (EVARIOPS_IO_RINGS_BENCH_OVERRUNS=1): the library's OrdinaryCodeOverran events, counted by
+    // method and printed after each case
+    // =============================================================================================
+
+    private sealed class OverrunTally : System.Diagnostics.Tracing.EventListener
+    {
+        private readonly Dictionary<string, (long Count, double Milliseconds, double Longest)> _byCode = [];
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Informational);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName != "OrdinaryCodeOverran" || e.Payload is not { Count: >= 4 } payload)
+                return;
+            string code = (string)payload[3]!;
+            double ms = (double)payload[2]!;
+            lock (_byCode)
+            {
+                (long count, double total, double longest) = _byCode.GetValueOrDefault(code);
+                _byCode[code] = (count + 1, total + ms, Math.Max(longest, ms));
+            }
+        }
+
+        /// <summary>The methods that overran since the last call, the most frequent first; then forgets them.</summary>
+        public string TakeSummary()
+        {
+            lock (_byCode)
+            {
+                string summary = string.Join(" | ", _byCode.OrderByDescending(kv => kv.Value.Count).Take(5)
+                    .Select(kv => $"{kv.Value.Count} x {kv.Key} ({kv.Value.Milliseconds / kv.Value.Count:F2} ms on average, {kv.Value.Longest:F1} ms at most)"));
+                _byCode.Clear();
+                return summary;
+            }
+        }
+    }
+
+    private static readonly OverrunTally? s_overrunTally =
+        Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_OVERRUNS") == "1" ? new OverrunTally() : null;
+
+    // =============================================================================================
     // Many files
     // =============================================================================================
 

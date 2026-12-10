@@ -172,6 +172,8 @@ internal static partial class Quick
             s_phase = "cleanup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Harness.WaitFor(setup.Cleanup().AsTask());
+            if (s_overrunTally?.TakeSummary() is { Length: > 0 } overran)
+                Console.WriteLine($"           overruns by method: {overran}");
             s_phase = "idle";
             return (sample, setup);
         }
