@@ -1077,8 +1077,8 @@ internal static partial class Quick
         var sb = new System.Text.StringBuilder();
         sb.AppendLine(CultureInfo.InvariantCulture, $"A = `{a}` ({left.Values.First().Throughput.Count} samples per case), B = `{b}` ({right.Values.First().Throughput.Count}). Verdict: the difference exceeds twice the combined standard deviation.");
         sb.AppendLine();
-        sb.AppendLine("| Case | A | B | B/A | Throughput | A µs/op | B µs/op | B/A | CPU per op | p50 A / B µs |");
-        sb.AppendLine("|---|---:|---:|---:|---|---:|---:|---:|---|---:|");
+        sb.AppendLine("| Case | A | B | B/A | Throughput | A µs/op | B µs/op | B/A | CPU per op | p50 A / B µs | p99 A µs | p99 B µs | B/A | p99 |");
+        sb.AppendLine("|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---|");
         int better = 0, worse = 0;
         foreach ((string id, var x) in left)
         {
@@ -1096,8 +1096,23 @@ internal static partial class Quick
             worse += (throughput && tb < ta ? 1 : 0) + (cpu && cb > ca ? 1 : 0);
             string Format(double v, double sd) => IsBandwidth(id) ? $"{v:F2} ±{sd:F2} GB/s" : $"{v / 1000:#,0.#}K ±{sd / 1000:#,0.#}K";
             string p50 = x.P50.Count > 0 && y.P50.Count > 0 ? $"{x.P50.Average():F0} / {y.P50.Average():F0}" : "";
+            // The p99 is one value per run (per JSON), not per sample: its spread is the spread between runs
+            string p99a = "", p99b = "", p99Ratio = "", pVerdict = "";
+            if (x.P99.Count > 0 && y.P99.Count > 0)
+            {
+                (double pa, double psa) = MeanSd(x.P99);
+                (double pb, double psb) = MeanSd(y.P99);
+                bool p99 = Math.Abs(pb - pa) > 2 * Math.Sqrt(psa * psa + psb * psb);
+                p99a = $"{pa:F0} ±{psa:F0}";
+                p99b = $"{pb:F0} ±{psb:F0}";
+                p99Ratio = $"{pb / pa:F2}x";
+                pVerdict = !p99 ? "noise" : pb < pa ? "**B shorter**" : "**B longer**";
+                better += p99 && pb < pa ? 1 : 0;
+                worse += p99 && pb > pa ? 1 : 0;
+            }
+
             sb.AppendLine(CultureInfo.InvariantCulture,
-                $"| `{id}` {x.Name} | {Format(ta, tsa)} | {Format(tb, tsb)} | {tb / ta:F2}x | {tVerdict} | {ca:F1} ±{csa:F1} | {cb:F1} ±{csb:F1} | {cb / ca:F2}x | {cVerdict} | {p50} |");
+                $"| `{id}` {x.Name} | {Format(ta, tsa)} | {Format(tb, tsb)} | {tb / ta:F2}x | {tVerdict} | {ca:F1} ±{csa:F1} | {cb:F1} ±{csb:F1} | {cb / ca:F2}x | {cVerdict} | {p50} | {p99a} | {p99b} | {p99Ratio} | {pVerdict} |");
         }
 
         sb.AppendLine();
