@@ -26,6 +26,11 @@ internal static partial class Quick
                         yield return new($"{head}.r{rings}.ring", $"{what}, {(rings == 0 ? "default rings" : $"{rings} rings")} · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, callers, work, rings));
                 }
 
+        // A merge's inputs: 150 files read in sequence, a window of 256 KiB in flight per file (Cadastre's merges)
+        yield return new("w.merge.tuned", "150 inputs read in windows of 256 KiB, one in flight each · .NET tuned, RandomAccess.ReadAsync", () => MergeInputs(0));
+        yield return new("w.merge.read", $"the same · {WayName(Way.Ring)}, ReadAsync into the caller's window", () => MergeInputs(1));
+        yield return new("w.merge.scan", $"the same, each input a scan · {WayName(Way.Ring)}, ScanAsync", () => MergeInputs(2));
+
         // Caller memory as an application allocates it: 1,100 RingMemory blocks of 16 KiB used in turn (Cadastre's scratch
         // pools), or slices of one arena of 1 GiB (its block cache), by 128 readers
         yield return new("w.mem.blocks", $"128 readers into 1,100 RingMemory blocks of 16 KiB used in turn · {WayName(Way.Ring)}", () => CallerMemory(arena: false));
@@ -187,6 +192,65 @@ internal static partial class Quick
                 if (latency is not null && load.Measuring)
                     latency.Record(Stopwatch.GetTimestamp() - t0);
                 counts[w * 8]++;
+            }
+
+            Interlocked.Add(ref load.Checksum, sum);
+        }
+    }
+
+    // =============================================================================================
+    // A merge's inputs
+    // =============================================================================================
+
+    /// <param name="mode">0: .NET tuned; 1: ReadAsync into the input's own window; 2: ScanAsync over the file.</param>
+    private static Setup MergeInputs(int mode)
+    {
+        const int Inputs = 150, WindowBytes = 256 << 10;
+        string[] paths = ManyFilePaths(Inputs);
+        RingPool? pool = mode == 0 ? null : NewPool(new RingPoolOptions());
+        RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, pool: pool)).ToArray();
+        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan | NoBuffering)).ToArray();
+        var load = new Workload(Inputs);
+        Task all = Task.WhenAll(Enumerable.Range(0, Inputs).Select(w => Task.Run(() => Input(w))));
+        SteadyState(load, Inputs);
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await all;
+            foreach (RingFile file in files)
+                file.Dispose();
+            foreach (SafeFileHandle handle in handles)
+                handle.Dispose();
+            if (pool is not null)
+                await pool.DisposeAsync();
+        }, unit: WindowBytes); // counts bytes: the throughput is in GB/s
+
+        async Task Input(int w)
+        {
+            using RingMemory window = RingMemory.Allocate(WindowBytes);
+            long[] counts = load.Counts;
+            long sum = 0;
+            while (!load.Stop)
+            {
+                if (mode == 2)
+                {
+                    await foreach (IoBlock block in files[w].ScanAsync())
+                    {
+                        sum += block.Span[0];
+                        counts[w * 8] += block.Length;
+                        if (load.Stop)
+                            break;
+                    }
+
+                    continue;
+                }
+
+                for (long offset = 0; offset < ManyFileSize && !load.Stop; offset += WindowBytes)
+                {
+                    int n = mode == 0 ? await RandomAccess.ReadAsync(handles[w], window.Memory, offset) : await files[w].ReadAsync(offset, window.Memory);
+                    sum += window.GetSpan()[0];
+                    counts[w * 8] += n;
+                }
             }
 
             Interlocked.Add(ref load.Checksum, sum);
