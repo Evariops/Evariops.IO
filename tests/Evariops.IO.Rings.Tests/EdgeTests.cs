@@ -88,7 +88,7 @@ public sealed class EdgeTests : IAsyncLifetime
                 }
             }) { IsBackground = true, Name = "a fixture's thread" };
             waiter.Start();
-            Assert.True(await Task.Run(() => waiter.Join(TimeSpan.FromSeconds(60))), $"the waiter is still blocked after {done} rounds");
+            Assert.True(waiter.Join(TimeSpan.FromSeconds(60)), $"the waiter is still blocked after {done} rounds"); // not through the starved pool
             Assert.Null(failure);
             Assert.Equal(8, done);
         }
