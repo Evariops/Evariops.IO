@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -52,7 +53,7 @@ public sealed class RingFile : IDisposable
     private readonly uint _share;
     private readonly uint _flags;
     private readonly bool _readOnly;
-    private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the rings have their handles
+    private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the file is hot (BecomesHot)
 
     /// <summary>Operations a file sees through its main handle before each ring opens its own (and its direct-call handles).</summary>
     private const int OwnHandlesAfter = 256;
@@ -114,11 +115,8 @@ public sealed class RingFile : IDisposable
     {
         if (_access == 0 || ring.Pool != Pool)
             return _handle;
-        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
-        {
-            _operationsBeforeOwnHandles++; // a file used a little and closed never pays the opens
-            return _handle;
-        }
+        if (!_hot && !BecomesHot(ring.Pool.Options.OwnHandlesRate))
+            return _handle; // a file used a little, or slowly, never pays the opens
 
         nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingSlots);
         if (OperatingSystem.IsLinux())
@@ -141,6 +139,31 @@ public sealed class RingFile : IDisposable
         nint opened = ReopenFor(ring, handles);
         ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         return opened;
+    }
+
+    private bool _hot;            // the file earned the rings' own handles (counted without care for other rings, as below)
+    private long _windowStart;    // when the current count of OwnHandlesAfter operations began
+
+    /// <summary>
+    /// One more operation through the main handle: true when it makes the file hot, its rings then opening their own
+    /// handles. <paramref name="rate"/> 0: after <see cref="OwnHandlesAfter"/> operations; otherwise only if they came at
+    /// <paramref name="rate"/> per second or more (the count starts again otherwise). One clock read per count.
+    /// </summary>
+    private bool BecomesHot(int rate)
+    {
+        int seen = ++_operationsBeforeOwnHandles;
+        if (rate > 0 && seen == 1)
+            _windowStart = Stopwatch.GetTimestamp();
+        if (seen <= OwnHandlesAfter)
+            return false;
+        if (rate > 0 && Stopwatch.GetTimestamp() - _windowStart > Stopwatch.Frequency * OwnHandlesAfter / rate)
+        {
+            _operationsBeforeOwnHandles = 0;
+            return false;
+        }
+
+        _hot = true;
+        return true;
     }
 
     /// <summary>Windows: the ring's own file object for this file.</summary>
@@ -174,7 +197,7 @@ public sealed class RingFile : IDisposable
         // a file-system filter). Not for a file that sees few operations: until the rings open their own handles, the
         // I/O ring. A direct call counts towards that too (HandleFor), so the opens happen at a known point.
         HandleFor(ring);
-        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
+        if (!_hot)
             return 0;
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
@@ -196,7 +219,7 @@ public sealed class RingFile : IDisposable
             return 0;
         if (OperatingSystem.IsLinux())
             return _access == 0 || ring.Pool != Pool ? 0 : _handle; // positional calls on any descriptor, from any thread
-        if (Volatile.Read(ref _operationsBeforeOwnHandles) < OwnHandlesAfter)
+        if (!Volatile.Read(ref _hot))
             return 0;
         nint[]? handles = Volatile.Read(ref _directHandles);
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);

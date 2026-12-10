@@ -220,6 +220,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool RingHandlesForReads { get; init; } = true;
 
+    /// <summary>
+    /// Each ring opens its own handle of a file (Windows) or registers it (Linux) once the file has seen 256 operations at
+    /// this rate or more, in operations per second (0: after its first 256 operations, whatever their pace).
+    /// </summary>
+    internal int OwnHandlesRate { get; init; }
+
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 
