@@ -235,14 +235,8 @@ internal sealed partial class RingThread
         return index;
     }
 
-    /// <summary>Whether this ring can take a block from another ring's table (any thread: set once, as the ring starts).</summary>
-    internal bool ClonesMemory => Pool.Options.CloneRegisteredMemory && _engine is UringEngine;
-
     /// <summary>Blocks this ring took from another ring's table instead of registering them (tests, the bench).</summary>
     internal long ClonedBlocks => _engine is UringEngine uring ? Volatile.Read(ref uring.ClonedBlocks) : 0;
-
-    /// <summary>errno of the last clone the kernel refused on this ring, 0 if none (diagnostics).</summary>
-    internal int LastCloneError => _engine is UringEngine uring ? Volatile.Read(ref uring.LastCloneError) : 0;
 
     private long _refusalsReported; // ring thread: the engine's refusals already passed on to the pool
 
