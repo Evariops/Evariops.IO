@@ -18,7 +18,7 @@ public readonly struct IoLease : IDisposable
         Length = length;
     }
 
-    /// <summary>Bytes read (less than requested at end of file).</summary>
+    /// <summary>Bytes read: fewer than requested when the read crosses the end of the file, 0 when it starts at or past it (then the lease holds no buffer).</summary>
     public int Length { get; }
 
     /// <summary>The bytes read, in ring memory. Valid until the lease is disposed: then <see cref="ObjectDisposedException"/>.</summary>

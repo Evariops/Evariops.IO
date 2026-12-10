@@ -64,6 +64,10 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 | A contiguous range into separate pages | `await file.ReadScatterAsync(offset, pages)` | One request for contiguous 4 KiB pages held in separate buffers: 16 pages cost about 6 times less CPU per page than 16 reads. |
 | A `Stream` for an API that takes one | `file.CreateReadStream()` | `CopyToAsync` hands the chunks over without copying. Close it with `await using`. With `leaveOpen: false` the stream closes the file: for a stream handed to code that disposes it (an HTTP response). |
 
+- **The end of the file is 0 bytes**, as with every read API of .NET: a read that crosses the end is short, one that
+  starts at or past it returns 0 (an empty lease, which holds no buffer; a block of length 0 in `ReadManyAsync`). A
+  loop that reads until 0 ends. On an unbuffered file keep the offsets aligned: advance by the length asked for, and
+  stop at the first short or empty read.
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
 - **An `IoBlock` is valid until the next iteration.** Copy what must outlive it.

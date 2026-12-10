@@ -172,10 +172,13 @@ internal sealed partial class RingThread
         return -1;
     }
 
-    private static (int Status, int Bytes) Call(OpKind kind, nint handle, nint memory, long offset, int length, bool writeThrough, int flushMode) =>
-        OperatingSystem.IsLinux()
+    private static (int Status, int Bytes) Call(OpKind kind, nint handle, nint memory, long offset, int length, bool writeThrough, int flushMode)
+    {
+        (int status, int bytes) = OperatingSystem.IsLinux()
             ? DirectLinux(kind, (int)handle, memory, offset, length, writeThrough, flushMode)
             : DirectWindows(kind, handle, memory, offset, length);
+        return (ReadAtEndIsZero(status, kind), bytes);
+    }
 
     private static (int Status, int Bytes) DirectWindows(OpKind kind, nint handle, nint memory, long offset, int length)
     {
@@ -218,8 +221,7 @@ internal sealed partial class RingThread
 
         if (result < 0)
             return (Linux.StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
-        int status = result == 0 && length != 0 && kind == OpKind.Read ? HRESULT_HANDLE_EOF : 0; // as LinuxEndOfFile
-        return (status, (int)result);
+        return (0, (int)result); // 0 bytes at the end of the file: a success, as on the I/O ring (ReadAtEndIsZero)
     }
 }
 

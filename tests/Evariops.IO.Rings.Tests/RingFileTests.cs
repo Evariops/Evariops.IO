@@ -244,12 +244,50 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.Equal(Expected(123 + 776), lease.Span[776]);
     }
 
+    // At or past the end of the file a read returns 0 bytes, as every read API of .NET does: a loop that reads until 0 ends
     [Fact]
-    public async Task Read_past_end_of_file_surfaces_as_IoRingException()
+    public async Task A_read_past_the_end_of_the_file_returns_0_bytes()
     {
         using RingFile file = Open(NewContentFile(4096));
-        var error = await Assert.ThrowsAsync<IoRingException>(async () => await file.ReadAsync(1L << 30, 4096));
-        Assert.Equal(1L << 30, error.Offset);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        Assert.Equal(0, await file.ReadAsync(1L << 30, memory.Memory));
+        Assert.Equal(0, await file.ReadAsync(4096, memory.Memory)); // exactly at the end
+
+        IoLease empty = await file.ReadAsync(1L << 30, 4096);
+        Assert.Equal(0, empty.Length);
+        Assert.True(empty.Span.IsEmpty);
+        empty.Dispose(); // holds no buffer: nothing to give back
+        empty.Dispose();
+    }
+
+    [Theory]
+    [InlineData(ResumeMode.Ring)]
+    [InlineData(ResumeMode.ThreadPool)]
+    public async Task A_loop_that_reads_until_0_bytes_ends(ResumeMode mode)
+    {
+        string path = NewContentFile(10_000); // the last read is short, the next one returns 0
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Resume = mode });
+        using RingFile file = RingFile.Open(path, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        long offset = 0, total = 0;
+        int reads = 0;
+        while (true) // unbuffered: the offset stays aligned, the short read is the last one with data
+        {
+            int n = await file.ReadAsync(offset, memory.Memory);
+            if (n == 0)
+                break;
+            Assert.Equal(Expected(offset), memory.GetSpan()[0]);
+            total += n;
+            offset += 4096;
+            Assert.True(++reads <= 3, "the loop did not end");
+        }
+
+        Assert.Equal(10_000, total);
+        await Task.WhenAll(Enumerable.Range(0, 3).Select(async b =>
+        {
+            await foreach (IoBlock block in file.ReadManyAsync(new long[] { 0, 4096, 8192, 12288, 1L << 30 }.AsMemory(), 4096))
+                Assert.Equal(block.Offset >= 12288 ? 0 : block.Offset == 8192 ? 10_000 - 8192 : 4096, block.Length);
+        }));
     }
 
     [Fact]
@@ -264,15 +302,15 @@ public sealed class RingFileTests : IAsyncLifetime
     [Fact]
     public async Task A_failed_operation_reports_its_status_before_its_exception()
     {
-        using RingFile file = Open(NewContentFile(4096));
+        using RingFile file = Open(NewContentFile(4096)); // opened for reading only: a write fails in the kernel
         using RingMemory memory = RingMemory.Allocate(4096);
 
-        ValueTask<int> pastTheEnd = file.ReadAsync(1L << 30, memory.Memory);
-        while (!pastTheEnd.IsCompleted)
+        ValueTask<int> refused = file.WriteAsync(4096, memory.Memory);
+        while (!refused.IsCompleted)
             await Task.Delay(1);
-        Assert.True(pastTheEnd.IsFaulted);
-        Assert.False(pastTheEnd.IsCanceled);
-        Assert.Equal(1L << 30, (await Assert.ThrowsAsync<IoRingException>(async () => await pastTheEnd)).Offset);
+        Assert.True(refused.IsFaulted);
+        Assert.False(refused.IsCanceled);
+        Assert.Equal(4096, (await Assert.ThrowsAsync<IoRingException>(async () => await refused)).Offset);
 
         using var cts = new CancellationTokenSource();
         cts.Cancel();

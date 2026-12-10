@@ -46,7 +46,7 @@ internal sealed partial class RingThread
                 inflight[id] = null;
                 _freeIds[_freeIdCount++] = id;
                 op.InflightId = -1;
-                Finish(op, LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline (and recycle op)
+                Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
         }
 
@@ -90,14 +90,13 @@ internal sealed partial class RingThread
         throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
 
     /// <summary>
-    /// A read that starts at or beyond the end of the file fails with ERROR_HANDLE_EOF on Windows and transfers
-    /// 0 bytes on Linux: the library reports the Windows error on both (a read that crosses the end stays short).
+    /// A read that starts at or beyond the end of the file transfers 0 bytes on Linux and fails with ERROR_HANDLE_EOF on
+    /// Windows: the library reports 0 bytes on both, as every read API of .NET does, so that a loop that reads until 0
+    /// ends (a read that crosses the end stays short). The one place for completions and direct calls alike.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int LinuxEndOfFile(int status, int bytes, IoOp op) =>
-        OperatingSystem.IsLinux() && status == 0 && bytes == 0 && op.Length != 0 && op.Kind is OpKind.Read or OpKind.ReadScatter
-            ? HRESULT_HANDLE_EOF
-            : status;
+    internal static int ReadAtEndIsZero(int status, OpKind kind) =>
+        status == HRESULT_HANDLE_EOF && kind is OpKind.Read or OpKind.ReadScatter ? 0 : status;
 
     /// <summary>Rents an operation for the ring thread (no lock).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

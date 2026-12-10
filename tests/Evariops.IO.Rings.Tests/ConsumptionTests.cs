@@ -151,7 +151,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             (int shortRead, string atEnd, bool written, long directOps) = await Flow(attempt);
             Assert.Equal(10_000 - 8192, shortRead);
-            Assert.Equal("error 0x80070026", atEnd); // ERROR_HANDLE_EOF, on both paths
+            Assert.Equal("read 0 bytes", atEnd); // the end of the file, on both paths
             Assert.True(written);
             if (!direct)
             {

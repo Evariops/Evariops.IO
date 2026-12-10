@@ -333,6 +333,14 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
                 throw ToException();
             }
 
+            if (Bytes == 0)
+            {
+                // The end of the file: an empty lease that holds no buffer (its Dispose does nothing)
+                if (buffer >= 0)
+                    Ring.ReleaseBuffer(buffer);
+                return default;
+            }
+
             return new IoLease(Ring, Ring.LeaseOf(buffer), Bytes);
         }
         finally

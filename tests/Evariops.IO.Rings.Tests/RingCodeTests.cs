@@ -658,9 +658,9 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(callers >= 50, $"only {callers} direct calls made by the caller");
         Assert.Equal(0, Volatile.Read(ref pool.Rings[0].DirectOps)); // a service ring makes none itself
 
-        // Past the end, through a direct call or not: the same error as through the ring
-        var error = await Assert.ThrowsAsync<IoRingException>(async () => { using IoLease beyond = await file.ReadAsync(Blocks * 4096L, 4096); });
-        Assert.Equal(unchecked((int)0x80070026), error.HResult);
+        // Past the end, through a direct call or not: 0 bytes, as through the ring
+        using IoLease beyond = await file.ReadAsync(Blocks * 4096L, 4096);
+        Assert.Equal(0, beyond.Length);
     }
 
     [Fact]

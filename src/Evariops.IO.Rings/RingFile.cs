@@ -688,7 +688,7 @@ public sealed class RingFile : IDisposable
         return new ValueTask<IoLease>(op, Start(ring, op, onRing));
     }
 
-    /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read (short at end of file).</summary>
+    /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read: short when the read crosses the end of the file, 0 when it starts at or past it.</summary>
     public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
