@@ -253,7 +253,7 @@ its throughput. Your continuations still run, on at most one library thread per 
 pool remains your bottleneck.
 
 **Garbage collections.** A collection stops the rings like every thread, but its pause is not held against the code
-it interrupted, nor taken for a held ring. 256 readers next to a thread allocating 3 GB/s: 1.04M reads/s (Windows).
+it interrupted, nor taken for a held ring (a hold of 25 ms or more is still counted and named, without the pause). 256 readers next to a thread allocating 3 GB/s: 1.04M reads/s (Windows).
 
 **Far more callers than the device can serve.** A ring keeps at most `Depth` operations in the kernel; the others
 wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 873K reads/s on Windows, 36 bytes
@@ -337,17 +337,64 @@ nothing for them.
 | `evariops.io.rings.ring_code.held_rings` | Code rings that their code holds right now, for more than 400 µs. New ring code goes to the other code rings. |
 | `evariops.io.rings.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `Evariops.IO continuations` in a dump mean it lasted 100 ms or more. |
 | `evariops.io.rings.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
+| `evariops.io.rings.submissions`, `evariops.io.rings.operations.submitted` | System calls that handed operations to the kernel, and the operations they handed over: their ratio is the operations per submission. Direct calls are not among them. On worker threads (io_uring unavailable), one per operation. |
+| `evariops.io.rings.kernel_calls`, `evariops.io.rings.wakeups`, `evariops.io.rings.sleeps` | System calls the rings made to submit or to wait; wake-ups other threads sent to a sleeping ring (a system call each); times a ring went to sleep. |
+| `evariops.io.rings.direct_calls`, `evariops.io.rings.direct_calls.time` | Single operations run as a synchronous system call instead of through the I/O ring, and their time in ms, tagged `evariops.io.rings.direct_call.by` (`ring`: the ring's thread made it; `caller`: your thread did, with `ResumeMode.ThreadPool`) and `evariops.io.rings.direct_call.kind` (`read`, `write`, `write_through`, `flush`). The thread that made one waited for the device meanwhile: a write through made so lasts as long as the drive makes it. |
+| `evariops.io.rings.memory.allocated` | Native memory of the pool, in bytes: its rings' buffers (the leases' slab: `Buffers` × `BufferSize` per ring), its scans' windows, its writers' buffers. |
+| `evariops.io.rings.memory.registered`, `evariops.io.rings.memory.registrations_refused` | Memory the rings have registered with the kernel now, in bytes (their slabs; on Linux the `RingMemory` blocks they used, counted once per ring), and registrations refused (the locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event `MemoryRegistrationRefused` says why, once per pool. |
+| `evariops.io.rings.memory.ring_memory` | Bytes of `RingMemory` blocks allocated and not disposed, in the process (no pool tag: they belong to none). |
+| `evariops.io.rings.files.handles` | Windows: handles the rings opened for the pool's files beyond each file's own (a file object per ring that reaches a file after its first 256 operations, and one or two for direct calls), open now. Thousands of files kept open on 32 rings make tens of thousands of handles: fewer rings, fewer handles. |
+| `evariops.io.rings.files.registered`, `evariops.io.rings.files.registrations_refused` | Linux: files registered in the rings' tables (1,024 places per ring), counted once per ring, and files a ring could not register (they work through their descriptor, without the gain). |
 
-The event source `Evariops-IO-Rings` reports ring code that holds its ring for more than 25 ms (event
-`RingCodeHeld`: the ring, how long, whether it still holds it, and the async method or delegate), once per hold, at a
-rate bounded by the holds themselves. It reports ordinary code resumed on a ring the same way (event
-`OrdinaryCodeHeld`): while the hold lasts, without the code's name (another ring sees it), with a hint when that code
-issued operations on the ring it holds (a synchronous wait for one of them never ends); then with the async method or
-delegate, when it returns. Collect them with `dotnet-trace collect --providers Evariops-IO-Rings` or an
-`EventListener`. Without a listener (dotnet-counters, OpenTelemetry, an `EventListener`), none of this is seen: the
-library has no other channel, and an application can only watch, since nothing repairs a held ring.
+The event source `Evariops-IO-Rings` (collect it with `dotnet-trace collect --providers Evariops-IO-Rings`, or an
+`EventListener` in the process) says what the counters cannot:
 
-`RingPool.Backend` names the engine: `IoRing`, `io_uring (...)`, or `threads (io_uring unavailable: <why>)`.
+| Event | Level | What it says |
+|---|---|---|
+| `RingCodeHeld` | Warning | Ring code (started with `pool.Run`) held its ring for more than 25 ms: the ring, how long, whether it still holds it, the async method or delegate. Once per hold. |
+| `OrdinaryCodeHeld` | Warning | A service ring was held for 25 ms or more: while it lasts (another ring sees it) and when the code returns. What held it: your code resumed on the ring (`ResumeMode.Ring`), named both times, with a hint when it issued operations on the ring it holds (a synchronous wait for one of them never ends); a direct call of the ring (a device that does not answer); or no code of yours (the library's own work). |
+| `OrdinaryCodeOverran` | Informational | Every overrun of your code on a ring (more than 400 µs), with its method and length: what `ordinary_code.overruns` counts, named. Nothing is written without a listener at that level. |
+| `MemoryRegistrationRefused` | Warning | The first registration of memory a pool's rings could not make, and why, in terms an operator can act on. |
+| `RingFailed` | Critical | An exception escaped a ring's thread: the process ends (see [Ring code](#ring-code)). |
+
+Without a listener (dotnet-counters, OpenTelemetry, an `EventListener`), none of this is seen: the library has no
+other channel, and an application can only watch, since nothing repairs a held ring. A test assembly can write the
+events to its output with a few lines:
+
+```csharp
+sealed class RingEventsToOutput : EventListener
+{
+    protected override void OnEventSourceCreated(EventSource source)
+    {
+        if (source.Name == "Evariops-IO-Rings") EnableEvents(source, EventLevel.Warning);
+    }
+
+    protected override void OnEventWritten(EventWrittenEventArgs e) =>
+        Console.Error.WriteLine($"[rings] {e.EventName}: {string.Format(e.Message ?? "", e.Payload?.ToArray() ?? [])}");
+}
+```
+
+`RingPool.Backend` names the engine: `IoRing`, `io_uring (...)`, or `threads (io_uring unavailable: <why>)`; rings
+that differ (one whose buffers were not registered) are counted apart.
+
+### A hang: where to look
+
+An operation that never completes, or a flow that stops, has few causes. In order:
+
+1. **`OrdinaryCodeHeld` or `RingCodeHeld`, still holding.** A ring's thread is in code that does not return: the
+   event names it. If the hint says the code issued operations on that ring, it waits synchronously for one of them
+   (`.Wait()`, `.Result`, `GetAwaiter().GetResult()`, even through your own async methods): only that ring could
+   complete it. Remove the wait, or use `ResumeMode.ThreadPool`.
+2. **The same event saying a direct call holds the ring.** The device does not answer a synchronous call. The ring's
+   other operations wait behind it; the next direct calls of that ring go through the I/O ring for a second.
+3. **`thread_pool.stalls` growing.** Blocking work elsewhere in the application starves the thread pool; the rings
+   keep your continuations meanwhile and run them on threads of their own (`Evariops.IO continuations` in a dump).
+4. **`operations.waiting` growing with nothing held.** The pool is saturated: set `QueueLimit`, and shed on
+   `pool.Waiting`.
+5. **`wait_timeouts` growing.** An operation slower than a second, or a lost wake-up (Linux 7.2 and 7.3 before their
+   fixes).
+
+With no listener at all, a dump shows the same: a thread named `Evariops.IO ring N` in your code is a held ring.
 
 ## Checklist
 

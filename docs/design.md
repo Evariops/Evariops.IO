@@ -75,7 +75,8 @@ threads. The `Post` of a context the awaiter captured is always made from the th
 callers of a ring, from the cheapest to the rarest case:
 
 - **An overrun** (a continuation of more than 400 µs, four budgets: a preemption is not one) makes its ring hand
-  everything over for a hundred times its length. A collection that stopped the ring meanwhile is not charged.
+  everything over for a hundred times its length. A collection that stopped the ring meanwhile is not charged: an
+  overrun that stays under 25 ms without the collector's pauses is forgiven, a longer one is charged without them.
 - **A block** (more than 25 ms) puts the continuation's async method in a table every ring reads (`FaultyCode`: the
   type of its state machine box, nothing read from the code): every ring hands that method over for a hundred times
   the block, and keeps running the rest inline. Shorter overruns stay the ring's: under a healthy load, preemptions
@@ -86,7 +87,11 @@ callers of a ring, from the cheapest to the rarest case:
   150 to 400 µs after each read halved the others before.
 - **A held service ring** (not waiting for work, no turn nor direct call for 25 ms) is seen by the ring that watches
   the others every 10 ms, reported (`OrdinaryCodeHeld`), and left out of the round robin until it moves again: a
-  deadlock of ordinary code on its own ring loses its new callers instead of collecting them.
+  deadlock of ordinary code on its own ring loses its new callers instead of collecting them. The ring publishes the
+  continuation it runs, so the report names it while the hold lasts, and says when a direct call (a device that does
+  not answer) or the library itself holds the ring instead. A wake from a sleep counts as a turn, and the last look at
+  the completions before a sleep runs as work: before both, an idle ring reported itself held after each sleep, and a
+  hold that began in that last look was never seen.
 - **The thread's state** (name, priority, background) is put back after each continuation, as the thread pool does:
   the runtime flags the change, the ring reads the flag.
 
@@ -361,7 +366,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Overrun backoff by ring | both | 4 budgets, 100 times the duration | A preemption is not an overrun; an overrun costs about 1 % of the ring. |
 | Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
 | Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
-| Garbage collections not charged | both | — | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). |
+| Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
 | Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
 | Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
