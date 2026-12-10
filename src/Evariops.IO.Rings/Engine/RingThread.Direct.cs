@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Native;
@@ -58,6 +59,48 @@ internal sealed partial class RingThread
         Interlocked.Increment(ref _shared.UnconsumedDirect);
         Finish(op, hr, transferred);
         return true;
+    }
+
+    // ---- A slow device found before the first direct call ----
+    // The guard that turns direct calls off for a second (_directOffUntil) acted only after a slow direct call: on a
+    // device slower than the threshold, the first direct call held the ring's thread for its whole length, and one more
+    // each second (R14 of the audit). The operations of a flow alone on its ring that go through the I/O ring (the first
+    // ones of its streak, and those while the guard holds) are timed now, one at a time: when even the fastest of
+    // DirectAfter of them is slower than the threshold, direct calls go off as after a slow direct call. The fastest, not
+    // each one: the first operation of a file pays its opens (hundreds of µs behind a file-system filter), and judged
+    // alone it turned direct calls off on a fast device. One clock read per such operation, one comparison per completion.
+
+    private IoOp? _soloProbe;      // the operation of a flow alone on this ring being timed through the I/O ring
+    private long _soloProbeStart;
+    private long _soloFastest = long.MaxValue; // the fastest of the operations timed since the last judgement
+    private int _soloTimed;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ProbeSolo(IoOp op)
+    {
+        _soloProbe = op;
+        _soloProbeStart = Stopwatch.GetTimestamp();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SoloProbeDone(int status)
+    {
+        _soloProbe = null;
+        if (status < 0)
+            return;
+        long now = Stopwatch.GetTimestamp();
+        _soloFastest = Math.Min(_soloFastest, now - _soloProbeStart);
+        if (++_soloTimed < DirectAfter)
+            return;
+        if (_soloFastest > _directSlowTicks)
+            _directOffUntil = now + Stopwatch.Frequency; // the device is slow: the I/O ring for a second, before any direct call
+        ForgetSoloTimes();
+    }
+
+    private void ForgetSoloTimes()
+    {
+        _soloTimed = 0;
+        _soloFastest = long.MaxValue;
     }
 
     private static (int Status, int Bytes) Call(OpKind kind, nint handle, nint memory, long offset, int length, bool writeThrough, int flushMode)

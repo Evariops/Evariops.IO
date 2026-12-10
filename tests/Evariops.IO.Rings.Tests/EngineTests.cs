@@ -91,6 +91,25 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.True(pool.GetStatistics().DirectOperations > 0, "dependent reads should run direct"); // a slow call (busy machine) turns it off for a second
     }
 
+    // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct
+    // calls off only after a first slow one (R14 of the audit). The reads a flow sends through the I/O ring before its
+    // direct calls start are timed now, and a slow one turns them off first. Here every device is slow (1 µs).
+    [Fact]
+    public async Task A_device_slower_than_a_direct_call_allows_gets_no_direct_call_at_all()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, DirectSlowMicroseconds = 1 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        await pool.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++)
+                Assert.Equal(4096, await file.ReadAsync(i % 256 * 4096L, memory.Memory));
+            return true;
+        });
+
+        Assert.Equal(0, pool.GetStatistics().DirectOperations);
+    }
+
     // ---- Every ring reads the file that was opened, even after the path names another one -------
 
     [LinuxFact]

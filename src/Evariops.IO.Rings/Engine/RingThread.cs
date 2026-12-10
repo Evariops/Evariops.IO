@@ -249,7 +249,7 @@ internal sealed partial class RingThread
         // callers' own, on their threads, blocked the thread pool's workers under load). Code rings always make theirs.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
         _shareFlushes = options.ShareFlushes;
-        _directSlowTicks = Stopwatch.Frequency / 1000;
+        _directSlowTicks = Math.Max(1, Stopwatch.Frequency * options.DirectSlowMicroseconds / 1_000_000);
         _priority = options.Priority;
         _opsCap = 4 * _depth + 64;
         _maxRegistered = RegisteredOps(_depth);

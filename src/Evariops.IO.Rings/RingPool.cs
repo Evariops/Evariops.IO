@@ -156,6 +156,13 @@ public sealed record RingPoolOptions
     internal bool DirectIo { get; init; } = true;
 
     /// <summary>
+    /// A direct call, or a single operation of a flow alone on its ring through the I/O ring, slower than this sends the
+    /// ring's flows through the I/O ring for a second: a slow device must not hold the ring. Internal: tests (1 µs makes
+    /// every device slow).
+    /// </summary>
+    internal int DirectSlowMicroseconds { get; init; } = 1000;
+
+    /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
     /// reads into them), and on Linux the RingMemory blocks its operations use. A ring whose registration is refused
     /// (locked memory) does without. Internal: on by default, off for A/B measurements.

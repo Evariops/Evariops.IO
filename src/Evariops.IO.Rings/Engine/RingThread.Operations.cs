@@ -60,6 +60,8 @@ internal sealed partial class RingThread
     /// </summary>
     private void Finish(IoOp op, int status, int bytes)
     {
+        if (ReferenceEquals(op, _soloProbe))
+            SoloProbeDone(status);
         if (_abandoned && status == HRESULT_OPERATION_ABORTED && !op.CancellationToken.IsCancellationRequested)
             status = IoOp.StatusPoolDisposed; // cancelled by the stop of its pool, not by its token
         if (op.Watch is not null)
@@ -197,10 +199,13 @@ internal sealed partial class RingThread
         {
             if ((_soloStreak > DirectAfter || ++_soloStreak > DirectAfter) && _directIo && TryDirect(op))
                 return Outcome.Started;
+            if (_directIo && _soloProbe is null)
+                ProbeSolo(op); // timed through the I/O ring: a slow device turns direct calls off before the first one
         }
-        else
+        else if (_soloStreak != 0)
         {
             _soloStreak = 0;
+            ForgetSoloTimes(); // the flow is not alone any more: its next streak is timed afresh
         }
 
         if (_freeIdCount == 0)
