@@ -303,6 +303,20 @@ The package includes an analyzer that reports these at compile time:
 the code given to `pool.Run`, not at the methods it calls. To change a severity, set for instance
 `dotnet_diagnostic.EVA1001.severity = warning` in `.editorconfig`.
 
+**Where the analyzer runs.** Referenced as a package, it runs in every project that references the package, directly
+or through another project of the solution (a test project that references your library included). Referenced by
+path instead (a `ProjectReference` to the library's project), it runs only where you add it: add it to every project
+of the solution from `Directory.Build.props`, or a synchronous wait in a test fixture goes unseen:
+
+```xml
+<ItemGroup>
+  <ProjectReference Include="path/to/Evariops.IO.Rings.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+</ItemGroup>
+```
+
+A wait on a task of your own that awaits an operation (`MyStore.OpenAsync(...).GetAwaiter().GetResult()`) is not
+seen by `EVA1001`: it blocks as surely. A rule of your own over every task, as some applications write, catches it.
+
 ## Options
 
 Every default was chosen by measuring it against the scenarios it could affect. Change one when you have measured
