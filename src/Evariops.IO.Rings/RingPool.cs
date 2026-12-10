@@ -954,6 +954,9 @@ public sealed class RingPool : IAsyncDisposable
     private readonly ScanWindow?[] _scanWindows;
     private long _scanCacheBytes;
 
+    /// <summary>The async methods this pool's rings hand over after they held a ring for long (RingThread.NoteOverrun).</summary>
+    internal readonly FaultyCode Faulty = new();
+
     // Native memory of this pool besides its rings' slabs: scan windows, writers' and logs' buffers (RingMetrics)
     private long _nativeBytes;
     private int _refusalReported; // the first refused registration of the pool was said (RingEvents)

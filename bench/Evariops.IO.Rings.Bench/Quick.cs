@@ -156,10 +156,6 @@ internal static partial class Quick
             TestData.PurgeCache(s_data);
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            // The table of async methods handed over after a long hold is the process's, not a pool's: a method that held a
-            // ring in one case was handed over by every pool of the next ones, for up to 100 times its hold (seen: every
-            // continuation of a case handed over, without a single overrun of its own). Each case starts without it.
-            FaultyCode.Clear();
             s_currentPool = null;
             s_currentCase = label;
             s_phase = "setup";

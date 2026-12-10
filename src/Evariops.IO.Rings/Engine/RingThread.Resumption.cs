@@ -42,7 +42,7 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsFaulty(object? state)
     {
-        if (!_faultyByMethod || !FaultyCode.Holds(state, _inlineStamp))
+        if (!_faultyByMethod || !Pool.Faulty.Holds(state, _inlineStamp))
             return false;
         FaultyHandOffs++;
         return true;
@@ -292,7 +292,7 @@ internal sealed partial class RingThread
         // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
         // device read 3.5M blocks per second instead of 10M.
         long until = now + burst * InlineBackoff;
-        if (!_faultyByMethod || burst < ReportTicks || !FaultyCode.TryAdd(state, now, until))
+        if (!_faultyByMethod || burst < ReportTicks || !Pool.Faulty.TryAdd(state, now, until))
             _noInlineUntil = until;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again

@@ -232,7 +232,6 @@ public sealed class RingCodeTests : IAsyncLifetime
     [InlineData(Hold.WaitsForATask)]
     public async Task Ordinary_code_that_holds_its_thread_after_an_await_delays_the_others_of_its_ring_once(Hold hold)
     {
-        FaultyCode.Clear(); // the same misbehaving method, from the previous row, would still be in its backoff
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(_path, pool: pool);
         Action holder = Holder(hold);
@@ -299,7 +298,6 @@ public sealed class RingCodeTests : IAsyncLifetime
     [Fact]
     public async Task A_method_that_held_a_ring_is_handed_over_by_every_ring_and_the_others_stay_inline()
     {
-        FaultyCode.Clear();
         // Every ring active, and no direct call of a ring: each read of the others is a continuation, inline or handed over
         await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false });
         using RingFile file = RingFile.Open(_path, pool: pool);
@@ -319,7 +317,7 @@ public sealed class RingCodeTests : IAsyncLifetime
         Task warm = Task.Delay(300);
         await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, warm))));
         await Task.Delay(200);
-        FaultyCode.Clear();
+        pool.Faulty.Clear();
         goodReads = 0;
 
         int holdsOnRing = 0, attempts = 0;
@@ -1163,6 +1161,47 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         Assert.True(pool.GetStatistics().InlineOverruns > overrunsBefore, $"the hold was not counted (held {heldFor.TotalMilliseconds:F1} ms, collection {paused.TotalMilliseconds:F1} ms)");
         lock (listener.Held)
             Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsThroughACollection"));
+    }
+
+    // The table of methods handed over after a long hold is the pool's: a method that held a ring of one pool is not
+    // handed over by another pool (before, the table was the process's, and every pool handed it over for 100 times the hold)
+    [Fact]
+    public async Task A_method_that_held_a_ring_of_one_pool_still_resumes_inline_in_another()
+    {
+        await using var first = new RingPool(new RingPoolOptions { Rings = 2 });
+        await using var second = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile inFirst = RingFile.Open(_path, pool: first);
+        using RingFile inSecond = RingFile.Open(_path, pool: second);
+        await Warm(inFirst);
+        await Warm(inSecond);
+
+        bool held = false;
+        async Task ReadsThenMayHold(RingFile file, bool hold)
+        {
+            bool onRing;
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+                onRing = RingThread.Current is { IsCodeRing: false };
+            if (hold && onRing)
+            {
+                Thread.Sleep(40); // beyond the 25 ms that put a method in the table
+                Volatile.Write(ref held, true);
+            }
+        }
+
+        await await OnAServiceRing(() => ReadsThenMayHold(inFirst, hold: true), () => Volatile.Read(ref held));
+        Assert.True(held, "the code did not resume on a service ring of the first pool");
+        for (int i = 0; i < 100 && first.AllRings.Sum(r => r.FaultyHandOffs) == 0; i++)
+            await ReadsThenMayHold(inFirst, hold: false); // the method is in the first pool's table: handed over there
+
+        long handedOverBefore = second.AllRings.Sum(r => r.FaultyHandOffs);
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+        {
+            for (int i = 0; i < 50; i++)
+                await ReadsThenMayHold(inSecond, hold: false);
+        })));
+
+        Assert.True(first.AllRings.Sum(r => r.FaultyHandOffs) > 0, "the first pool did not hand the method over");
+        Assert.Equal(handedOverBefore, second.AllRings.Sum(r => r.FaultyHandOffs));
     }
 
     // A ring that wakes from its idle sleep (a second at most) is not held: before, it watched itself on its way out of
