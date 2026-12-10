@@ -26,6 +26,11 @@ internal static partial class Quick
                         yield return new($"{head}.r{rings}.ring", $"{what}, {(rings == 0 ? "default rings" : $"{rings} rings")} · {WayName(Way.Ring)}", () => ManyFiles(Way.Ring, files, callers, work, rings));
                 }
 
+        // Caller memory as an application allocates it: 1,100 RingMemory blocks of 16 KiB used in turn (Cadastre's scratch
+        // pools), or slices of one arena of 1 GiB (its block cache), by 128 readers
+        yield return new("w.mem.blocks", $"128 readers into 1,100 RingMemory blocks of 16 KiB used in turn · {WayName(Way.Ring)}", () => CallerMemory(arena: false));
+        yield return new("w.mem.arena", $"128 readers into slices of one RingMemory of 1 GiB · {WayName(Way.Ring)}", () => CallerMemory(arena: true));
+
         // Rare long continuations behind a shared I/O port: 256 callers read through one async method; a background flow
         // reads through the same method (or one of its own) and computes 0.6 ms after each read, 30 ms once in a hundred
         foreach (int rings in new[] { 0, 16, 4 })
@@ -185,6 +190,54 @@ internal static partial class Quick
             }
 
             Interlocked.Add(ref load.Checksum, sum);
+        }
+    }
+
+    // =============================================================================================
+    // Caller memory
+    // =============================================================================================
+
+    private static Setup CallerMemory(bool arena)
+    {
+        const int Readers = 128, Blocks = 1100, BlockSize = 16 << 10;
+        RingPool pool = NewPool(new RingPoolOptions());
+        RingFile file = RingFile.Open(s_data, pool: pool);
+        RingMemory[] memory = arena ? [RingMemory.Allocate(1 << 30)] : Enumerable.Range(0, Blocks).Select(_ => RingMemory.Allocate(BlockSize)).ToArray();
+        int slices = arena ? (1 << 30) / BlockSize : Blocks;
+        Memory<byte> Slice(int i) => arena ? memory[0].Memory.Slice(i % slices * BlockSize, BlockSize) : memory[i % Blocks].Memory;
+        long[] offsets = s_offsets;
+        var load = new Workload(Readers);
+        long t0 = Stopwatch.GetTimestamp();
+        Task all = Task.WhenAll(Enumerable.Range(0, Readers).Select(w => Task.Run(() => Reader(w))));
+        SteadyState(load, Readers);
+        double toSteady = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+        return Window(load, async () =>
+        {
+            load.Stop = true;
+            await all;
+            file.Dispose();
+            await pool.DisposeAsync();
+            foreach (RingMemory m in memory)
+                ((IDisposable)m).Dispose();
+        }, note: () =>
+        {
+            long registered = pool.AllRings.Sum(r => r.RegisteredBytes), slabs = pool.AllRings.Sum(r => r.SlabBytes);
+            return $" | {pool.RingCount} rings, {pool.Backend.Split('(')[0].Trim()}, registered {registered >> 20} MiB ({(registered - slabs) >> 20} MiB of caller memory), "
+                + $"{pool.AllRings.Sum(r => r.RegistrationsRefused):N0} registrations refused, first operation of every reader within {toSteady:F0} ms";
+        });
+
+        async Task Reader(int w)
+        {
+            Histogram? latency = load.LatencyFor(w);
+            long[] counts = load.Counts;
+            for (int i = w * 7; !load.Stop; i += Readers)
+            {
+                long t = Stopwatch.GetTimestamp();
+                await file.ReadAsync(offsets[i % offsets.Length], Slice(i)[..Small]);
+                if (latency is not null && load.Measuring)
+                    latency.Record(Stopwatch.GetTimestamp() - t);
+                counts[w * 8]++;
+            }
         }
     }
 
