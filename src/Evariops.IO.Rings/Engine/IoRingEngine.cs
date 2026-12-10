@@ -169,9 +169,19 @@ internal sealed class IoRingEngine : RingEngine
         ? new() { Kind = IORING_REF_REGISTERED, BufferIndex = 0, Offset = (uint)((long)op.Buffer * BufferSize) }
         : new() { Kind = IORING_REF_RAW, Address = MemoryOf(op) };
 
+    // The rings of a pool share a file's handle until the file earns their own (RingFile.BecomesHot), and their ids are
+    // their own (0 to Depth - 1). A cancellation names its target by file and user data, and the system looks it up among
+    // the file object's requests whatever ring issued them: ring A cancelling its id 5 aborted ring B's id 5 on the same
+    // file, a read nobody cancelled (found by the endurance trial, 10 December). Each engine tags its user data with a
+    // number of its own, in the high half, taken off again on completion.
+    private static int s_tags;
+    private readonly nuint _tag = (nuint)(uint)Interlocked.Increment(ref s_tags) << 32;
+    private const nuint TagMask = 0xFFFF_FFFF;
+
     /// <summary>Scatter/gather: one address per page (FILE_SEGMENT_ELEMENT).</summary>
     protected override int Build(IoOp op, nint file, nuint userData)
     {
+        userData |= _tag;
         int writeFlags = op.WriteThrough ? FILE_WRITE_FLAGS_WRITE_THROUGH : 0;
         return op.Kind switch
         {
@@ -184,7 +194,7 @@ internal sealed class IoRingEngine : RingEngine
     }
 
     protected override int BuildCancel(nint file, nuint target, nuint userData) =>
-        BuildIoRingCancelRequest(_handle, FileRef(file), target, userData);
+        BuildIoRingCancelRequest(_handle, FileRef(file), target | _tag, userData | _tag);
 
     // ---- Submitting and popping -----------------------------------------------------------------
 
@@ -205,7 +215,7 @@ internal sealed class IoRingEngine : RingEngine
     {
         int n = 0;
         while (n < completions.Length && PopIoRingCompletion(_handle, out IORING_CQE cqe) == S_OK)
-            completions[n++] = new RingCompletion(cqe.UserData, cqe.ResultCode, (int)cqe.Information);
+            completions[n++] = new RingCompletion(cqe.UserData & TagMask, cqe.ResultCode, (int)cqe.Information);
         _inFlight -= n;
         return n;
     }

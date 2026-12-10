@@ -353,6 +353,59 @@ public sealed class EdgeTests : IAsyncLifetime
         await pool.DisposeAsync();
     }
 
+    // ---- Cancelling one operation aborted another one on the same file, issued by another ring -----------
+    // The rings of a pool share a file's handle until the file earns their own, and each ring numbers its operations from
+    // 0. Windows finds the operation to cancel by file and user data, whatever ring issued it: ring A cancelling its
+    // operation 3 aborted ring B's operation 3 on the same file (found by the endurance trial). Each ring's user data is
+    // now its own.
+    [Fact]
+    public async Task Cancelling_reads_never_aborts_a_read_nobody_cancelled()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 4, Buffers = 0, OwnHandlesRate = int.MaxValue });
+        using RingFile file = RingFile.Open(NewBlockFile(256), pool: pool); // one handle for every ring, for the whole test
+        int aborted = 0, cancelled = 0;
+        var stop = Task.Delay(2000);
+        Task Plain(int seed) => Task.Run(async () =>
+        {
+            using var memory = RingMemory.Allocate(4096);
+            var random = new Random(seed);
+            while (!stop.IsCompleted)
+            {
+                try
+                {
+                    await file.ReadAsync(random.Next(256) * 4096L, memory.Memory);
+                }
+                catch (IoRingException)
+                {
+                    Interlocked.Increment(ref aborted);
+                }
+            }
+        });
+        Task Cancelling(int seed) => Task.Run(async () =>
+        {
+            using var memory = RingMemory.Allocate(4096);
+            var random = new Random(seed);
+            while (!stop.IsCompleted)
+            {
+                using var cts = new CancellationTokenSource();
+                ValueTask<int> read = file.ReadAsync(random.Next(256) * 4096L, memory.Memory, cts.Token);
+                cts.Cancel();
+                try
+                {
+                    await read;
+                }
+                catch (OperationCanceledException)
+                {
+                    Interlocked.Increment(ref cancelled);
+                }
+            }
+        });
+
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(i => i % 2 == 0 ? Plain(i) : Cancelling(i)));
+        Assert.True(cancelled > 0, "no read was cancelled: the test proves nothing");
+        Assert.Equal(0, aborted);
+    }
+
     // ---- R7: an operation waiting in its ring did not hear its token ------------------------------------
 
     // A token is watched once its operation starts. While it waits for a buffer (or a slot), only the next turn of the
