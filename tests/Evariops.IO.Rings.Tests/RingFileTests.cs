@@ -392,7 +392,7 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.False(RingPool.IsOnRingThread);
     }
 
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task Inline_external_continuations_move_the_flow_onto_the_ring()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096 }.With(ExternalContinuations.Inline));

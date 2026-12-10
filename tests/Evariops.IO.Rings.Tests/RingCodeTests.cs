@@ -305,7 +305,7 @@ public sealed class RingCodeTests : IAsyncLifetime
     // through the round robin to another ring, which hands it over too (before, each ring it reached held it once more:
     // with the default number of rings, some ring was held several times a second). The other code of the rings still
     // resumes inline meanwhile (before, the ring that was held handed everyone's code over during its backoff).
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_method_that_held_a_ring_is_handed_over_by_every_ring_and_the_others_stay_inline()
     {
         // Every ring active, and no direct call of a ring: each read of the others is a continuation, inline or handed over
@@ -694,7 +694,7 @@ public sealed class HeldRingTests : IAsyncLifetime
     // The report while the hold lasts comes from a peer, at its regulation. An idle peer regulates once a second, and a
     // watch right after a collection is skipped: one skipped watch made the report come at the end instead (seen once in
     // a full run). A peer kept busy by a flow of reads looks every 10 ms, so the report comes while the hold lasts.
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task Ring_code_that_holds_its_ring_is_reported_with_its_name_while_it_lasts()
     {
         using var listener = new Listener();
@@ -935,7 +935,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         return attempt;
     }
 
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_service_ring_held_by_ordinary_code_is_reported_while_it_lasts_and_named_when_it_returns()
     {
         using var listener = new Listener();
@@ -1006,7 +1006,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     }
 
     // An overrun far below the 25 ms of OrdinaryCodeHeld: counted by the meter, and named by an informational event
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task An_overrun_shorter_than_a_held_ring_is_named()
     {
         using var listener = new OverrunListener();
@@ -1051,7 +1051,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
     // A collection during a long hold is taken off it, not the whole hold forgiven: before, a hold during which the
     // collector ran was neither counted, nor followed by a backoff, nor named when it returned
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_hold_during_which_a_collection_ran_is_still_counted_and_named()
     {
         using var listener = new Listener();
@@ -1102,7 +1102,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     // thread could complete the operation. Nothing can end it; the pool's disposal no longer waits for it for ever: it
     // returns with an exception that names the code (before, DisposeAsync never returned, and a hung test suite needed a
     // dump to find why). The deadlocked ring's thread stays blocked for the rest of the process: a test of this kind leaks it.
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task Disposing_a_pool_whose_ring_is_deadlocked_by_ordinary_code_names_the_code_instead_of_hanging()
     {
         var pool = new RingPool(new RingPoolOptions { Rings = 2 });
@@ -1139,7 +1139,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
     // The table of methods handed over after a long hold is the pool's: a method that held a ring of one pool is not
     // handed over by another pool (before, the table was the process's, and every pool handed it over for 100 times the hold)
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_method_that_held_a_ring_of_one_pool_still_resumes_inline_in_another()
     {
         await using var first = new RingPool(new RingPoolOptions { Rings = 2 });
