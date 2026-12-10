@@ -299,7 +299,7 @@ internal sealed partial class RingThread
         // key (not an async method): this ring backs off. Under a healthy load, preemptions and compilations make overruns
         // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
         // device read 3.5M blocks per second instead of 10M.
-        long until = now + burst * InlineBackoff;
+        long until = now + burst * _inlineBackoff;
         if (!_faultyByMethod || burst < ReportTicks || !Pool.Faulty.TryAdd(state, now, until))
             _noInlineUntil = until;
 

@@ -37,7 +37,7 @@ internal sealed partial class RingThread
     private readonly ThreadPriority _priority;
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
-    private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
+    private readonly int _inlineBackoff;   // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time (RingPoolOptions.InlineBackoffFactor)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
     private readonly bool _faultyByMethod; // the backoff after an overrun is the async method's, on every ring (FaultyCode)
     private const int OverrunFactor = 4;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one)
@@ -240,6 +240,7 @@ internal sealed partial class RingThread
         _faultyByMethod = options.HandOffFaultyCode;
         _overrunTicks = _inlineBudget * OverrunFactor;
         _debtFactor = options.InlineDebtFactor;
+        _inlineBackoff = options.InlineBackoffFactor;
         _denseOps = options.InlineDenseOps;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _shared.WaitedAtSample = -1;
