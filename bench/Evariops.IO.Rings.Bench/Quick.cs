@@ -126,10 +126,14 @@ internal static partial class Quick
         // the JIT at once, each counts an overrun and stops running continuations inline for 100 times as long. One
         // unmeasured run of that case absorbs it (Linux, 256 callers with leases: 487K to 665K reads/s and 14 to 17
         // overruns as the first case of a process, 757K to 883K and 1 to 4 after another case).
-        RunCase(cases[0], $"warm-up {cases[0].Id}");
-        s_counters = null;
-        s_allocatedPerOp = null;
-        Log($"{s_currentCase,-30} (not measured)");
+        // EVARIOPS_IO_RINGS_BENCH_COLD=1: no warm-up, the first case is measured as a process starts (the cold start)
+        if (Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_COLD") != "1")
+        {
+            RunCase(cases[0], $"warm-up {cases[0].Id}");
+            s_counters = null;
+            s_allocatedPerOp = null;
+            Log($"{s_currentCase,-30} (not measured)");
+        }
 
         for (int rep = 0; rep < reps; rep++)
         {
