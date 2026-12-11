@@ -377,6 +377,8 @@ internal static partial class Quick
             yield return c;
         foreach (QuickCase c in WitnessCases())
             yield return c;
+        foreach (QuickCase c in ChaseCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
