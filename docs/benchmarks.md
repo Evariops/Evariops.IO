@@ -69,6 +69,9 @@ The suffixes of the `m.` cases:
 | `mmf` | a memory-mapped file and its view accessor (a thread per flow) |
 | `whole` | `File.ReadAllBytesAsync` |
 | `tuned` | .NET tuned: an asynchronous handle without the system cache (`(FileOptions)0x20000000`, O_DIRECT on Linux), the access hint, aligned native memory, several operations in flight |
+| `tuned.sync` | the same handle opened synchronous, one per flow, and a thread per flow: `RandomAccess.Read/Write` |
+| `tuned.own` | `tuned` with a handle per flow instead of one shared by the flows |
+| `tuned.min` | `tuned` with the thread pool's minimum raised to the number of flows for the case, then restored |
 | `ring` | the library, `ResumeMode.Ring` (the default) |
 | `threadpool` | the library, `ResumeMode.ThreadPool` |
 | `run`, `run.offload` | the library, ring code (`pool.Run`); `.offload` hands the work after each read to the thread pool (`await Task.Run(...)`) |
@@ -83,6 +86,13 @@ everything inline; in `cdm.` and `cons.` cases, `.ring` is ring code.
 
 `tools\diskspd.ps1` (DiskSpd, Windows) and `tools/linux/fio-shapes.sh` (fio, Linux) run the native tools on the shapes
 of the `cdm.` and `m.` cases, with their CPU, and write reports that `tools\summarize.ps1` reads with the benchmark's.
+fio runs in up to three variants (`VARIANTS="fio fio.reg fio.batch"`): plain, with registered files and buffers, and
+with those plus submissions in batches of 32.
+
+`tools\tables.ps1 <folders>` prints the tables of performance.md from the reports of the `m.` cases and of the native
+tools, the best tuned way named; `-Losses` lists instead every cell where a mode of the library is behind the best
+tuned .NET beyond the noise floor (10 % for throughput and CPU, 20 % for p50 and p99; CPU and latencies compared only
+with ways that serve as many operations), the draft of "Where it does not win".
 
 ## Reading the output
 
@@ -109,7 +119,8 @@ does the same on Linux.
 `tools\options.ps1` (Windows) and `tools/linux/options.sh` (Linux) measure one build under several sets of internal
 options, in passes that alternate them, one JSON report per run; `tools\summarize.ps1 <folder>` turns those reports
 into a table of medians (throughput, CPU per operation, cores, p50 and p99). `tools/linux/beds.sh` recreates the two
-Linux test beds after a restart of the VM.
+Linux test beds after a restart of the VM. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
+ordinary user with that locked-memory limit (KiB), what a service without privileges gets.
 
 Two environment variables let one build measure variants of an internal option in alternation:
 `EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline` sets where ordinary code resumes for every case that
