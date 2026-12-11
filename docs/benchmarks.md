@@ -120,7 +120,13 @@ does the same on Linux.
 `tools\options.ps1` (Windows) and `tools/linux/options.sh` (Linux) measure one build under several sets of internal
 options, in passes that alternate them, one JSON report per run; `tools\summarize.ps1 <folder>` turns those reports
 into a table of medians (throughput, CPU per operation, cores, p50 and p99). `tools/linux/beds.sh` recreates the two
-Linux test beds after a restart of the VM. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
+Linux test beds after a restart of the VM.
+
+On another machine, one command per system records the machine (processor, memory, volume and device, kernel or
+build, locked-memory limit, BitLocker), builds, runs the targeted campaign of the references and the trials of an
+overloaded host and a cold start (and on Linux a CPU quota of two processors, where systemd can set one), and keeps
+each result folder with its commit under `reports\runs-kit\<name>`: `tools\kit.ps1 -Dir <bench dir>` or
+`tools/linux/kit.sh /data/rings-bench`, run as the user the application will run as. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
 ordinary user with that locked-memory limit (KiB), what a service without privileges gets.
 
 Two environment variables let one build measure variants of an internal option in alternation:
