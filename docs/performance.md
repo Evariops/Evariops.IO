@@ -378,6 +378,11 @@ pool and the next read comes back through a ring). With few rings, the default g
   handed over for all). On Linux, a journal whose completions take a lock on the ring runs at 0.37 to 0.63× the tuned
   .NET in the default mode. In a process confined to two processors, the default mode's p99 with work after each read
   is 8 times the tuned .NET's. Each is a case for the protections of the default mode, under study.
+- **A host overloaded by other processes** (Linux, 32 busy loops on 16 processors, 256 flows computing 20 µs after
+  each read): 0.32M to 0.65M reads/s in the default mode and 0.61M to 0.68M as ring code, against 0.73M to 0.83M for
+  the tuned .NET with a thread-pool minimum at the number of flows, for 30 % less CPU per read. With as many threads as
+  flows, .NET takes a larger share of the processors from the scheduler than the rings do; without that minimum its
+  thread pool starves first (0.21M to 0.25M at the start of a run).
 - **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
