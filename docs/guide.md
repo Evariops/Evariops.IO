@@ -412,7 +412,7 @@ nothing for them.
 
 | Instrument | What it tells |
 |---|---|
-| `evariops.io.rings.operations` | Operations completed, by the rings or by callers that made their direct calls themselves. |
+| `evariops.io.rings.operations` | Operations completed. |
 | `evariops.io.rings.operations.in_flight`, `evariops.io.rings.operations.waiting` | Operations in the kernel, and waiting for a ring, right now. |
 | `evariops.io.rings.operations.refused` | Operations refused by `QueueLimit`. |
 | `evariops.io.rings.ordinary_code.inline`, `evariops.io.rings.ordinary_code.handed_over` | Continuations of ordinary code that a ring ran itself (short ones, with `ResumeMode.Ring`), and those it handed to the thread pool (every one with `ResumeMode.ThreadPool`). |
