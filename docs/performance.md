@@ -382,7 +382,12 @@ pool and the next read comes back through a ring). With few rings, the default g
   each read): 0.32M to 0.65M reads/s in the default mode and 0.61M to 0.68M as ring code, against 0.73M to 0.83M for
   the tuned .NET with a thread-pool minimum at the number of flows, for 30 % less CPU per read. With as many threads as
   flows, .NET takes a larger share of the processors from the scheduler than the rings do; without that minimum its
-  thread pool starves first (0.21M to 0.25M at the start of a run).
+  thread pool starves first (0.21M to 0.25M at the start of a run). On Windows (32 busy processes on 32 logical
+  processors) the default mode falls further: 256 flows read 0.23M to 0.52M against 0.88M to 0.91M for a synchronous
+  thread per flow, and with 20 µs of work 35K to 186K against 102K to 140K for the tuned .NET; ring code holds (1.02M
+  to 1.05M, and 0.66M to 0.68M with work). There the continuations of the flows' common method are preempted for up
+  to 180 ms, the method is handed to the thread pool, and the pool competes with the busy processes; Windows gives
+  the library no signal of a preemption to tell it from a long continuation.
 - **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
