@@ -36,6 +36,7 @@ internal sealed partial class RingThread
     private readonly int _depth;
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
+    private readonly long _sliceNanoseconds; // Linux: the scheduler slice the thread asks for (0: the system's)
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
     private readonly long _faultyCapTicks; // the longest a method stays in the table of methods handed over (RingPoolOptions.FaultyBackoffCap)
@@ -255,6 +256,7 @@ internal sealed partial class RingThread
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Math.Max(1, Stopwatch.Frequency * options.DirectSlowMicroseconds / 1_000_000);
         _priority = options.Priority;
+        _sliceNanoseconds = options.RingSlice.Ticks * 100;
         _opsCap = 4 * _depth + 64;
         _maxRegistered = RegisteredOps(_depth);
         _ops = new IoOp[_opsCap];

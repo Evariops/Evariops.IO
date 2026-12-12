@@ -423,6 +423,39 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int setpriority(int which, uint who, int prio);
 
+    /// <summary>The nice value of a thread (PRIO_PROCESS and a thread id); -1 with an errno on failure, -1 also a valid value.</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getpriority(int which, uint who);
+
+    private static long SYS_sched_setattr => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 274 : 314; // x64 or arm64
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchedAttr // SCHED_ATTR_SIZE_VER0
+    {
+        public uint Size;
+        public uint Policy;     // SCHED_OTHER
+        public ulong Flags;
+        public int Nice;
+        public uint Priority;
+        public ulong Runtime;   // SCHED_OTHER: the slice the thread asks for (Linux 6.12 and later; ignored before)
+        public ulong Deadline;
+        public ulong Period;
+    }
+
+    /// <summary>
+    /// Thread <paramref name="tid"/> keeps the normal policy with nice value <paramref name="nice"/>, and asks the
+    /// scheduler for slices of <paramref name="nanoseconds"/> (0.1 to 100 ms). No privilege is needed, as long as the nice
+    /// value does not go down. Returns 0, or -errno.
+    /// </summary>
+    public static int SetFairSlice(int tid, long nanoseconds, int nice)
+    {
+        SchedAttr attr = new() { Size = 48, Nice = nice, Runtime = (ulong)nanoseconds };
+        unsafe
+        {
+            return syscall(SYS_sched_setattr, tid, (long)&attr, 0, 0, 0, 0) == 0 ? 0 : -Marshal.GetLastPInvokeError();
+        }
+    }
+
     // ---- futex ------------------------------------------------------------------------------------
 
     private static long SYS_futex => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 98 : 202; // x64 or arm64

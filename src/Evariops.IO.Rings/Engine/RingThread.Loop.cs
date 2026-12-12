@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Native;
 
@@ -192,6 +193,14 @@ internal sealed partial class RingThread
         };
         if (nice != 0)
             Linux.setpriority(Linux.PRIO_PROCESS, (uint)_tid, nice);
+
+        if (_sliceNanoseconds > 0)
+        {
+            Marshal.SetLastPInvokeError(0);
+            int current = Linux.getpriority(Linux.PRIO_PROCESS, (uint)_tid);
+            if (current != -1 || Marshal.GetLastPInvokeError() == 0)
+                Linux.SetFairSlice(_tid, _sliceNanoseconds, current); // its nice value kept; ignored before Linux 6.12
+        }
     }
 
     private static nint OpenOwnThreadHandle()

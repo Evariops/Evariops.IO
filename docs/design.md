@@ -341,6 +341,7 @@ The `def.*` benchmark cases redo the sweeps.
 | Buffers | 32 per ring | 16 to 128 measured the same; at 8, callers wait for buffers. |
 | Early submission | Half the depth | 32 and 128 measured the same; 4 costs 4 %. |
 | Ring thread priority | Above normal | Next to a busy thread pool, 716K against 601K reads/s; p99 with CPU-heavy consumers halved; no difference on an idle machine. |
+| Ring thread scheduler slice (Linux 6.12 and later) | 200 µs | Needs no privilege, unlike the priority: a ring woken by a completion preempts a busy thread. Bare metal, ordinary user: next to a busy thread pool 754K → 1.03M reads/s at 30 instead of 42 µs of CPU per read; 256 flows next to two busy loops per processor 1.02M → 1.57M (a thread per flow: 1.50M). 100 µs: 2 % more there, 30 % more CPU per read with work after each read. No change on an idle machine nor under a CPU quota. |
 | Routing of outside callers | Round robin | Binding a caller's thread to a ring loads rings unequally (157K against 53K completions on two rings): round robin had 1.7 to 3.7 times the throughput. |
 | Share mode of a written file | `ReadWrite` | Lets each ring have its own file object: 484K against 237K writes/s from 256 writers. |
 | Scan read-ahead | Adaptive, 128 KiB to 4 x 4 MiB | Fast consumers get large requests, slow ones keep memory low: a fast consumer pays 60 µs of CPU per MiB with the large chunks against 150 with 256 KiB ones; a slow one keeps a quarter of a megabyte. |
