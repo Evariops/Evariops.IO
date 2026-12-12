@@ -17,7 +17,7 @@ the p50 of an operation.
 
 - [The three modes](#the-three-modes) · [How each column makes its call](#how-each-column-makes-its-call)
 - [Windows](#windows): [the I/O alone](#windows-the-io-alone) · [work after each read](#windows-work-after-each-read)
-- [Linux](#linux): [the I/O alone](#linux-the-io-alone) · [work after each read](#linux-work-after-each-read)
+- [Linux](#linux): [the I/O alone](#linux-the-io-alone) · [a real NVMe drive, bare metal](#linux-a-real-nvme-drive-bare-metal) · [work after each read](#linux-work-after-each-read)
 - [Where Evariops.IO.Rings does not win](#where-evariopsiorings-does-not-win)
 - [How it was measured](#how-it-was-measured)
 
@@ -277,6 +277,54 @@ flight ("–"). Rows marked †: fio on 10 December (its own run), the library f
 7M to 11.5M from 16 and 256); the default library reads the device (12.9K); with `buffered: true`, 1.03M from one flow
 and 7.95M from 16 and 256, 0.7 to 0.84× `FileStream`.
 
+### Linux: a real NVMe drive, bare metal
+
+The tables above run in a VM on a device in memory. These run on bare metal: AMD Ryzen 9 7950X (16 cores, 32 logical
+processors), 61 GiB, Samsung 9100 PRO 4 TB (PCIe 5), XFS without encryption, kernel 7.3.8, as an ordinary user with the
+common locked-memory limit (8 MiB), the power profile "performance" and the default idle states. 12 December, library
+and benchmark at `d0b6541`, the measurement kit ([benchmarks.md](benchmarks.md)): 3 passes of 3 s, medians; fio 3.43 on
+the same files and shapes.
+
+| Scenario | Best tuned .NET | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` | fio ⁶ |
+|---|---:|---:|---:|---:|---:|
+| Random 4 KiB reads, 1 flow, 1 in flight | 28.1K · 4.9 µs · p50 34 µs (sync.) | 28.0K · 5.4 µs · p50 34 µs | 25.1K · 63 µs · p50 38 µs | 28.0K · 5.3 µs · p50 34 µs | 28.2K · 10.9 µs · p50 33 µs |
+| Random reads, 16 flows | **423K · 4.4 µs** (sync.) | 372K · 3.2 µs ⁷ | 371K · 21 µs | 421K · 4.6 µs | 420K · 5.3 µs |
+| Random reads, 256 flows | 2.24M · 10.2 µs | **2.33M · 5.6 µs** | 2.17M · 14 µs | 2.33M · 5.6 µs | 2.24M · 9.2 µs |
+| Random reads, 1 flow, 32 in flight | **581K · 17.6 µs (10 cores)** | 514K · 2.1 µs (1.1 core) | 552K · 11.2 µs | 523K · 2.1 µs | 653K · 2.4 µs (batches) |
+| Random reads, 16 flows, 32 in flight each | 824K · 5.1 µs | 1.81M · 2.4 µs (bimodal) | 2.27M · 10.8 µs | **2.31M · 3.8 µs** | 2.34M · 4.2 µs (batches) |
+| Random 4 KiB writes, 1 flow | 99.8K · 4.6 µs · p50 9 µs (sync.) | 97.2K · 5.1 µs · p50 9 µs | 72.4K · 34 µs · p50 12 µs | 98.1K · 5.0 µs · p50 9 µs | 100K · 6.5 µs · p50 7 µs |
+| Random writes, 16 flows | **1.14M · 5.0 µs** (sync.) | 1.10M · 5.7 µs | 750K · 22 µs | 1.10M · 5.7 µs | 1.11M · 5.5 µs |
+| Random writes, 256 flows | 1.51M · 14.3 µs (sync.) | 2.67M · 3.8 µs | 1.89M · 14.9 µs | **2.69M · 3.9 µs** | 1.53M · 16.7 µs |
+| Random writes, 1 flow, 32 in flight | **1.03M · 15.9 µs (16 cores)** | 526K · 2.2 µs | 702K · 10.1 µs | 631K · 2.2 µs | 753K · 2.1 µs (batches) |
+
+⁶ fio with `--registerfiles --fixedbufs`, one job per flow; with 32 in flight, also in batches of 32 (the best native
+case: one job reaps 1 to 32 completions and submits what it issued in one call). At one flow its CPU counts the start
+of its process.
+⁷ The adaptive rings put the 16 flows on two rings (83 % of the operations), for a third less CPU than ring code: each
+flow waits for the others' turn (p50 42 µs against 36). Two operations per ring instead of eight: 408K at 4.0 µs;
+every ring: 420K at 4.6 µs. Each read gained cost 4 to 5 times a normal read: the default stays.
+
+**The drive's own state moves the figures more than any way of doing I/O.** These figures read data written within
+the hour, which the drive still holds in its write cache (SLC): 34 µs per read at queue depth 1. Once the drive has
+moved it to its main memory, the same file reads at 56 µs, and 16 flows read 256K (default, 3.9 µs), 260K (ring code)
+and 261K (synchronous thread per flow, 4.5 µs) blocks per second: the device sets the pace, and the default is level.
+The drive moves the data in the background, after large writes rather than after a time; the kit probes the state
+before each run (`device.txt`). The drive's ceiling is 2.33M random reads per second, reached by every way from 256
+flows and by ring code and the thread pool from 16 deep flows.
+
+**One deep flow on one core.** The library's ring is not limited by its processor there (1.1 cores at 514K): until
+`d0b6541` a code ring did not submit while the completions of a deep flow kept coming, and the device ran dry (ring code
+wrote 519K to 545K, now 631K; see [design.md](design.md)). fio with batches still reads 25 % and writes 19 % more on one core; the
+tuned .NET goes further with ten to sixteen threads.
+
+**Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 0.84M to 1.54M
+blocks per second (1.68M in the first campaign), against 0.30M to 0.35M for a synchronous thread per flow: the pool sees
+two processors, makes two rings, and the throughput follows how the flows split over them (56 / 44 %: 1.38M; 89 / 11 %:
+0.91M); the code before `d0b6541` measured the same spread. On a host overloaded by 64 busy loops, 256 flows read 0.98M
+to 1.08M in the default mode against 1.54M to 1.58M for a synchronous thread per flow, and with 20 µs of work 0.49M to
+0.71M against 0.85M to 1.20M (as in the VM: a thread per flow takes a larger share of the processors). A cold start
+costs the first second 1 to 6 % of its reads and up to half its CPU per read.
+
 ### Linux: work after each read
 
 The same shapes as on Windows. With the tuned .NET, each read blocks a thread-pool thread: at 256 flows the thread
@@ -392,7 +440,12 @@ pool and the next read comes back through a ring). With few rings, the default g
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
   best.
-- **Not measured**: a real NVMe drive on bare-metal Linux, and an unencrypted Windows volume.
+- **On bare-metal Linux (Samsung 9100 PRO)**: one deep flow of ring code reads 523K and writes 631K blocks per second
+  on one core, against 653K and 753K for fio with batches on one core and 581K and 1.03M for the tuned .NET on 10 and 16
+  cores. Sixteen flows of ordinary code read 372K against 423K for a synchronous thread per flow (−12 %), for 3.2
+  against 4.4 µs per read, on data the drive still caches; level on data at rest. Under a quota of two processors,
+  256 flows of ordinary code vary from one run to the next by a factor of two, with how they split over the two rings.
+- **Not measured**: an unencrypted Windows volume.
 
 ## How it was measured
 
@@ -416,6 +469,9 @@ pool and the next read comes back through a ring). With few rings, the default g
   on a machine saturated by the case itself (29 to 31 cores busy of 32); on Linux the CPU per operation includes what
   a sleep and a wake-up cost in the VM (about 20 µs); two runs from files in a different state (cached, preallocated)
   differed by up to 40 %.
+- **Bare-metal Linux**: `tools/linux/kit.sh <bench dir>` (campaign of the references and the three
+  trials, with the state of the device before each run) and `SHAPES=m VARIANTS="fio fio.reg fio.batch"
+  DIR=<bench dir> tools/linux/fio-shapes.sh`, as an ordinary user; idle states at their defaults.
 - **Reproduce**: `tools\options.ps1 -Variants "w=" -Cases m. -Passes 3 -Seconds 3` (Windows) or
   `CASES=m. VARIANTS='w=' tools/linux/options.sh` (Linux), then `tools\tables.ps1` on the result folders;
   `tools\diskspd.ps1 -Shapes m` and `SHAPES=m tools/linux/fio-shapes.sh` for the native rows.
