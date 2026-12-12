@@ -9,6 +9,7 @@
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (dotnet build -p:RuntimeAsync=true, net11.0 only)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
 PROJECT=tests/Evariops.IO.Rings.Tests
 FRAMEWORKS=${*:-net8.0 net10.0 net11.0}
 ENGINES=${ENGINES:-uring threads}

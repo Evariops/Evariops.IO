@@ -232,7 +232,7 @@ public sealed class MetricsTests : IAsyncLifetime
             {
                 var mine = listener.Refusals.Where(r => r.Pool == pool.Id).ToList();
                 Assert.Single(mine);
-                Assert.Contains("1,024", mine[0].Reason, StringComparison.Ordinal);
+                Assert.Contains(1024.ToString("N0"), mine[0].Reason, StringComparison.Ordinal); // in the culture of the message
             }
         }
         finally
