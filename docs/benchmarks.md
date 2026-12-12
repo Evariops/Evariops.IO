@@ -126,7 +126,11 @@ On another machine, one command per system records the machine (processor, memor
 build, locked-memory limit, BitLocker), builds, runs the targeted campaign of the references and the trials of an
 overloaded host and a cold start (and on Linux a CPU quota of two processors, where systemd can set one), and keeps
 each result folder with its commit under `reports\runs-kit\<name>`: `tools\kit.ps1 -Dir <bench dir>` or
-`tools/linux/kit.sh /data/rings-bench`, run as the user the application will run as. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
+`tools/linux/kit.sh /data/rings-bench`, run as the user the application will run as. Before each run the Linux kit
+reads the data file for a second at queue depth 1 and keeps the result in `device.txt`: a drive with a write cache
+reads data written in the last minutes faster than data at rest, and moves it in the background (a Samsung 9100 PRO:
+34 µs against 56 µs per read, 421K against 260K reads/s from 16 flows), so a campaign that starts on new data files
+can end on data at rest. The kit says when a run was measured more than 15 % away from the first. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
 ordinary user with that locked-memory limit (KiB), what a service without privileges gets.
 
 Two environment variables let one build measure variants of an internal option in alternation:
