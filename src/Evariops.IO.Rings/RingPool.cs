@@ -134,7 +134,10 @@ public sealed record RingPoolOptions
     /// running one preempts it when it wakes, and a ring wakes at each completion. Bare metal, ordinary user: 64 callers next
     /// to a busy thread pool 754K → 1.03M reads/s at 30 instead of 42 µs of CPU per read; 256 flows next to two busy loops per
     /// processor 1.02M → 1.57M (a thread per flow: 1.50M); 0.1 ms read 2 % more there and cost 30 % more CPU per read with
-    /// 20 µs of work after each; nothing changed on an idle machine nor under a CPU quota.
+    /// 20 µs of work after each; nothing changed on an idle machine nor under a CPU quota. One loss: 256 writers resumed
+    /// on the thread pool (ResumeMode.ThreadPool), which keep 26 processors busy, write 1.48M instead of 1.92M blocks per
+    /// second (0.5 ms: 1.78M, 1 ms: 1.84M); in that mode a busy thread pool reads 218K instead of 67K (0.5 ms: 123K, 1 ms:
+    /// 72K), and the default mode loses nothing at 200 µs.
     /// </summary>
     internal TimeSpan RingSlice { get; init; } = TimeSpan.FromMicroseconds(200);
 
