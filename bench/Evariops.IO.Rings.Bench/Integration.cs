@@ -391,6 +391,9 @@ internal static partial class Quick
             if (s_currentPool is { } current)
             {
                 Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
+                // How the operations spread over the rings: flows that stay on the ring where they resume can gather on a few
+                double all = Math.Max(1, current.AllRings.Sum(r => (double)r.Completions));
+                Console.WriteLine($"           completions by ring: {string.Join(", ", current.AllRings.Where(r => r.Completions * 100 >= all).OrderByDescending(r => r.Completions).Select(r => $"{(r.IsCodeRing ? "c" : "")}{r.Index} {r.Completions / all:P0}"))}");
                 RingPoolStatistics s = current.GetStatistics();
                 double ops = Math.Max(1, s.Operations);
                 long preemptions = current.AllRings.Sum(r => r.Preemptions);
