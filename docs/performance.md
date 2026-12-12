@@ -314,16 +314,24 @@ flows and by ring code and the thread pool from 16 deep flows.
 
 **One deep flow on one core.** The library's ring is not limited by its processor there (1.1 cores at 514K): until
 `d0b6541` a code ring did not submit while the completions of a deep flow kept coming, and the device ran dry (ring code
-wrote 519K to 545K, now 631K; see [design.md](design.md)). fio with batches still reads 25 % and writes 19 % more on one core; the
-tuned .NET goes further with ten to sixteen threads.
+wrote 519K to 545K, now 631K; see [design.md](design.md)). fio with batches still reads 25 % and writes 19 % more on one
+core; the tuned .NET goes further with ten to sixteen threads. What separates the ring from fio, read at the drive
+(/sys/block): the ring submits 7 to 9 reads per call against 4 to 5, and a read waits for the whole batch to be built
+before the drive sees it (45.5 µs at the drive at a queue of 24.6, against 37.6 µs for fio at 25.3); fio made to reap 8
+completions at a time reads 594K at 43 µs. The flow awaits its reads in order while fio reissues each one as it
+completes: 4.5 of the 32 reads are done and wait for the flow (reissued in completion order: 5 % more). And the
+scheduler moves the ring thread onto the processor that takes the drive's interrupts, since they wake it: pinned there,
+461K; pinned to another core, 543K (fio: 432K and 744K). A short spin instead of the sleep gained 2 to 4 % for 13 to 23
+% more CPU per read; smaller batches, 2.5 %.
 
-**Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 0.84M to 1.54M
-blocks per second (1.68M in the first campaign), against 0.30M to 0.35M for a synchronous thread per flow: the pool sees
-two processors, makes two rings, and the throughput follows how the flows split over them (56 / 44 %: 1.38M; 89 / 11 %:
-0.91M); the code before `d0b6541` measured the same spread. On a host overloaded by 64 busy loops, 256 flows read 0.98M
-to 1.08M in the default mode against 1.54M to 1.58M for a synchronous thread per flow, and with 20 µs of work 0.49M to
-0.71M against 0.85M to 1.20M (as in the VM: a thread per flow takes a larger share of the processors). A cold start
-costs the first second 1 to 6 % of its reads and up to half its CPU per read.
+**Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 1.50M to 1.52M
+blocks per second at `866258d`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from
+one run to the next: the pool sees two processors and makes two rings, and a debt of one ring at the start (a
+continuation over its budget) sent its flows to the other ring for good, where they shared one processor (see
+[design.md](design.md)). On a host overloaded by 64 busy loops, 256 flows read 0.98M to 1.08M in the default mode
+against 1.54M to 1.58M for a synchronous thread per flow, and with 20 µs of work 0.49M to 0.71M against 0.85M to 1.20M
+(as in the VM: a thread per flow takes a larger share of the processors). A cold start costs the first second 1 to 6 %
+of its reads and up to half its CPU per read.
 
 ### Linux: work after each read
 
@@ -443,8 +451,7 @@ pool and the next read comes back through a ring). With few rings, the default g
 - **On bare-metal Linux (Samsung 9100 PRO)**: one deep flow of ring code reads 523K and writes 631K blocks per second
   on one core, against 653K and 753K for fio with batches on one core and 581K and 1.03M for the tuned .NET on 10 and 16
   cores. Sixteen flows of ordinary code read 372K against 423K for a synchronous thread per flow (−12 %), for 3.2
-  against 4.4 µs per read, on data the drive still caches; level on data at rest. Under a quota of two processors,
-  256 flows of ordinary code vary from one run to the next by a factor of two, with how they split over the two rings.
+  against 4.4 µs per read, on data the drive still caches; level on data at rest.
 - **Not measured**: an unencrypted Windows volume.
 
 ## How it was measured
