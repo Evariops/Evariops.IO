@@ -24,9 +24,15 @@ internal sealed partial class RingThread
         int reaped = 0;
         IoOp?[] inflight = _inflight;
         Span<RingCompletion> batch = _reaped;
-        int n;
-        while ((n = _engine.TryPopMany(batch)) > 0)
+        while (true)
         {
+            int unsubmitted = _engine.Unsubmitted;
+            long t0 = unsubmitted > 0 && _engine.SubmitWhenFetching ? Stopwatch.GetTimestamp() : 0;
+            int n = _engine.TryPopMany(batch);
+            if (t0 != 0 && _engine.Unsubmitted < unsubmitted && _codeStamp != 0)
+                _codeStamp += Stopwatch.GetTimestamp() - t0; // the submission is not the next piece of ring code's time
+            if (n == 0)
+                break;
             reaped += n;
             for (int i = 0; i < n; i++)
             {

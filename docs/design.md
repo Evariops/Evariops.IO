@@ -284,6 +284,13 @@ direct call).
 - **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN`, plus `NO_SQARRAY` when the kernel has it. Completions are posted only
   when the ring thread asks for them, in batches, on its own processor. The cooperative and interrupt-driven modes
   measured the same in a VM.
+- **A code ring submits while it fetches completions.** With `DEFER_TASKRUN` the kernel holds a ring's completions
+  until its thread asks; the ring asks between its continuations, and as long as completions keep coming it does not
+  sleep, where it submits. A deep flow's new operations waited there while the device ran dry: one flow with 32 writes
+  in flight on a Samsung 9100 PRO (bare metal) did 519K writes/s, fio with batches 750K. A code ring now submits in that
+  same call once 16 operations or more wait and the device holds no more of its operations than that: 631K, at the
+  same CPU per write. Reads gain 1 %, and 256 flows nothing; unconditionally, 256 writers paid 17 % more CPU for it.
+  Service rings do not: a submission between their continuations eats the turn's inline budget.
 - **Only ring threads submit.** io_uring runs a request's completion work on the thread that submitted it and
   cancels a thread's requests when that thread exits, so callers on the thread pool always go through the inbox.
 - **Waking a ring**: other threads write to an eventfd watched by a multishot poll that stays in the ring. The ring
@@ -396,6 +403,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Preemption sample | Linux | 10 ms, rate 2, 1 s | A contended machine gets every ring. |
 | Shared flushes | Windows | — | NTFS serializes concurrent flushes: 16 committers 7.0K → 9.7K/s, 256: 10.4K → 126K/s. |
 | Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
+| Submission while fetching completions (code rings) | Linux | 16 operations, no more in the device than wait | One flow with 32 writes in flight, bare-metal NVMe: 519K → 631K writes/s at the same CPU; 256 writers unchanged. |
 | One-second sleep | both | 1 s | A lost wake-up costs a second, not a hung ring; it also lets an idle ring watch the others. |
 
 Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, preemption sample,

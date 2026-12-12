@@ -259,6 +259,7 @@ internal sealed partial class RingThread
         _ops = new IoOp[_opsCap];
 
         _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason);
+        _engine.SubmitWhenFetching = codeRing && options.SubmitWhileReaping; // a code ring's own code is all that waits behind it
         _view.Slab = (nint)_engine.Buffer(0);
         _view.BufferSize = _engine.BufferSize;
         _returnedWords = (options.Buffers + 63) / 64;

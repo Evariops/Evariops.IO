@@ -232,6 +232,17 @@ public sealed record RingPoolOptions
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
 
+    /// <summary>
+    /// Linux, code rings: the call that fetches the completions the kernel holds back for the ring (DEFER_TASKRUN) also
+    /// submits what their continuations issued, once that is a batch of 16 or more and the device holds no more of the
+    /// ring's operations than wait. Before, while the completions of a deep flow kept coming, its new operations waited
+    /// for the turn to end and the device ran dry: one flow with 32 writes in flight on a Samsung 9100 PRO, 519K to 631K
+    /// writes/s at the same CPU per write (fio with batches: 750K); reads +1 %; 256 flows unchanged (without the batch of
+    /// 16, writes from 256 flows cost 5 to 17 % more CPU). Service rings do not: a submission between their
+    /// continuations eats the turn's inline budget. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool SubmitWhileReaping { get; init; } = true;
+
     /// <summary>Linux: io_uring (default, worker threads when unavailable), or worker threads whatever the kernel offers.</summary>
     internal LinuxBackend LinuxBackend { get; init; }
 

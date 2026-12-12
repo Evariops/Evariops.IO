@@ -681,10 +681,14 @@ internal sealed class UringEngine : RingEngine
 
     /// <summary>
     /// User mode: reads the queue's tail once and publishes its head once. One system call when the queue is empty
-    /// and the kernel holds completions back for this thread (DEFER_TASKRUN). That call does not submit what was
-    /// built: it runs between the continuations of a turn, and a submission there (tens of µs for a few dozen
-    /// requests) ate the turn's inline budget: 22 % of the continuations went to the thread pool instead of 0.02 %.
+    /// and the kernel holds completions back for this thread (DEFER_TASKRUN). On a service ring that call does not
+    /// submit what was built: it runs between the continuations of a turn, and a submission there (tens of µs for a few
+    /// dozen requests) ate the turn's inline budget: 22 % of the continuations went to the thread pool instead of 0.02 %.
+    /// On a code ring it does (<see cref="RingEngine.SubmitWhenFetching"/>): otherwise, while the completions of a deep
+    /// flow kept coming, what their continuations issued waited for the turn to end and the device ran dry.
     /// </summary>
+    private const int FetchSubmitBatch = 16;
+
     public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {
         uint head = *_cqHead;
@@ -693,7 +697,10 @@ internal sealed class UringEngine : RingEngine
         {
             if (!_taskrunFlag || (Volatile.Read(ref *_sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0)
                 return 0;
-            Submitted(Enter(0, 0, IORING_ENTER_GETEVENTS));
+            // A code ring also submits there a batch that pays for its call, once the device holds no more of its
+            // operations than wait to be submitted
+            bool submit = SubmitWhenFetching && _unsubmitted >= FetchSubmitBatch && _unsubmitted >= _inFlight - _unsubmitted;
+            Submitted(Enter(submit ? (uint)_unsubmitted : 0, 0, IORING_ENTER_GETEVENTS));
             tail = Volatile.Read(ref *_cqTail);
         }
 

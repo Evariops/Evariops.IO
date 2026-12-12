@@ -254,6 +254,12 @@ internal abstract class RingEngine : IDisposable
     /// <summary>Pops up to <c>completions.Length</c> completions; returns how many.</summary>
     public abstract int TryPopMany(Span<RingCompletion> completions);
 
+    /// <summary>
+    /// Ring thread: a call that <see cref="TryPopMany"/> makes to the kernel to fetch completions also submits what was
+    /// built (io_uring: the completions held back for this thread, DEFER_TASKRUN). Set by a ring that hosts code.
+    /// </summary>
+    public bool SubmitWhenFetching;
+
     // ---- Threads --------------------------------------------------------------------------------------
 
     /// <summary>Called once on the ring thread before its loop starts.</summary>
