@@ -233,7 +233,9 @@ The limits, which the library reports rather than hides (events below):
   that work with `Task.Run`.
 - **Several deep flows** (each keeping many operations in flight) gather on the rings where they resumed, and share
   their processors: 16 flows at queue depth 32 read 352K blocks per second on Windows as ordinary code, 869K as ring
-  code (a tuned .NET: 776K). Start such flows with `pool.Run`.
+  code (a tuned .NET: 776K). Start such flows with `pool.Run`. On Linux a ring that several flows saturate moves
+  them one by one to idle rings: on a bare-metal NVMe drive the same flows read 2.30M blocks per second as ordinary
+  code and 2.31M as ring code.
 - **On Linux, a few flows that compute for several hundred µs after each read** (16 flows, 500 µs) read 7 to 10 %
   less than .NET, for 7 % more CPU per read: such a continuation overruns its ring's budget and goes to the thread
   pool, and the flow's next read comes back through a ring (two thread wake-ups per read), whereas .NET on Linux reads
@@ -493,8 +495,8 @@ With no listener at all, a dump shows the same: a thread named `Evariops.IO ring
   your own async methods): with `ResumeMode.Ring` it can deadlock the ring it runs on. If you cannot rule it out, use
   `ResumeMode.ThreadPool`.
 - Code that only awaits I/O and must keep its thread can run as ring code with `pool.Run`; keep blocking calls and
-  heavy work out of it (`EVA1003`). Several deep flows (each keeping many operations in flight) belong there too: as
-  ordinary code they gather on the rings where they resumed.
+  heavy work out of it (`EVA1003`). On Windows, several deep flows (each keeping many operations in flight) belong
+  there too: as ordinary code they gather on the rings where they resumed (Linux spreads them).
 - Dispose leases promptly, and do not hold them across heavy work or other awaits.
 - Never mix buffered and unbuffered access to one file.
 - Open loop? Set `QueueLimit`, and shed on `pool.Waiting`.

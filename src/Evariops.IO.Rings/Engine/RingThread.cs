@@ -182,6 +182,18 @@ internal sealed partial class RingThread
     private static readonly RingWorkItem s_closed = new NoOp();
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private object? _lastInlined; // the state of the last inline continuation (InlineSwitches)
+
+    /// <summary>
+    /// Set by the regulation (RingPool.Regulate): several flows of ordinary code saturate this service ring while another
+    /// active ring has room, the ring of this index; -1: none. Each time the regulation asks (a new
+    /// <see cref="SpreadEpoch"/>), one flow moves there whole (RingForFlow).
+    /// </summary>
+    internal int SpreadTo = -1;
+    internal int SpreadEpoch;
+    private int _moverEpoch;
+    private object? _mover; // the flow that moves in this epoch (the state of its continuations)
+
     // counters (single writer: the ring thread)
     internal long Turns;
     internal long Sleeps;
@@ -189,6 +201,8 @@ internal sealed partial class RingThread
     internal long PartialSubmits;
     internal long Completions;
     internal long Inlined;
+    internal long InlineSwitches;         // inline continuations of another flow (state) than the one before: several flows share the ring
+    internal long Spread;                 // operations of ordinary code sent to another ring, so that their flow moves there (RingForFlow)
     internal long Shed;
     internal long InlineOverruns;
     internal long OverrunTicks;           // the time those overruns held the ring

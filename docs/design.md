@@ -72,7 +72,12 @@ A held ring says so (below).
 of the ring; beyond the budget, the rest of the turn goes to the thread pool's high-priority queue. Its next operation,
 issued on the ring's thread, goes into that ring: a flow of short continuations stays on one ring and never crosses
 threads. A flow that one of the penalties below sends to the thread pool keeps its ring too: its next operation goes
-back there unless the ring is held or no longer active (beyond the budget, it goes to the round robin). The `Post` of
+back there unless the ring is held or no longer active (beyond the budget, it goes to the round robin). Flows that
+stay where they resume gather: a deep flow moves to the ring of the operation it awaits whenever that one comes last,
+and 16 flows keeping 32 reads in flight each ended on two or three saturated rings of 32. So a ring that several flows
+saturate (90 % busy, inline continuations of different flows) while another active ring is less than half busy moves
+one of them to the idlest ring at each regulation (20 ms, Linux): the operations that flow issues go there, and it
+resumes there. The `Post` of
 a context the awaiter captured is always made from the thread pool. What protects the other callers of a ring, from
 the cheapest to the rarest case:
 
@@ -358,6 +363,8 @@ The `def.*` benchmark cases redo the sweeps.
 | Registering lease buffers with the kernel | No measurable gain, and every page pinned up front. |
 | `IORING_CREATE_SKIP_BUILDER_PARAM_CHECKS`, `FILE_SKIP_SET_EVENT_ON_HANDLE` | No measurable gain. |
 | Sleeping in the ring until a batch of completions is ready | No gain on Windows; on Linux (`min_wait`) no gain either. |
+| A saturated ring spreading its flows through the round robin (every operation its ordinary code issues for 20 ms) | Each flow it held landed on a ring at random: 16 deep flows on 12 to 15 rings, from 1.91M to 2.30M reads/s (median 1.97M against 1.86M), and each read gained cost 7 times a read. One flow at a time, to the idlest ring, kept. |
+| Keeping ring threads off the processors that take the drive's interrupts (an affinity mask) | One deep flow, bare metal: 515K → 528K reads/s; only the three processors whose queue interrupts another core give 543K, which no rule found elsewhere would give; one CCD (its own L3): 507K. 16 flows: within the noise, for up to 15 % more CPU per read. And a pinned thread waits behind whatever else holds its processor. |
 | Pinning each ring thread to a core | 4.5 % slower with 16 rings. |
 | Routing callers per thread or per processor | Half the throughput of round robin. |
 | A descriptor per ring on Linux | No faster than one shared descriptor. |
@@ -405,6 +412,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |
 | Busy from the threads' CPU time | Linux | per 20 ms | io_uring submits and completes in the call that sleeps: 16 callers 2.5M → 7.0M on a fast device. |
 | Preemption sample | Linux | 10 ms, rate 2, 1 s | A contended machine gets every ring. |
+| Spreading the flows of a saturated ring | Linux | 90 % busy, 64 flow switches per 20 ms, a ring under 50 % to take one; one flow per ring and period; not when contended | 16 flows keeping 32 reads in flight each, bare-metal NVMe: 1.57M–1.75M → 2.29M–2.30M reads/s (ring code: 2.31M), 2.2 → 3.1 µs per read: each read gained costs 2.8 times a read. It moves no flow in any other case measured, and nothing else changed. |
 | Shared flushes | Windows | — | NTFS serializes concurrent flushes: 16 committers 7.0K → 9.7K/s, 256: 10.4K → 126K/s. |
 | Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
 | Submission while fetching completions (code rings) | Linux | 16 operations, no more in the device than wait | One flow with 32 writes in flight, bare-metal NVMe: 519K → 631K writes/s at the same CPU; 256 writers unchanged. |

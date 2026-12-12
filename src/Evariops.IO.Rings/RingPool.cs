@@ -278,6 +278,21 @@ public sealed record RingPoolOptions
     internal double RingGrowBusy { get; init; } = 0.6;
 
     /// <summary>
+    /// Adaptive rings: a service ring busier than this whose inline continuations belong to several flows moves one of
+    /// them to the idlest active ring, if one is less than half busy, at each regulation (20 ms) while that lasts (0:
+    /// never). Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16
+    /// flows of 32 reads each ended on two or three saturated rings of 32.
+    /// </summary>
+    internal double RingSpreadBusy { get; init; } = 0.9;
+
+    /// <summary>
+    /// Adaptive rings: preemptions per active ring thread and regulation period (20 ms, a moving average) from which the
+    /// processors count as contended (see RingPool.Regulate). Internal: tests that need the regulation of an idle
+    /// machine set it out of reach.
+    /// </summary>
+    internal double RingContendedPreemptions { get; init; } = 2;
+
+    /// <summary>
     /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
     /// not only from the time it did not wait for work. With io_uring the ring submits and completes in the call it sleeps
     /// in, and the kernel's share is most of an operation's cost on a fast device; a direct call counted as a wait for the
@@ -312,7 +327,7 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (QueueLimit < 0)
             throw new ArgumentOutOfRangeException(nameof(QueueLimit));
-        if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
+        if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1 || RingSpreadBusy is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         if (!Enum.IsDefined(Resume))
             throw new ArgumentOutOfRangeException(nameof(Resume));
@@ -460,6 +475,7 @@ public sealed class RingPool : IAsyncDisposable
         public readonly long[] Completions = new long[rings];
         public readonly long[] Preemptions = new long[rings];
         public readonly long[] Cpu = new long[rings];  // Linux: nanoseconds of CPU time of each ring thread
+        public readonly long[] Switches = new long[rings];
         public long ContendedUntil;
         public double PreemptionRate;
         public double Load;
@@ -897,7 +913,7 @@ public sealed class RingPool : IAsyncDisposable
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this
             && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
-            return current;
+            return current.SpreadTo < 0 ? current : current.RingForFlow();
         if (RingThread.HandedBy is { } handedBy && handedBy.Pool == this && Serves(handedBy.Index))
             return handedBy;
         return NextRing();
@@ -948,12 +964,15 @@ public sealed class RingPool : IAsyncDisposable
         long load = 0, shed = 0, completions = 0, preempted = 0;
         bool fromCpu = OperatingSystem.IsLinux() && Options.RingBusyFromCpu;
         double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
+        Span<double> shares = stackalloc double[RingPoolOptions.MaxRings];
+        Span<long> switches = stackalloc long[RingPoolOptions.MaxRings];
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
             long idle = r.IdleTicksAt(now);
             long preemptions = r.Preemptions;
             long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
+            long inlineSwitches = Volatile.Read(ref r.InlineSwitches);
             if (i < active)
             {
                 // Working: not waiting for work, or using the processor while it waits (io_uring submits and
@@ -963,8 +982,11 @@ public sealed class RingPool : IAsyncDisposable
                     share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i]) / (window * nanosecondsPerTick), 0, 1));
                 busy += share;
                 preempted += preemptions - previous.Preemptions[i];
+                shares[i] = share;
+                switches[i] = inlineSwitches - previous.Switches[i];
             }
 
+            state.Switches[i] = inlineSwitches;
             state.Idle[i] = idle;
             state.Preemptions[i] = preemptions;
             state.Cpu[i] = cpu;
@@ -988,7 +1010,7 @@ public sealed class RingPool : IAsyncDisposable
         // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
         // workers (write completions) on a few rings is not contention.
         state.PreemptionRate = (previous.PreemptionRate * 3 + (double)preempted / active) / 4;
-        state.ContendedUntil = state.PreemptionRate >= 2 ? now + Stopwatch.Frequency : previous.ContendedUntil;
+        state.ContendedUntil = state.PreemptionRate >= Options.RingContendedPreemptions ? now + Stopwatch.Frequency : previous.ContendedUntil;
         bool contended = now < state.ContendedUntil;
         if (contended)
             next = _rings.Length;
@@ -1015,7 +1037,45 @@ public sealed class RingPool : IAsyncDisposable
             Volatile.Write(ref _active, next);
             Interlocked.Increment(ref ActiveRingChanges);
         }
+
+        // A ring that several flows saturate moves one of them to the idlest active ring while another has room (each
+        // saturated ring to its own, from the idlest); never when the processors are contended (a ring that waits for
+        // one looks busy, and another ring has no more of them)
+        double spreadBusy = Options.RingSpreadBusy;
+        Span<int> idlest = stackalloc int[RingPoolOptions.MaxRings];
+        int targets = 0;
+        if (spreadBusy > 0 && !contended)
+        {
+            long held = Volatile.Read(ref _heldServiceRings);
+            for (int i = 0; i < active; i++)
+            {
+                if (shares[i] >= 0.5 || (i < 64 && (held & (1L << i)) != 0))
+                    continue;
+                int j = targets++;
+                for (; j > 0 && shares[idlest[j - 1]] > shares[i]; j--)
+                    idlest[j] = idlest[j - 1];
+                idlest[j] = i;
+            }
+        }
+
+        int target = 0;
+        for (int i = 0; i < _rings.Length; i++)
+        {
+            RingThread r = _rings[i];
+            if (target < targets && i < active && shares[i] >= spreadBusy && switches[i] >= SpreadSwitches)
+            {
+                r.SpreadTo = idlest[target++];
+                r.SpreadEpoch++;
+            }
+            else if (r.SpreadTo >= 0)
+            {
+                r.SpreadTo = -1;
+            }
+        }
     }
+
+    /// <summary>Flow switches in a period (20 ms) from which a saturated ring counts as shared by several flows.</summary>
+    private const int SpreadSwitches = 64;
 
     // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window
     // costs a short scan more than its reads. One slot per ring (a scan rents and returns its window on its ring: each

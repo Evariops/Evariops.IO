@@ -267,9 +267,9 @@ internal struct RingCompletionCore
         else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
         {
             if (_executionContext is null)
-                ring.RunInline(continuation, state);
+                ring.RunInline(continuation, state, state);
             else
-                ring.RunInline(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state, _executionContext));
+                ring.RunInline(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state, _executionContext), state);
         }
         else
         {
@@ -376,7 +376,7 @@ internal struct RingCompletionCore
             }
             else if (!handOff && mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
             {
-                ring.RunInline(static s => ((LateContinuation)s!).Invoke(), this);
+                ring.RunInline(static s => ((LateContinuation)s!).Invoke(), this, state);
             }
             else
             {

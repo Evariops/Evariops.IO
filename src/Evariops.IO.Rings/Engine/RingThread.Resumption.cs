@@ -132,15 +132,24 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Ring thread: runs a continuation inline, without the ring's context (what it awaits next does not come
-    /// back here on its own), and charges its duration to the turn.
+    /// back here on its own), and charges its duration to the turn. <paramref name="flow"/> is the awaiter's own state
+    /// (its async method's box): the same for every continuation of a flow, where <paramref name="state"/> may be a
+    /// wrapper made for this one (an ExecutionContext to restore, a late completion).
     /// </summary>
-    public void RunInline(Action<object?> continuation, object? state)
+    public void RunInline(Action<object?> continuation, object? state, object? flow)
     {
         Inlined++;
+        if (!ReferenceEquals(flow, _lastInlined))
+        {
+            _lastInlined = flow;
+            InlineSwitches++;
+        }
+
         // What runs, for the watch: a ring held by this continuation is reported with its name while it lasts
-        // (RingPool.WatchServiceRing), not only when it returns, which a deadlock never does
+        // (RingPool.WatchServiceRing), not only when it returns, which a deadlock never does. And which flow runs, for
+        // the operations it issues (RingForFlow)
         object? outer = _shared.HeldBy;
-        _shared.HeldBy = state;
+        _shared.HeldBy = flow;
         SynchronizationContext.SetSynchronizationContext(null);
         try
         {
@@ -157,7 +166,32 @@ internal sealed partial class RingThread
         long burst = now - _inlineStamp;
         _inlineStamp = now;
         if (burst > _inlineBudget)
-            NoteLong(now, burst, state);
+            NoteLong(now, burst, flow);
+    }
+
+    /// <summary>
+    /// Ring thread, an operation that ordinary code resumed inline here issues while this ring spreads its flows
+    /// (<see cref="SpreadTo"/>): the ring it spreads to for the one flow that moves in this epoch (the first one to issue
+    /// an operation), this ring for the others. The flow moved resumes there once it awaits what it issued there.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal RingThread RingForFlow()
+    {
+        object? flow = _shared.HeldBy;
+        int to = SpreadTo;
+        if (flow is null || to < 0)
+            return this;
+        int epoch = SpreadEpoch;
+        if (_moverEpoch != epoch)
+        {
+            _moverEpoch = epoch;
+            _mover = flow;
+        }
+
+        if (!ReferenceEquals(flow, _mover))
+            return this;
+        Spread++;
+        return Pool.Rings[to];
     }
 
     /// <summary>

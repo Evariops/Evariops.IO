@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Evariops.IO.Rings.Tests;
 
 /// <summary>How code that consumes the library meets the rings: where continuations run, and what protects a ring.</summary>
@@ -124,6 +126,58 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(reads.Max() >= 20, $"reads by ring: {string.Join(", ", reads)}");
         if (blockedOnRing)
             Assert.True(pool.GetStatistics().HandedOverContinuations >= 19, $"{pool.GetStatistics().HandedOverContinuations} continuations handed over after the block");
+    }
+
+    // Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16 flows of 32
+    // reads each read from two or three saturated rings of 32. A ring that several flows saturate while another has room
+    // moves them one by one to the idlest ring (RingThread.SpreadTo).
+    [Fact]
+    public async Task Deep_flows_gathered_on_one_ring_spread_over_the_others_when_they_saturate_it()
+    {
+        if (!OperatingSystem.IsLinux())
+            return; // the adaptive rings are Linux's
+        // Ring threads that preempt one another on a machine of many processors look contended, and contended rings do
+        // not spread (on purpose): out of reach here, the test is about the spreading
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedPreemptions = 1e9 });
+        using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
+        long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+
+        // Started on ring 0: every flow issues its first reads there, and resumes there
+        var started = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, 8).Select(f => DeepFlow(file, f, until))], started)));
+        Task[] flows = await started.Task;
+        await Task.Delay(400);
+        long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+        await Task.WhenAll(flows);
+        long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
+
+        // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22); kept together: half of them or more
+        Assert.True(reads.Max() < reads.Sum() * 0.35, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
+    }
+
+    private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
+    {
+        public override void Execute() => started.SetResult(start());
+    }
+
+    private static async Task DeepFlow(RingFile file, int flow, long until)
+    {
+        using RingMemory buffer = RingMemory.Allocate(32 * 4096); // the file is unbuffered: aligned memory
+        var inFlight = new Queue<ValueTask<int>>();
+        long k = 0;
+        while (true)
+        {
+            // Read k reuses the slot of read k - 32, already awaited
+            while (inFlight.Count < 32 && Stopwatch.GetTimestamp() < until)
+            {
+                inFlight.Enqueue(file.ReadAsync((flow * 128 + k) % 1024 * 4096, buffer.Memory.Slice((int)(k % 32) * 4096, 4096)));
+                k++;
+            }
+
+            if (inFlight.Count == 0)
+                return;
+            await inFlight.Dequeue().ConfigureAwait(false); // not the ring's context: resumed inline as ordinary code
+        }
     }
 
     [Fact]

@@ -65,9 +65,9 @@ quarter to three quarters of the CPU. Evariops.IO.Rings does not win everywhere:
 256 writers 4.7 ms against 1 ms for a thread per writer; at 100,000 callers 609 ms against 298 ms, and some of those
 callers wait seconds; ring code serves them evenly), durable commits on Windows (1 to 11 % below a tuned .NET), a
 device that answers at once with one to sixteen callers (a synchronous thread per caller is 7 to 19 % faster), several
-deep flows of ordinary code (start them with `pool.Run`), a pool limited to a few rings with code that computes after
-its awaits. [docs/performance.md](docs/performance.md) has every method, both tables per system, the losses and the
-method; [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
+deep flows of ordinary code on Windows (start them with `pool.Run`), a pool limited to a few rings with code that
+computes after its awaits. [docs/performance.md](docs/performance.md) has every method, both tables per system, the
+losses and the method; [docs/guide.md](docs/guide.md#where-your-code-runs) says where your code runs.
 
 ## Is it for you?
 
