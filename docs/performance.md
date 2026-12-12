@@ -248,7 +248,9 @@ locked-memory limit of common distributions (8 MiB) and with the test bed's (4 G
 Within the noise wherever the rings are not short of processors. Next to a busy thread pool an unprivileged process
 loses 12 to 34 %: its ring threads cannot be given a higher priority than the pool's (`CAP_SYS_NICE`). At 8 MiB some
 rings of that case could not register their buffers, which the 4 GiB column rules out as the cause. On the device
-without latency, 5 to 10 %.
+without latency, 5 to 10 %. On Linux 6.12 and later, since `3548493`, ring threads ask the scheduler for slices of
+200 µs instead, which needs no privilege: on bare metal as an ordinary user, this case went from 754K to 1.03M reads/s
+at 30 instead of 42 µs of CPU per read (.NET: 0.89M to 0.93M; `ResumeMode.ThreadPool` 71K to 241K).
 
 **fio** on the same shapes, for reference (io_uring, `O_DIRECT`; "registered" adds `--registerfiles --fixedbufs`;
 "batches" also submits 32 requests per system call and reaps 1 to 32 completions at a time, the best native case
@@ -328,9 +330,12 @@ scheduler moves the ring thread onto the processor that takes the drive's interr
 blocks per second at `866258d`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from
 one run to the next: the pool sees two processors and makes two rings, and a debt of one ring at the start (a
 continuation over its budget) sent its flows to the other ring for good, where they shared one processor (see
-[design.md](design.md)). On a host overloaded by 64 busy loops, 256 flows read 0.98M to 1.08M in the default mode
-against 1.54M to 1.58M for a synchronous thread per flow, and with 20 µs of work 0.49M to 0.71M against 0.85M to 1.20M
-(as in the VM: a thread per flow takes a larger share of the processors). A cold start costs the first second 1 to 6 %
+[design.md](design.md)). On a host overloaded by 64 busy loops, 256 flows read 1.53M in the default mode at `3548493`
+against 1.54M to 1.58M for a synchronous thread per flow, 16 flows 288K against 196K to 269K, and with 20 µs of work
+0.82M against 0.85M to 1.20M for the best tuned .NET. Before it, 0.98M to 1.08M, 198K to 207K and 0.49M to 0.71M: a ring
+woken by a completion waited behind the busy loops, which a thread per flow does too but with eight times as many
+threads to share the processors. Ring threads now ask the scheduler for slices of 200 µs, which lets a waking ring
+preempt a busy thread without any privilege (see [design.md](design.md)). A cold start costs the first second 1 to 6 %
 of its reads and up to half its CPU per read.
 
 ### Linux: work after each read
@@ -434,16 +439,17 @@ pool and the next read comes back through a ring). With few rings, the default g
   handed over for all). On Linux, a journal whose completions take a lock on the ring runs at 0.37 to 0.63× the tuned
   .NET in the default mode. In a process confined to two processors, the default mode's p99 with work after each read
   is 8 times the tuned .NET's. Each is a case for the protections of the default mode, under study.
-- **A host overloaded by other processes** (Linux, 32 busy loops on 16 processors, 256 flows computing 20 µs after
-  each read): 0.32M to 0.65M reads/s in the default mode and 0.61M to 0.68M as ring code, against 0.73M to 0.83M for
-  the tuned .NET with a thread-pool minimum at the number of flows, for 30 % less CPU per read. With as many threads as
+- **A host overloaded by other processes** (Linux, 32 busy loops on 16 processors, 256 flows computing 20 µs after each
+  read): 0.32M to 0.65M reads/s in the default mode and 0.61M to 0.68M as ring code, against 0.73M to 0.83M for the
+  tuned .NET with a thread-pool minimum at the number of flows, for 30 % less CPU per read. With as many threads as
   flows, .NET takes a larger share of the processors from the scheduler than the rings do; without that minimum its
-  thread pool starves first (0.21M to 0.25M at the start of a run). On Windows (32 busy processes on 32 logical
-  processors) the default mode falls further: 256 flows read 0.23M to 0.52M against 0.88M to 0.91M for a synchronous
-  thread per flow, and with 20 µs of work 35K to 186K against 102K to 140K for the tuned .NET; ring code holds (1.02M
-  to 1.05M, and 0.66M to 0.68M with work). There the continuations of the flows' common method are preempted for up
-  to 180 ms, the method is handed to the thread pool, and the pool competes with the busy processes; Windows gives
-  the library no signal of a preemption to tell it from a long continuation.
+  thread pool starves first (0.21M to 0.25M at the start of a run). On bare metal (64 busy loops on 32 processors),
+  since ring threads ask for short slices (`3548493`): 0.82M in the default mode against 0.85M to 1.20M. On Windows (32
+  busy processes on 32 logical processors) the default mode falls further: 256 flows read 0.23M to 0.52M against 0.88M
+  to 0.91M for a synchronous thread per flow, and with 20 µs of work 35K to 186K against 102K to 140K for the tuned
+  .NET; ring code holds (1.02M to 1.05M, and 0.66M to 0.68M with work). There the continuations of the flows' common
+  method are preempted for up to 180 ms, the method is handed to the thread pool, and the pool competes with the busy
+  processes; Windows gives the library no signal of a preemption to tell it from a long continuation.
 - **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
