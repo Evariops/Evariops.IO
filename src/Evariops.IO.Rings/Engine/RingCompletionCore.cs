@@ -362,6 +362,7 @@ internal struct RingCompletionCore
     {
         private IPoolCarrier? _nextCaptive;
         private int _taken;
+        private bool _keepsRing; // handed over by a penalty of its ring: the flow's next operations go back there (Hand)
 
         ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
 
@@ -379,6 +380,9 @@ internal struct RingCompletionCore
             }
             else
             {
+                // Not rare: without this, a flow that a penalty hands over left its ring at its first late completion,
+                // as all of them did before 866258d (its test failed 8 runs in 12 on .NET 11, either engine; none on .NET 10)
+                _keepsRing = !handOff && mode == ExternalContinuations.Adaptive && ring.InPenalty(state);
                 ring.NoteHandedOver(this);
                 PoolContinuations.Queue(this);
             }
@@ -390,7 +394,15 @@ internal struct RingCompletionCore
             if (Interlocked.Exchange(ref _taken, 1) != 0)
                 return;
             ring.NoteStarted();
-            Invoke();
+            RingThread? outer = RingThread.EnterHandedOver(_keepsRing ? ring : null);
+            try
+            {
+                Invoke();
+            }
+            finally
+            {
+                RingThread.LeaveHandedOver(outer);
+            }
         }
 
         private void Invoke()
