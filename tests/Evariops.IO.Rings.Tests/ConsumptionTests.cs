@@ -92,6 +92,40 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
     }
 
+    // A flow whose continuations its ring hands over keeps that ring: its next reads go back there, not to the round
+    // robin. Through the round robin such flows left their ring one by one and never came back, since a ring that keeps
+    // up hands nothing over: under a quota of two processors, one debt at the start sent 256 flows of two rings onto one.
+    [Fact]
+    public async Task In_the_adaptive_mode_a_flow_whose_continuations_are_handed_over_keeps_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        (bool blockedOnRing, long[] reads) = await Task.Run(async () =>
+        {
+            using (IoLease first = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            bool blocked = OnRingThread;
+            Thread.Sleep(30); // a block: every ring hands this method's continuations over from now on (FaultyCode)
+
+            long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+            for (int i = 1; i <= 20; i++)
+            {
+                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+            }
+
+            return (blocked, pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k]).ToArray());
+        });
+
+        // The first continuation normally runs inline; otherwise the block held a worker, not a ring, and the flow
+        // resumed on its ring all along
+        Assert.True(reads.Max() >= 20, $"reads by ring: {string.Join(", ", reads)}");
+        if (blockedOnRing)
+            Assert.True(pool.GetStatistics().HandedOverContinuations >= 19, $"{pool.GetStatistics().HandedOverContinuations} continuations handed over after the block");
+    }
+
     [Fact]
     public async Task Code_started_on_a_ring_stays_on_it_even_when_it_is_slow()
     {

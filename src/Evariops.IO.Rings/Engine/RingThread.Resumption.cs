@@ -36,6 +36,12 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
+    /// Ring thread, handing a continuation over: whether a penalty sends it (the ring's backoff after an overrun or a debt,
+    /// or its async method's after a block) rather than the turn's budget. Such a flow keeps its ring (RingPool.RingForCaller).
+    /// </summary>
+    internal bool InPenalty(object? state) => _inlineStamp < _noInlineUntil || (_faultyByMethod && Pool.Faulty.Holds(state, _inlineStamp));
+
+    /// <summary>
     /// Ring thread, after <see cref="TryBeginInline"/> said yes: whether the continuation's async method is in its backoff
     /// after an overrun (<see cref="FaultyCode"/>), in which case it goes to the thread pool.
     /// </summary>

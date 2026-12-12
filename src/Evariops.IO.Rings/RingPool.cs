@@ -875,6 +875,12 @@ public sealed class RingPool : IAsyncDisposable
     /// loaded the rings unequally: round robin had 1.7 to 3.7 times their throughput. A flow that resumed inline on a
     /// service ring the pool no longer routes to (the internal inline modes: no ring context) moves to an active ring
     /// with its next operation.
+    /// <para>A flow whose continuation a penalty of its ring handed over (a debt, an overrun, a faulty method) stays on
+    /// that ring, unless it is held or no longer active. Through the round robin, a ring's penalty sent its flows away for
+    /// good, since a ring that keeps up hands nothing over: under a quota of two processors, 256 flows that one debt at
+    /// the start had sent over to the other ring read 0.82M to 0.93M blocks/s instead of 1.52M. A continuation handed
+    /// over beyond the turn's budget still goes to the round robin: kept on its ring as well, 128 callers on 16 rings
+    /// read 3 % less, and 16 flows on adaptive rings spread over idle rings for a third more CPU per read.</para>
     /// </summary>
     internal RingThread RingForCaller()
     {
@@ -882,8 +888,14 @@ public sealed class RingPool : IAsyncDisposable
         if (current is not null && current.Pool == this
             && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
             return current;
+        if (RingThread.HandedBy is { } handedBy && handedBy.Pool == this && Serves(handedBy.Index))
+            return handedBy;
         return NextRing();
     }
+
+    /// <summary>Whether service ring <paramref name="index"/> takes callers: active and not held.</summary>
+    private bool Serves(int index) =>
+        index < Volatile.Read(ref _active) && (index >= 64 || (Volatile.Read(ref _heldServiceRings) & (1L << index)) == 0);
 
     /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
     internal bool HasIdleRings => Volatile.Read(ref _active) < _rings.Length;

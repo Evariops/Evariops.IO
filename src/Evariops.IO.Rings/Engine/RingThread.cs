@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Native;
@@ -293,6 +294,28 @@ internal sealed partial class RingThread
     public int Index => _view.Index;
 
     public static RingThread? Current => t_current;
+
+    // The service ring whose ordinary code this thread runs because a penalty of the ring handed it over (ResumeMode.Ring):
+    // what it issues goes back to that ring, as it would have from the ring's thread (RingPool.RingForCaller)
+    [ThreadStatic]
+    private static RingThread? t_handedBy;
+
+    internal static RingThread? HandedBy => t_handedBy;
+
+    /// <summary>
+    /// A thread of the pool or a drainer, before a continuation that a penalty of <paramref name="ring"/> handed over
+    /// (null: any other): its next operations go to that ring. Returns what to restore after it (<see cref="LeaveHandedOver"/>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static RingThread? EnterHandedOver(RingThread? ring)
+    {
+        RingThread? outer = t_handedBy;
+        t_handedBy = ring;
+        return outer;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void LeaveHandedOver(RingThread? outer) => t_handedBy = outer;
 
     public bool IsCurrent => t_current == this;
 

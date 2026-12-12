@@ -29,6 +29,7 @@ internal struct RingCompletionCore
     private bool _pinned;                    // the awaiter runs under the signaling ring's context: always inline
     private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier (its state stays in _state)
     private RingThread? _queuedBy;           // the ring that handed it over, and watches whether the pool starts it
+    private bool _queuedKeepsRing;           // handed over by a penalty of that ring: the flow's next operations go back there
 
     public short Version;
 
@@ -51,6 +52,7 @@ internal struct RingCompletionCore
         _pinned = false;
         _queued = null;
         _queuedBy = null;
+        _queuedKeepsRing = false;
         RunAsynchronously = false;
     }
 
@@ -168,11 +170,12 @@ internal struct RingCompletionCore
     /// each start is counted back to it: that is how a ring sees that the pool no longer starts anything
     /// (RingThread.ObservePool), whatever the kind of operation.
     /// </summary>
-    private void Hand(IPoolCarrier carrier, Action<object?> continuation, object? state)
+    private void Hand(IPoolCarrier carrier, Action<object?> continuation, object? state, bool keepsRing = false)
     {
         Debug.Assert(ReferenceEquals(state, _state), "a continuation handed over takes its state from the core");
         RingThread? ring = RingThread.Current;
         _queuedBy = ring;
+        _queuedKeepsRing = keepsRing;
         Volatile.Write(ref _queued, continuation); // last: whoever takes it finds its state
         ring?.NoteHandedOver(carrier);
         PoolContinuations.Queue(carrier);
@@ -195,14 +198,28 @@ internal struct RingCompletionCore
         // one's), before the continuation has run
         object? state = _state;
         RingThread? handedBy = _queuedBy;
+        bool keepsRing = _queuedKeepsRing;
         _queuedBy = null;
+        _queuedKeepsRing = false;
         handedBy?.NoteStarted();
         if (_scheduler is { } scheduler)
+        {
             Schedule(scheduler, continuation, state); // handed over so that the application's scheduler is called off the ring (Dispatch)
-        else if (_executionContext is { } context)
-            new Invocation(continuation, state, context).Invoke(); // may recycle this core: nothing is touched afterwards
-        else
-            continuation(state);
+            return;
+        }
+
+        RingThread? outer = RingThread.EnterHandedOver(keepsRing ? handedBy : null); // the flow's next operations go back to its ring
+        try
+        {
+            if (_executionContext is { } context)
+                new Invocation(continuation, state, context).Invoke(); // may recycle this core: nothing is touched afterwards
+            else
+                continuation(state);
+        }
+        finally
+        {
+            RingThread.LeaveHandedOver(outer);
+        }
     }
 
     // One atomic exchange claims the continuation slot and publishes completion. Once an awaiter can observe the
@@ -256,7 +273,9 @@ internal struct RingCompletionCore
         }
         else
         {
-            Hand(carrier, continuation, state);
+            // Handed over by a penalty of its ring (a debt, an overrun, a faulty method) rather than beyond the turn's
+            // budget: the flow keeps its ring (RingPool.RingForCaller)
+            Hand(carrier, continuation, state, keepsRing: mode == ExternalContinuations.Adaptive && ring.InPenalty(state));
         }
     }
 

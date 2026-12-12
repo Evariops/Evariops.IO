@@ -71,8 +71,10 @@ A held ring says so (below).
 **Ordinary code, resumed on the ring** resumes on the service ring that completed its operation, inline, within a budget of 100 µs per turn
 of the ring; beyond the budget, the rest of the turn goes to the thread pool's high-priority queue. Its next operation,
 issued on the ring's thread, goes into that ring: a flow of short continuations stays on one ring and never crosses
-threads. The `Post` of a context the awaiter captured is always made from the thread pool. What protects the other
-callers of a ring, from the cheapest to the rarest case:
+threads. A flow that one of the penalties below sends to the thread pool keeps its ring too: its next operation goes
+back there unless the ring is held or no longer active (beyond the budget, it goes to the round robin). The `Post` of
+a context the awaiter captured is always made from the thread pool. What protects the other callers of a ring, from
+the cheapest to the rarest case:
 
 - **An overrun** (a continuation of more than 400 µs, four budgets: a preemption is not one) makes its ring hand
   everything over for a hundred times its length. A collection that stopped the ring meanwhile is not charged: an
@@ -392,6 +394,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Overrun backoff by ring | both | 4 budgets, 100 times the duration | A preemption is not an overrun; an overrun costs about 1 % of the ring. |
 | Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
 | Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
+| A flow handed over by a penalty keeps its ring | both | — (not a held or inactive ring; beyond the budget: round robin) | Under a quota of two processors, 256 flows read 0.82M to 1.54M blocks/s from one run to the next: one debt at the start sent the flows of one ring to the other for good. Kept: 1.51M to 1.53M in every run. Kept after the budget too: 128 callers on 16 rings −3 %, 16 flows a third more CPU per read; penalties only: no change elsewhere. |
 | Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
 | Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay read with the preemption sample, and again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
 | Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses (and on Linux the thread's waits for a processor) not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
