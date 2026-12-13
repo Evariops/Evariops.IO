@@ -40,7 +40,7 @@ internal sealed partial class RingThread
         ExcludeFromCode(t1); // waiting for its own operation, alone on the ring, is not holding the ring (one that never returns shows)
         if (t1 - t0 > _directSlowTicks)
         {
-            _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
+            _directOffUntil = t1 + s_directOffTicks; // a slow device must not hold the ring: back to the I/O ring for a second
             Volatile.Write(ref DirectCutoffs, DirectCutoffs + 1);
         }
 
@@ -98,7 +98,7 @@ internal sealed partial class RingThread
             return;
         if (_soloFastest > _directSlowTicks)
         {
-            _directOffUntil = now + Stopwatch.Frequency; // the device is slow: the I/O ring for a second, before any direct call
+            _directOffUntil = now + s_directOffTicks; // the device is slow: the I/O ring for a second, before any direct call
             Volatile.Write(ref DirectCutoffs, DirectCutoffs + 1);
         }
 

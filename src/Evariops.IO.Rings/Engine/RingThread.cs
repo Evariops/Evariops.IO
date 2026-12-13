@@ -43,8 +43,7 @@ internal sealed partial class RingThread
     private readonly int _inlineBackoff;   // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time (RingPoolOptions.InlineBackoffFactor)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
     private readonly bool _faultyByMethod; // the backoff after an overrun is the async method's, on every ring (FaultyCode)
-    private const int OverrunFactor = 4;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one)
-    private readonly long _overrunTicks;   // OverrunFactor budgets
+    private readonly long _overrunTicks;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one; Tuning.OverrunFactor)
     private readonly int _debtFactor;      // a continuation over the budget suspends inlining this many times its excess (0: no)
     private readonly int _denseOps;        // ... on a ring with more operations than this in flight or to submit
     private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
@@ -59,7 +58,8 @@ internal sealed partial class RingThread
     private bool _poolStalled;
 
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
-    private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
+    private static readonly int DirectAfter = Tuning.DirectAfter; // consecutive operations issued on an empty ring before going direct (4)
+    private static readonly long s_directOffTicks = Tuning.Ticks(Tuning.DirectOffMilliseconds); // a slow device: no direct call for a second
     private readonly bool _directIo;       // this ring's thread makes direct calls (code rings; service rings in the inline modes)
     private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
     private readonly bool _shareFlushes;
@@ -260,12 +260,12 @@ internal sealed partial class RingThread
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _faultyByMethod = options.HandOffFaultyCode;
-        _overrunTicks = _inlineBudget * OverrunFactor;
+        _overrunTicks = (long)(_inlineBudget * Tuning.OverrunFactor);
         _debtFactor = options.InlineDebtFactor;
         _inlineBackoff = options.InlineBackoffFactor;
         _faultyCapTicks = options.FaultyBackoffCap <= TimeSpan.Zero ? long.MaxValue / 4 : (long)(options.FaultyBackoffCap.TotalSeconds * Stopwatch.Frequency);
         _denseOps = options.InlineDenseOps;
-        _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
+        _poolStallTicks = Tuning.Ticks(Tuning.PoolStallMilliseconds); // 1 ms
         _shared.WaitedAtSample = -1;
         _shared.SampledWait = -1;
         _shared.SampledSlices = -1;
@@ -421,7 +421,7 @@ internal sealed partial class RingThread
     private nint _threadHandle;
     private int _tid;
 
-    private const int CaptureAfter = 100; // stall periods (1 ms) without a start before a drainer is asked for
+    private static readonly int CaptureAfter = Tuning.CaptureAfter; // stall periods (1 ms) without a start before a drainer is asked for (100)
 
     /// <summary>The last continuations this ring handed to the thread pool (read by drainers: racy, and a carrier that was served holds nothing).</summary>
     internal readonly IPoolCarrier?[] RecentlyHandedOver = new IPoolCarrier?[64];

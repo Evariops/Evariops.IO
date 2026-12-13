@@ -54,6 +54,7 @@ internal static partial class Quick
     /// <returns>Process exit code: 2 when no case matches the filter.</returns>
     public static int Run(string dir, int reps, double seconds, string? filter, string? output)
     {
+        ApplyTuning();
         QuickCase[] cases = Select(filter);
         if (cases.Length == 0)
         {
@@ -408,7 +409,8 @@ internal static partial class Quick
 
     /// <summary>
     /// EVARIOPS_IO_RINGS_BENCH_OPTIONS="Name=value;Name=value": internal options of the pool set for every case (the
-    /// same build measures several variants of an option in alternation). Unknown names fail the run.
+    /// same build measures several variants of an option in alternation), and constants of the library (Tuning), set
+    /// once before the first pool (<see cref="ApplyTuning"/>). Unknown names fail the run.
     /// </summary>
     private static RingPoolOptions WithForcedOptions(RingPoolOptions options)
     {
@@ -419,9 +421,10 @@ internal static partial class Quick
         foreach (string pair in forced.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             string[] parts = pair.Split('=', 2, StringSplitOptions.TrimEntries);
-            System.Reflection.PropertyInfo property = typeof(RingPoolOptions).GetProperty(parts[0],
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
-                ?? throw new ArgumentException($"EVARIOPS_IO_RINGS_BENCH_OPTIONS: no option {parts[0]}");
+            System.Reflection.PropertyInfo? property = typeof(RingPoolOptions).GetProperty(parts[0],
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            if (property is null)
+                continue; // a constant of the library (ApplyTuning)
             Type type = property.PropertyType;
             object value = type.IsEnum ? Enum.Parse(type, parts[1], ignoreCase: true)
                 : type == typeof(TimeSpan) ? TimeSpan.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture)
@@ -430,6 +433,33 @@ internal static partial class Quick
         }
 
         return copy;
+    }
+
+    /// <summary>
+    /// The names of EVARIOPS_IO_RINGS_BENCH_OPTIONS that are constants of the library (fields of Tuning) rather than
+    /// options of the pool: set as AppContext data, which the library reads once, before anything here touches it.
+    /// </summary>
+    private static void ApplyTuning()
+    {
+        string? forced = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_OPTIONS");
+        if (string.IsNullOrWhiteSpace(forced))
+            return;
+        var applied = new List<string>();
+        foreach (string pair in forced.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] parts = pair.Split('=', 2, StringSplitOptions.TrimEntries);
+            const System.Reflection.BindingFlags any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            if (typeof(RingPoolOptions).GetProperty(parts[0], any | System.Reflection.BindingFlags.Instance) is not null)
+                continue;
+            if (typeof(Tuning).GetField(parts[0], any | System.Reflection.BindingFlags.Static) is null || parts.Length < 2)
+                throw new ArgumentException($"EVARIOPS_IO_RINGS_BENCH_OPTIONS: no option nor constant {parts[0]}");
+            double.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture); // fails the run here rather than in a ring
+            AppContext.SetData("Evariops.IO.Rings.Tuning." + parts[0], parts[1]);
+            applied.Add($"{parts[0]}={parts[1]}");
+        }
+
+        if (applied.Count > 0)
+            Log($"constants of the library set: {string.Join(", ", applied)}");
     }
 
     /// <summary>

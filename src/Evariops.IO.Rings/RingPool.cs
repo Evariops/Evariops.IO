@@ -535,7 +535,7 @@ public sealed class RingPool : IAsyncDisposable
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
         _regulationSettings = RegulationSettings.From(Options);
-        _regulationPeriod = Stopwatch.Frequency / 50;
+        _regulationPeriod = Tuning.Ticks(Tuning.RegulationPeriodMilliseconds);
         _regulation = new RegulationState(_rings.Length) { Time = Stopwatch.GetTimestamp() };
         _regulationSnapshots = new RegulationState[_rings.Length];
         for (int i = 0; i < _rings.Length; i++)
@@ -811,20 +811,23 @@ public sealed class RingPool : IAsyncDisposable
             return;
         }
 
-        // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses
+        // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses. Routed
+        // around from one threshold, reported from another (both 25 ms).
         long held = now - _watchSince[i] - (paused - _watchPaused[i]);
-        if (held < RingThread.ReportTicks)
+        long threshold = Math.Min(RingThread.BypassTicks, RingThread.ReportTicks);
+        if (held < threshold)
             return;
         if (!_watchReported[i])
         {
             // Nor while its thread waited for a processor (Linux: a CPU quota, an overloaded host): under a quota of two
             // processors, 16 rings stopped for 40 to 80 ms by the quota looked held by the code they ran
             held -= ring.WaitedSinceSample();
-            if (held < RingThread.ReportTicks)
+            if (held < threshold)
                 return;
         }
-        MarkHeld(i, held: true);
-        if (!_watchReported[i])
+        if (held >= RingThread.BypassTicks)
+            MarkHeld(i, held: true);
+        if (!_watchReported[i] && held >= RingThread.ReportTicks)
         {
             _watchReported[i] = true;
             Interlocked.Increment(ref ServiceRingHoldReports);

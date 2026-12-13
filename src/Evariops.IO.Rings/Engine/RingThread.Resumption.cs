@@ -318,7 +318,7 @@ internal sealed partial class RingThread
         if (paused > 0)
         {
             InlinePauses++;
-            if (charged < ReportTicks)
+            if (charged < s_forgivenTicks)
                 return;
         }
         else if (charged <= _overrunTicks)
@@ -340,7 +340,7 @@ internal sealed partial class RingThread
         // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
         // device read 3.5M blocks per second instead of 10M.
         long until = now + burst * _inlineBackoff;
-        if (!_faultyByMethod || burst < ReportTicks || !Pool.Faulty.TryAdd(state, now, Math.Min(until, now + _faultyCapTicks)))
+        if (!_faultyByMethod || burst < s_faultyTicks || !Pool.Faulty.TryAdd(state, now, Math.Min(until, now + _faultyCapTicks)))
             _noInlineUntil = until;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again

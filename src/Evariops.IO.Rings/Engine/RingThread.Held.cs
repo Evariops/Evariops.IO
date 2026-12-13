@@ -13,8 +13,12 @@ namespace Evariops.IO.Rings;
 // disposal of the pool. Nothing is moved, interrupted or issued again.
 internal sealed partial class RingThread
 {
-    private static readonly long s_holdTicks = Stopwatch.Frequency * 400 / 1_000_000;  // counted: what an overrun was before the code rings
-    internal static readonly long ReportTicks = Stopwatch.Frequency * 25 / 1000;        // reported: the default of Seastar's stall detector
+    // The thresholds of a hold (Tuning): 400 µs and four of 25 ms, each one its own decision
+    private static readonly long s_holdTicks = Tuning.Ticks(Tuning.HoldCountMicroseconds / 1000);           // counted: what an overrun was before the code rings
+    internal static readonly long ReportTicks = Tuning.Ticks(Tuning.HoldReportMilliseconds);                // reported: the default of Seastar's stall detector
+    internal static readonly long BypassTicks = Tuning.Ticks(Tuning.HeldBypassMilliseconds);                // a held service ring is routed around (RingPool.WatchServiceRing)
+    private static readonly long s_faultyTicks = Tuning.Ticks(Tuning.FaultyHoldMilliseconds);               // an overrun marks its async method faulty (NoteOverrun)
+    private static readonly long s_forgivenTicks = Tuning.Ticks(Tuning.ForgivenCollectionMilliseconds);     // an overrun that met a collection is forgiven below it (NoteOverrun)
 
     private int _codeDepth;           // ring thread: pieces of ring code on its stack (a piece may complete an operation that resumes another)
     private long _codeStamp;          // ring thread: when the last piece of this turn returned (0: none yet): the next one starts there

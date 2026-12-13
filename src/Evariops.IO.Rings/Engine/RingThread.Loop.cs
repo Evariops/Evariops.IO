@@ -24,7 +24,7 @@ internal sealed partial class RingThread
         bool worked = false;
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample)
         {
-            _nextContentionSample = now + Stopwatch.Frequency / 100;
+            _nextContentionSample = now + s_contentionSampleTicks;
             SampleContention();
             worked = true;
         }
@@ -35,6 +35,8 @@ internal sealed partial class RingThread
         worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
         return worked;
     }
+
+    private static readonly long s_contentionSampleTicks = Tuning.Ticks(Tuning.ContentionSampleMilliseconds); // 10 ms
 
     /// <summary>
     /// Linux, every 10 ms at most: how long the thread has waited for a processor so far (a hold is qualified against

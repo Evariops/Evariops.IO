@@ -687,7 +687,7 @@ internal sealed class UringEngine : RingEngine
     /// On a code ring it does (<see cref="RingEngine.SubmitWhenFetching"/>): otherwise, while the completions of a deep
     /// flow kept coming, what their continuations issued waited for the turn to end and the device ran dry.
     /// </summary>
-    private const int FetchSubmitBatch = 16;
+    private static readonly int FetchSubmitBatch = Tuning.FetchSubmitBatch; // 16
 
     public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {

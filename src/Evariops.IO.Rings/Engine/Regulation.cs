@@ -5,8 +5,8 @@ namespace Evariops.IO.Rings;
 /// <summary>
 /// The thresholds of the adaptive rings (Linux): how many service rings outside callers are routed to, when the
 /// processors count as contended, and when a saturated ring hands a flow to another one. The pool builds them from its
-/// options (<see cref="From"/>); the tests build their own. The values and what each one is worth are in
-/// docs/design.md ("Every mechanism, and why it is there").
+/// options and the library's constants (<see cref="From"/>, <see cref="Tuning"/>); the tests vary them. The values and
+/// what each one is worth are in docs/design.md ("Every mechanism, and why it is there").
 /// </summary>
 internal sealed record RegulationSettings
 {
@@ -23,25 +23,25 @@ internal sealed record RegulationSettings
     /// A ring is taken away only if the others would stay below this share of <see cref="GrowBusy"/>: under CPU
     /// contention each ring thread is a share of the processors, and taking one away costs throughput.
     /// </summary>
-    public double ShrinkMargin { get; init; } = 0.8;
+    public required double ShrinkMargin { get; init; }
 
     /// <summary>The active rings are multiplied by this when they grow (saturated, or shedding to the thread pool).</summary>
-    public double GrowFactor { get; init; } = 2;
+    public required double GrowFactor { get; init; }
 
     /// <summary>Completions in a period from which the share handed over to the thread pool is judged.</summary>
-    public long ShedCompletions { get; init; } = 64;
+    public required long ShedCompletions { get; init; }
 
     /// <summary>Share of the completions whose continuations were handed over beyond which the rings grow (their inline budget is too small for them).</summary>
-    public double ShedShare { get; init; } = 1.0 / 8;
+    public required double ShedShare { get; init; }
 
     /// <summary>Weight of the previous value in the moving averages (load, wait share, wait per slice).</summary>
-    public double Smoothing { get; init; } = 0.75;
+    public required double Smoothing { get; init; }
 
     /// <summary>Rings taken away per period at most.</summary>
-    public int ShrinkRings { get; init; } = 1;
+    public required int ShrinkRings { get; init; }
 
     /// <summary>Share of the gap between the active rings and the target taken away per period, if more than <see cref="ShrinkRings"/> (0: none).</summary>
-    public double ShrinkGapShare { get; init; }
+    public required double ShrinkGapShare { get; init; }
 
     /// <summary>Wait share from which the processors count as contended (<see cref="RingPoolOptions.RingContendedWait"/>).</summary>
     public required double ContendedWait { get; init; }
@@ -50,16 +50,16 @@ internal sealed record RegulationSettings
     public required double ContendedSliceWait { get; init; }
 
     /// <summary>How long every ring stays active after the last contended period, in <see cref="Stopwatch"/> ticks.</summary>
-    public long ContentionHold { get; init; } = Stopwatch.Frequency;
+    public required long ContentionHold { get; init; }
 
     /// <summary>Busy share from which a ring shared by several flows hands one over (<see cref="RingPoolOptions.RingSpreadBusy"/>; 0: never).</summary>
     public required double SpreadBusy { get; init; }
 
     /// <summary>Flow switches in a period from which a saturated ring counts as shared by several flows.</summary>
-    public long SpreadSwitches { get; init; } = 64;
+    public required long SpreadSwitches { get; init; }
 
     /// <summary>Busy share below which an active ring may take a flow.</summary>
-    public double SpreadTargetBusy { get; init; } = 0.5;
+    public required double SpreadTargetBusy { get; init; }
 
     /// <summary>The settings of a pool with these options.</summary>
     public static RegulationSettings From(RingPoolOptions options) => new()
@@ -70,6 +70,16 @@ internal sealed record RegulationSettings
         ContendedWait = options.RingContendedWait,
         ContendedSliceWait = options.RingContendedSliceWait.Ticks * 100.0,
         SpreadBusy = options.RingSpreadBusy,
+        ShrinkMargin = Tuning.ShrinkMargin,
+        GrowFactor = Tuning.GrowFactor,
+        ShedCompletions = Tuning.ShedCompletions,
+        ShedShare = Tuning.ShedShare,
+        Smoothing = Tuning.Smoothing,
+        ShrinkRings = Tuning.ShrinkRings,
+        ShrinkGapShare = Tuning.ShrinkGapShare,
+        ContentionHold = Tuning.Ticks(Tuning.ContentionHoldMilliseconds),
+        SpreadSwitches = Tuning.SpreadSwitches,
+        SpreadTargetBusy = Tuning.SpreadTargetBusy,
     };
 }
 
