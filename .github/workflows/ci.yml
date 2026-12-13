@@ -82,3 +82,12 @@ jobs:
 
       - name: Test (net11.0, runtime async)
         run: RUNTIME_ASYNC=1 tools/linux/test.sh net11.0
+
+      # A hung test host leaves the sequence of the tests it ran and a mini dump: which test hung, and where
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: linux-test-results-${{ github.run_number }}
+          path: tests/Evariops.IO.Rings.Tests/TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7
