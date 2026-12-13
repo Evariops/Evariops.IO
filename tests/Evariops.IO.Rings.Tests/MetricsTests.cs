@@ -139,7 +139,13 @@ public sealed class MetricsTests : IAsyncLifetime
 
         seen = Collect(pool);
         Assert.Equal(pool.AllRings.Sum(r => r.RegisteredBytes), seen["evariops.io.rings.memory.registered"]);
-        if (pool.Backend.Contains("registered buffers", StringComparison.Ordinal) && !pool.Backend.Contains("rings:", StringComparison.Ordinal))
+
+        // The locked-memory limit is the user's (8 MiB by default): the pools of the tests that run alongside use it up
+        // now and then, and the kernel refuses a slab (2 runs of the suite in about ten). The meter says what the rings
+        // counted; the slabs are checked when none was refused.
+        long refused = Sum(pool, r => r.RegistrationsRefused);
+        Assert.Equal(refused, seen["evariops.io.rings.memory.registrations_refused"]);
+        if (refused == 0 && pool.Backend.Contains("registered buffers", StringComparison.Ordinal) && !pool.Backend.Contains("rings:", StringComparison.Ordinal))
         {
             long registered = seen["evariops.io.rings.memory.registered"];
             if (OperatingSystem.IsWindows())
@@ -147,7 +153,6 @@ public sealed class MetricsTests : IAsyncLifetime
             else // the ring that lent the lease, or both
                 Assert.True(registered is Slabs / 2 or Slabs, $"registered: {registered:N0} bytes");
         }
-        Assert.Equal(0, seen["evariops.io.rings.memory.registrations_refused"]);
 
         using (var block = RingMemory.Allocate(1 << 20))
             Assert.True(RingMemory.LiveBytes >= 1 << 20, $"RingMemory bytes: {RingMemory.LiveBytes}");
