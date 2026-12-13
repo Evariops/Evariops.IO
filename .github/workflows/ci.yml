@@ -31,6 +31,8 @@ jobs:
         run: dotnet build Evariops.IO.slnx -c Release -warnaserror
 
       - name: Test (net8.0, net10.0 and net11.0)
+        env:
+          EVARIOPS_IO_RINGS_TEST_ENGINE: IoRing # the suite fails if the pools run on anything else
         run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - name: Pack
@@ -68,6 +70,7 @@ jobs:
         run: |
           echo "kernel $(uname -r); RingSlice applies from 6.12"
           if [ -r /proc/sys/kernel/io_uring_disabled ]; then echo "io_uring_disabled $(cat /proc/sys/kernel/io_uring_disabled)"; fi
+          echo "locked memory limit $(ulimit -l) KiB (registered buffers)"
 
       - name: Build (warnings are errors)
         run: |
