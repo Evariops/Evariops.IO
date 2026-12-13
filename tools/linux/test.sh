@@ -25,7 +25,7 @@ for framework in $FRAMEWORKS; do
       | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
   fi
   for engine in $ENGINES; do
-    args=(test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}")
+    args=(test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --blame-hang-timeout 2m)
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
     if [ "$engine" = threads ]; then
       output=$(EVARIOPS_IO_RINGS_DISABLEIOURING=1 timeout 1200 dotnet "${args[@]}" 2>&1)

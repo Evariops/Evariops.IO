@@ -48,7 +48,7 @@ jobs:
   linux:
     # io_uring: directly on the runner VM (container seccomp profiles block it).
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
@@ -62,10 +62,23 @@ jobs:
             10.0.x
             11.0.x
 
+      - name: Kernel
+        # What the suite exercises here: io_uring unless the kernel disables it, and the ring threads' scheduler slice
+        # (RingSlice) only from Linux 6.12; before, the system's slice.
+        run: |
+          echo "kernel $(uname -r); RingSlice applies from 6.12"
+          if [ -r /proc/sys/kernel/io_uring_disabled ]; then echo "io_uring_disabled $(cat /proc/sys/kernel/io_uring_disabled)"; fi
+
       - name: Build (warnings are errors)
         run: |
           dotnet build tests/Evariops.IO.Rings.Tests -c Release -warnaserror
+          dotnet build tests/Evariops.IO.Rings.Tests -c Release -f net11.0 -p:RuntimeAsync=true -warnaserror
           dotnet build bench/Evariops.IO.Rings.Bench -c Release -warnaserror
 
+      # tools/linux/test.sh: io_uring and the worker-thread engine, each run accounting for every test (a test host that
+      # dies reports "Passed!" for what ran before it).
       - name: Test (net8.0, net10.0 and net11.0)
-        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m
+        run: tools/linux/test.sh
+
+      - name: Test (net11.0, runtime async)
+        run: RUNTIME_ASYNC=1 tools/linux/test.sh net11.0
