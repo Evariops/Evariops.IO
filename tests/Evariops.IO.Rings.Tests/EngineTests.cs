@@ -406,6 +406,20 @@ public sealed class EngineTests : IAsyncLifetime
             Assert.StartsWith("io_uring", pool.Backend);
     }
 
+    // The suite adapts to the machine: without io_uring, the tests of io_uring return early and the others run on the
+    // worker threads, all green. A run of tools/linux/test.sh, or of the CI, names the engine it is for: one meant for
+    // io_uring that got the worker threads (a kernel, a seccomp profile or a limit that refuses io_uring) fails, and
+    // says why, instead of passing on the other engine.
+    [Fact]
+    public async Task The_suite_runs_on_the_engine_its_run_names()
+    {
+        string? expected = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_TEST_ENGINE");
+        if (string.IsNullOrEmpty(expected))
+            return; // dotnet test by hand: whatever the machine has
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
+        Assert.True(pool.Backend.StartsWith(expected, StringComparison.Ordinal), $"the run is for {expected}, the pool runs on {pool.Backend}");
+    }
+
     // The thread handle of a ring was opened with THREAD_SET_LIMITED_INFORMATION instead of a query right: every
     // QueryThreadCycleTime failed and the ring threads reported no processor time on Windows.
     [Fact]

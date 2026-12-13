@@ -1137,11 +1137,14 @@ public sealed class EdgeTests : IAsyncLifetime
         ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
         try
         {
+            // Workers left by the tests before took the reads below without a start, or filled the limit of workers: no
+            // start could fail (1 run in 5 of the suite on two processors, 13 December)
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
             await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
             using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
             using RingMemory memory = RingMemory.Allocate(64 * 4096);
             Assert.Equal(4096, await file.ReadAsync(0, memory.Memory[..4096])); // a worker
-            int failed = 0;
+            int failed = 0, already = ThreadEngine.WorkerThreads;
             RaceWindow.Hook = site =>
             {
                 // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
@@ -1157,7 +1160,7 @@ public sealed class EdgeTests : IAsyncLifetime
                 RaceWindow.Hook = null;
             }
 
-            Assert.Equal(1, failed);
+            Assert.True(failed == 1, $"no start failed: {already} workers when the hook was set, {ThreadEngine.WorkerThreads} now");
             Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers still counted");
             Assert.Equal(4096, await file.ReadAsync(7 * 4096L, memory.Memory[..4096]).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(7, memory.Memory.Span[0]);
@@ -1206,6 +1209,64 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Equal(0, engine.InFlight);
         engine.Dispose();
         engine.FreeSlab();
+    }
+
+    // ---- R27: the fallback engine lost an operation after cancellations ------------------------------------------
+
+    // Its queue has a place for each id of its ring. A cancelled operation that no worker had taken completed at once and
+    // gave its id to the next operation, while it still held its place in the queue: cancelled faster than the workers
+    // took them (a busy machine with two CPUs), the queue overflowed and the next operation overwrote one nobody had
+    // taken. That one never completed, nor did the disposal of its pool (a test run hung on CI, 13 December).
+    [LinuxFact]
+    public async Task Cancelled_operations_never_push_another_out_of_the_fallback_queue()
+    {
+        const int Depth = 24; // the queue: 32 places (the ids and the reserve of cancellations, up to a power of two)
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = Depth, Buffers = 0, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+        using RingFile file = RingFile.Open(NewBlockFile(2 * Depth), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(2 * Depth * 4096);
+        Task<int> Read(int block, CancellationToken token) => file.ReadAsync(block * 4096L, memory.Memory.Slice(block * 4096, 4096), token).AsTask();
+        using var never = new CancellationTokenSource(); // a token: no read runs as a direct call, on the ring thread
+        using var cancelling = new CancellationTokenSource();
+        using var gate = new ManualResetEventSlim();
+        int held = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.WorkerTaking)
+            {
+                Interlocked.Increment(ref held);
+                gate.Wait(); // no worker takes anything: what the ring submits stays in the queue
+            }
+        };
+        Task<int> plain;
+        Task<int>[] cancelled, next;
+        try
+        {
+            plain = Read(1, never.Token);
+            cancelled = [.. Enumerable.Range(2, Depth - 1).Select(b => Read(b, cancelling.Token))];
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref held) == Depth, 5_000), $"{held} reads queued of {Depth}");
+            cancelling.Cancel();
+            SpinWait.SpinUntil(() => cancelled.All(t => t.IsCompleted), 300); // before: at once, their ids free
+            next = [.. Enumerable.Range(Depth + 1, Depth - 1).Select(b => Read(b, never.Token))];
+            // Before: submitted at once, over the cancelled ones. Now: they wait for the ids those keep until a worker takes them.
+            SpinWait.SpinUntil(() => pool.GetStatistics() is { Waiting: 0, InFlight: Depth }, 300);
+            await Task.Delay(50);
+        }
+        finally
+        {
+            gate.Set();
+            RaceWindow.Hook = null;
+        }
+
+        // A lost read would hold the disposal of the pool for ever: the pool is disposed only once every read has completed
+        Assert.True(await Task.WhenAny(plain, Task.Delay(10_000)) == plain, "a read nobody cancelled never completed");
+        Assert.Equal(4096, await plain);
+        Assert.Equal(1, memory.Memory.Span[4096]);
+        Assert.Equal(Depth - 1, (await Task.WhenAll(next).WaitAsync(TimeSpan.FromSeconds(10))).Count(n => n == 4096));
+        for (int b = Depth + 1; b < 2 * Depth; b++)
+            Assert.Equal(b, memory.Memory.Span[b * 4096]);
+        await Task.WhenAll(cancelled.Select(t => t.ContinueWith(_ => { }, TaskScheduler.Default))).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.All(cancelled, t => Assert.True(t.IsCanceled));
+        await pool.DisposeAsync();
     }
 
     private static unsafe nint AddressOf(RingMemory memory)

@@ -49,12 +49,17 @@ internal sealed partial class ThreadEngine
             else
                 engine.Complete(this, 0, Kind is Kind.FSync or Kind.FDataSync or Kind.SyncRange ? 0 : (int)r);
         }
+
+        /// <summary>The ring cancelled it before a worker took it: it completes, cancelled, without its system call.</summary>
+        public void Leave() => engine.Complete(this, StatusFromErrno(ECANCELED), 0);
     }
 
     /// <summary>
     /// The work a ring submitted, in order: one producer (the ring thread), any number of consumers (the workers), in a
-    /// ring buffer that holds every work item of the ring at once, so the producer never waits for room. A consumer
-    /// reads the head, then takes it by CAS; the producer only fills a slot that every consumer has moved past.
+    /// ring buffer that holds every work item of the ring at once, so the producer never waits for room. An item is in it
+    /// at most once: its id goes to another operation only once it has completed, and a cancelled item completes only
+    /// when a worker takes it. A consumer reads the head, then takes it by CAS; the producer only fills a slot that every
+    /// consumer has moved past.
     /// </summary>
     [StructLayout(LayoutKind.Explicit)]
     private sealed class Submissions
@@ -247,16 +252,17 @@ internal sealed partial class ThreadEngine
 
                     // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
                     // there for us. Should the search still miss it, give the claim back and start over.
+                    RaceWindow.At(RaceWindow.WorkerTaking);
                     if (TakeAny() is not { } work)
                     {
                         Interlocked.Add(ref State, 1 + OneFree);
                         continue;
                     }
 
-                    // A work the ring cancelled before a worker took it is left: the ring has completed it already
+                    // A work the ring cancelled before a worker took it is left: it completes, cancelled
                     if (Interlocked.CompareExchange(ref work.State, Running, Queued) != Queued)
                     {
-                        Released();
+                        work.Leave(); // free again once it is handed over (Released)
                         continue;
                     }
 

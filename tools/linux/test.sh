@@ -6,6 +6,7 @@
 #
 # From the copy made by sync-build.sh: tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
 #   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
+#   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (dotnet build -p:RuntimeAsync=true, net11.0 only)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -25,12 +26,13 @@ for framework in $FRAMEWORKS; do
       | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
   fi
   for engine in $ENGINES; do
-    args=(test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --blame-hang-timeout 2m)
+    args=(test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --blame-hang-timeout 2m --blame-hang-dump-type mini)
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
+    # Each run names its engine: a run for io_uring that got the worker threads fails (EngineTests), not passes
     if [ "$engine" = threads ]; then
-      output=$(EVARIOPS_IO_RINGS_DISABLEIOURING=1 timeout 1200 dotnet "${args[@]}" 2>&1)
+      output=$(EVARIOPS_IO_RINGS_DISABLEIOURING=1 EVARIOPS_IO_RINGS_TEST_ENGINE=threads timeout 1200 dotnet "${args[@]}" 2>&1)
     else
-      output=$(timeout 1200 dotnet "${args[@]}" 2>&1)
+      output=$(EVARIOPS_IO_RINGS_TEST_ENGINE=io_uring timeout 1200 dotnet "${args[@]}" 2>&1)
     fi
     summary=$(printf '%s\n' "$output" | grep -a -E '(Passed|Failed)! +- +Failed: +[0-9]+, +Passed: +[0-9]+, +Skipped: +[0-9]+, +Total: +[0-9]+' | tail -1)
     problems=""

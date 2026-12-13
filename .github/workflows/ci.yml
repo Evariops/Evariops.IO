@@ -31,6 +31,8 @@ jobs:
         run: dotnet build Evariops.IO.slnx -c Release -warnaserror
 
       - name: Test (net8.0, net10.0 and net11.0)
+        env:
+          EVARIOPS_IO_RINGS_TEST_ENGINE: IoRing # the suite fails if the pools run on anything else
         run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - name: Pack
@@ -68,6 +70,7 @@ jobs:
         run: |
           echo "kernel $(uname -r); RingSlice applies from 6.12"
           if [ -r /proc/sys/kernel/io_uring_disabled ]; then echo "io_uring_disabled $(cat /proc/sys/kernel/io_uring_disabled)"; fi
+          echo "locked memory limit $(ulimit -l) KiB (registered buffers)"
 
       - name: Build (warnings are errors)
         run: |
@@ -82,3 +85,12 @@ jobs:
 
       - name: Test (net11.0, runtime async)
         run: RUNTIME_ASYNC=1 tools/linux/test.sh net11.0
+
+      # A hung test host leaves the sequence of the tests it ran and a mini dump: which test hung, and where
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: linux-test-results-${{ github.run_number }}
+          path: tests/Evariops.IO.Rings.Tests/TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7

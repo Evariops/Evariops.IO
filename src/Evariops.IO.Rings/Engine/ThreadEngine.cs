@@ -88,10 +88,11 @@ internal sealed partial class ThreadEngine : RingEngine
     }
 
     /// <summary>
-    /// The cancellation of io_uring, for blocking calls: an operation no worker has taken yet is cancelled (it completes
-    /// at once, cancelled, and the worker that takes it later leaves it); one a worker runs cannot be stopped, and
-    /// completes with its result. The cancellation itself completes at once. (It counts as built until the next
-    /// <see cref="Submit"/>, which has nothing of it to hand over.)
+    /// The cancellation of io_uring, for blocking calls: an operation no worker has taken yet is cancelled, and one a
+    /// worker runs cannot be stopped: it completes with its result. A cancelled operation not submitted yet completes at
+    /// once; one in the queue completes when a worker reaches it, which leaves it without its system call. The
+    /// cancellation itself completes at once. (It counts as built until the next <see cref="Submit"/>, which has nothing
+    /// of it to hand over.)
     /// </summary>
     protected override int BuildCancel(nint file, nuint target, nuint userData)
     {
@@ -100,10 +101,12 @@ internal sealed partial class ThreadEngine : RingEngine
             Work work = _work[target];
             if (Interlocked.CompareExchange(ref work.State, Cancelled, Queued) == Queued)
             {
-                // It may still be in a queue: its slot gets a fresh work, so that the queued one is never reused
-                _work[target] = new Work(this);
-                _built.Remove(work);
-                _cancels.Enqueue(new RingCompletion(target, StatusFromErrno(ECANCELED), 0));
+                // In the queue, it keeps its id until a worker takes it. Completed at once, it gave its id to the next
+                // operation while it still held its place in the queue: cancelled faster than the workers took them (two
+                // CPUs, busy), the queue overflowed, and the producer overwrote an operation no worker had taken, which
+                // never completed (a test run hung on CI, 13 December).
+                if (_built.Remove(work))
+                    _cancels.Enqueue(new RingCompletion(target, StatusFromErrno(ECANCELED), 0));
                 _cancels.Enqueue(new RingCompletion(userData, 0, 0));
                 return 0;
             }
