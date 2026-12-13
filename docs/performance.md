@@ -284,20 +284,20 @@ and 7.95M from 16 and 256, 0.7 to 0.84× `FileStream`.
 The tables above run in a VM on a device in memory. These run on bare metal: AMD Ryzen 9 7950X (16 cores, 32 logical
 processors), 61 GiB, Samsung 9100 PRO 4 TB (PCIe 5), XFS without encryption, kernel 7.3.8, as an ordinary user with the
 common locked-memory limit (8 MiB), the power profile "performance" and the default idle states. 13 December, library
-and benchmark at `e1edd79`, the measurement kit ([benchmarks.md](benchmarks.md)): 3 passes of 3 s, medians; fio 3.43 on
+and benchmark at `5e692cc`, the measurement kit ([benchmarks.md](benchmarks.md)): 3 passes of 3 s, medians; fio 3.43 on
 the same files and shapes.
 
 | Scenario | Best tuned .NET | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` | fio ⁶ |
 |---|---:|---:|---:|---:|---:|
-| Random 4 KiB reads, 1 flow, 1 in flight | 28.3K · 5.5 µs · p50 34 µs (sync.) | 28.1K · 6.2 µs · p50 34 µs | 25.2K · 66 µs · p50 38 µs | 28.1K · 5.9 µs · p50 34 µs | 28.2K · 10.9 µs · p50 33 µs |
-| Random reads, 16 flows | **422K · 4.5 µs** (sync.) | 363K · 3.4 µs ⁷ | 368K · 22 µs | 420K · 4.7 µs | 420K · 5.3 µs |
-| Random reads, 256 flows | 2.23M · 10.6 µs | **2.33M · 5.6 µs** | 2.16M · 14 µs | 2.33M · 5.6 µs | 2.24M · 9.2 µs |
-| Random reads, 1 flow, 32 in flight | **583K · 17.4 µs (10 cores)** | 510K · 2.1 µs (1.1 core) | 555K · 10.8 µs | 517K · 2.1 µs | 653K · 2.4 µs (batches) |
-| Random reads, 16 flows, 32 in flight each | 799K · 5.1 µs | 2.30M · 3.5 µs ⁸ | 2.25M · 10.8 µs | **2.31M · 3.9 µs** | 2.34M · 4.2 µs (batches) |
-| Random 4 KiB writes, 1 flow | 100K · 4.7 µs · p50 9 µs (sync.) | 98.1K · 4.9 µs · p50 9 µs | 71.3K · 35 µs · p50 13 µs | 97.9K · 5.1 µs · p50 10 µs | 100K · 6.5 µs · p50 7 µs |
-| Random writes, 16 flows | **1.14M · 5.0 µs** (sync.) | 1.09M · 5.7 µs | 745K · 22 µs | 1.10M · 5.7 µs | 1.11M · 5.5 µs |
-| Random writes, 256 flows | 1.50M · 14.1 µs (sync.) | 2.66M · 4.0 µs | 1.58M · 16.5 µs ⁹ | **2.69M · 3.9 µs** | 1.53M · 16.7 µs |
-| Random writes, 1 flow, 32 in flight | **1.01M · 15.4 µs (16 cores)** | 521K · 2.2 µs | 699K · 10.2 µs | 631K · 2.2 µs | 753K · 2.1 µs (batches) |
+| Random 4 KiB reads, 1 flow, 1 in flight | 28.1K · 5.4 µs · p50 34 µs (sync.) | 28.0K · 6.0 µs · p50 34 µs | 25.1K · 67 µs · p50 38 µs | 28.0K · 6.0 µs · p50 34 µs | 28.2K · 10.9 µs · p50 33 µs |
+| Random reads, 16 flows | **420K · 4.6 µs** (sync.) | 362K · 3.4 µs ⁷ | 373K · 20 µs | 417K · 4.8 µs | 420K · 5.3 µs |
+| Random reads, 256 flows | 2.23M · 10.2 µs | **2.32M · 5.5 µs** | 2.12M · 13.8 µs | 2.33M · 5.5 µs | 2.24M · 9.2 µs |
+| Random reads, 1 flow, 32 in flight | **578K · 17.5 µs (10 cores)** | 502K · 2.1 µs (1.1 core) | 568K · 9.4 µs | 519K · 2.1 µs | 653K · 2.4 µs (batches) |
+| Random reads, 16 flows, 32 in flight each | 828K · 5.2 µs | 2.30M · 3.5 µs ⁸ | 2.24M · 10.7 µs | **2.31M · 3.9 µs** | 2.34M · 4.2 µs (batches) |
+| Random 4 KiB writes, 1 flow | 99.3K · 4.9 µs · p50 9 µs (sync.) | 97.1K · 5.1 µs · p50 9 µs | 71.7K · 35 µs · p50 13 µs | 96.9K · 5.3 µs · p50 10 µs | 100K · 6.5 µs · p50 7 µs |
+| Random writes, 16 flows | **1.13M · 5.0 µs** (sync.) | 949K · 4.2 µs ¹⁰ | 797K · 17.8 µs | 1.09M · 5.7 µs | 1.11M · 5.5 µs |
+| Random writes, 256 flows | 1.43M · 14.8 µs | 2.66M · 4.0 µs | 1.42M · 17.8 µs ⁹ | **2.69M · 4.0 µs** | 1.53M · 16.7 µs |
+| Random writes, 1 flow, 32 in flight | **1.02M · 15.5 µs (16 cores)** | 527K · 2.3 µs | 783K · 8.0 µs | 628K · 2.2 µs | 753K · 2.1 µs (batches) |
 
 ⁶ fio with `--registerfiles --fixedbufs`, one job per flow; with 32 in flight, also in batches of 32 (the best native
 case: one job reaps 1 to 32 completions and submits what it issued in one call). At one flow its CPU counts the start
@@ -308,10 +308,14 @@ every ring: 420K at 4.6 µs. Each read gained cost 4 to 5 times a normal read: t
 ⁸ Until `e1edd79` the deep flows gathered on the two or three rings where they resumed and saturated them: 1.81M
 (1.57M to 1.75M in an A/B). A ring that several flows saturate now moves them one by one to the idlest ring (see
 [design.md](design.md)); each read gained costs 2.8 times a read.
-⁹ 1.89M before ring threads asked for slices of 200 µs (`3548493`): 256 writers resumed on the thread pool keep 26
-processors busy, and the short slices of the rings cost them 22 % (0.5 ms: 7 %; 1 ms: 4 %). The io-wq workers, which
+⁹ 1.40M to 1.62M from one pass to the next (at `e1edd79`, 1.35M to 1.70M); 1.89M before ring threads asked for slices
+of 200 µs (`3548493`): 256 writers resumed on the thread pool keep 26 processors busy, and the short slices of the rings cost them 22 % (0.5 ms: 7 %; 1 ms: 4 %). The io-wq workers, which
 inherit the slice, are not the cause: given the system's slice back, 2 %. Kept: in the same mode the same slices bring a
 busy thread pool from 67K to 218K reads/s (0.5 ms: 123K; 1 ms: 72K), and the default mode loses nothing.
+¹⁰ The adaptive rings keep 8 to 10 rings for the 16 writers (two flows per ring), for a sixth less CPU per write than a
+synchronous thread per flow (p50 16 µs against 14). Until `5e692cc` the ring threads, which preempt one another for
+microseconds on an idle machine, counted as a contended machine and kept all 32 rings: 1.09M at 5.7 µs, each write
+gained costing 4 to 5 times a write (see [design.md](design.md)). Ring code keeps one ring per flow.
 
 **The drive's own state moves the figures more than any way of doing I/O.** These figures read data written within
 the hour, which the drive still holds in its write cache (SLC): 34 µs per read at queue depth 1. Once the drive has
@@ -321,9 +325,9 @@ The drive moves the data in the background, after large writes rather than after
 before each run (`device.txt`). The drive's ceiling is 2.33M random reads per second, reached by every way from 256
 flows and by the default mode, ring code and the thread pool from 16 deep flows.
 
-**One deep flow on one core.** The library's ring is not limited by its processor there (1.1 cores at 510K): until
+**One deep flow on one core.** The library's ring is not limited by its processor there (1.1 cores at 502K): until
 `d0b6541` a code ring did not submit while the completions of a deep flow kept coming, and the device ran dry (ring code
-wrote 519K to 545K, now 631K; see [design.md](design.md)). fio with batches still reads 26 % and writes 19 % more on one
+wrote 519K to 545K, now 628K; see [design.md](design.md)). fio with batches still reads 26 % and writes 20 % more on one
 core; the tuned .NET goes further with ten to sixteen threads. What separates the ring from fio, read at the drive
 (/sys/block): the ring submits 7 to 9 reads per call against 4 to 5, and a read waits for the whole batch to be built
 before the drive sees it (45.5 µs at the drive at a queue of 24.6, against 37.6 µs for fio at 25.3); fio made to reap 8
@@ -472,12 +476,14 @@ pool and the next read comes back through a ring). With few rings, the default g
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
   best.
-- **On bare-metal Linux (Samsung 9100 PRO)**: one deep flow of ring code reads 517K and writes 631K blocks per second
-  on one core, against 653K and 753K for fio with batches on one core and 583K and 1.01M for the tuned .NET on 10 and 16
-  cores. Sixteen flows of ordinary code read 363K against 422K for a synchronous thread per flow (−14 %), for 3.4
-  against 4.5 µs per read, on data the drive still caches; level on data at rest. 256 writers resumed on the thread
-  pool (`ResumeMode.ThreadPool`) write 1.58M blocks per second, 1.89M before ring threads asked for 200 µs slices: they
-  keep 26 processors busy, and the slices that serve a busy machine cost them 22 % (the default mode: 2.66M, unchanged).
+- **On bare-metal Linux (Samsung 9100 PRO)**: one deep flow of ring code reads 519K and writes 628K blocks per second
+  on one core, against 653K and 753K for fio with batches on one core and 578K and 1.02M for the tuned .NET on 10 and 16
+  cores. Sixteen flows of ordinary code read 362K against 420K for a synchronous thread per flow (−14 %), for 3.4
+  against 4.6 µs per read, on data the drive still caches (level on data at rest), and write 949K against 1.13M (−16 %),
+  for 4.2 against 5.0 µs per write: the adaptive rings gather the flows, and every ring would cost more than three
+  times a normal operation per operation gained. 256 writers resumed on the thread pool (`ResumeMode.ThreadPool`)
+  write 1.40M to 1.62M blocks per second, 1.89M before ring threads asked for 200 µs slices: they keep 26 processors
+  busy, and the slices that serve a busy machine cost them about 20 % (the default mode: 2.66M, unchanged).
 - **Not measured**: an unencrypted Windows volume.
 
 ## How it was measured
