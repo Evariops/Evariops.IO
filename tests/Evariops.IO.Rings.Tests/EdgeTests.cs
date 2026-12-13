@@ -1137,11 +1137,14 @@ public sealed class EdgeTests : IAsyncLifetime
         ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
         try
         {
+            // Workers left by the tests before took the reads below without a start, or filled the limit of workers: no
+            // start could fail (1 run in 5 of the suite on two processors, 13 December)
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
             await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
             using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
             using RingMemory memory = RingMemory.Allocate(64 * 4096);
             Assert.Equal(4096, await file.ReadAsync(0, memory.Memory[..4096])); // a worker
-            int failed = 0;
+            int failed = 0, already = ThreadEngine.WorkerThreads;
             RaceWindow.Hook = site =>
             {
                 // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
@@ -1157,7 +1160,7 @@ public sealed class EdgeTests : IAsyncLifetime
                 RaceWindow.Hook = null;
             }
 
-            Assert.Equal(1, failed);
+            Assert.True(failed == 1, $"no start failed: {already} workers when the hook was set, {ThreadEngine.WorkerThreads} now");
             Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers still counted");
             Assert.Equal(4096, await file.ReadAsync(7 * 4096L, memory.Memory[..4096]).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(7, memory.Memory.Span[0]);
