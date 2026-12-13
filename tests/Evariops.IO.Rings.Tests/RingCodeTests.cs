@@ -408,6 +408,7 @@ public sealed class RingCodeTests : IAsyncLifetime
         await Task.WhenAll(ringCode, ordinary);
 
         RingThread code = Assert.Single(pool.CodeRings);
+        SpinWait.SpinUntil(() => Volatile.Read(ref code.Completions) >= Reads, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         Assert.Equal(Reads, Volatile.Read(ref code.Completions)); // the ring code's reads, nobody else's
         Assert.Equal(0, code.HandedOver);
     }
@@ -508,6 +509,7 @@ public sealed class RingCodeTests : IAsyncLifetime
 
         Assert.Equal(4, pool.CodeRings.Count());
         Assert.All(homes, index => Assert.InRange(index, pool.RingCount, pool.RingSlots - 1));
+        SpinWait.SpinUntil(() => pool.CodeRings.Sum(r => Volatile.Read(ref r.Completions)) >= 64, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         Assert.Equal(64, pool.CodeRings.Sum(r => Volatile.Read(ref r.Completions)));
     }
 

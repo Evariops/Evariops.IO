@@ -50,6 +50,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             return count;
         });
 
+        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 200, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         RingPoolStatistics statistics = pool.GetStatistics();
         // On a loaded machine a preempted ring thread can overrun its inline budget: the ring then stops inlining for a
         // while, by design. Only an overrun excuses fewer continuations on the ring.
@@ -752,6 +753,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             await Task.Delay(1);
         }
 
+        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 50, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         RingPoolStatistics statistics = pool.GetStatistics();
         Assert.Equal(50, statistics.Operations);
         Assert.True(statistics.Wakeups >= 25, $"only {statistics.Wakeups} wake-ups for 50 reads posted to a sleeping ring");
