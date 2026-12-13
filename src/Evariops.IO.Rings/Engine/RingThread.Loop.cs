@@ -6,15 +6,14 @@ using static Evariops.IO.Rings.Interop.Native;
 
 namespace Evariops.IO.Rings;
 
-// The ring thread's loop: one turn takes the inbox, reaps completions, submits, then sleeps (or spins) when there
-// is nothing left to do. Also the attachment of the thread to the system, and the regulation it runs now and then.
+// The ring thread's loop: one turn takes the inbox, reaps completions, submits, then sleeps when there is nothing left
+// to do. Also the attachment of the thread to the system, and the regulation it runs now and then.
 internal sealed partial class RingThread
 {
     /// <summary>
-    /// Ring thread: samples how often it was preempted (one getrusage every 10 ms at most), then lets the pool
-    /// adapt. A ring thread that the scheduler preempts competes with other threads for the processors: the pool
-    /// must not give rings up nor spin then. True when it did more than read a few fields: a system call, the pool's
-    /// regulation, the watch of the other rings.
+    /// Ring thread: samples how long it has waited for a processor (Linux, one read of schedstat every 10 ms at most),
+    /// then lets the pool adapt and watches the other rings. True when it did more than read a few fields: a system call,
+    /// the pool's regulation, the watch of the other rings.
     /// </summary>
     private bool Regulate(long now)
     {
@@ -39,7 +38,7 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Linux, every 10 ms at most: how long the thread has waited for a processor so far (a hold is qualified against
-    /// it: RingThread.Held), and for the pool's adaptation how many times it got one and was preempted.
+    /// it: RingThread.Held), and for the pool's adaptation how many times it got one.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleContention()
@@ -50,9 +49,6 @@ internal sealed partial class RingThread
             return;
         Volatile.Write(ref _shared.SampledWait, waited);
         Volatile.Write(ref _shared.SampledSlices, slices);
-        long switches = Linux.InvoluntarySwitches(); // for the benchmark's report
-        if (switches >= 0)
-            Volatile.Write(ref _shared.Preemptions, switches);
     }
 
     /// <summary>Time this ring has spent waiting for work, up to <paramref name="now"/> (any thread: approximate).</summary>

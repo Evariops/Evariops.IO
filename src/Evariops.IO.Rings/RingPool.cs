@@ -209,13 +209,13 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// An overrun of d suspends inlining for this many times d (the ring's, or the async method's on every ring after a
-    /// hold of 25 ms or more). Internal: for A/B measurements (study of the default mode, question 2).
+    /// hold of 25 ms or more). Internal: for A/B measurements.
     /// </summary>
     internal int InlineBackoffFactor { get; init; } = 100;
 
     /// <summary>
     /// The longest an async method stays handed over by every ring after a hold (zero: 100 times the hold, however
-    /// long). Internal: for A/B measurements (study of the default mode, question 2).
+    /// long). Internal: for A/B measurements.
     /// </summary>
     internal TimeSpan FaultyBackoffCap { get; init; }
 
@@ -941,9 +941,6 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Whether service ring <paramref name="index"/> takes callers: active and not held.</summary>
     private bool Serves(int index) =>
         index < Volatile.Read(ref _active) && (index >= 64 || (Volatile.Read(ref _heldServiceRings) & (1L << index)) == 0);
-
-    /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
-    internal bool HasIdleRings => Volatile.Read(ref _active) < _rings.Length;
 
     /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
     internal bool Contended => Volatile.Read(ref _contended) != 0;

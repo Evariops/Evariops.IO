@@ -396,7 +396,7 @@ internal static partial class Quick
                 Console.WriteLine($"           completions by ring: {string.Join(", ", current.AllRings.Where(r => r.Completions * 100 >= all).OrderByDescending(r => r.Completions).Select(r => $"{(r.IsCodeRing ? "c" : "")}{r.Index} {r.Completions / all:P0}"))}, spread {current.AllRings.Sum(r => r.Spread):N0}");
                 RingPoolStatistics s = current.GetStatistics();
                 double ops = Math.Max(1, s.Operations);
-                long preemptions = current.AllRings.Sum(r => r.Preemptions);
+                long preemptions = OperatingSystem.IsLinux() ? current.AllRings.Sum(r => ProcStat.Preemptions(r.ThreadId)) : 0;
                 double continuations = Math.Max(1, s.InlineContinuations + s.HandedOverContinuations);
                 RecordCounters(new()
                 {

@@ -267,7 +267,7 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// Whether this ring is waiting for work (asleep, or spinning before it sleeps): a ring that is not, and whose turns
+    /// Whether this ring is waiting for work (asleep): a ring that is not, and whose turns
     /// do not advance, is held by what it runs (any thread: approximate).
     /// </summary>
     internal bool IsWaitingForWork => Volatile.Read(ref _shared.IdleSince) != 0;

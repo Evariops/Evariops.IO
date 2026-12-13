@@ -652,7 +652,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
     // Linux: a continuation whose thread is kept from the processor (five other threads share its CPU) is charged its own
     // time only. Charged the wall clock, 12 ms of work stretched to 32 to 36 ms was a hold past the 25 ms that mark a method faulty
-    // and report the ring held: what a CPU quota did to rings that only loop (12.3 of the plan after Cadastre's feedback)
+    // and report the ring held: what a CPU quota did to rings that only loop
     [LinuxFact]
     public async Task In_the_adaptive_mode_a_continuation_kept_from_the_processor_is_charged_only_its_own_time()
     {

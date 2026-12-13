@@ -390,7 +390,7 @@ internal static partial class Quick
             options = options.With(forced); // cases that name a mode (.tp, .resume) keep it
         options = WithForcedOptions(options);
         if (s_shift > 0)
-            s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (plan 7.7: layout modes)
+            s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (layout modes)
         var pool = new RingPool(options);
         s_currentPool = pool;
         return pool;

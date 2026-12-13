@@ -77,13 +77,6 @@ internal struct IoVec
     public nuint iov_len;
 }
 
-/// <summary>struct rusage, 144 bytes on 64-bit Linux: only ru_nivcsw (involuntary context switches) is read.</summary>
-[StructLayout(LayoutKind.Explicit, Size = 144)]
-internal struct RUsage
-{
-    [FieldOffset(136)] public long ru_nivcsw;
-}
-
 /// <summary>struct statx, 256 bytes: only the fields the library reads.</summary>
 [StructLayout(LayoutKind.Explicit, Size = 256)]
 internal struct statx_t
@@ -367,14 +360,6 @@ internal static class Linux
 
     [DllImport(Libc)]
     public static extern int gettid();
-
-    public const int RUSAGE_THREAD = 1;
-
-    [DllImport(Libc)]
-    public static extern int getrusage(int who, out RUsage usage);
-
-    /// <summary>Times the calling thread was preempted (involuntary context switches), or -1.</summary>
-    public static long InvoluntarySwitches() => getrusage(RUSAGE_THREAD, out RUsage usage) == 0 ? usage.ru_nivcsw : -1;
 
     [DllImport(Libc, SetLastError = true, EntryPoint = "open")]
     private static extern unsafe int OpenUtf8(byte* path, int flags, int mode);

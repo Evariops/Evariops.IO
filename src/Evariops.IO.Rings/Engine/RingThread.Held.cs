@@ -29,10 +29,9 @@ internal sealed partial class RingThread
     // without being its fault: a collection (every thread stops), a compilation on the ring's thread (the first call of a
     // method), and, on Linux, a thread kept from the processor: preempted by other threads of an overloaded host, or
     // stopped by its cgroup's CPU quota until the next period (tens of milliseconds). Under a quota of two processors,
-    // 16 rings had holds of 40 ms, up to 81 ms, in a method that only loops: past the 25 ms that mark a method faulty
-    // (12.3 of the plan after Cadastre's feedback). The time the thread waited for a processor is its schedstat run delay,
-    // which counts throttled time too; sampled every 10 ms with the preemptions, and read again when a hold is long, it
-    // costs nothing on the hot path. Windows has no such counter: there a preempted thread still looks like its code.
+    // 16 rings had holds of 40 ms, up to 81 ms, in a method that only loops: past the 25 ms that mark a method faulty.
+    // The time the thread waited for a processor is its schedstat run delay, which counts throttled time too; sampled
+    // every 10 ms, and read again when a hold is long, it costs nothing on the hot path. Windows has no such counter: there a preempted thread still looks like its code.
 
     /// <summary>
     /// Ring thread, judging a hold that just ended: the collector's pauses since the last regulation (<paramref name="paused"/>),

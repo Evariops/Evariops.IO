@@ -64,8 +64,8 @@ internal sealed partial class RingThread
     // ---- A slow device found before the first direct call ----
     // The guard that turns direct calls off for a second (_directOffUntil) acted only after a slow direct call: on a
     // device slower than the threshold, the first direct call held the ring's thread for its whole length, and one more
-    // each second (R14 of the audit). The operations of a flow alone on its ring that go through the I/O ring (the first
-    // ones of its streak, and those while the guard holds) are timed now, one at a time: when even the fastest of
+    // each second. The operations of a flow alone on its ring that go through the I/O ring (the first ones of its
+    // streak, and those while the guard holds) are timed now, one at a time: when even the fastest of
     // DirectAfter of them is slower than the threshold, direct calls go off as after a slow direct call. The fastest, not
     // each one: the first operation of a file pays its opens (hundreds of µs behind a file-system filter), and judged
     // alone it turned direct calls off on a fast device. One clock read per such operation, one comparison per completion.

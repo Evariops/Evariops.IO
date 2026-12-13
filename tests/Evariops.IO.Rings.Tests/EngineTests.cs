@@ -92,7 +92,7 @@ public sealed class EngineTests : IAsyncLifetime
     }
 
     // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct
-    // calls off only after a first slow one (R14 of the audit). The reads a flow sends through the I/O ring before its
+    // calls off only after a first slow one. The reads a flow sends through the I/O ring before its
     // direct calls start are timed now, and a slow one turns them off first. Here every device is slow (1 µs).
     [Fact]
     public async Task A_device_slower_than_a_direct_call_allows_gets_no_direct_call_at_all()

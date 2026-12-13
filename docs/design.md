@@ -189,26 +189,19 @@ What it is worth, read right: at one and sixteen flows, most of the CPU the libr
 synchronous call on the thread that waits (Windows), or from gathering the flows on few rings (Linux): it measures what
 .NET's asynchronous path costs, not the ring. On the ring's own path, at 256 flows on Windows, the saving is 8 %.
 
-- **Code on a ring**: its ring makes the call on its thread, after five such operations in a row. Durable 4 KiB
+- **Code on a ring**: its ring makes the call on its thread, from the fifth such operation in a row. Durable 4 KiB
   commits from one writer went from 22.7K/s at a p50 of 43 µs to 25.0K/s at 33 µs, against 26.6K/s for the
   synchronous .NET API.
-- **Ordinary code**: the caller makes the call on its own thread, when a service ring has nothing to batch it with
-  (nothing in flight, waiting or posted) and no other caller is in a direct call of that ring (one compare-and-swap
-  claims the ring's direct handles). The operation completes before `ReadAsync` returns: no hop at all, and a service
-  ring never waits for one caller's device. A caller first tries the ring of its thread's last direct call (the flow
-  keeps its thread, and its returned lease buffer waits there: a leased read takes a buffer given back to that ring
-  and not picked up yet), then the round robin's ring, then, for a flow of direct calls or when the routing leaves
-  rings idle, a few more. Measured on Windows, 1 and 16 callers: 10.8-11.0K and 171-176K reads/s at 26-30 and
-  17-20 µs per read, against 9.1-9.4K and 137-141K at 68-72 and 40-44 µs when the ring made the call and handed the
-  continuation over. On Linux: 12.6K and 180K.
-- Operations issued together stay concurrent: an operation issued while one of the thread's direct results waits to be
-  read goes through the ring, and so do the thread's next 16. A call longer than 1 ms sends the ring back to the I/O
-  ring for a second. A direct call cannot be cancelled: operations whose token can be cancelled never run as direct
-  calls. A file without a position (a pipe, a FIFO) never does: its reads are not positional.
-
-Deciding a caller's direct calls on the ring's own run of solo operations, as a code ring decides its own, failed:
-callers that passed through a ring broke its run, and no ring found it again (16 callers on Linux: 126K reads/s, no
-direct call).
+- **Ordinary code resumed on the ring** (`ResumeMode.Ring`, the default): the same, made by the service ring for a
+  flow alone on it (nothing in flight, waiting or posted). The code that issued the operation resumes on that ring: it
+  would wait for the operation in any case, and a chain of such calls is the ring serving that one flow.
+- **`ResumeMode.ThreadPool`**: none. Every operation goes through the I/O ring, so that an asynchronous call never
+  blocks its caller. Until 10 December the caller made the call on its own thread ("Measured and dropped").
+- Operations issued together stay concurrent: an operation issued while a direct result waits to be read goes
+  through the ring. A call longer than 1 ms sends the ring back to the I/O ring for a second, and so does a device
+  found that slow before the first direct call (the fastest of the operations timed through the I/O ring). A direct
+  call cannot be cancelled: operations whose token can be cancelled never run as direct calls. A file without a
+  position (a pipe, a FIFO) never does: its reads are not positional.
 
 ## Scans, writers and logs
 
@@ -305,11 +298,10 @@ direct call).
   Waits end after a second at most, so a lost wake-up costs a second, not a hung ring (Linux 7.2 and 7.3 lost
   wake-ups with `DEFER_TASKRUN` before their fixes).
 - **Adaptive rings**: outside callers are routed to as many rings as the load needs (8 operations per active ring,
-  more when the rings are saturated or wait for processors, adjusted every 20 ms), so that each active ring has
-  something to batch. A ring with several operations in flight on a fast device polls about as long as its next
-  completion usually takes, while rings and processors are to spare. 16 callers: the same throughput as with every
-  ring, at a fifth of the CPU. On Windows light load is already served by direct calls, and this brought nothing,
-  so it is on for Linux only.
+  twice as many when the active rings are saturated, every ring while the ring threads wait for processors; adjusted
+  every 20 ms), so that each active ring has something to batch. A ring that waits sleeps: it never polls. 16 callers:
+  the same throughput as with every ring, at a fifth of the CPU. On Windows light load is already served by direct
+  calls, and this brought nothing, so it is on for Linux only.
 - **Registered buffers**: each ring registers a table with the kernel when it starts: places for its slab, filled when
   it lends its first buffer (an application that reads only into its own memory pins no slab, and keeps the
   locked-memory limit for its own blocks), then 1,024 places for caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there, and frees it
@@ -400,8 +392,8 @@ A list to keep the design in view: each one is justified by a measurement, and e
 |---|---|---|---|
 | Inline budget per turn (ordinary code) | both | 100 µs | Short continuations without a thread hop: 1.01M against 725K reads/s at 256 callers (Windows). |
 | Overrun backoff by ring | both | 4 budgets, 100 times the duration | A preemption is not an overrun; an overrun costs about 1 % of the ring. |
-| Faulty method on every ring (P2) | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
-| Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
+| Faulty method on every ring | both | 25 ms, 16 entries | Blocking code no longer hits each ring in turn: 186 → 2.1 slow reads/s (Windows, 32 rings). |
+| Debt on a dense ring | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
 | A flow handed over by a penalty keeps its ring | both | — (not a held or inactive ring; beyond the budget: round robin) | Under a quota of two processors, 256 flows read 0.82M to 1.54M blocks/s from one run to the next: one debt at the start sent the flows of one ring to the other for good. Kept: 1.51M to 1.53M in every run. Kept after the budget too: 128 callers on 16 rings −3 %, 16 flows a third more CPU per read; penalties only: no change elsewhere. |
 | Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
 | Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay sampled every 10 ms, and read again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |

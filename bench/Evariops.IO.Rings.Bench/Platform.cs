@@ -73,6 +73,27 @@ internal static class ProcStat
 
     public static string Kernel() => File.ReadAllText("/proc/sys/kernel/osrelease").Trim();
 
+    /// <summary>Times thread <paramref name="tid"/> of this process was preempted (its involuntary context switches), or 0.</summary>
+    public static long Preemptions(int tid)
+    {
+        if (tid == 0)
+            return 0;
+        try
+        {
+            foreach (string line in File.ReadLines($"/proc/self/task/{tid}/status"))
+            {
+                if (line.StartsWith("nonvoluntary_ctxt_switches:", StringComparison.Ordinal))
+                    return long.Parse(line.AsSpan(line.IndexOf(':') + 1).Trim(), CultureInfo.InvariantCulture);
+            }
+        }
+        catch (IOException)
+        {
+            // a ring whose thread ended
+        }
+
+        return 0;
+    }
+
     /// <summary>File system and device of the mount that holds <paramref name="path"/> (/proc/mounts).</summary>
     public static (string FileSystem, string Device) MountOf(string path)
     {

@@ -18,7 +18,7 @@ namespace Evariops.IO.Rings;
 /// inline, and they issue new operations), submit everything built during the turn in one syscall, then sleep on
 /// "completion OR inbox" when there is nothing left to do (on Linux the sleep is the submission).
 /// The ring's state belongs to its thread alone; other threads reach it only through lock-free structures
-/// (the inbox, the bitmap of returned buffers, the shared stack of operations, the claim of its direct calls).
+/// (the inbox, the bitmap of returned buffers, the shared stack of operations).
 /// </remarks>
 internal sealed partial class RingThread
 {
@@ -101,10 +101,9 @@ internal sealed partial class RingThread
         [FieldOffset(80)] public long Refused;         // operations refused by QueueLimit
         [FieldOffset(88)] public int Sleeping;         // 1 while the ring thread sleeps (or is about to)
         [FieldOffset(92)] public int UnconsumedDirect; // direct results not read yet: an operation issued now is not a dependent one
-        [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, spinning, in a direct call)
+        [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, or in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
-        [FieldOffset(120)] public long Preemptions;    // times the ring thread was preempted (Linux, sampled every 10 ms)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
@@ -405,8 +404,8 @@ internal sealed partial class RingThread
         }
     }
 
-    /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
-    internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
+    /// <summary>Linux: the ring thread's id, once it started (0 before; the benchmark reads its counters in /proc).</summary>
+    internal int ThreadId => Volatile.Read(ref _tid);
 
     /// <summary>
     /// Linux, adaptive rings: nanoseconds the ring thread has waited for a processor, and the times it got one, as of its
