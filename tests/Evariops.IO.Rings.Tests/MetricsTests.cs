@@ -266,7 +266,7 @@ public sealed class MetricsTests : IAsyncLifetime
             return;
 
         using var cts = new CancellationTokenSource(); // a cancellable token: through the I/O ring, never a direct call
-        using RingFile file = RingFile.Open(path, pool: pool);
+        using RingFile file = RingFile.Open(path, buffered: true, pool: pool); // the application's array is not aligned for an unbuffered file
         byte[] mine = new byte[4096];
         for (int i = 0; i < 16; i++)
             await file.ReadAsync(i * 4096L, mine, cts.Token);
