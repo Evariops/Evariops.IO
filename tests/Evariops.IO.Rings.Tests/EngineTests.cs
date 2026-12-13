@@ -78,7 +78,8 @@ public sealed class EngineTests : IAsyncLifetime
     [Fact]
     public async Task Dependent_reads_on_an_idle_ring_run_as_direct_calls()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096 });
+        // whatever the device (a CI runner's disk is slower than 1 ms): direct calls are what this test checks
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, DirectSlowMicroseconds = 1_000_000 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         await pool.Run(async () =>

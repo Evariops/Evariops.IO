@@ -332,7 +332,8 @@ public sealed class MetricsTests : IAsyncLifetime
         File.WriteAllBytes(path, new byte[1 << 20]);
 
         // ResumeMode.Ring: concurrent reads go through the I/O ring; reads one after the other are the ring's direct calls
-        await using (var pool = new RingPool(new RingPoolOptions { Rings = 2 }))
+        // whatever the device (a CI runner's disk is slower than 1 ms): direct calls are what this test checks
+        await using (var pool = new RingPool(new RingPoolOptions { Rings = 2, DirectSlowMicroseconds = 1_000_000 }))
         {
             using (RingFile file = RingFile.Open(path, pool: pool))
             {

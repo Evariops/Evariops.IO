@@ -149,8 +149,13 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Task[] flows = await started.Task;
         await Task.Delay(400);
         long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+        long t0 = Stopwatch.GetTimestamp();
         await Task.WhenAll(flows);
         long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
+        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to
+        // move: the test needs a device faster than a ring (millions of reads/s on an NVMe drive)
+        if (reads.Sum() / Stopwatch.GetElapsedTime(t0).TotalSeconds < 100_000)
+            return;
 
         // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22); kept together: half of them or more
         Assert.True(reads.Max() < reads.Sum() * 0.35, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
@@ -257,7 +262,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             string path = Path.Combine(_dir, $"solo-{direct}-{attempt}.bin");
             File.WriteAllBytes(path, content);
-            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct });
+            // whatever the device (a CI runner's disk is slower than 1 ms): direct calls are what this test checks
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct, DirectSlowMicroseconds = 1_000_000 });
             using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
 
             (int shortRead, string atEnd, bool written) = await pool.Run(async () =>

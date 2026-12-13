@@ -107,7 +107,8 @@ public sealed class EdgeTests : IAsyncLifetime
     public async Task A_file_used_enough_is_registered_with_its_rings_and_forgotten_when_it_closes()
     {
         string path = NewBlockFile(16);
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 });
+        // at any pace (a slow runner does not reach 256 operations in 10 ms): the registration is what this test checks
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096, OwnHandlesRate = 0 });
         RingFile file = RingFile.Open(path, pool: pool);
         int wrong = 0;
         await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(async () =>
@@ -677,7 +678,8 @@ public sealed class EdgeTests : IAsyncLifetime
     [WindowsFact]
     public async Task A_file_written_a_little_keeps_its_one_handle()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        // at any pace (a slow runner does not reach 256 operations in 10 ms): the count of operations is what this test checks
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 8, Buffers = 2, BufferSize = 4096, OwnHandlesRate = 0 });
         using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.ReadWrite, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         for (int i = 0; i < 100; i++)
