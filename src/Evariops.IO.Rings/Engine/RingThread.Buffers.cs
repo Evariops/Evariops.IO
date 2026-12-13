@@ -63,10 +63,27 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int TakeBuffer()
     {
+        if (_slabPending)
+            RegisterSlab();
         int buffer = _freeBuffers[--_freeBufferCount];
         ref int state = ref _view.BufferStates[buffer];
         Volatile.Write(ref state, (((state >> GenerationShift) + 1) << GenerationShift) | Lent); // a new lending
         return buffer;
+    }
+
+    private bool _slabPending; // ring thread: the slab is registered when the first buffer is lent (Linux)
+
+    /// <summary>
+    /// Ring thread, lending its first buffer: the slab goes into the kernel's table now (pinned once, for the ring's
+    /// life). An application that never lends a buffer pins no slab.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RegisterSlab()
+    {
+        _slabPending = false;
+        _engine.RegisterSlabNow();
+        ExcludeFromInline(); // pinning the slab is the library's work, not the time of the continuation that asked for a buffer
+        ReportRefusals();
     }
 
     private void FreeBuffer(int buffer) => _freeBuffers[_freeBufferCount++] = buffer;
@@ -195,8 +212,38 @@ internal sealed partial class RingThread
     internal int RegisterMemory(nint address, int length)
     {
         Debug.Assert(IsCurrent);
-        return _engine.RegisterCallerBuffer(address, length);
+        int index = _engine.RegisterCallerBuffer(address, length);
+        // Pinning the block's pages is the library's work (milliseconds for an arena of a gigabyte), not the time of the
+        // continuation that issued the operation: excluded, as the open of a ring's handle is
+        ExcludeFromInline();
+        if (index < 0)
+            ReportRefusals();
+        return index;
     }
+
+    private long _refusalsReported; // ring thread: the engine's refusals already passed on to the pool
+
+    /// <summary>Ring thread: a registration the engine refused since the last look goes to the pool, which says the first.</summary>
+    private void ReportRefusals()
+    {
+        long refused = Volatile.Read(ref _engine.RegistrationsRefused);
+        if (refused == _refusalsReported)
+            return;
+        _refusalsReported = refused;
+        Pool.RegistrationRefused(Index, Volatile.Read(ref _engine.RefusalReason));
+    }
+
+    /// <summary>The ring's slab while it is allocated (any thread).</summary>
+    internal long SlabBytes => _engine.SlabBytes;
+
+    /// <summary>Memory this ring has registered with the kernel now (any thread: approximate).</summary>
+    internal long RegisteredBytes => Volatile.Read(ref _engine.RegisteredBytes);
+
+    /// <summary>The part of <see cref="RegisteredBytes"/> that is the slab: 0 until it is registered (any thread).</summary>
+    internal long RegisteredSlabBytes => Volatile.Read(ref _engine.RegisteredSlabBytes);
+
+    /// <summary>Registrations refused on this ring (any thread).</summary>
+    internal long RegistrationsRefused => Volatile.Read(ref _engine.RegistrationsRefused);
 
     /// <summary>Any thread: the memory registered as <paramref name="index"/> is freed: the ring forgets it (on its thread).</summary>
     internal void ForgetMemory(int index)
@@ -221,6 +268,9 @@ internal sealed partial class RingThread
 
     /// <summary>Files registered in this ring's table now (tests; any thread: approximate).</summary>
     internal int RegisteredFiles => _engine.RegisteredFiles;
+
+    /// <summary>Files this ring could not register (every place taken): they work through their descriptor (any thread).</summary>
+    internal long FileRegistrationsRefused => Volatile.Read(ref _engine.FileRegistrationsRefused);
 
     /// <summary>Any thread: the file registered at <paramref name="index"/> is closed: the ring empties its place (on its thread).</summary>
     internal void ForgetFile(int index)

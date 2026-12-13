@@ -1,4 +1,8 @@
-# Ring code by contract: a ring never waits for code it did not admit
+# Ring code by contract
+
+The title of the first version said that a ring never waits for code it did not admit. That holds for ring code and for`nResumeMode.ThreadPool`; the default mode, `ResumeMode.Ring`, does the opposite on purpose: it runs ordinary code it did
+not admit on the ring, under the protections described below (a budget per turn, the backoff after an overrun, the
+hand-over of a method that held a ring, the watch of held rings), and a ring can wait for that code.
 
 Status: implemented (5 and 6 December 2026). The three modes an application sees have their names in the API since
 6 December: ordinary code **resumed on the ring** (`ResumeMode.Ring`, the default, called option D or the adaptive
@@ -212,7 +216,7 @@ The prototype adds a fourth:
 - **Budget, overrun, block, debt**: 100 µs of ordinary code per turn of a ring; a continuation of more than 400 µs; one
   of more than 25 ms; a continuation over the budget on a busy ring.
 - **Unit**: several operations that the library runs on a ring as one request of the caller: a scan, a batch of
-  reads, a log's group commit, a writer's window.
+  reads, a writer's window.
 - **Held**: a ring is held while code it runs (ring code, or ordinary code resumed inline) has kept its thread longer
   than a threshold.
 
@@ -261,8 +265,7 @@ What protects the other callers of a service ring from the code it resumed:
   continuation, as the thread pool does for its workers; the runtime restores the `ExecutionContext` (culture,
   `AsyncLocal` values) itself.
 
-What a service ring also runs is the library's own: the pump of a scan, the group commit of a log, the window of a
-writer. That code is bounded, tested with the library, and blocks on nothing.
+What a service ring also runs is the library's own: the pump of a scan, the window of a writer. That code is bounded, tested with the library, and blocks on nothing.
 
 When the thread pool is starved by blocking code elsewhere in the application, the continuations handed to it run on
 a thread of the library, as today (`PoolContinuations`), never on a ring.
@@ -301,8 +304,7 @@ Rule 2 makes ordinary code pay a hop per completion it awaits. The way not to pa
 less often: a unit runs many operations on the ring and completes once, or hands its results over in batches.
 
 The units that exist are not changed: scans and batches of reads (`ScanAsync`, `ReadManyAsync`: the ring keeps a
-window of reads in flight and the consumer takes blocks as they come), `RingWriter`, and the log's group commit
-(records of many callers committed together; internal today). Measured with the prototype: a scan whose consumer
+window of reads in flight and the consumer takes blocks as they come) and `RingWriter`. Measured with the prototype: a scan whose consumer
 is *off* the ring delivers at the rate of one whose consumer lives on it (71.5K to 77K against 74K to 75K).
 
 New units are a matter for the API, in a later step: the log made public, a chain (write, then flush) submitted
@@ -318,26 +320,15 @@ posted). The code that issued the operation would wait for it in any case, and a
 serving that one flow (the watch of held rings counts direct calls as progress). On a fast device it is the fastest
 regime: 16 callers on 16 rings read 6.5M to 7.8M blocks per second, mostly by direct calls.
 
-Under the strict isolation, service rings make none, and the caller makes it on its own thread (variant H3): a
-dependent flow of ordinary code gets no hop at all, and blocks its own thread, never a ring. As built:
+Under the strict isolation, service rings make none, and neither do callers: every operation goes through the I/O
+ring. From the first release until 10 December the caller made the call on its own thread (variant H3), when the ring
+had nothing to batch it with: a dependent flow got no hop at all (one flow: 11.8K reads/s at 20 µs of CPU per read,
+against 10.0K at 59 µs without). It was removed: an asynchronous call then returned only once the I/O was over, so a
+caller that issued a write while it held a lock held the lock for the whole write (a journal under a lock, 16 writers:
+22,866 commits/s instead of 164,947, waits of 0.7 s), and with hundreds of callers these calls blocked the thread
+pool's workers and fed on each other.
 
-- a service ring lends its direct handles to one caller at a time (a compare-and-swap) when it has nothing to batch
-  the operation with: nothing in flight, waiting or posted;
-- the operation completes before `ReadAsync` returns, through a pooled operation already completed, so that its
-  awaiter does not suspend; a leased read takes a buffer that was given back to that ring and not picked up yet;
-- a caller tries the ring of its thread's last direct call first (a flow of direct calls keeps its thread, and its
-  returned buffer waits there), then the round robin's ring, then a few more when it is such a flow or when the
-  routing leaves rings idle (Linux, adaptive rings);
-- an operation issued while one of the thread's direct results is not read yet goes through the ring, and so do the
-  thread's next 16: operations issued together stay concurrent;
-- files without a position (pipes, FIFOs) never use direct calls.
-
-The ring's own run of solo operations, which decides a code ring's direct calls, was first used for callers too. It
-failed under moderate concurrency: callers that passed through a ring broke its run, and no ring found it again
-(16 callers on Linux: no direct call). Counting the operations of the caller's thread failed as well: the thread pool
-runs many flows on one thread.
-
-A direct call that does not return holds its code ring, or its caller's thread. The existing guard stays: a call
+A direct call that does not return holds its code ring. The existing guard stays: a call
 slower than a millisecond sends the ring back to its kernel ring for a second.
 
 ### A held ring says so
@@ -557,7 +548,8 @@ After the roles are in place, the consumer family is the acceptance test:
 
 0. **Freeze the prototype.** Done: tag `prototype-ring-drivers`. The implementation of this spec starts from
    `main`; the prototype is not merged.
-1. **Measure** (previous section). Done: H0 and H3 retained, H1 dropped (no gain), H2 not needed for the decision.
+1. **Measure** (previous section). Done: H0 and H3 retained, H1 dropped (no gain), H2 not needed for the decision. H3 was removed on 10 December (see
+the direct calls above).
 2. **Roles.** Done: code rings, the routing of rule 1, the hand-off of rule 2 (including contexts and schedulers), no
    direct call made by a service ring, direct calls made by callers. The consumer benchmarks and the hold tests came
    over from the prototype.

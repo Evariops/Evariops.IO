@@ -54,6 +54,7 @@ internal static partial class Quick
     /// <returns>Process exit code: 2 when no case matches the filter.</returns>
     public static int Run(string dir, int reps, double seconds, string? filter, string? output)
     {
+        ApplyTuning();
         QuickCase[] cases = Select(filter);
         if (cases.Length == 0)
         {
@@ -104,7 +105,7 @@ internal static partial class Quick
         if (s_rawDevice is null && cases.Any(c => c.Id.StartsWith("m.warm.")))
             PrepareWarm(dir);
 
-        if (Wants("m.cm"))
+        if (Wants("m.cm", "w.journal"))
         {
             TestData.Ensure(s_walCached, WalBytes);
             TestData.Ensure(s_walUncached, WalBytes);
@@ -125,11 +126,17 @@ internal static partial class Quick
         // The first case of a process would also pay for compiling the code its continuations run: every ring waits for
         // the JIT at once, each counts an overrun and stops running continuations inline for 100 times as long. One
         // unmeasured run of that case absorbs it (Linux, 256 callers with leases: 487K to 665K reads/s and 14 to 17
-        // overruns as the first case of a process, 757K to 883K and 1 to 4 after another case).
-        RunCase(cases[0], $"warm-up {cases[0].Id}");
-        s_counters = null;
-        s_allocatedPerOp = null;
-        Log($"{s_currentCase,-30} (not measured)");
+        // overruns as the first case of a process, 757K to 883K and 1 to 4 after another case). Since compilations are no
+        // longer charged (10 December), a cold first case reads as much as a warm one on Linux (1.26M to 1.33M against 1.25M
+        // to 1.35M) and 4 % less on Windows: the warm-up stays, for the 4 %.
+        // EVARIOPS_IO_RINGS_BENCH_COLD=1: no warm-up, the first case is measured as a process starts (the cold start)
+        if (Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_COLD") != "1")
+        {
+            RunCase(cases[0], $"warm-up {cases[0].Id}");
+            s_counters = null;
+            s_allocatedPerOp = null;
+            Log($"{s_currentCase,-30} (not measured)");
+        }
 
         for (int rep = 0; rep < reps; rep++)
         {
@@ -158,9 +165,11 @@ internal static partial class Quick
             GC.WaitForPendingFinalizers();
             s_currentPool = null;
             s_currentCase = label;
+            s_currentCaseId = c.Id;
             s_phase = "setup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Setup setup = c.Prepare();
+            SettleRings();
             s_phase = "run";
             s_phaseStart = Stopwatch.GetTimestamp();
             s_deadline = s_phaseStart + (long)(Stopwatch.Frequency * seconds);
@@ -168,12 +177,16 @@ internal static partial class Quick
             s_phase = "cleanup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Harness.WaitFor(setup.Cleanup().AsTask());
+            s_trace?.Dispose();
+            s_trace = null;
+            if (s_overrunTally?.TakeSummary() is { Length: > 0 } overran)
+                Console.WriteLine($"           overruns by method: {overran}");
             s_phase = "idle";
             return (sample, setup);
         }
 
         Console.WriteLine("\n");
-        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"p50/p99 µs",14}");
+        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"p50/p99/p99.9/max µs",26}");
         var report = new List<object>();
         foreach (QuickCase c in cases)
         {
@@ -185,8 +198,8 @@ internal static partial class Quick
             (double gbps, _) = MeanSd(s.Select(x => x.GBps));
             Histogram h = latencies[c.Id];
             string throughput = IsBandwidth(c.Id) ? $"{gbps:F2} GB/s" : $"{iops,10:N0}";
-            string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}" : "";
-            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,14}");
+            string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}/{h.PercentileMicroseconds(99.9):F0}/{h.PercentileMicroseconds(100):F0}" : "";
+            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,26}");
             report.Add(new
             {
                 c.Id,
@@ -200,6 +213,8 @@ internal static partial class Quick
                 TotalUsPerOpSd = totalSd,
                 P50Us = h.Count > 0 ? h.PercentileMicroseconds(50) : 0,
                 P99Us = h.Count > 0 ? h.PercentileMicroseconds(99) : 0,
+                P999Us = h.Count > 0 ? h.PercentileMicroseconds(99.9) : 0,
+                MaxUs = h.Count > 0 ? h.PercentileMicroseconds(100) : 0,
                 Counters = counters[c.Id].Count == 0 ? null : counters[c.Id].SelectMany(d => d).GroupBy(kv => kv.Key).ToDictionary(g => g.Key, g => g.Average(kv => kv.Value)),
                 Samples = s,
             });
@@ -226,6 +241,10 @@ internal static partial class Quick
     // =============================================================================================
 
     private static volatile string s_currentCase = "";
+    private static string s_currentCaseId = "";
+
+    /// <summary>The trace of the regulation of the case running now (EVARIOPS_IO_RINGS_BENCH_TRACE), or null.</summary>
+    private static RegulationTraceWriter? s_trace;
     private static volatile string s_phase = "idle";
     private static long s_phaseStart;
     private static volatile RingPool? s_currentPool;
@@ -365,6 +384,10 @@ internal static partial class Quick
             yield return c;
         foreach (QuickCase c in MethodCases())
             yield return c;
+        foreach (QuickCase c in WitnessCases())
+            yield return c;
+        foreach (QuickCase c in ChaseCases())
+            yield return c;
     }
 
     private static RingPoolOptions One(int depth, int buffers, int bufferSize) =>
@@ -376,15 +399,18 @@ internal static partial class Quick
             options = options.With(forced); // cases that name a mode (.tp, .resume) keep it
         options = WithForcedOptions(options);
         if (s_shift > 0)
-            s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (plan 7.7: layout modes)
+            s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (layout modes)
         var pool = new RingPool(options);
         s_currentPool = pool;
+        if (s_trace is not null || (s_trace = RegulationTraceWriter.Open(s_currentCaseId, s_currentCase)) is not null)
+            s_trace.Attach(pool);
         return pool;
     }
 
     /// <summary>
     /// EVARIOPS_IO_RINGS_BENCH_OPTIONS="Name=value;Name=value": internal options of the pool set for every case (the
-    /// same build measures several variants of an option in alternation). Unknown names fail the run.
+    /// same build measures several variants of an option in alternation), and constants of the library (Tuning), set
+    /// once before the first pool (<see cref="ApplyTuning"/>). Unknown names fail the run.
     /// </summary>
     private static RingPoolOptions WithForcedOptions(RingPoolOptions options)
     {
@@ -395,9 +421,10 @@ internal static partial class Quick
         foreach (string pair in forced.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             string[] parts = pair.Split('=', 2, StringSplitOptions.TrimEntries);
-            System.Reflection.PropertyInfo property = typeof(RingPoolOptions).GetProperty(parts[0],
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
-                ?? throw new ArgumentException($"EVARIOPS_IO_RINGS_BENCH_OPTIONS: no option {parts[0]}");
+            System.Reflection.PropertyInfo? property = typeof(RingPoolOptions).GetProperty(parts[0],
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            if (property is null)
+                continue; // a constant of the library (ApplyTuning)
             Type type = property.PropertyType;
             object value = type.IsEnum ? Enum.Parse(type, parts[1], ignoreCase: true)
                 : type == typeof(TimeSpan) ? TimeSpan.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture)
@@ -406,6 +433,33 @@ internal static partial class Quick
         }
 
         return copy;
+    }
+
+    /// <summary>
+    /// The names of EVARIOPS_IO_RINGS_BENCH_OPTIONS that are constants of the library (fields of Tuning) rather than
+    /// options of the pool: set as AppContext data, which the library reads once, before anything here touches it.
+    /// </summary>
+    private static void ApplyTuning()
+    {
+        string? forced = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_OPTIONS");
+        if (string.IsNullOrWhiteSpace(forced))
+            return;
+        var applied = new List<string>();
+        foreach (string pair in forced.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            string[] parts = pair.Split('=', 2, StringSplitOptions.TrimEntries);
+            const System.Reflection.BindingFlags any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+            if (typeof(RingPoolOptions).GetProperty(parts[0], any | System.Reflection.BindingFlags.Instance) is not null)
+                continue;
+            if (typeof(Tuning).GetField(parts[0], any | System.Reflection.BindingFlags.Static) is null || parts.Length < 2)
+                throw new ArgumentException($"EVARIOPS_IO_RINGS_BENCH_OPTIONS: no option nor constant {parts[0]}");
+            double.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture); // fails the run here rather than in a ring
+            AppContext.SetData("Evariops.IO.Rings.Tuning." + parts[0], parts[1]);
+            applied.Add($"{parts[0]}={parts[1]}");
+        }
+
+        if (applied.Count > 0)
+            Log($"constants of the library set: {string.Join(", ", applied)}");
     }
 
     /// <summary>
@@ -1077,8 +1131,8 @@ internal static partial class Quick
         var sb = new System.Text.StringBuilder();
         sb.AppendLine(CultureInfo.InvariantCulture, $"A = `{a}` ({left.Values.First().Throughput.Count} samples per case), B = `{b}` ({right.Values.First().Throughput.Count}). Verdict: the difference exceeds twice the combined standard deviation.");
         sb.AppendLine();
-        sb.AppendLine("| Case | A | B | B/A | Throughput | A µs/op | B µs/op | B/A | CPU per op | p50 A / B µs |");
-        sb.AppendLine("|---|---:|---:|---:|---|---:|---:|---:|---|---:|");
+        sb.AppendLine("| Case | A | B | B/A | Throughput | A µs/op | B µs/op | B/A | CPU per op | p50 A / B µs | p99 A µs | p99 B µs | B/A | p99 |");
+        sb.AppendLine("|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|---:|---|");
         int better = 0, worse = 0;
         foreach ((string id, var x) in left)
         {
@@ -1096,8 +1150,23 @@ internal static partial class Quick
             worse += (throughput && tb < ta ? 1 : 0) + (cpu && cb > ca ? 1 : 0);
             string Format(double v, double sd) => IsBandwidth(id) ? $"{v:F2} ±{sd:F2} GB/s" : $"{v / 1000:#,0.#}K ±{sd / 1000:#,0.#}K";
             string p50 = x.P50.Count > 0 && y.P50.Count > 0 ? $"{x.P50.Average():F0} / {y.P50.Average():F0}" : "";
+            // The p99 is one value per run (per JSON), not per sample: its spread is the spread between runs
+            string p99a = "", p99b = "", p99Ratio = "", pVerdict = "";
+            if (x.P99.Count > 0 && y.P99.Count > 0)
+            {
+                (double pa, double psa) = MeanSd(x.P99);
+                (double pb, double psb) = MeanSd(y.P99);
+                bool p99 = Math.Abs(pb - pa) > 2 * Math.Sqrt(psa * psa + psb * psb);
+                p99a = $"{pa:F0} ±{psa:F0}";
+                p99b = $"{pb:F0} ±{psb:F0}";
+                p99Ratio = $"{pb / pa:F2}x";
+                pVerdict = !p99 ? "noise" : pb < pa ? "**B shorter**" : "**B longer**";
+                better += p99 && pb < pa ? 1 : 0;
+                worse += p99 && pb > pa ? 1 : 0;
+            }
+
             sb.AppendLine(CultureInfo.InvariantCulture,
-                $"| `{id}` {x.Name} | {Format(ta, tsa)} | {Format(tb, tsb)} | {tb / ta:F2}x | {tVerdict} | {ca:F1} ±{csa:F1} | {cb:F1} ±{csb:F1} | {cb / ca:F2}x | {cVerdict} | {p50} |");
+                $"| `{id}` {x.Name} | {Format(ta, tsa)} | {Format(tb, tsb)} | {tb / ta:F2}x | {tVerdict} | {ca:F1} ±{csa:F1} | {cb:F1} ±{csb:F1} | {cb / ca:F2}x | {cVerdict} | {p50} | {p99a} | {p99b} | {p99Ratio} | {pVerdict} |");
         }
 
         sb.AppendLine();

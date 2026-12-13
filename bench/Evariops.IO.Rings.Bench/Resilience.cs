@@ -21,9 +21,7 @@ internal static partial class Quick
         foreach (int writers in new[] { 16, 64 })
         {
             yield return new($"starved.commit.pool.dsync.w{writers}", $"commits from the thread pool · {writers} committers, write-through write per commit", () => Commits(writers, Commit.WriteThrough, fromThreadPool: true));
-            yield return new($"starved.commit.pool.group.w{writers}", $"commits from the thread pool · {writers} committers, RingLog", () => Commits(writers, Commit.Group, fromThreadPool: true));
             yield return new($"starved.commit.starved.dsync.w{writers}", $"commits from the thread pool, starved · {writers} committers, write-through write per commit", () => Commits(writers, Commit.WriteThrough, fromThreadPool: true, starved: true));
-            yield return new($"starved.commit.starved.group.w{writers}", $"commits from the thread pool, starved · {writers} committers, RingLog", () => Commits(writers, Commit.Group, fromThreadPool: true, starved: true));
         }
 
         // Garbage collections while callers read: each one stops the ring threads in the middle of whatever they run

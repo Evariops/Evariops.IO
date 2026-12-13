@@ -78,7 +78,8 @@ public sealed class EngineTests : IAsyncLifetime
     [Fact]
     public async Task Dependent_reads_on_an_idle_ring_run_as_direct_calls()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096 });
+        // whatever the device (a CI runner's disk is slower than 1 ms): direct calls are what this test checks
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, DirectSlowMicroseconds = 1_000_000 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         await pool.Run(async () =>
@@ -89,6 +90,25 @@ public sealed class EngineTests : IAsyncLifetime
         });
 
         Assert.True(pool.GetStatistics().DirectOperations > 0, "dependent reads should run direct"); // a slow call (busy machine) turns it off for a second
+    }
+
+    // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct
+    // calls off only after a first slow one. The reads a flow sends through the I/O ring before its
+    // direct calls start are timed now, and a slow one turns them off first. Here every device is slow (1 µs).
+    [Fact]
+    public async Task A_device_slower_than_a_direct_call_allows_gets_no_direct_call_at_all()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 4, Buffers = 4, BufferSize = 4096, DirectSlowMicroseconds = 1 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        await pool.Run(async () =>
+        {
+            for (int i = 0; i < 200; i++)
+                Assert.Equal(4096, await file.ReadAsync(i % 256 * 4096L, memory.Memory));
+            return true;
+        });
+
+        Assert.Equal(0, pool.GetStatistics().DirectOperations);
     }
 
     // ---- Every ring reads the file that was opened, even after the path names another one -------
@@ -408,6 +428,24 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(4, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Interop.Native.TOKEN_PRIVILEGES>(nameof(Interop.Native.TOKEN_PRIVILEGES.Luid)));
         Assert.Equal(12, (int)System.Runtime.InteropServices.Marshal.OffsetOf<Interop.Native.TOKEN_PRIVILEGES>(nameof(Interop.Native.TOKEN_PRIVILEGES.Attributes)));
         Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Interop.Native.TOKEN_PRIVILEGES>());
+    }
+
+    // ---- Linux scheduler statistics ------------------------------------------------------------------------
+
+    // The adaptive rings divide the run delay by the times the thread got a processor (RingPool.Regulate): both come
+    // from one read of schedstat, and a thread that sleeps gets a processor again on waking.
+    [LinuxFact]
+    public void A_threads_run_delay_comes_with_the_times_it_got_a_processor()
+    {
+        int tid = Interop.Linux.gettid();
+        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long slices);
+        Assert.True(waited >= 0, $"run delay {waited}");
+        Assert.True(slices >= 1, $"slices {slices}");
+        Assert.True(Interop.Linux.RunDelayNanoseconds(tid) >= waited);
+        for (int i = 0; i < 3; i++)
+            Thread.Sleep(1);
+        Interop.Linux.RunDelayNanoseconds(tid, out long later);
+        Assert.True(later >= slices + 3, $"slices {slices} then {later}");
     }
 
     [WindowsFact]

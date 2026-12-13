@@ -44,6 +44,15 @@ internal static partial class Quick
         /// </summary>
         Tuned,
 
+        /// <summary>.NET tuned, synchronous: an unbuffered synchronous handle per flow, a thread per flow, aligned memory, RandomAccess.Read/Write.</summary>
+        TunedSync,
+
+        /// <summary>.NET tuned with an asynchronous unbuffered handle per flow instead of one shared (NTFS serializes writes per file object).</summary>
+        TunedOwn,
+
+        /// <summary>.NET tuned with the thread pool's minimum raised to the number of flows for the case (Linux: its pool bounds it).</summary>
+        TunedMin,
+
         /// <summary>The library, default pool (<c>ResumeMode.Ring</c>), called from ordinary code (Task.Run).</summary>
         Ring,
 
@@ -70,6 +79,9 @@ internal static partial class Quick
         Way.MemoryMapped => "mmf",
         Way.WholeFile => "whole",
         Way.Tuned => "tuned",
+        Way.TunedSync => "tuned.sync",
+        Way.TunedOwn => "tuned.own",
+        Way.TunedMin => "tuned.min",
         Way.Ring => "ring",
         Way.ThreadPool => "threadpool",
         Way.Run => "run",
@@ -87,6 +99,9 @@ internal static partial class Quick
         Way.MemoryMapped => "MemoryMappedFile view accessor",
         Way.WholeFile => "File.ReadAllBytesAsync",
         Way.Tuned => ".NET tuned (unbuffered, aligned, hint)",
+        Way.TunedSync => ".NET tuned, synchronous (unbuffered, a handle and a thread per flow)",
+        Way.TunedOwn => ".NET tuned, a handle per flow",
+        Way.TunedMin => ".NET tuned, thread pool minimum at the number of flows",
         Way.Ring => "Evariops.IO.Rings, ResumeMode.Ring (default)",
         Way.ThreadPool => "Evariops.IO.Rings, ResumeMode.ThreadPool",
         Way.Run => "Evariops.IO.Rings, pool.Run",
@@ -96,7 +111,10 @@ internal static partial class Quick
 
     private static bool IsLibrary(Way way) => way >= Way.Ring;
 
-    private static bool IsThreaded(Way way) => way is Way.FileStream or Way.RandomAccess or Way.MemoryMapped;
+    private static bool IsThreaded(Way way) => way is Way.FileStream or Way.RandomAccess or Way.MemoryMapped or Way.TunedSync;
+
+    /// <summary>The tuned ways that open a handle of their own per flow.</summary>
+    private static bool OwnHandle(Way way) => way is Way.TunedSync or Way.TunedOwn;
 
     private static bool UsesCache(Way way) => way < Way.Tuned;
 
@@ -132,6 +150,7 @@ internal static partial class Quick
     {
         Way[] standard = [Way.FileStream, Way.FileStreamAsync, Way.RandomAccess, Way.RandomAccessAsyncSyncHandle, Way.RandomAccessAsync, Way.MemoryMapped];
         Way[] ours = [Way.Tuned, Way.Ring, Way.ThreadPool, Way.Run];
+        Way[] references = [Way.TunedSync, Way.TunedOwn, Way.TunedMin]; // the other ways to tune .NET (phase 2 of the post-mortem plan)
         Way[] deep = [Way.RandomAccessAsyncSyncHandle, Way.RandomAccessAsync, .. ours]; // several operations in flight per flow
 
         // A and B: random 4 KiB reads and writes, N flows that each keep Q operations in flight
@@ -140,7 +159,7 @@ internal static partial class Quick
             string k = write ? "rw" : "rr";
             string what = write ? "random 4 KiB writes" : "random 4 KiB reads";
             foreach (int flows in new[] { 1, 16, 256 })
-                foreach (Way way in standard.Concat(ours))
+                foreach (Way way in standard.Concat(ours).Concat(references))
                     yield return new($"m.{k}.q1.f{flows}.{WayId(way)}", $"{what}, {flows} flow(s), 1 in flight · {WayName(way)}", () => RandomFlows(way, write, flows, depth: 1));
             foreach (int flows in write ? new[] { 1 } : new[] { 1, 16 })
                 foreach (Way way in deep)
@@ -181,7 +200,7 @@ internal static partial class Quick
                 yield return new($"m.warm.rr.q1.f{flows}.{WayId(way)}", $"random 4 KiB reads of cached data, {flows} flow(s) · {WayName(way)}", () => RandomFlows(way, false, flows, depth: 1, warm: true));
 
         // Table 2: work after each read (µs of CPU, or a blocking call of about 1 ms), in three shapes
-        Way[] table2 = [Way.RandomAccessAsync, Way.Tuned, Way.Ring, Way.ThreadPool, Way.Run, Way.RunOffload];
+        Way[] table2 = [Way.RandomAccessAsync, Way.Tuned, Way.TunedMin, Way.Ring, Way.ThreadPool, Way.Run, Way.RunOffload];
         foreach ((string form, int flows, int rings) in new[] { ("p16", 16, 0), ("q256", 256, 0), ("r64", 64, 4) })
         {
             foreach (int work in new[] { 0, 5, 20, 50, 100, 250, 500, 1000 })
@@ -239,9 +258,11 @@ internal static partial class Quick
                     Map = MemoryMappedFile.CreateFromFile(path, mode);
                     View = Map.CreateViewAccessor();
                     break;
-                case Way.Tuned:
+                case Way.Tuned or Way.TunedMin:
                     Handle = Handles.Open(path, mode, Access, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering | hint);
                     break;
+                case Way.TunedSync or Way.TunedOwn:
+                    break; // a handle per flow (RandomFlows)
                 case >= Way.Ring:
                     var options = new RingPoolOptions { Rings = rings, Resume = way == Way.ThreadPool ? ResumeMode.ThreadPool : ResumeMode.Ring };
                     Pool = NewPool(options);
@@ -385,6 +406,9 @@ internal static partial class Quick
             _ = s_sleepMicroseconds.Value;
 
         var io = new WayIo(way, path, write, rings);
+        ThreadPool.GetMinThreads(out int minWorkers, out int minIo);
+        if (way == Way.TunedMin)
+            ThreadPool.SetMinThreads(Math.Max(minWorkers, flows), minIo); // the pool sized for the flows from the start
         var load = new Workload(flows);
         var owned = new List<IDisposable>();
         int stride = Math.Max(1, offsets.Length / flows);
@@ -396,6 +420,8 @@ internal static partial class Quick
             load.Stop = true;
             await all;
             await io.DisposeAsync();
+            if (way == Way.TunedMin)
+                ThreadPool.SetMinThreads(minWorkers, minIo);
             lock (owned)
                 owned.ForEach(o => o.Dispose());
         };
@@ -420,6 +446,10 @@ internal static partial class Quick
                 ? new FileStream(path, FileMode.Open, io.Access, write ? FileShare.ReadWrite : FileShare.Read, 4096, way == Way.FileStreamAsync)
                 : null;
             byte[]? array = way == Way.MemoryMapped ? new byte[Small] : null;
+            SafeFileHandle? own = OwnHandle(way)
+                ? Handles.Open(path, FileMode.Open, io.Access, FileShare.ReadWrite, (way == Way.TunedOwn ? FileOptions.Asynchronous : FileOptions.None) | NoBuffering | FileOptions.RandomAccess)
+                : null;
+            SafeFileHandle? handle = own ?? io.Handle;
             Histogram? latency = load.LatencyFor(w);
             long[] counts = load.Counts;
             int start = (int)((long)w * stride % offsets.Length), i = 0;
@@ -428,14 +458,16 @@ internal static partial class Quick
             {
                 if (IsThreaded(way))
                 {
-                    sum += Synchronous(w, stream, array, buffers[0], latency, start);
+                    sum += Synchronous(w, stream, array, buffers[0], latency, start, handle);
+                    if (write && own is not null)
+                        RandomAccess.FlushToDisk(own); // its writes durable within the measured time, as the shared handle's
                     return;
                 }
 
                 // Asynchronous ways: depth operations in flight, the oldest awaited, then replaced. RandomAccess and
                 // FileStream writes return a ValueTask without a result, the others a ValueTask<int>: two arrays, so that
                 // no way pays for an adapter.
-                bool voidWrite = write && way is Way.FileStreamAsync or Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned;
+                bool voidWrite = write && way is Way.FileStreamAsync or Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned or Way.TunedOwn or Way.TunedMin;
                 var pending = new ValueTask<int>[depth];
                 var pendingVoid = voidWrite ? new ValueTask[depth] : [];
                 var issuedAt = new long[depth];
@@ -483,6 +515,8 @@ internal static partial class Quick
 
                 if (write && stream is not null)
                     stream.Flush(flushToDisk: true);
+                if (write && own is not null)
+                    RandomAccess.FlushToDisk(own);
 
                 void Issue(int s)
                 {
@@ -499,8 +533,8 @@ internal static partial class Quick
                                 stream!.Position = offset;
                                 pendingVoid[s] = stream.WriteAsync(buffer);
                                 break;
-                            case Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned:
-                                pendingVoid[s] = RandomAccess.WriteAsync(io.Handle!, buffer, offset);
+                            case Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned or Way.TunedOwn or Way.TunedMin:
+                                pendingVoid[s] = RandomAccess.WriteAsync(handle!, buffer, offset);
                                 break;
                             default:
                                 pending[s] = io.File!.WriteAsync(offset, buffer);
@@ -515,8 +549,8 @@ internal static partial class Quick
                                 stream!.Position = offset;
                                 pending[s] = stream.ReadAsync(buffer);
                                 break;
-                            case Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned:
-                                pending[s] = RandomAccess.ReadAsync(io.Handle!, buffer, offset);
+                            case Way.RandomAccessAsyncSyncHandle or Way.RandomAccessAsync or Way.Tuned or Way.TunedOwn or Way.TunedMin:
+                                pending[s] = RandomAccess.ReadAsync(handle!, buffer, offset);
                                 break;
                             default:
                                 pending[s] = io.File!.ReadAsync(offset, buffer);
@@ -528,12 +562,13 @@ internal static partial class Quick
             finally
             {
                 stream?.Dispose();
+                own?.Dispose();
                 Interlocked.Add(ref load.Checksum, sum);
             }
         }
 
         // A flow of a synchronous way, on its own thread: one operation at a time
-        long Synchronous(int w, FileStream? stream, byte[]? array, Memory<byte> buffer, Histogram? latency, int start)
+        long Synchronous(int w, FileStream? stream, byte[]? array, Memory<byte> buffer, Histogram? latency, int start, SafeFileHandle? handle)
         {
             Span<byte> span = array ?? buffer.Span;
             long[] counts = load.Counts;
@@ -550,9 +585,9 @@ internal static partial class Quick
                         stream!.Position = offset;
                         stream.Write(span);
                     }
-                    else if (way == Way.RandomAccess)
+                    else if (way is Way.RandomAccess or Way.TunedSync)
                     {
-                        RandomAccess.Write(io.Handle!, span, offset);
+                        RandomAccess.Write(handle!, span, offset);
                     }
                     else
                     {
@@ -566,9 +601,9 @@ internal static partial class Quick
                         stream!.Position = offset;
                         stream.ReadExactly(span);
                     }
-                    else if (way == Way.RandomAccess)
+                    else if (way is Way.RandomAccess or Way.TunedSync)
                     {
-                        RandomAccess.Read(io.Handle!, span, offset);
+                        RandomAccess.Read(handle!, span, offset);
                     }
                     else
                     {

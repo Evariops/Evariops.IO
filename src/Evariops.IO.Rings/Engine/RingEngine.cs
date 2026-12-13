@@ -33,6 +33,45 @@ internal abstract class RingEngine : IDisposable
     internal long KernelCalls;  // system calls that submit or wait
     internal long WaitTimeouts; // waits that ended on their safety timeout instead of a completion or a wake-up
     internal long WakesSent;    // wake-ups sent by other threads (one system call each)
+    internal long SubmitCalls;  // system calls that handed at least one operation to the kernel (worker threads: one per operation)
+    internal long SubmittedOps; // the operations they handed over
+    internal long RegisteredBytes;      // memory registered with the kernel now: the slab, caller blocks (RingMemory)
+    internal long RegistrationsRefused; // registrations the kernel or the engine refused (the slab at start, a caller block)
+    internal string? RefusalReason;     // why the last one was refused, in terms an operator can act on
+    internal long FileRegistrationsRefused; // files the ring could not register (Linux: every place of its table taken)
+
+    /// <summary>Ring's owner: a registration of <paramref name="bytes"/> was refused, for <paramref name="reason"/>.</summary>
+    protected void CountRefused(long bytes, string reason)
+    {
+        Volatile.Write(ref RefusalReason, $"{bytes / 1024:N0} KiB refused: {reason}");
+        Volatile.Write(ref RegistrationsRefused, RegistrationsRefused + 1);
+    }
+
+    /// <summary>Ring's owner: <paramref name="bytes"/> more (or fewer) are registered with the kernel.</summary>
+    protected void CountRegistered(long bytes) => Volatile.Write(ref RegisteredBytes, RegisteredBytes + bytes);
+
+    /// <summary>Ring's owner: the slab is registered (<paramref name="bytes"/>), counted with the rest and on its own.</summary>
+    protected void CountSlabRegistered(long bytes)
+    {
+        CountRegistered(bytes);
+        Volatile.Write(ref RegisteredSlabBytes, bytes);
+    }
+
+    internal long RegisteredSlabBytes; // the part of RegisteredBytes that is the slab (0 until it is registered)
+
+    /// <summary>The bytes of the slab while it is allocated (any thread).</summary>
+    public long SlabBytes => Volatile.Read(ref _slab) != 0 ? (long)_bufferCount * _bufferSize : 0;
+
+    /// <summary>Ring's owner: the kernel took <paramref name="operations"/> operations in one call (none: not a submission).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    protected void CountSubmitted(int operations)
+    {
+        if (operations > 0)
+        {
+            SubmitCalls++;
+            SubmittedOps += operations;
+        }
+    }
 
     protected RingEngine(int bufferCount, int bufferSize)
     {
@@ -177,6 +216,14 @@ internal abstract class RingEngine : IDisposable
     /// </summary>
     public virtual int RegisterCallerBuffer(nint address, int length) => -1;
 
+    /// <summary>Whether the slab waits for the first buffer lent to be registered (<see cref="RegisterSlabNow"/>; set by <see cref="Attach"/>).</summary>
+    public virtual bool SlabRegistrationPending => false;
+
+    /// <summary>Ring thread, before it lends its first buffer: registers the slab, if it waits for that.</summary>
+    public virtual void RegisterSlabNow()
+    {
+    }
+
     /// <summary>Whether this engine registers caller memory (any thread: set once, as the ring starts).</summary>
     public virtual bool RegistersCallerBuffers => false;
 
@@ -206,6 +253,12 @@ internal abstract class RingEngine : IDisposable
 
     /// <summary>Pops up to <c>completions.Length</c> completions; returns how many.</summary>
     public abstract int TryPopMany(Span<RingCompletion> completions);
+
+    /// <summary>
+    /// Ring thread: a call that <see cref="TryPopMany"/> makes to the kernel to fetch completions also submits what was
+    /// built (io_uring: the completions held back for this thread, DEFER_TASKRUN). Set by a ring that hosts code.
+    /// </summary>
+    public bool SubmitWhenFetching;
 
     // ---- Threads --------------------------------------------------------------------------------------
 

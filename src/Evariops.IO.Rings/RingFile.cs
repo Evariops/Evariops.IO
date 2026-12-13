@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -27,10 +28,10 @@ internal enum FlushMode
 
 /// <summary>
 /// A file driven by a <see cref="RingPool"/>. Every data operation is asynchronous and allocation-free in
-/// steady state. Called from code that lives on a ring (see <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>), an
-/// operation is built directly into that ring and its awaiter resumes inline on completion; called from any other
-/// thread, it is handed to a ring and resumes on the thread pool, or, alone on an idle ring, it is a synchronous
-/// call on the calling thread that completes before it returns.
+/// steady state. Where the code after an <c>await</c> resumes depends on the mode: code that lives on a ring (see
+/// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>) always resumes on its ring; ordinary code resumes on the ring that
+/// completed the operation while it is short, and on the thread pool otherwise (<see cref="ResumeMode.Ring"/>, the
+/// default), or always on the thread pool (<see cref="ResumeMode.ThreadPool"/>).
 /// </summary>
 /// <remarks>Opening and length changes are synchronous metadata calls, like <see cref="File.OpenHandle"/>.</remarks>
 public sealed class RingFile : IDisposable
@@ -46,13 +47,14 @@ public sealed class RingFile : IDisposable
     // open per ring on a file that stays, not on one that is read once (an open per ring and per file made a
     // 64 KiB file cost up to 31 % more than with .NET). So a file keeps one handle for its first operations, and
     // each ring opens its own after that: a file read or written a little (a small file written once from the thread
-    // pool) pays no open per ring, and one written a lot gets the measured gain. When the share mode forbids
-    // reopening, every ring uses the main handle.
+    // pool) pays no open per ring, and one written a lot gets the measured gain. "A lot" is a rate, not a count: after a
+    // count, every file of a long run ends with a handle per ring (Cadastre: 80,000), and many files each used a little
+    // read and wrote slower that way (RingPoolOptions.OwnHandlesRate). When the share mode forbids reopening, every ring
+    // uses the main handle.
     private readonly uint _access;
     private readonly uint _share;
     private readonly uint _flags;
-    private readonly bool _readOnly;
-    private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the rings have their handles
+    private int _operationsBeforeOwnHandles; // counted without care for other rings, and only until the file is hot (BecomesHot)
 
     /// <summary>Operations a file sees through its main handle before each ring opens its own (and its direct-call handles).</summary>
     private const int OwnHandlesAfter = 256;
@@ -86,7 +88,6 @@ public sealed class RingFile : IDisposable
         _access = access;
         _share = share;
         _flags = flags;
-        _readOnly = OperatingSystem.IsLinux() ? access == (uint)FileAccess.Read : (access & GENERIC_WRITE) == 0;
         _positional = IsPositional(handle);
     }
 
@@ -114,11 +115,8 @@ public sealed class RingFile : IDisposable
     {
         if (_access == 0 || ring.Pool != Pool)
             return _handle;
-        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
-        {
-            _operationsBeforeOwnHandles++; // a file used a little and closed never pays the opens
-            return _handle;
-        }
+        if (!_hot && !BecomesHot(ring.Pool.Options.OwnHandlesRate))
+            return _handle; // a file used a little, or slowly, never pays the opens
 
         nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingSlots);
         if (OperatingSystem.IsLinux())
@@ -140,6 +138,36 @@ public sealed class RingFile : IDisposable
         return opened;
     }
 
+    private bool _hot;            // the file earned the rings' own handles (counted without care for other rings, as below)
+    private bool _used;           // the file has seen OwnHandlesAfter operations, at any pace: the rings' direct calls may open their handles
+    private long _windowStart;    // when the current count of OwnHandlesAfter operations began
+
+    /// <summary>
+    /// One more operation through the main handle: true when it makes the file hot, its rings then opening their own
+    /// handles. <paramref name="rate"/> 0: after <see cref="OwnHandlesAfter"/> operations; otherwise only if they came at
+    /// <paramref name="rate"/> per second or more (the count starts again otherwise). One clock read per count.
+    /// A direct call needs only the count: a flow alone on its ring reads one block at a time, slower than any rate of a
+    /// hot file until its direct calls start, and it is the one that needs them.
+    /// </summary>
+    private bool BecomesHot(int rate)
+    {
+        int seen = ++_operationsBeforeOwnHandles;
+        if (rate > 0 && seen == 1)
+            _windowStart = Stopwatch.GetTimestamp();
+        if (seen <= OwnHandlesAfter)
+            return false;
+        if (!_used)
+            Volatile.Write(ref _used, true);
+        if (rate > 0 && Stopwatch.GetTimestamp() - _windowStart > Stopwatch.Frequency * OwnHandlesAfter / rate)
+        {
+            _operationsBeforeOwnHandles = 0;
+            return false;
+        }
+
+        _hot = true;
+        return true;
+    }
+
     /// <summary>Windows: the ring's own file object for this file.</summary>
     private nint ReopenFor(RingThread ring, nint[] handles)
     {
@@ -152,6 +180,7 @@ public sealed class RingFile : IDisposable
 
         _ringHandles![ring.Index] = reopened;
         Interlocked.Increment(ref OpenedHandles);
+        ring.Pool.AddFileHandles(1);
         return handles[ring.Index] = reopened.DangerousGetHandle();
     }
 
@@ -170,7 +199,7 @@ public sealed class RingFile : IDisposable
         // a file-system filter). Not for a file that sees few operations: until the rings open their own handles, the
         // I/O ring. A direct call counts towards that too (HandleFor), so the opens happen at a known point.
         HandleFor(ring);
-        if (_operationsBeforeOwnHandles < OwnHandlesAfter)
+        if (!_used)
             return 0;
         nint[]? handles = _directHandles;
         int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
@@ -181,31 +210,10 @@ public sealed class RingFile : IDisposable
         return handle > 0 ? handle : 0;
     }
 
-    /// <summary>
-    /// The synchronous handle of a ring for this file, for a caller that holds the ring's direct calls
-    /// (<see cref="RingThread.TryBeginCallerDirect"/>): the ring's slots are that caller's alone meanwhile. 0 when there
-    /// is none (a file that has seen few operations, as for the ring's own direct calls).
-    /// </summary>
-    internal nint CallerDirectHandleFor(RingThread ring, bool writeThrough)
-    {
-        if (!_positional)
-            return 0;
-        if (OperatingSystem.IsLinux())
-            return _access == 0 || ring.Pool != Pool ? 0 : _handle; // positional calls on any descriptor, from any thread
-        if (Volatile.Read(ref _operationsBeforeOwnHandles) < OwnHandlesAfter)
-            return 0;
-        nint[]? handles = Volatile.Read(ref _directHandles);
-        int slot = ring.Index * 2 + (writeThrough ? 1 : 0);
-        nint handle = handles is not null && slot < handles.Length ? Volatile.Read(ref handles[slot]) : 0;
-        if (handle == 0)
-            handle = OpenDirectHandle(ring, slot, writeThrough, onRing: false);
-        return handle > 0 ? handle : 0;
-    }
-
     /// <summary>Handles opened for the rings beyond the file's own (tests).</summary>
     internal int OpenedHandles;
 
-    private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough, bool onRing = true)
+    private nint OpenDirectHandle(RingThread ring, int slot, bool writeThrough)
     {
         if (_access == 0 || ring.Pool != Pool)
             return -1;
@@ -217,8 +225,7 @@ public sealed class RingFile : IDisposable
 
         uint flags = (_flags & 0xFFFF0000 & ~FILE_FLAG_OVERLAPPED) | (writeThrough ? FILE_FLAG_WRITE_THROUGH : 0);
         SafeFileHandle reopened = ReOpenFile(Handle, _access, _share, flags);
-        if (onRing)
-            ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
+        ring.ExcludeFromInline(); // the open is not the time of the continuation that issued the operation
         if (reopened.IsInvalid)
         {
             reopened.Dispose();
@@ -228,6 +235,7 @@ public sealed class RingFile : IDisposable
 
         safeHandles[slot] = reopened;
         Interlocked.Increment(ref OpenedHandles);
+        ring.Pool.AddFileHandles(1);
         nint value = reopened.DangerousGetHandle();
         Volatile.Write(ref handles[slot], value); // after the safe handle: whoever sees the value sees it
         return value;
@@ -269,9 +277,8 @@ public sealed class RingFile : IDisposable
     /// <param name="share">
     /// What other handles may do. Default: <see cref="FileShare.Read"/> for a file opened for reading,
     /// <see cref="FileShare.ReadWrite"/> for a file opened for writing. A ring can only have its own file
-    /// object when the share mode allows the file's own access, and writes through one file object serialize
-    /// in the kernel (measured with 256 writers: 484K writes/s with ReadWrite, 237K with Read).
-    /// Linux has no share modes: ignored there (every ring uses the descriptor of the file: measured as fast as one per ring).
+    /// object when the share mode allows the file's own access, and writes through one file object serialize in the
+    /// kernel (docs/design.md, Defaults). Linux has no share modes: ignored there.
     /// </param>
     /// <param name="buffered">
     /// Use the OS file cache. Default false: the cache is bypassed (FILE_FLAG_NO_BUFFERING, O_DIRECT on Linux), and
@@ -491,17 +498,33 @@ public sealed class RingFile : IDisposable
     {
         if (Interlocked.Exchange(ref _handlesClosed, 1) != 0)
             return;
+        int closed = 0;
         if (_ringHandles is { } handles)
         {
             foreach (SafeFileHandle? handle in handles)
-                handle?.Dispose();
+            {
+                if (handle is not null)
+                {
+                    handle.Dispose();
+                    closed++;
+                }
+            }
         }
 
         if (_directSafeHandles is { } direct)
         {
             foreach (SafeFileHandle? handle in direct)
-                handle?.Dispose();
+            {
+                if (handle is not null)
+                {
+                    handle.Dispose();
+                    closed++;
+                }
+            }
         }
+
+        if (closed > 0)
+            Pool.AddFileHandles(-closed); // exists: its rings opened them
 
         // Linux: each ring that registered the descriptor empties its place (the kernel keeps a reference to the file
         // until then, not to the descriptor: closing it first sends nothing to another file)
@@ -558,7 +581,7 @@ public sealed class RingFile : IDisposable
     /// (an elevated administrator), returns false when it is not available. Linux: the new range is written with
     /// zeros (FALLOC_FL_WRITE_ZEROES when the kernel and the device offer it, otherwise an actual pass of zeros,
     /// about a second per few GB): write-through writes into it then complete as a single FUA write, without
-    /// a flush or a worker thread (measured: 1.5 to 1.8 times the commits of a write followed by FlushAsync).
+    /// a flush or a worker thread (docs/guide.md, Durable writes on Linux).
     /// </summary>
     /// <remarks>
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.
@@ -663,14 +686,12 @@ public sealed class RingFile : IDisposable
             ThrowLeaseTooLong(length, ring.BufferSize);
         CheckAligned(offset, length);
 
-        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Read, offset, length, 0, lease: true) is { } direct)
-            return new ValueTask<IoLease>(direct, direct.Core.Version);
         IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
         op.WantsBuffer = true;
         return new ValueTask<IoLease>(op, Start(ring, op, onRing));
     }
 
-    /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read (short at end of file).</summary>
+    /// <summary>Reads into caller memory (zero copy). Returns the number of bytes read: short when the read crosses the end of the file, 0 when it starts at or past it.</summary>
     public ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
@@ -679,12 +700,6 @@ public sealed class RingFile : IDisposable
         {
             pin.Dispose();
             ThrowMisaligned(offset, destination.Length);
-        }
-
-        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Read, offset, destination.Length, RawMemory.Address(ref pin)) is { } direct)
-        {
-            pin.Dispose();
-            return new ValueTask<int>(direct, direct.Core.Version);
         }
 
         IoOp op = Prepare(ring, OpKind.Read, offset, destination.Length, cancellationToken, out bool onRing);
@@ -709,12 +724,6 @@ public sealed class RingFile : IDisposable
         {
             pin.Dispose();
             ThrowMisaligned(offset, source.Length);
-        }
-
-        if (MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Write, offset, source.Length, RawMemory.Address(ref pin), writeThrough: writeThrough) is { } direct)
-        {
-            pin.Dispose();
-            return new ValueTask<int>(direct, direct.Core.Version);
         }
 
         IoOp op = Prepare(ring, OpKind.Write, offset, source.Length, cancellationToken, out bool onRing);
@@ -752,10 +761,6 @@ public sealed class RingFile : IDisposable
     internal ValueTask FlushAsync(FlushMode mode, CancellationToken cancellationToken = default)
     {
         RingThread ring = Admit();
-        // A flush through the I/O ring is the synchronous call already on Windows (the kernel runs it on a worker): only
-        // Linux makes it direct, as a ring does for its own code
-        if (OperatingSystem.IsLinux() && MayCallDirect(ring, cancellationToken) && CallDirect(ring, OpKind.Flush, 0, 0, 0, flushMode: (int)mode) is { } direct)
-            return new ValueTask(direct, direct.Core.Version);
         IoOp op = Prepare(ring, OpKind.Flush, 0, 0, cancellationToken, out bool onRing);
         op.FlushMode = (int)mode;
         return new ValueTask(op, Start(ring, op, onRing));
@@ -763,8 +768,8 @@ public sealed class RingFile : IDisposable
 
     /// <summary>
     /// Reads <c>pages.Length</c> contiguous 4 KiB pages starting at <paramref name="offset"/>, each into its own
-    /// page buffer, in one operation (scatter). Measured: 16 pages read 8x faster, at 6x less CPU per page, than
-    /// 16 separate reads, and without the copy of a single large read. Unbuffered files only.
+    /// page buffer, in one operation (scatter): far cheaper than separate reads, and without the copy of a single large
+    /// read. Unbuffered files only.
     /// </summary>
     /// <param name="offset">File offset of the first page (sector-aligned).</param>
     /// <param name="pages">Destination pages: exactly 4096 bytes each and 4 KiB-aligned (slices of <see cref="RingMemory"/>).</param>
@@ -831,8 +836,8 @@ public sealed class RingFile : IDisposable
     /// Reads a range sequentially with read-ahead; chunks arrive in file order. Each chunk is valid until the next
     /// iteration. The scan reads into its own window of chunks, not into the pool's lease buffers, and its read-ahead
     /// follows the consumer: chunks grow from 128 KiB to 4 MiB, and from one to four in flight, each time the consumer
-    /// has to wait for the device (a fast consumer pays 60 µs of CPU per MiB instead of 150 with 256 KiB chunks; a slow
-    /// one keeps a quarter of a megabyte). A range of at most 1 MiB (a small file) is read in one request.
+    /// has to wait for the device: a fast consumer gets large requests, a slow one keeps little memory in flight. A range
+    /// of at most 1 MiB (a small file) is read in one request.
     /// </summary>
     /// <param name="offset">File offset of the first byte (sector-aligned for unbuffered files).</param>
     /// <param name="length">Bytes to read (default: up to the end of the file).</param>
@@ -847,31 +852,8 @@ public sealed class RingFile : IDisposable
         new(this, default, chunkSize, start, end, scan: true, cancellationToken: default);
 
     /// <summary>
-    /// A durable append-only log over [<paramref name="start"/>, <paramref name="start"/> + <paramref name="length"/>)
-    /// of this file: concurrent appends share write-through writes (group commit). See <see cref="RingLog"/>.
-    /// </summary>
-    /// <param name="start">File offset where the log starts (aligned for unbuffered files).</param>
-    /// <param name="length">Bytes the log may fill.</param>
-    /// <param name="maxBatchSize">Bytes of records one write carries at most (default 64 KiB; a multiple of 4096).</param>
-    /// <param name="maxWritesInFlight">
-    /// Writes of the log in flight at once (default 16). Measured with 256 committers of 4 KiB records on an NVMe
-    /// drive: 1 write in flight 218K commits/s, 4 518K, 16 886K (when appends still took a lock; 1.36M with 16 since).
-    /// </param>
-    internal RingLog CreateLog(long start, long length, int maxBatchSize = 64 << 10, int maxWritesInFlight = 16)
-    {
-        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(length, 0);
-        if (maxBatchSize < 4096 || maxBatchSize > 16 << 20 || (maxBatchSize & 4095) != 0)
-            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), maxBatchSize, "A batch is 4 KiB to 16 MiB, in multiples of 4096.");
-        ArgumentOutOfRangeException.ThrowIfLessThan(maxWritesInFlight, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxWritesInFlight, 1024);
-        CheckAligned(start, 0);
-        return new RingLog(this, start, length, maxBatchSize, maxWritesInFlight);
-    }
-
-    /// <summary>
-    /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings
-    /// (BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device: rewrite from
-    /// thread-pool code 11.6 GB/s with 1 ring, 12.2 with 2 or 4).
+    /// Sequential write-behind starting at <paramref name="offset"/>, in eight 1 MiB buffers spread over two rings (on
+    /// Windows, BitLocker encrypts on the submitting thread, so one ring is the bottleneck of a fast device).
     /// </summary>
     /// <param name="offset">File offset of the first byte written (sector-aligned for unbuffered files).</param>
     public RingWriter CreateWriter(long offset = 0) => new(this, offset, parallelism: 2, bufferCount: 8, bufferSize: 0);
@@ -914,89 +896,6 @@ public sealed class RingFile : IDisposable
         op.Note(IoOp.Ev.Rent);
         op.Bind(this, kind, offset, length);
         op.CancellationToken = cancellationToken;
-        return op;
-    }
-
-    // ---- Direct calls of ordinary code (RingPoolOptions.CallerDirect): the synchronous call on the caller's thread ----
-
-    /// <summary>
-    /// Not on a ring (code there makes its direct calls on its ring), nothing to cancel, and the last direct result of
-    /// this thread was read: operations issued before reading the results of the previous ones are issued together,
-    /// and must stay concurrent (<see cref="DirectGuard"/>).
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool MayCallDirect(RingThread ring, CancellationToken cancellationToken) =>
-        ring.CallerDirectEnabled && !cancellationToken.CanBeCanceled && RingThread.Current is null && DirectGuard.Clear;
-
-    /// <summary>
-    /// The synchronous call of a single operation, made on the caller's thread when the ring would have made it on its
-    /// own (<see cref="RingThread.TryBeginCallerDirect"/>). Returns the operation, completed before it is returned: its
-    /// awaiter does not suspend, and reading its result releases this thread's guard. Null: the operation goes through
-    /// the ring. A leased read takes a buffer given back to the ring and not picked up yet, or goes through the ring when
-    /// there is none.
-    /// </summary>
-    private const int DirectProbes = 4; // service rings a caller looks at for an idle one, after its last
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private IoOp? CallDirect(RingThread ring, OpKind kind, long offset, int length, nint memory, bool lease = false, bool writeThrough = false, int flushMode = 0)
-    {
-        // The ring of this thread's last direct call first (DirectGuard.LastRing): flows that each issue one operation at a
-        // time would otherwise meet on the rings of the round robin (4 such flows on 4 rings: 39.8K reads/s, against 43.9K
-        // for code that lives on the rings)
-        nint handle = 0;
-        RingThread.CallerDirectStart start = RingThread.CallerDirectStart.Refused;
-        bool dependent = DirectGuard.LastRing is not null; // this thread's last operation was a direct call
-        if (DirectGuard.LastRing is { } last && last != ring && last.Pool == Pool)
-        {
-            start = last.TryBeginCallerDirect(this, writeThrough, out handle);
-            if (start == RingThread.CallerDirectStart.Begun)
-                ring = last;
-            else
-                DirectGuard.LastRing = null; // busy now: under load, not worth a look per operation
-        }
-
-        // Then the round robin's ring, and the next ones when they are likely idle: the load leaves rings aside (Linux,
-        // adaptive rings: nobody routes to them), or this thread is a flow of direct calls looking for a ring of its own.
-        // Not for every operation under load: each look at a busy ring is a line another processor writes.
-        RingThread[] rings = Pool.Rings;
-        int probes = dependent || Pool.HasIdleRings ? DirectProbes : 1;
-        for (int attempt = 0; start != RingThread.CallerDirectStart.Begun && attempt < probes; attempt++)
-        {
-            RingThread probe = attempt == 0 ? ring : rings[(ring.Index + attempt) % rings.Length];
-            start = probe.TryBeginCallerDirect(this, writeThrough, out handle);
-            if (start == RingThread.CallerDirectStart.Begun)
-                ring = probe;
-        }
-
-        if (start != RingThread.CallerDirectStart.Begun)
-            return null;
-        DirectGuard.LastRing = ring;
-        int buffer = lease ? ring.TryTakeReturnedBuffer() : -1;
-        if ((lease && buffer < 0) || !TryAddUse(ring.Index)) // counted until the operation completes, as RingThread.Accept counts the others
-        {
-            if (buffer >= 0)
-                ring.ReleaseBuffer(buffer);
-            ring.EndCallerDirect();
-            return null;
-        }
-
-        IoOp op = ring.RentSharedOp();
-        op.Note(IoOp.Ev.Rent);
-        op.Bind(this, kind, offset, length);
-        op.UseSlot = ring.Index;
-        op.WriteThrough = writeThrough;
-        op.FlushMode = flushMode;
-        if (lease)
-        {
-            op.WantsBuffer = true;
-            op.Buffer = buffer;
-            memory = ring.BufferAddress(buffer);
-        }
-
-        (int status, int bytes) = ring.CallerDirect(kind, handle, memory, offset, length, writeThrough, flushMode);
-        ring.EndCallerDirect();
-        DirectGuard.Issued(op);
-        op.CompleteForCaller(status, bytes);
         return op;
     }
 

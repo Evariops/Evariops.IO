@@ -1,29 +1,30 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Native;
 
 namespace Evariops.IO.Rings;
 
-// The ring thread's loop: one turn takes the inbox, reaps completions, submits, then sleeps (or spins) when there
-// is nothing left to do. Also the attachment of the thread to the system, and the regulation it runs now and then.
+// The ring thread's loop: one turn takes the inbox, reaps completions, submits, then sleeps when there is nothing left
+// to do. Also the attachment of the thread to the system, and the regulation it runs now and then.
 internal sealed partial class RingThread
 {
     /// <summary>
-    /// Ring thread: samples how often it was preempted (one getrusage every 10 ms at most), then lets the pool
-    /// adapt. A ring thread that the scheduler preempts competes with other threads for the processors: the pool
-    /// must not give rings up nor spin then. True when it did more than read a few fields: a system call, the pool's
-    /// regulation, the watch of the other rings.
+    /// Ring thread: samples how long it has waited for a processor (Linux, one read of schedstat every 10 ms at most),
+    /// then lets the pool adapt and watches the other rings. True when it did more than read a few fields: a system call,
+    /// the pool's regulation, the watch of the other rings.
     /// </summary>
     private bool Regulate(long now)
     {
-        _collectionsSeen = GC.CollectionCount(0); // a collection from now on is one that an inline continuation may have sat through
-        if (_codeRing)
-            _pausedAtRegulate = GC.GetTotalPauseDuration(); // the same for a piece of ring code (RingThread.Held)
+        // The collector's pauses from now on are ones that an inline continuation or a piece of ring code may have sat
+        // through: taken off their time (RingThread.NoteOverrun, RingThread.Held)
+        _pausedAtRegulate = GC.GetTotalPauseDuration();
+        _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true); // and the compilations on this thread
         bool worked = false;
-        if (OperatingSystem.IsLinux() && now >= _nextContentionSample && Pool.Options.AdaptiveRings)
+        if (OperatingSystem.IsLinux() && now >= _nextContentionSample)
         {
-            _nextContentionSample = now + Stopwatch.Frequency / 100;
+            _nextContentionSample = now + s_contentionSampleTicks;
             SampleContention();
             worked = true;
         }
@@ -35,12 +36,21 @@ internal sealed partial class RingThread
         return worked;
     }
 
+    private static readonly long s_contentionSampleTicks = Tuning.Ticks(Tuning.ContentionSampleMilliseconds); // 10 ms
+
+    /// <summary>
+    /// Linux, every 10 ms at most: how long the thread has waited for a processor so far (a hold is qualified against
+    /// it: RingThread.Held), and for the pool's adaptation how many times it got one.
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleContention()
     {
-        long switches = Linux.InvoluntarySwitches();
-        if (switches >= 0)
-            Volatile.Write(ref _shared.Preemptions, switches);
+        long waited = Linux.RunDelayNanoseconds(_tid, out long slices);
+        Volatile.Write(ref _shared.WaitedAtSample, waited);
+        if (!Pool.Options.AdaptiveRings)
+            return;
+        Volatile.Write(ref _shared.SampledWait, waited);
+        Volatile.Write(ref _shared.SampledSlices, slices);
     }
 
     /// <summary>Time this ring has spent waiting for work, up to <paramref name="now"/> (any thread: approximate).</summary>
@@ -80,7 +90,10 @@ internal sealed partial class RingThread
         try
         {
             _engine.Attach();
+            _slabPending = _engine.SlabRegistrationPending;
+            ReportRefusals(); // the slab's registration, refused (locked memory)
             _pausedAtRegulate = GC.GetTotalPauseDuration(); // before the first piece of ring code, which may come before any regulation
+            _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
             while (true)
             {
                 if ((++Turns & 63) == 0)
@@ -167,6 +180,7 @@ internal sealed partial class RingThread
     private void AttachLinuxThread()
     {
         _tid = Linux.gettid();
+        Volatile.Write(ref _shared.WaitedAtSample, Linux.RunDelayNanoseconds(_tid)); // what a hold is qualified against (RingThread.Held)
 
         // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
         // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.
@@ -180,6 +194,14 @@ internal sealed partial class RingThread
         };
         if (nice != 0)
             Linux.setpriority(Linux.PRIO_PROCESS, (uint)_tid, nice);
+
+        if (_sliceNanoseconds > 0)
+        {
+            Marshal.SetLastPInvokeError(0);
+            int current = Linux.getpriority(Linux.PRIO_PROCESS, (uint)_tid);
+            if (current != -1 || Marshal.GetLastPInvokeError() == 0)
+                Linux.SetFairSlice(_tid, _sliceNanoseconds, current); // its nice value kept; ignored before Linux 6.12
+        }
     }
 
     private static nint OpenOwnThreadHandle()
@@ -230,12 +252,28 @@ internal sealed partial class RingThread
 
     private void Sleep()
     {
-        long t0 = Stopwatch.GetTimestamp();
-        Volatile.Write(ref _shared.IdleSince, t0);
-        WaitForWork();
-        long t1 = Stopwatch.GetTimestamp();
-        Volatile.Write(ref _shared.IdleSince, 0);
-        Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        // The last look at the completions before the wait runs the continuations it resumes: work, not a wait. Done
+        // with the ring marked as waiting, a continuation that held the ring from there was never seen held by the watch,
+        // nor routed around (a test of the held ring failed one run in a few under the load of the whole suite).
+        long t1;
+        if (_engine.PrepareSleep() && Reap() > 0)
+        {
+            t1 = Stopwatch.GetTimestamp();
+        }
+        else
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            Volatile.Write(ref _shared.IdleSince, t0);
+            WaitForWork();
+            t1 = Stopwatch.GetTimestamp();
+            // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
+            // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
+            // last watch, up to the second a sleep lasts (seen by Cadastre: holds of 985 to 998 ms, a second apart)
+            Volatile.Write(ref Turns, Turns + 1);
+            Volatile.Write(ref _shared.IdleSince, 0);
+            Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+        }
+
         if (_handedOver != _shedRunSeen)
             ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
         Regulate(t1);
@@ -245,12 +283,10 @@ internal sealed partial class RingThread
     /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and never polls for work (a
     /// ring that waits does not use a processor). The adaptive spin it had on Linux until 6 December (polling for about as
     /// long as the next event usually took) read 22 % more at 16 callers on the 50 µs test bed, for twice the CPU per read.
+    /// The engine was prepared for the sleep and the completions looked at once more (<see cref="Sleep"/>).
     /// </summary>
     private void WaitForWork()
     {
-        if (_engine.PrepareSleep() && Reap() > 0)
-            return;
-
         Sleeps++;
 
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then

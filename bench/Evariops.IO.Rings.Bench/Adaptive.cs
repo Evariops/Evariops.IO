@@ -34,7 +34,6 @@ internal static partial class Quick
             Func<RingPoolOptions, RingPoolOptions> off = o => o with { AdaptiveRings = false };
             yield return new($"adaptive.commit.dsync.off.w{writers}", $"commits · {writers} committer(s), write-through, every ring", () => Commits(writers, Commit.WriteThrough, off));
             yield return new($"adaptive.commit.dsync.rings.w{writers}", $"commits · {writers} committer(s), write-through, adaptive rings", () => Commits(writers, Commit.WriteThrough, on));
-            yield return new($"adaptive.commit.group.rings.w{writers}", $"commits · {writers} committer(s), group commit, adaptive rings", () => Commits(writers, Commit.Group, on));
         }
     }
 

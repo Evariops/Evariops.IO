@@ -99,15 +99,37 @@ internal sealed partial class RingThread
             return false;
         }
 
-        if (_engine.TryBuildCancel(_inflightFiles[op.InflightId], (nuint)op.InflightId, CancelUserData) < 0)
+        int id = op.InflightId;
+        if (_engine.TryBuildCancel(_inflightFiles[id], (nuint)id, CancelBase + (nuint)id) < 0)
             return false;
+        _cancelPending[id] = Pending;
         _cancelsInFlight++;
         return true;
     }
 
-    /// <summary>Ring thread: a cancellation completed: its place goes to an operation that waits for one.</summary>
-    private void CancelDone()
+    // An operation's id is not given to another operation while a cancellation that names it is in the kernel: the
+    // kernel looks the target up by that id (and its file) when it gets to the cancellation, which may be after the
+    // target completed (Windows IoRing; io_uring when the cancellation goes to a worker). Given meanwhile to a new
+    // operation on the same file, the id made the cancellation abort that one: a read nobody cancelled failed with
+    // ERROR_OPERATION_ABORTED (found by the endurance trial, 10 December, within ten seconds).
+    private const byte Pending = 1, Held = 2; // a cancellation names the id; and its operation has completed meanwhile
+    private readonly byte[] _cancelPending;
+
+    /// <summary>Ring thread: the operation <paramref name="id"/> completed; its id is free now, or once its cancellation completes.</summary>
+    private void FreeId(int id)
     {
+        if (_cancelPending[id] != 0)
+            _cancelPending[id] = Held;
+        else
+            _freeIds[_freeIdCount++] = id;
+    }
+
+    /// <summary>Ring thread: the cancellation of <paramref name="id"/> completed: the id is free if its operation is done, and the cancellation's place goes to an operation that waits for one.</summary>
+    private void CancelDone(int id)
+    {
+        if (_cancelPending[id] == Held)
+            _freeIds[_freeIdCount++] = id;
+        _cancelPending[id] = 0;
         _cancelsInFlight--;
         if (_cancelsWanted == 0)
             return;

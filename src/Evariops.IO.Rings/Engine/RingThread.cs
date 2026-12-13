@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Native;
@@ -17,11 +18,11 @@ namespace Evariops.IO.Rings;
 /// inline, and they issue new operations), submit everything built during the turn in one syscall, then sleep on
 /// "completion OR inbox" when there is nothing left to do (on Linux the sleep is the submission).
 /// The ring's state belongs to its thread alone; other threads reach it only through lock-free structures
-/// (the inbox, the bitmap of returned buffers, the shared stack of operations, the claim of its direct calls).
+/// (the inbox, the bitmap of returned buffers, the shared stack of operations).
 /// </remarks>
 internal sealed partial class RingThread
 {
-    private const nuint CancelUserData = 0xFFFF_FFFE; // above any in-flight id
+    private const nuint CancelBase = 0x4000_0000; // a cancellation's id: this plus its target's (above any in-flight id, below the engines' own)
     private const int CancelReserve = 8;
     private const int ReapBatch = 32;
 
@@ -35,20 +36,20 @@ internal sealed partial class RingThread
     private readonly int _depth;
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
+    private readonly long _sliceNanoseconds; // Linux: the scheduler slice the thread asks for (0: the system's)
 
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
-    private const int InlineBackoff = 100; // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time
+    private readonly long _faultyCapTicks; // the longest a method stays in the table of methods handed over (RingPoolOptions.FaultyBackoffCap)
+    private readonly int _inlineBackoff;   // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time (RingPoolOptions.InlineBackoffFactor)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
     private readonly bool _faultyByMethod; // the backoff after an overrun is the async method's, on every ring (FaultyCode)
-    private const int OverrunFactor = 4;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one)
-    private readonly long _overrunTicks;   // OverrunFactor budgets
+    private readonly long _overrunTicks;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one; Tuning.OverrunFactor)
     private readonly int _debtFactor;      // a continuation over the budget suspends inlining this many times its excess (0: no)
     private readonly int _denseOps;        // ... on a ring with more operations than this in flight or to submit
     private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
     private long _noInlineUntil;
-    private int _collectionsSeen;          // garbage collections so far, as last read by this ring
     private int _collectionsObserved;      // the same, when this ring last thought the thread pool had stopped
     private long _handedOver;              // continuations this thread handed to the thread pool (every kind)
     private long _captureStamp;            // when this ring last asked for a drainer
@@ -57,9 +58,9 @@ internal sealed partial class RingThread
     private bool _poolStalled;
 
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
-    private const int DirectAfter = 4;     // consecutive operations issued on an empty ring before going direct
+    private static readonly int DirectAfter = Tuning.DirectAfter; // consecutive operations issued on an empty ring before going direct (4)
+    private static readonly long s_directOffTicks = Tuning.Ticks(Tuning.DirectOffMilliseconds); // a slow device: no direct call for a second
     private readonly bool _directIo;       // this ring's thread makes direct calls (code rings; service rings in the inline modes)
-    private readonly bool _callerDirect;   // ordinary callers make the direct calls of this ring themselves (RingThread.Direct)
     private readonly bool _codeRing;       // hosts code started with RingPool.Run, and carries only its operations
     private readonly bool _shareFlushes;
     private readonly long _directSlowTicks; // a direct call longer than this (1 ms) sends the ring back to the I/O ring for a second
@@ -100,23 +101,27 @@ internal sealed partial class RingThread
         [FieldOffset(80)] public long Refused;         // operations refused by QueueLimit
         [FieldOffset(88)] public int Sleeping;         // 1 while the ring thread sleeps (or is about to)
         [FieldOffset(92)] public int UnconsumedDirect; // direct results not read yet: an operation issued now is not a dependent one
-        [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, spinning, in a direct call)
+        [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, or in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
-        [FieldOffset(120)] public long Preemptions;    // times the ring thread was preempted (Linux, sampled every 10 ms)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
         [FieldOffset(128)] public RingWorkItem? InboxHead;
 
-        // Direct calls of callers (RingThread.Direct, CallerDirect): written by the thread in such a call
-        [FieldOffset(192)] public int DirectClaim;      // 1 while a thread is in a direct call of this ring
-        [FieldOffset(200)] public long DirectOffUntil;  // a direct call was slow: none before this time
-        [FieldOffset(208)] public long CallerDirectOps; // single operations callers ran on their own threads
+        // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
+        // first: a hold is qualified against it (RingThread.Held)
+        [FieldOffset(208)] public long WaitedAtSample;
+
+        // Linux, adaptive rings: the same run delay and the times the thread got a processor, as of the 10 ms sample only
+        // (a pair from one read: RingPool.Regulate divides one by the other), -1 before the first
+        [FieldOffset(216)] public long SampledWait;
+        [FieldOffset(224)] public long SampledSlices;
 
         // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
         [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
-        [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report
+        [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report; on a service ring, the inline continuation running now
+        [FieldOffset(288)] public int InDirectCall;     // 1 while the ring's thread is in a direct call (it waits for the device)
         [FieldOffset(272)] public long ReportedSince;   // the start of the last piece reported while it lasted (once per piece)
         [FieldOffset(280)] public long HoldReports;     // holds reported, by whoever saw them
     }
@@ -181,6 +186,18 @@ internal sealed partial class RingThread
     private static readonly RingWorkItem s_closed = new NoOp();
     private readonly TaskCompletionSource _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private object? _lastInlined; // the state of the last inline continuation (InlineSwitches)
+
+    /// <summary>
+    /// Set by the regulation (RingPool.Regulate): several flows of ordinary code saturate this service ring while another
+    /// active ring has room, the ring of this index; -1: none. Each time the regulation asks (a new
+    /// <see cref="SpreadEpoch"/>), one flow moves there whole (RingForFlow).
+    /// </summary>
+    internal int SpreadTo = -1;
+    internal int SpreadEpoch;
+    private int _moverEpoch;
+    private object? _mover; // the flow that moves in this epoch (the state of its continuations)
+
     // counters (single writer: the ring thread)
     internal long Turns;
     internal long Sleeps;
@@ -188,6 +205,8 @@ internal sealed partial class RingThread
     internal long PartialSubmits;
     internal long Completions;
     internal long Inlined;
+    internal long InlineSwitches;         // inline continuations of another flow (state) than the one before: several flows share the ring
+    internal long Spread;                 // operations of ordinary code sent to another ring, so that their flow moves there (RingForFlow)
     internal long Shed;
     internal long InlineOverruns;
     internal long OverrunTicks;           // the time those overruns held the ring
@@ -195,14 +214,30 @@ internal sealed partial class RingThread
     internal long InlineDebts;            // continuations over the budget on a dense ring, which suspended inlining for 100 times their excess
     internal long FaultyHandOffs;         // continuations handed over because their async method overran (FaultyCode)
     internal long InlinePauses;          // long inline continuations that sat through a garbage collection: not charged
+    internal long InlineExcused;         // long inline continuations short of an overrun once compilations and waits for a processor are taken off
     internal long PoolStalls;
     internal long DirectOps;
+    internal long DirectCutoffs;          // times a slow device sent the ring's direct calls back to the I/O ring for a second
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
+
+    // Direct calls by kind (DirectKind), with their time in Stopwatch ticks (the ring is their single writer)
+    internal readonly long[] DirectCalls = new long[4];
+    internal readonly long[] DirectTicks = new long[4];
+
+    /// <summary>The kinds of direct call, in the order of <see cref="DirectKind"/> (the values of the meter's tag).</summary>
+    internal static readonly string[] DirectKindNames = ["read", "write", "write_through", "flush"];
+
+    internal static int DirectKind(OpKind kind, bool writeThrough) => kind switch
+    {
+        OpKind.Read => 0,
+        OpKind.Write => writeThrough ? 2 : 1,
+        _ => 3,
+    };
 
     /// <summary>Snapshot for stall diagnostics (racy reads, good enough to see where a ring is stuck).</summary>
     internal string DebugState =>
         $"ring {Index}: turns {Turns:N0}, sleeps {Sleeps:N0}, submits {Submits:N0} (partial {PartialSubmits}), completions {Completions:N0}, " +
-        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections not charged), debts {InlineDebts:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
+        $"inlined {Inlined:N0}, shed {Shed:N0}, overruns {InlineOverruns:N0} (and {InlinePauses:N0} collections, {InlineExcused:N0} compilations or waits for a processor not charged), debts {InlineDebts:N0}, pool stalls {PoolStalls:N0}, direct {DirectOps:N0}, " +
         $"kernel calls {KernelCalls:N0}, wake-ups {WakesSent:N0}, timeouts {WaitTimeouts:N0}, " +
         $"in flight {_engine.InFlight}, unsubmitted {_engine.Unsubmitted}, waiting for a slot {_slotWaits.Count}, for a buffer {_bufferWaits.Count}, parked flushes {_parkedFlushes}, shared flushes {SharedFlushes:N0}, " +
         $"inbox {(InboxEmpty ? "empty" : "not empty")}, buffers returned {(ReturnedBuffersEmpty ? "none" : "some")}, free ids {_freeIdCount}/{_depth}, free buffers {_freeBufferCount}/{_engine.BufferCount}, " +
@@ -225,24 +260,30 @@ internal sealed partial class RingThread
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
         _faultyByMethod = options.HandOffFaultyCode;
-        _overrunTicks = _inlineBudget * OverrunFactor;
+        _overrunTicks = (long)(_inlineBudget * Tuning.OverrunFactor);
         _debtFactor = options.InlineDebtFactor;
+        _inlineBackoff = options.InlineBackoffFactor;
+        _faultyCapTicks = options.FaultyBackoffCap <= TimeSpan.Zero ? long.MaxValue / 4 : (long)(options.FaultyBackoffCap.TotalSeconds * Stopwatch.Frequency);
         _denseOps = options.InlineDenseOps;
-        _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
+        _poolStallTicks = Tuning.Ticks(Tuning.PoolStallMilliseconds); // 1 ms
+        _shared.WaitedAtSample = -1;
+        _shared.SampledWait = -1;
+        _shared.SampledSlices = -1;
         // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
-        // service ring runs no ordinary code and must not hold its other operations behind one device: callers make their
-        // own calls on their threads. Code rings always make theirs.
+        // service ring runs no ordinary code and must not hold its other operations behind one device: no direct call (the
+        // callers' own, on their threads, blocked the thread pool's workers under load). Code rings always make theirs.
         _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
-        _callerDirect = options.DirectIo && options.CallerDirect && !codeRing && options.ExternalContinuations == ExternalContinuations.ThreadPool;
         _shareFlushes = options.ShareFlushes;
-        _directSlowTicks = Stopwatch.Frequency / 1000;
+        _directSlowTicks = Math.Max(1, Stopwatch.Frequency * options.DirectSlowMicroseconds / 1_000_000);
         _priority = options.Priority;
+        _sliceNanoseconds = options.RingSlice.Ticks * 100;
         _opsCap = 4 * _depth + 64;
         _maxRegistered = RegisteredOps(_depth);
         _ops = new IoOp[_opsCap];
 
         _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason);
+        _engine.SubmitWhenFetching = codeRing && options.SubmitWhileReaping; // a code ring's own code is all that waits behind it
         _view.Slab = (nint)_engine.Buffer(0);
         _view.BufferSize = _engine.BufferSize;
         _returnedWords = (options.Buffers + 63) / 64;
@@ -250,6 +291,7 @@ internal sealed partial class RingThread
         _inflight = new IoOp?[_depth];
         _inflightFiles = new nint[_depth];
         _freeIds = new int[_depth];
+        _cancelPending = new byte[_depth];
         for (int i = _depth - 1; i >= 0; i--)
             _freeIds[_freeIdCount++] = i;
         _freeBuffers = new int[options.Buffers];
@@ -276,6 +318,28 @@ internal sealed partial class RingThread
 
     public static RingThread? Current => t_current;
 
+    // The service ring whose ordinary code this thread runs because a penalty of the ring handed it over (ResumeMode.Ring):
+    // what it issues goes back to that ring, as it would have from the ring's thread (RingPool.RingForCaller)
+    [ThreadStatic]
+    private static RingThread? t_handedBy;
+
+    internal static RingThread? HandedBy => t_handedBy;
+
+    /// <summary>
+    /// A thread of the pool or a drainer, before a continuation that a penalty of <paramref name="ring"/> handed over
+    /// (null: any other): its next operations go to that ring. Returns what to restore after it (<see cref="LeaveHandedOver"/>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static RingThread? EnterHandedOver(RingThread? ring)
+    {
+        RingThread? outer = t_handedBy;
+        t_handedBy = ring;
+        return outer;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void LeaveHandedOver(RingThread? outer) => t_handedBy = outer;
+
     public bool IsCurrent => t_current == this;
 
     /// <summary>Operations in the kernel (read from any thread: approximate).</summary>
@@ -294,6 +358,12 @@ internal sealed partial class RingThread
     internal long KernelCalls => Volatile.Read(ref _engine.KernelCalls);
 
     internal long WakesSent => Volatile.Read(ref _engine.WakesSent);
+
+    /// <summary>System calls that handed operations to the kernel (worker threads: one per operation).</summary>
+    internal long KernelSubmissions => Volatile.Read(ref _engine.SubmitCalls);
+
+    /// <summary>The operations those calls handed over.</summary>
+    internal long SubmittedOperations => Volatile.Read(ref _engine.SubmittedOps);
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
 
@@ -335,13 +405,23 @@ internal sealed partial class RingThread
         }
     }
 
-    /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
-    internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
+    /// <summary>Linux: the ring thread's id, once it started (0 before; the benchmark reads its counters in /proc).</summary>
+    internal int ThreadId => Volatile.Read(ref _tid);
+
+    /// <summary>
+    /// Linux, adaptive rings: nanoseconds the ring thread has waited for a processor, and the times it got one, as of its
+    /// last sample (every 10 ms); -1: unknown. Any thread: the pair may straddle a sample (a moving average absorbs it).
+    /// </summary>
+    internal long SampledWait(out long slices)
+    {
+        slices = Volatile.Read(ref _shared.SampledSlices);
+        return Volatile.Read(ref _shared.SampledWait);
+    }
 
     private nint _threadHandle;
     private int _tid;
 
-    private const int CaptureAfter = 100; // stall periods (1 ms) without a start before a drainer is asked for
+    private static readonly int CaptureAfter = Tuning.CaptureAfter; // stall periods (1 ms) without a start before a drainer is asked for (100)
 
     /// <summary>The last continuations this ring handed to the thread pool (read by drainers: racy, and a carrier that was served holds nothing).</summary>
     internal readonly IPoolCarrier?[] RecentlyHandedOver = new IPoolCarrier?[64];

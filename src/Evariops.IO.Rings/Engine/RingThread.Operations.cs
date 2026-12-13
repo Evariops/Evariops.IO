@@ -24,9 +24,15 @@ internal sealed partial class RingThread
         int reaped = 0;
         IoOp?[] inflight = _inflight;
         Span<RingCompletion> batch = _reaped;
-        int n;
-        while ((n = _engine.TryPopMany(batch)) > 0)
+        while (true)
         {
+            int unsubmitted = _engine.Unsubmitted;
+            long t0 = unsubmitted > 0 && _engine.SubmitWhenFetching ? Stopwatch.GetTimestamp() : 0;
+            int n = _engine.TryPopMany(batch);
+            if (t0 != 0 && _engine.Unsubmitted < unsubmitted && _codeStamp != 0)
+                _codeStamp += Stopwatch.GetTimestamp() - t0; // the submission is not the next piece of ring code's time
+            if (n == 0)
+                break;
             reaped += n;
             for (int i = 0; i < n; i++)
             {
@@ -34,8 +40,8 @@ internal sealed partial class RingThread
                 nuint userData = cqe.UserData;
                 if (userData >= (nuint)inflight.Length)
                 {
-                    if (userData == CancelUserData)
-                        CancelDone();
+                    if (userData - CancelBase < (nuint)inflight.Length)
+                        CancelDone((int)(userData - CancelBase));
                     continue;
                 }
 
@@ -44,9 +50,9 @@ internal sealed partial class RingThread
                 if (op is null || op.InflightId != id)
                     ThrowUnexpectedCompletion(id, op);
                 inflight[id] = null;
-                _freeIds[_freeIdCount++] = id;
+                FreeId(id);
                 op.InflightId = -1;
-                Finish(op, LinuxEndOfFile(cqe.Status, cqe.Bytes, op), cqe.Bytes); // may resume an awaiter inline (and recycle op)
+                Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
         }
 
@@ -60,6 +66,8 @@ internal sealed partial class RingThread
     /// </summary>
     private void Finish(IoOp op, int status, int bytes)
     {
+        if (ReferenceEquals(op, _soloProbe))
+            SoloProbeDone(status);
         if (_abandoned && status == HRESULT_OPERATION_ABORTED && !op.CancellationToken.IsCancellationRequested)
             status = IoOp.StatusPoolDisposed; // cancelled by the stop of its pool, not by its token
         if (op.Watch is not null)
@@ -90,14 +98,13 @@ internal sealed partial class RingThread
         throw new InvalidOperationException("An I/O operation was recycled twice." + op.History());
 
     /// <summary>
-    /// A read that starts at or beyond the end of the file fails with ERROR_HANDLE_EOF on Windows and transfers
-    /// 0 bytes on Linux: the library reports the Windows error on both (a read that crosses the end stays short).
+    /// A read that starts at or beyond the end of the file transfers 0 bytes on Linux and fails with ERROR_HANDLE_EOF on
+    /// Windows: the library reports 0 bytes on both, as every read API of .NET does, so that a loop that reads until 0
+    /// ends (a read that crosses the end stays short). The one place for completions and direct calls alike.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int LinuxEndOfFile(int status, int bytes, IoOp op) =>
-        OperatingSystem.IsLinux() && status == 0 && bytes == 0 && op.Length != 0 && op.Kind is OpKind.Read or OpKind.ReadScatter
-            ? HRESULT_HANDLE_EOF
-            : status;
+    internal static int ReadAtEndIsZero(int status, OpKind kind) =>
+        status == HRESULT_HANDLE_EOF && kind is OpKind.Read or OpKind.ReadScatter ? 0 : status;
 
     /// <summary>Rents an operation for the ring thread (no lock).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -129,8 +136,6 @@ internal sealed partial class RingThread
             ThrowRecycledTwice(op);
         if (op.Direct)
             Interlocked.Decrement(ref _shared.UnconsumedDirect);
-        else
-            op.CallerGuard?.Consumed(); // its caller's direct result is read: that thread may call directly again
         op.Reset();
         if (IsCurrent)
         {
@@ -195,16 +200,18 @@ internal sealed partial class RingThread
         // An operation issued while nothing else is in flight, several times in a row, each one after the
         // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
         // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
-        // The streak saturates (a ring that runs only solo operations would otherwise wrap it after 2^31 of them). Callers
-        // read it too: on a service ring, they make the direct calls themselves (RingThread.TryBeginCallerDirect).
+        // The streak saturates (a ring that runs only solo operations would otherwise wrap it after 2^31 of them).
         if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0)
         {
             if ((_soloStreak > DirectAfter || ++_soloStreak > DirectAfter) && _directIo && TryDirect(op))
                 return Outcome.Started;
+            if (_directIo && _soloProbe is null)
+                ProbeSolo(op); // timed through the I/O ring: a slow device turns direct calls off before the first one
         }
-        else
+        else if (_soloStreak != 0)
         {
             _soloStreak = 0;
+            ForgetSoloTimes(); // the flow is not alone any more: its next streak is timed afresh
         }
 
         if (_freeIdCount == 0)

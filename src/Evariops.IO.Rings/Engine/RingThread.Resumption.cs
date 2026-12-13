@@ -36,13 +36,19 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
+    /// Ring thread, handing a continuation over: whether a penalty sends it (the ring's backoff after an overrun or a debt,
+    /// or its async method's after a block) rather than the turn's budget. Such a flow keeps its ring (RingPool.RingForCaller).
+    /// </summary>
+    internal bool InPenalty(object? state) => _inlineStamp < _noInlineUntil || (_faultyByMethod && Pool.Faulty.Holds(state, _inlineStamp));
+
+    /// <summary>
     /// Ring thread, after <see cref="TryBeginInline"/> said yes: whether the continuation's async method is in its backoff
     /// after an overrun (<see cref="FaultyCode"/>), in which case it goes to the thread pool.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsFaulty(object? state)
     {
-        if (!_faultyByMethod || !FaultyCode.Holds(state, _inlineStamp))
+        if (!_faultyByMethod || !Pool.Faulty.Holds(state, _inlineStamp))
             return false;
         FaultyHandOffs++;
         return true;
@@ -126,11 +132,24 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Ring thread: runs a continuation inline, without the ring's context (what it awaits next does not come
-    /// back here on its own), and charges its duration to the turn.
+    /// back here on its own), and charges its duration to the turn. <paramref name="flow"/> is the awaiter's own state
+    /// (its async method's box): the same for every continuation of a flow, where <paramref name="state"/> may be a
+    /// wrapper made for this one (an ExecutionContext to restore, a late completion).
     /// </summary>
-    public void RunInline(Action<object?> continuation, object? state)
+    public void RunInline(Action<object?> continuation, object? state, object? flow)
     {
         Inlined++;
+        if (!ReferenceEquals(flow, _lastInlined))
+        {
+            _lastInlined = flow;
+            InlineSwitches++;
+        }
+
+        // What runs, for the watch: a ring held by this continuation is reported with its name while it lasts
+        // (RingPool.WatchServiceRing), not only when it returns, which a deadlock never does. And which flow runs, for
+        // the operations it issues (RingForFlow)
+        object? outer = _shared.HeldBy;
+        _shared.HeldBy = flow;
         SynchronizationContext.SetSynchronizationContext(null);
         try
         {
@@ -139,6 +158,7 @@ internal sealed partial class RingThread
         finally
         {
             SynchronizationContext.SetSynchronizationContext(_context);
+            _shared.HeldBy = outer;
         }
 
         ResetThreadIfChanged();
@@ -146,7 +166,32 @@ internal sealed partial class RingThread
         long burst = now - _inlineStamp;
         _inlineStamp = now;
         if (burst > _inlineBudget)
-            NoteLong(now, burst, state);
+            NoteLong(now, burst, flow);
+    }
+
+    /// <summary>
+    /// Ring thread, an operation that ordinary code resumed inline here issues while this ring spreads its flows
+    /// (<see cref="SpreadTo"/>): the ring it spreads to for the one flow that moves in this epoch (the first one to issue
+    /// an operation), this ring for the others. The flow moved resumes there once it awaits what it issued there.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal RingThread RingForFlow()
+    {
+        object? flow = _shared.HeldBy;
+        int to = SpreadTo;
+        if (flow is null || to < 0)
+            return this;
+        int epoch = SpreadEpoch;
+        if (_moverEpoch != epoch)
+        {
+            _moverEpoch = epoch;
+            _mover = flow;
+        }
+
+        if (!ReferenceEquals(flow, _mover))
+            return this;
+        Spread++;
+        return Pool.Rings[to];
     }
 
     /// <summary>
@@ -222,7 +267,7 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// Whether this ring is waiting for work (asleep, or spinning before it sleeps): a ring that is not, and whose turns
+    /// Whether this ring is waiting for work (asleep): a ring that is not, and whose turns
     /// do not advance, is held by what it runs (any thread: approximate).
     /// </summary>
     internal bool IsWaitingForWork => Volatile.Read(ref _shared.IdleSince) != 0;
@@ -256,33 +301,46 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// A continuation held the ring for more than four budgets. If the garbage collector ran since this ring last
-    /// looked (<see cref="Regulate"/>, a few turns ago at most), the time is its pause, during which every thread
-    /// was stopped, not the continuation's. Charged, each collection suspended inlining for 100 times its pause on
-    /// every ring that was running a continuation: with a 16 to 21 ms collection eight times per second, 256 callers
-    /// read 650K blocks per second instead of 921K (p50 266 to 381 µs instead of 168 to 178).
+    /// looked (<see cref="Regulate"/>, a few turns ago at most), every thread was stopped meanwhile: a hold that stays
+    /// short of the report mark once the pauses are taken off is the collection's, not the continuation's, and is not
+    /// charged. Charged, each collection suspended inlining for 100 times its pause on every ring that was running a
+    /// continuation: with a 16 to 21 ms collection eight times per second, 256 callers read 650K blocks per second
+    /// instead of 921K (p50 266 to 381 µs instead of 168 to 178). A longer hold is charged without the pauses: until
+    /// 10 December it was forgiven whole, so that a ring held for long by code that met a collection was neither
+    /// counted, nor backed off, nor named when it returned (seen by Cadastre, under a load that allocates).
+    /// Compilations on the ring's thread, and on Linux the time it waited for a processor, are taken off too, strictly: a
+    /// continuation whose remainder is no overrun is not one (RingThread.Held, <see cref="NotTheCodes"/>).
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteOverrun(long now, long burst, object? state)
     {
-        int collections = GC.CollectionCount(0);
-        if (collections != _collectionsSeen)
+        long charged = burst - NotTheCodes(out long paused); // may take off time from before the continuation too: errs towards not charging
+        if (paused > 0)
         {
-            _collectionsSeen = collections;
             InlinePauses++;
+            if (charged < s_forgivenTicks)
+                return;
+        }
+        else if (charged <= _overrunTicks)
+        {
+            InlineExcused++; // the thread compiled, or waited for a processor: not the code's time
             return;
         }
+
+        burst = charged;
 
         InlineOverruns++;
         OverrunTicks += burst;
         MaxOverrunTicks = Math.Max(MaxOverrunTicks, burst);
+        RingEvents.Log.OrdinaryCodeOverran(Pool.Id, Index, burst * 1000.0 / Stopwatch.Frequency, state); // named, whatever its length
 
         // Held beyond the report mark (blocking code): its async method is handed over by every ring for as long as this
         // ring would have backed off, and this ring goes on running the others' code inline. Shorter, or code without a
         // key (not an async method): this ring backs off. Under a healthy load, preemptions and compilations make overruns
         // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
         // device read 3.5M blocks per second instead of 10M.
-        long until = now + burst * InlineBackoff;
-        if (!_faultyByMethod || burst < ReportTicks || !FaultyCode.TryAdd(state, now, until))
+        long until = now + burst * _inlineBackoff;
+        if (!_faultyByMethod || burst < s_faultyTicks || !Pool.Faulty.TryAdd(state, now, Math.Min(until, now + _faultyCapTicks)))
             _noInlineUntil = until;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again

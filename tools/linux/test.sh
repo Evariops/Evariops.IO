@@ -6,22 +6,26 @@
 #
 # From the copy made by sync-build.sh: tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
 #   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
+#   RUNTIME_ASYNC=1: the build compiled with runtime async (dotnet build -p:RuntimeAsync=true, net11.0 only)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
 PROJECT=tests/Evariops.IO.Rings.Tests
 FRAMEWORKS=${*:-net8.0 net10.0 net11.0}
 ENGINES=${ENGINES:-uring threads}
 FILTER=${FILTER:-}
+PROPS=()
+[ "${RUNTIME_ASYNC:-0}" = 1 ] && PROPS=(-p:RuntimeAsync=true)
 failed=0
 
 for framework in $FRAMEWORKS; do
   expected=-1
   if [ -z "$FILTER" ]; then
-    expected=$(dotnet test $PROJECT -c Release --no-build -f "$framework" --list-tests 2>&1 \
+    expected=$(dotnet test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --list-tests 2>&1 \
       | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
   fi
   for engine in $ENGINES; do
-    args=(test $PROJECT -c Release --no-build -f "$framework")
+    args=(test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --blame-hang-timeout 2m)
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
     if [ "$engine" = threads ]; then
       output=$(EVARIOPS_IO_RINGS_DISABLEIOURING=1 timeout 1200 dotnet "${args[@]}" 2>&1)

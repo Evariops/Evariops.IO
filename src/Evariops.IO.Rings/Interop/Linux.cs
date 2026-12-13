@@ -77,13 +77,6 @@ internal struct IoVec
     public nuint iov_len;
 }
 
-/// <summary>struct rusage, 144 bytes on 64-bit Linux: only ru_nivcsw (involuntary context switches) is read.</summary>
-[StructLayout(LayoutKind.Explicit, Size = 144)]
-internal struct RUsage
-{
-    [FieldOffset(136)] public long ru_nivcsw;
-}
-
 /// <summary>struct statx, 256 bytes: only the fields the library reads.</summary>
 [StructLayout(LayoutKind.Explicit, Size = 256)]
 internal struct statx_t
@@ -368,19 +361,97 @@ internal static class Linux
     [DllImport(Libc)]
     public static extern int gettid();
 
-    public const int RUSAGE_THREAD = 1;
+    [DllImport(Libc, SetLastError = true, EntryPoint = "open")]
+    private static extern unsafe int OpenUtf8(byte* path, int flags, int mode);
 
-    [DllImport(Libc)]
-    public static extern int getrusage(int who, out RUsage usage);
+    [DllImport(Libc, SetLastError = true, EntryPoint = "read")]
+    private static extern unsafe nint ReadInto(int fd, byte* buffer, nuint count);
 
-    /// <summary>Times the calling thread was preempted (involuntary context switches), or -1.</summary>
-    public static long InvoluntarySwitches() => getrusage(RUSAGE_THREAD, out RUsage usage) == 0 ? usage.ru_nivcsw : -1;
+    /// <summary>
+    /// The time thread <paramref name="tid"/> of this process has spent runnable but not running, in nanoseconds (the
+    /// second field of /proc/self/task/tid/schedstat: waiting for a processor, the cgroup's CPU quota included), or -1.
+    /// Any thread; three system calls, no allocation.
+    /// </summary>
+    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _);
+
+    /// <summary>
+    /// <see cref="RunDelayNanoseconds(int)"/>, and in <paramref name="slices"/> the times the thread got a processor (the
+    /// third field: each ends one of those waits), or -1.
+    /// </summary>
+    public static long RunDelayNanoseconds(int tid, out long slices)
+    {
+        slices = -1;
+        Span<byte> path = stackalloc byte[48];
+        "/proc/self/task/"u8.CopyTo(path);
+        int length = 16;
+        if (!tid.TryFormat(path[length..], out int digits, provider: System.Globalization.CultureInfo.InvariantCulture))
+            return -1;
+        length += digits;
+        "/schedstat\0"u8.CopyTo(path[length..]);
+        Span<byte> text = stackalloc byte[96];
+        nint read;
+        unsafe
+        {
+            int fd;
+            fixed (byte* p = path)
+                fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
+            if (fd < 0)
+                return -1;
+            fixed (byte* t = text)
+                read = ReadInto(fd, t, (nuint)text.Length);
+            close(fd);
+        }
+
+        if (read <= 0)
+            return -1;
+        ReadOnlySpan<byte> fields = text[..(int)read];
+        int space = fields.IndexOf((byte)' ');
+        if (space <= 0 || !System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out int parsed))
+            return -1;
+        ReadOnlySpan<byte> rest = fields[(space + 1 + parsed)..];
+        if (rest.Length > 1 && rest[0] == (byte)' ' && System.Buffers.Text.Utf8Parser.TryParse(rest[1..], out long count, out _))
+            slices = count;
+        return waited;
+    }
 
     public const int PRIO_PROCESS = 0;
 
     /// <summary>On Linux a "process" priority given a thread id applies to that thread only (nice is per task).</summary>
     [DllImport(Libc, SetLastError = true)]
     public static extern int setpriority(int which, uint who, int prio);
+
+    /// <summary>The nice value of a thread (PRIO_PROCESS and a thread id); -1 with an errno on failure, -1 also a valid value.</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getpriority(int which, uint who);
+
+    private static long SYS_sched_setattr => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 274 : 314; // x64 or arm64
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchedAttr // SCHED_ATTR_SIZE_VER0
+    {
+        public uint Size;
+        public uint Policy;     // SCHED_OTHER
+        public ulong Flags;
+        public int Nice;
+        public uint Priority;
+        public ulong Runtime;   // SCHED_OTHER: the slice the thread asks for (Linux 6.12 and later; ignored before)
+        public ulong Deadline;
+        public ulong Period;
+    }
+
+    /// <summary>
+    /// Thread <paramref name="tid"/> keeps the normal policy with nice value <paramref name="nice"/>, and asks the
+    /// scheduler for slices of <paramref name="nanoseconds"/> (0.1 to 100 ms). No privilege is needed, as long as the nice
+    /// value does not go down. Returns 0, or -errno.
+    /// </summary>
+    public static int SetFairSlice(int tid, long nanoseconds, int nice)
+    {
+        SchedAttr attr = new() { Size = 48, Nice = nice, Runtime = (ulong)nanoseconds };
+        unsafe
+        {
+            return syscall(SYS_sched_setattr, tid, (long)&attr, 0, 0, 0, 0) == 0 ? 0 : -Marshal.GetLastPInvokeError();
+        }
+    }
 
     // ---- futex ------------------------------------------------------------------------------------
 

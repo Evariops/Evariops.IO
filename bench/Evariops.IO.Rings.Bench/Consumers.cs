@@ -79,6 +79,12 @@ internal static partial class Quick
         yield return new("cons.mixring.sleep.ring", $"{Good} good on the rings + {Bad} consumers on the rings that sleep {HoldMs} ms",
             () => Consumers(Good, goodOnRing: true, Bad, Hold.Sleeps, badOnRing: true, HoldMs));
 
+        // ---- a few consumers that compute 150 or 300 µs after each read, short of an overrun: what the debt on a dense ring
+        // is for (4 rings crowded with flows: before it, they held their rings at every turn and halved the good consumers)
+        foreach (int micro in new[] { 150, 300 })
+            yield return new($"cons.mix.compute{micro}us.pool", $"{Good} good + {Bad} thread-pool consumers that compute {micro} µs",
+                () => Consumers(Good, false, Bad, Hold.Computes, badOnRing: false, micro / 1000.0));
+
         // ---- many bad consumers with short holds: a quarter of the callers block 5 ms after each read
         yield return new("cons.storm.sleep5.pool", $"{Good} good + 16 thread-pool consumers that sleep 5 ms",
             () => Consumers(Good, false, 16, Hold.Sleeps, badOnRing: false, 5));
@@ -97,7 +103,7 @@ internal static partial class Quick
     /// <paramref name="bad"/> consumers that hold their thread <paramref name="holdMs"/> after each read, wherever
     /// that read resumed them. The bad ones start with the measure, so that the window shows their first holds too.
     /// </summary>
-    private static Setup Consumers(int good, bool goodOnRing, int bad, Hold hold, bool badOnRing, int holdMs, bool countBad = false)
+    private static Setup Consumers(int good, bool goodOnRing, int bad, Hold hold, bool badOnRing, double holdMs, bool countBad = false)
     {
         Api api = goodOnRing ? Api.RingOnRing : Api.Ring;
         Client client = Client.Open(api, tweak: o => o with { Rings = 4 });
@@ -160,7 +166,7 @@ internal static partial class Quick
         };
     }
 
-    private static async Task BadConsumer(Workload load, RingFile file, SafeFileHandle? synchronous, Hold hold, int holdMs, int index, long[] stats, bool counted)
+    private static async Task BadConsumer(Workload load, RingFile file, SafeFileHandle? synchronous, Hold hold, double holdMs, int index, long[] stats, bool counted)
     {
         var random = new Random(1000 + index);
         using RingMemory memory = RingMemory.Allocate(Small);
@@ -188,14 +194,14 @@ internal static partial class Quick
                     Burn(TimeSpan.FromMilliseconds(holdMs));
                     break;
                 case Hold.Sleeps:
-                    Thread.Sleep(holdMs);
+                    Thread.Sleep((int)holdMs);
                     break;
                 case Hold.Waits:
-                    never.Wait(holdMs);
+                    never.Wait((int)holdMs);
                     break;
                 case Hold.ReadsSynchronously:
                 {
-                    long until = Stopwatch.GetTimestamp() + holdMs * Stopwatch.Frequency / 1000;
+                    long until = Stopwatch.GetTimestamp() + (long)(holdMs * Stopwatch.Frequency / 1000);
                     while (Stopwatch.GetTimestamp() < until)
                         RandomAccess.Read(synchronous!, memory.GetSpan(), s_offsets[random.Next(s_offsets.Length)]);
                     break;

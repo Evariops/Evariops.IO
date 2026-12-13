@@ -80,10 +80,12 @@ internal sealed class ScanWindow
     private readonly int[] _free;
     private int _freeCount;
     private int _freed;
+    private readonly RingPool? _owner; // counts the window's memory (RingPool.NativeBytes)
 
-    public ScanWindow(int count)
+    public ScanWindow(int count, RingPool? owner = null)
     {
         Count = count;
+        _owner = owner;
         _memory = new nint[count];
         _capacity = new int[count];
         _managers = new NativeMemoryManager?[count];
@@ -127,6 +129,7 @@ internal sealed class ScanWindow
         slot = _free[--_freeCount];
         if (_capacity[slot] < size)
         {
+            _owner?.AddNativeBytes(size - _capacity[slot]);
             RawMemory.AlignedFree(_memory[slot]);
             _memory[slot] = LargeBuffers.Allocate((nuint)size);
             _capacity[slot] = size;
@@ -142,6 +145,7 @@ internal sealed class ScanWindow
     {
         if (Interlocked.Exchange(ref _freed, 1) != 0)
             return;
+        _owner?.AddNativeBytes(-Bytes);
         for (int i = 0; i < _memory.Length; i++)
         {
             RawMemory.AlignedFree(_memory[i]);

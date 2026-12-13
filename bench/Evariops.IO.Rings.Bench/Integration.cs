@@ -337,11 +337,18 @@ internal static partial class Quick
     {
         long allocated = 0, ops = 1;
         var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
+        long[]? perFlowBefore = null;
+        string? fairness = null;
+        Activation acted = default;
         return new Setup(() =>
         {
             long allocated0 = GC.GetTotalAllocatedBytes();
             load.Measuring = true;
+            s_trace?.Mark("measure");
+            Activation actedBefore = Activation.Of(s_currentPool);
             long before = load.Total();
+            if (load.Counts.Length >= 8 * 1000)
+                perFlowBefore = (long[])load.Counts.Clone(); // thousands of flows: how evenly the window served them
             beforeSleep?.Invoke();
             if (finished is null)
             {
@@ -357,6 +364,24 @@ internal static partial class Quick
             afterSleep?.Invoke();
             long n = load.Total() - before;
             load.Measuring = false;
+            s_trace?.Mark("end");
+            acted = Activation.Of(s_currentPool) - actedBefore;
+            if (perFlowBefore is not null)
+            {
+                long[] done = new long[perFlowBefore.Length / 8];
+                for (int f = 0; f < done.Length; f++)
+                    done[f] = Volatile.Read(ref load.Counts[f * 8]) - perFlowBefore[f * 8];
+                Array.Sort(done);
+                long At(double q) => done[Math.Min(done.Length - 1, (int)(q * done.Length))];
+                fairness = $"           operations per flow in the window: min {done[0]}, p1 {At(0.01)}, p10 {At(0.10)}, median {At(0.5)}, p90 {At(0.90)}, p99 {At(0.99)}, max {done[^1]}; flows served none: {done.Count(d => d == 0):N0}";
+                if (s_currentPool is { } pool)
+                {
+                    int[] waiting = pool.AllRings.Select(r => r.Waiting).Order().ToArray();
+                    int[] inFlight = pool.AllRings.Select(r => r.InFlight).Order().ToArray();
+                    RingPoolStatistics now = pool.GetStatistics();
+                    fairness += $"; thread pool pending {ThreadPool.PendingWorkItemCount:N0}; waiting in the rings {waiting.Sum():N0} (per ring min {waiting[0]:N0}, median {waiting[waiting.Length / 2]:N0}, max {waiting[^1]:N0}), in flight {inFlight.Sum():N0}; handed over {100.0 * now.HandedOverContinuations / Math.Max(1, now.HandedOverContinuations + now.InlineContinuations):F0} %, faulty methods {pool.Faulty.Count()}, held rings {pool.HeldServiceRings}";
+                }
+            }
             allocated = GC.GetTotalAllocatedBytes() - allocated0;
             ops = Math.Max(unit > 0 ? n / unit : n, 1);
             if (unit > 0)
@@ -366,12 +391,17 @@ internal static partial class Quick
         {
             s_allocatedPerOp = allocated / (double)ops;
             latency.Merge(load.MergedLatency());
+            if (fairness is not null)
+                Console.WriteLine(fairness);
             if (s_currentPool is { } current)
             {
                 Console.WriteLine($"           {string.Join(" | ", current.DebugState.Split('\n').Take(1).Select(l => System.Text.RegularExpressions.Regex.Match(l, @"ring \d+:.*?pool stalls [\d,]+").Value))}");
+                // How the operations spread over the rings: flows that stay on the ring where they resume can gather on a few
+                double all = Math.Max(1, current.AllRings.Sum(r => (double)r.Completions));
+                Console.WriteLine($"           completions by ring: {string.Join(", ", current.AllRings.Where(r => r.Completions * 100 >= all).OrderByDescending(r => r.Completions).Select(r => $"{(r.IsCodeRing ? "c" : "")}{r.Index} {r.Completions / all:P0}"))}, spread {current.AllRings.Sum(r => r.Spread):N0}");
                 RingPoolStatistics s = current.GetStatistics();
                 double ops = Math.Max(1, s.Operations);
-                long preemptions = current.AllRings.Sum(r => r.Preemptions);
+                long preemptions = OperatingSystem.IsLinux() ? current.AllRings.Sum(r => ProcStat.Preemptions(r.ThreadId)) : 0;
                 double continuations = Math.Max(1, s.InlineContinuations + s.HandedOverContinuations);
                 RecordCounters(new()
                 {
@@ -385,6 +415,7 @@ internal static partial class Quick
                     ["InlineOverruns"] = s.InlineOverruns,
                     ["ThreadPoolStalls"] = s.ThreadPoolStalls,
                     ["InlinePauses"] = current.AllRings.Sum(r => r.InlinePauses),
+                    ["InlineExcused"] = current.AllRings.Sum(r => r.InlineExcused),
                     ["Drainers"] = PoolContinuations.Captures,
                     ["Drained"] = PoolContinuations.Drained,
                     ["ActiveRings"] = s.ActiveRings,
@@ -393,9 +424,19 @@ internal static partial class Quick
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
                     ["SharedFlushesPerOp"] = current.AllRings.Sum(r => r.SharedFlushes) / ops,
+                    // What the mechanisms did in the window (activation, docs/design.md "Every mechanism"): a mechanism that never
+                    // acted in a case says nothing of its threshold there. The counters above run from the pool's creation.
+                    ["Regulations"] = acted.Regulations,
+                    ["ContendedShare"] = acted.Contended / Math.Max(1.0, acted.Regulations),
+                    ["WindowRingChanges"] = acted.RingChanges,
+                    ["FlowMoves"] = acted.FlowMoves,
+                    ["SpreadOps"] = acted.SpreadOps,
+                    ["InlineDebts"] = acted.InlineDebts,
+                    ["FaultyHandOffs"] = acted.FaultyHandOffs,
+                    ["DirectCutoffs"] = acted.DirectCutoffs,
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
-                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
+                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}; in the window {acted.RingChanges} changes, contended in {acted.Contended}/{acted.Regulations} regulations, {acted.FlowMoves} flows moved), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
             }
             using Process self = Process.GetCurrentProcess();
             Console.WriteLine($"           p99.9 {latency.PercentileMicroseconds(99.9):N0} µs, max {latency.PercentileMicroseconds(100):N0} µs | " +
@@ -403,6 +444,47 @@ internal static partial class Quick
             await cleanup();
         }, latency);
     }
+
+    /// <summary>What the adaptive mechanisms of a pool have done since it was created; the window reports a difference.</summary>
+    private readonly record struct Activation(long Regulations, long Contended, long RingChanges, long FlowMoves, long SpreadOps,
+        long InlineDebts, long FaultyHandOffs, long DirectCutoffs)
+    {
+        public static Activation Of(RingPool? pool) => pool is null ? default : new(
+            Volatile.Read(ref pool.Regulations), Volatile.Read(ref pool.ContendedRegulations), Volatile.Read(ref pool.ActiveRingChanges),
+            Volatile.Read(ref pool.FlowMoves), pool.AllRings.Sum(r => r.Spread), pool.AllRings.Sum(r => r.InlineDebts),
+            pool.AllRings.Sum(r => r.FaultyHandOffs), pool.AllRings.Sum(r => Volatile.Read(ref r.DirectCutoffs)));
+
+        public static Activation operator -(Activation a, Activation b) => new(a.Regulations - b.Regulations,
+            a.Contended - b.Contended, a.RingChanges - b.RingChanges, a.FlowMoves - b.FlowMoves, a.SpreadOps - b.SpreadOps,
+            a.InlineDebts - b.InlineDebts, a.FaultyHandOffs - b.FaultyHandOffs, a.DirectCutoffs - b.DirectCutoffs);
+    }
+
+    /// <summary>
+    /// The adaptive rings (Linux) start with every ring active and take one away per period (20 ms): from 32 rings to 2,
+    /// 600 ms. A window opened as the workload started measured that descent too (16 flows: a fifth of a 3 s window).
+    /// It opens once the count of active rings has not moved for 100 ms, 1.5 s after the case was set up at most (RunCase).
+    /// EVARIOPS_IO_RINGS_BENCH_NOSETTLE=1: at once, as before (an A/B against a build without this wait).
+    /// </summary>
+    internal static void SettleRings()
+    {
+        if (s_currentPool is not { } pool || !pool.Options.AdaptiveRings || pool.RingCount < 2 || s_noSettle)
+            return;
+        long start = Stopwatch.GetTimestamp(), since = start, changes = Volatile.Read(ref pool.ActiveRingChanges);
+        while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(1.5) && Stopwatch.GetElapsedTime(since) < TimeSpan.FromMilliseconds(100))
+        {
+            Thread.Sleep(5);
+            long now = Volatile.Read(ref pool.ActiveRingChanges);
+            if (now != changes)
+            {
+                changes = now;
+                since = Stopwatch.GetTimestamp();
+            }
+        }
+
+        s_trace?.Mark("settled");
+    }
+
+    private static readonly bool s_noSettle = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_NOSETTLE") == "1";
 
     // =============================================================================================
     // Asynchronous callers

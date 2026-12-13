@@ -104,6 +104,7 @@ internal sealed class UringEngine : RingEngine
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _ioWorkers = options.IoWorkersPerRing;
         _registerBuffers = options.RegisteredBuffers;
+        _lazySlab = options.LazySlab;
         try
         {
             if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
@@ -253,7 +254,7 @@ internal sealed class UringEngine : RingEngine
         "io_uring (SINGLE_ISSUER | DEFER_TASKRUN"
         + ((_setupFlags & IORING_SETUP_NO_SQARRAY) != 0 ? ", NO_SQARRAY" : "")
         + (_ringRegistered ? ", registered ring" : "")
-        + (_buffersPerChunk > 0 ? ", registered buffers" : "")
+        + (_buffersPerChunk > 0 || _slabPending ? ", registered buffers" : "") // pending: at the first buffer lent
         + (_multishotWake ? "" : ", eventfd read") + ")";
 
     /// <summary>The ring submits in the same system call as it sleeps: one call per cycle instead of two.</summary>
@@ -328,12 +329,19 @@ internal sealed class UringEngine : RingEngine
     /// </summary>
     public override int RegisterFile(int fd)
     {
-        if (_fileFree is null || _fileFreeCount == 0)
+        if (_fileFree is null)
             return -1;
+        if (_fileFreeCount == 0)
+        {
+            FileRegistrationsRefused++; // every place taken: the file's operations name its descriptor, as before
+            return -1;
+        }
+
         int index = _fileFree[--_fileFreeCount];
         if (UpdateFile(index, fd) == 1)
             return index;
         _fileFree[_fileFreeCount++] = index;
+        FileRegistrationsRefused++;
         return -1;
     }
 
@@ -388,19 +396,79 @@ internal sealed class UringEngine : RingEngine
         }
 
         int slabRegions = chunks;
+        long slabBytes = (long)BufferCount * BufferSize;
+        if (_lazySlab && chunks > 0)
+        {
+            // The slab's places stay empty until the ring lends its first buffer (RegisterSlabNow): an application that
+            // never leases (it reads into its own memory) pins no slab, and keeps its locked memory for its own blocks
+            _slabTable = table[..chunks];
+            _slabPerChunk = perChunk;
+            for (int c = 0; c < chunks; c++)
+                table[c] = default;
+            if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
+                return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
+            _slabPending = true;
+            InitCallerSlots(chunks);
+            return;
+        }
+
         if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
         {
+            int errno = Marshal.GetLastPInvokeError();
             slabRegions = 0;
+            if (chunks > 0)
+                CountRefused(slabBytes, $"the ring's buffers: {RegistrationFailure(errno)}");
             if (chunks == 0 || io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan(chunks)) != 0)
                 return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
         }
+        else if (chunks > 0)
+        {
+            CountSlabRegistered(slabBytes);
+        }
 
         _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
+        InitCallerSlots(slabRegions);
+    }
+
+    /// <summary>The places of caller memory, after the <paramref name="slabRegions"/> places of the slab.</summary>
+    private void InitCallerSlots(int slabRegions)
+    {
+        _callerLengths = new int[slabRegions + CallerSlots];
         int[] free = new int[CallerSlots];
         for (int i = 0; i < CallerSlots; i++)
             free[i] = slabRegions + CallerSlots - 1 - i; // the lowest index on top
         _callerFreeCount = CallerSlots;
         _callerFree = free;
+    }
+
+    private readonly bool _lazySlab;
+    private bool _slabPending;     // the slab's places are empty until the first lent buffer (RegisterSlabNow)
+    private IoVec[]? _slabTable;   // the slab's regions, to register then
+    private int _slabPerChunk;
+
+    public override bool SlabRegistrationPending => _slabPending;
+
+    /// <summary>Ring thread, before it lends its first buffer: the slab's regions go into their empty places.</summary>
+    public override void RegisterSlabNow()
+    {
+        if (!_slabPending || _slabTable is not { } regions)
+            return;
+        _slabPending = false;
+        long slabBytes = (long)BufferCount * BufferSize;
+        for (int c = 0; c < regions.Length; c++)
+        {
+            int r = UpdateBuffer(c, regions[c].iov_base, (int)regions[c].iov_len);
+            if (r != 1)
+            {
+                for (int done = 0; done < c; done++)
+                    UpdateBuffer(done, 0, 0); // all or nothing: a slab half registered would mix fixed and plain reads
+                CountRefused(slabBytes, $"the ring's buffers: {RegistrationFailure(-r)}");
+                return;
+            }
+        }
+
+        CountSlabRegistered(slabBytes);
+        _buffersPerChunk = _slabPerChunk; // from now on, reads into the slab name their region (READ_FIXED)
     }
 
     /// <summary>
@@ -409,12 +477,31 @@ internal sealed class UringEngine : RingEngine
     /// </summary>
     public override int RegisterCallerBuffer(nint address, int length)
     {
-        if (_callerFree is null || _callerFreeCount == 0 || length <= 0)
+        if (_callerFree is null || length <= 0)
             return -1;
+        if (_callerFreeCount == 0)
+        {
+            CountRefused(length, $"no place left: a ring registers {CallerSlots:N0} blocks of caller memory at most (allocate one RingMemory and use slices of it)");
+            return -1;
+        }
+
+        if (length > MaxRegisteredRegion)
+        {
+            CountRefused(length, "a block over 1 GiB, the kernel's limit for one registered region");
+            return -1;
+        }
+
         int index = _callerFree[--_callerFreeCount];
-        if (UpdateBuffer(index, address, length) == 1)
+        int r = UpdateBuffer(index, address, length);
+        if (r == 1)
+        {
+            _callerLengths![index] = length;
+            CountRegistered(length);
             return index;
+        }
+
         _callerFree[_callerFreeCount++] = index;
+        CountRefused(length, RegistrationFailure(-r));
         return -1;
     }
 
@@ -423,8 +510,17 @@ internal sealed class UringEngine : RingEngine
         if (_callerFree is null || _fd < 0)
             return; // the ring closed: its table went with it
         UpdateBuffer(index, 0, 0); // an empty entry again: the kernel lets the pages go once no operation uses them
+        CountRegistered(-_callerLengths![index]);
+        _callerLengths[index] = 0;
         _callerFree[_callerFreeCount++] = index;
     }
+
+    private int[]? _callerLengths; // the length registered at each index of the table (0: empty), for the count of registered bytes
+
+    /// <summary>Why the kernel refused a registration, in terms an operator can act on.</summary>
+    private static string RegistrationFailure(int errno) => errno == ENOMEM
+        ? $"the locked-memory limit (RLIMIT_MEMLOCK is {MemlockLimit()}): raise it (systemd LimitMEMLOCK=, docker --ulimit memlock=, ulimit -l) or grant CAP_IPC_LOCK"
+        : $"the kernel refused it: {ErrorMessage(errno)}";
 
     /// <summary>Replaces entry <paramref name="index"/> of the table: the count of entries updated (1), or -errno.</summary>
     private int UpdateBuffer(int index, nint address, int length)
@@ -558,7 +654,9 @@ internal sealed class UringEngine : RingEngine
     private unsafe void Submitted(int r)
     {
         // What the kernel has not taken yet, read from the ring itself rather than counted: it cannot drift.
+        int before = _unsubmitted;
         _unsubmitted = (int)(_sqLocalTail - Volatile.Read(ref *_sqHead));
+        CountSubmitted(before - _unsubmitted); // a submission in a call that also sleeps or reaps counts too
         if (r == -ETIME)
             return;
         if (r < 0 && r is not (-EAGAIN or -EBUSY or -EINTR))
@@ -583,10 +681,14 @@ internal sealed class UringEngine : RingEngine
 
     /// <summary>
     /// User mode: reads the queue's tail once and publishes its head once. One system call when the queue is empty
-    /// and the kernel holds completions back for this thread (DEFER_TASKRUN). That call does not submit what was
-    /// built: it runs between the continuations of a turn, and a submission there (tens of µs for a few dozen
-    /// requests) ate the turn's inline budget: 22 % of the continuations went to the thread pool instead of 0.02 %.
+    /// and the kernel holds completions back for this thread (DEFER_TASKRUN). On a service ring that call does not
+    /// submit what was built: it runs between the continuations of a turn, and a submission there (tens of µs for a few
+    /// dozen requests) ate the turn's inline budget: 22 % of the continuations went to the thread pool instead of 0.02 %.
+    /// On a code ring it does (<see cref="RingEngine.SubmitWhenFetching"/>): otherwise, while the completions of a deep
+    /// flow kept coming, what their continuations issued waited for the turn to end and the device ran dry.
     /// </summary>
+    private static readonly int FetchSubmitBatch = Tuning.FetchSubmitBatch; // 16
+
     public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {
         uint head = *_cqHead;
@@ -595,7 +697,10 @@ internal sealed class UringEngine : RingEngine
         {
             if (!_taskrunFlag || (Volatile.Read(ref *_sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0)
                 return 0;
-            Submitted(Enter(0, 0, IORING_ENTER_GETEVENTS));
+            // A code ring also submits there a batch that pays for its call, once the device holds no more of its
+            // operations than wait to be submitted
+            bool submit = SubmitWhenFetching && _unsubmitted >= FetchSubmitBatch && _unsubmitted >= _inFlight - _unsubmitted;
+            Submitted(Enter(submit ? (uint)_unsubmitted : 0, 0, IORING_ENTER_GETEVENTS));
             tail = Volatile.Read(ref *_cqTail);
         }
 

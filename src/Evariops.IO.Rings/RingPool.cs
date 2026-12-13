@@ -68,18 +68,22 @@ internal enum ExternalContinuations
 public sealed record RingPoolOptions
 {
     /// <summary>
-    /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32. The kernel
-    /// path of an I/O costs several µs, so throughput scales with rings, not with queue depth (measured from
-    /// thread-pool callers on 16 cores / 32 threads: 881K reads/s with 16 rings, 1.10M with 32, at the same
-    /// CPU per read). An idle ring costs a sleeping thread.
+    /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32: the kernel path of an
+    /// I/O costs several microseconds, so throughput scales with rings rather than with queue depth. An idle ring costs a
+    /// sleeping thread. Use fewer when the application computes beside its I/O (docs/guide.md). At most 64.
     /// </summary>
     public int Rings { get; init; }
 
     /// <summary>
+    /// The pool marks the rings that ordinary code holds with one bit each, in a 64-bit word, to route new callers
+    /// around them: beyond 64 rings, a held ring would be neither marked nor avoided.
+    /// </summary>
+    internal const int MaxRings = 64;
+
+    /// <summary>
     /// Maximum operations a ring keeps in the kernel; the rest wait their turn in the ring, first in first out.
-    /// Default 64. Deeper queues did not add throughput on a fast NVMe (a ring is bound by its thread: 142K
-    /// reads/s from depth 32 to 128) and made overload worse (4096 callers: p99 of 29 ms at 32, 48 ms at 128,
-    /// 123 ms at 256). Raise it for devices with a latency of a millisecond or more.
+    /// Default 64: deeper queues add no throughput on a fast drive and lengthen the tail under overload
+    /// (docs/design.md, Defaults). Raise it for devices with a latency of a millisecond or more.
     /// </summary>
     public int Depth { get; init; } = 64;
 
@@ -88,8 +92,8 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Ring-owned buffers per ring, the memory behind leases: how many leases a ring can have out at once.
-    /// Default 32 (16 to 128 measured the same; with 8, callers wait for buffers). Their pages are only
-    /// committed when first used.
+    /// Default 32 (docs/design.md, Defaults). Their pages are only committed when first used. Set 0 if you never
+    /// lease a buffer.
     /// </summary>
     public int Buffers { get; init; } = 32;
 
@@ -97,7 +101,7 @@ public sealed record RingPoolOptions
     /// Admission control: operations that may wait for one ring, beyond the <see cref="Depth"/> it keeps in
     /// the kernel. An operation issued while that many already wait is refused with
     /// <see cref="RingOverloadedException"/> instead of queued. Default 0: no limit, every operation waits its
-    /// turn (100,000 waiting callers cost about 20 MB and no throughput, but each waits 100 ms). With a limit,
+    /// turn, and the wait grows with the backlog (docs/design.md, Defaults). With a limit,
     /// the latency of what is accepted stays near (Depth + QueueLimit) / throughput of a ring. Scans and
     /// writers are not subject to it: their windows bound them.
     /// </summary>
@@ -109,8 +113,7 @@ public sealed record RingPoolOptions
     /// long is moved to the thread pool and reported, after it held that ring once (docs/guide.md, "Where your code
     /// runs"). <see cref="ResumeMode.ThreadPool"/>: always on the thread pool, as .NET's own file I/O does; no caller can
     /// then delay another, and code that waits synchronously for an operation of this pool cannot deadlock a ring; each
-    /// completion costs a thread hop: measured, 29 % fewer reads at 256 callers on Windows (NVMe), 14 % to 18 % on Linux,
-    /// about 40 % at 16 callers on a device that answers at once. <see cref="RingPool.Shared"/> uses the default: to
+    /// completion costs a thread hop (what it costs: docs/design.md, Defaults). <see cref="RingPool.Shared"/> uses the default: to
     /// choose, create a pool and pass it to <see cref="RingFile.Open"/>. Code started with
     /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its own ring, in both modes.
     /// </summary>
@@ -124,6 +127,19 @@ public sealed record RingPoolOptions
     /// 50 µs of CPU per block: p99 of 3.3 vs 8.5 ms; no difference on an idle machine).
     /// </summary>
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
+
+    /// <summary>
+    /// Linux 6.12 and later: the scheduler slice a ring thread asks for (zero: the system's, 2.8 ms here). No privilege is
+    /// needed, unlike a higher priority (nice below 0, refused to an ordinary user): a thread with a shorter slice than the
+    /// running one preempts it when it wakes, and a ring wakes at each completion. Bare metal, ordinary user: 64 callers next
+    /// to a busy thread pool 754K → 1.03M reads/s at 30 instead of 42 µs of CPU per read; 256 flows next to two busy loops per
+    /// processor 1.02M → 1.57M (a thread per flow: 1.50M); 0.1 ms read 2 % more there and cost 30 % more CPU per read with
+    /// 20 µs of work after each; nothing changed on an idle machine nor under a CPU quota. One loss: 256 writers resumed
+    /// on the thread pool (ResumeMode.ThreadPool), which keep 26 processors busy, write 1.48M instead of 1.92M blocks per
+    /// second (0.5 ms: 1.78M, 1 ms: 1.84M); in that mode a busy thread pool reads 218K instead of 67K (0.5 ms: 123K, 1 ms:
+    /// 72K), and the default mode loses nothing at 200 µs.
+    /// </summary>
+    internal TimeSpan RingSlice { get; init; } = TimeSpan.FromMicroseconds(200);
 
     /// <summary>
     /// Measurements only: ordinary code resumes inline on the ring, always, without budget nor protection (the code moves
@@ -156,13 +172,11 @@ public sealed record RingPoolOptions
     internal bool DirectIo { get; init; } = true;
 
     /// <summary>
-    /// Direct calls of ordinary code (<see cref="DirectIo"/>): a caller that is not on a ring makes the synchronous call
-    /// on its own thread; service rings make none. The ring is never held by a device, and the result needs no thread
-    /// hop: with 1 and 16 callers, 10.8-11.0K and 171-174K reads/s at 26-30 and 18-20 µs per read, against 9.1-9.4K
-    /// and 137-141K at 68-72 and 40-44 µs when the ring makes the call and hands the continuation over. Code that lives
-    /// on a ring makes the call on its ring's thread.
+    /// A direct call, or a single operation of a flow alone on its ring through the I/O ring, slower than this sends the
+    /// ring's flows through the I/O ring for a second: a slow device must not hold the ring. Internal: tests (1 µs makes
+    /// every device slow).
     /// </summary>
-    internal bool CallerDirect { get; init; } = true;
+    internal int DirectSlowMicroseconds { get; init; } = 1000;
 
     /// <summary>
     /// Each ring registers its buffers with the kernel when it starts (pinned once, instead of for every operation that
@@ -170,6 +184,13 @@ public sealed record RingPoolOptions
     /// (locked memory) does without. Internal: on by default, off for A/B measurements.
     /// </summary>
     internal bool RegisteredBuffers { get; init; } = true;
+
+    /// <summary>
+    /// Linux: a ring registers its slab when it lends its first buffer (a lease, a read of many blocks) rather than when it
+    /// starts, so that an application that reads only into its own memory pins no slab (2 MiB of locked memory per ring by
+    /// default) and keeps the locked-memory limit for its own blocks. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool LazySlab { get; init; } = true;
 
     /// <summary>Bytes a scan keeps in flight ahead of its consumer (between 4 and 32 requests, whatever the chunk size).</summary>
     internal int ScanReadAhead { get; init; } = 8 << 20;
@@ -187,6 +208,18 @@ public sealed record RingPoolOptions
     internal int InlineDebtFactor { get; init; } = 100;
 
     /// <summary>
+    /// An overrun of d suspends inlining for this many times d (the ring's, or the async method's on every ring after a
+    /// hold of 25 ms or more). Internal: for A/B measurements.
+    /// </summary>
+    internal int InlineBackoffFactor { get; init; } = 100;
+
+    /// <summary>
+    /// The longest an async method stays handed over by every ring after a hold (zero: 100 times the hold, however
+    /// long). Internal: for A/B measurements.
+    /// </summary>
+    internal TimeSpan FaultyBackoffCap { get; init; }
+
+    /// <summary>
     /// Adaptive: the debt applies on a ring with more operations than this in flight or to submit, which wait behind a long
     /// continuation. With a threshold of 12, the same load on 16 rings lost 9 % of its reads (backoffs handed over flows
     /// that waited for nobody); with 16, nothing changed there, nor under a healthy load.
@@ -199,8 +232,29 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool HandOffFaultyCode { get; init; } = true;
 
+    /// <summary>
+    /// Each ring opens its own handle of a file (Windows) or registers it (Linux) once the file has seen 256 operations at
+    /// this rate or more, in operations per second (0: after its first 256 operations, whatever their pace). Windows,
+    /// 32 rings, 128 callers: after 256 operations, 2,048 files read at random cost 80,000 handles and read 776K blocks/s
+    /// at 31.5 µs of CPU each; at 25,600/s none of them earns its handles, 978K at 23.5 µs; written at random, 431K at
+    /// 51 µs against 551K at 36.5 µs. A single file read or written by 256 flows still gets them at once. Internal: for
+    /// A/B measurements.
+    /// </summary>
+    internal int OwnHandlesRate { get; init; } = 25_600;
+
     /// <summary>Operations built in a turn that trigger an early submission. 0 = Depth / 2 (32 and 128 measured the same, 4 costs 4 %).</summary>
     internal int SubmitBatch { get; init; }
+
+    /// <summary>
+    /// Linux, code rings: the call that fetches the completions the kernel holds back for the ring (DEFER_TASKRUN) also
+    /// submits what their continuations issued, once that is a batch of 16 or more and the device holds no more of the
+    /// ring's operations than wait. Before, while the completions of a deep flow kept coming, its new operations waited
+    /// for the turn to end and the device ran dry: one flow with 32 writes in flight on a Samsung 9100 PRO, 519K to 631K
+    /// writes/s at the same CPU per write (fio with batches: 750K); reads +1 %; 256 flows unchanged (without the batch of
+    /// 16, writes from 256 flows cost 5 to 17 % more CPU). Service rings do not: a submission between their
+    /// continuations eats the turn's inline budget. Internal: on by default, off for A/B measurements.
+    /// </summary>
+    internal bool SubmitWhileReaping { get; init; } = true;
 
     /// <summary>Linux: io_uring (default, worker threads when unavailable), or worker threads whatever the kernel offers.</summary>
     internal LinuxBackend LinuxBackend { get; init; }
@@ -225,6 +279,28 @@ public sealed record RingPoolOptions
     /// 0.5 cost 15 to 70 % more CPU per read to 16 callers without work.
     /// </summary>
     internal double RingGrowBusy { get; init; } = 0.6;
+
+    /// <summary>
+    /// Adaptive rings: a service ring busier than this whose inline continuations belong to several flows moves one of
+    /// them to the idlest active ring, if one is less than half busy, at each regulation (20 ms) while that lasts (0:
+    /// never). Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16
+    /// flows of 32 reads each ended on two or three saturated rings of 32.
+    /// </summary>
+    internal double RingSpreadBusy { get; init; } = 0.9;
+
+    /// <summary>
+    /// Adaptive rings, Linux: the share of their busy time the active ring threads waited for a processor (a moving
+    /// average over the regulation periods) from which the processors count as contended, with
+    /// <see cref="RingContendedSliceWait"/> (see RingPool.Regulate). Internal: tests that need the regulation of an idle
+    /// machine set it out of reach (above 1).
+    /// </summary>
+    internal double RingContendedWait { get; init; } = 0.1;
+
+    /// <summary>
+    /// Adaptive rings, Linux: how long, on average, the active ring threads waited each time they got a processor (a
+    /// moving average) from which the processors count as contended, with <see cref="RingContendedWait"/>.
+    /// </summary>
+    internal TimeSpan RingContendedSliceWait { get; init; } = TimeSpan.FromMicroseconds(2);
 
     /// <summary>
     /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
@@ -261,10 +337,12 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(Buffers));
         if (QueueLimit < 0)
             throw new ArgumentOutOfRangeException(nameof(QueueLimit));
-        if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1)
+        if (RingFlows < 1 || RingGrowBusy is <= 0 or > 1 || RingSpreadBusy is < 0 or > 1)
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         if (!Enum.IsDefined(Resume))
             throw new ArgumentOutOfRangeException(nameof(Resume));
+        if (Rings > MaxRings)
+            throw new ArgumentOutOfRangeException(nameof(Rings), Rings, $"A pool has at most {MaxRings} rings.");
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);
         return this with { Rings = rings };
     }
@@ -385,31 +463,48 @@ public sealed class RingPool : IAsyncDisposable
     // or hand their callers' continuations over to the thread pool.
     private int _active;
     private readonly bool _adaptiveRings;
+    private readonly RegulationSettings _regulationSettings;
     private readonly long _regulationPeriod;
     private long _nextRegulation;
     private int _contended;
     internal long ActiveRingChanges;
+    internal long Regulations;          // regulations published
+    internal long ContendedRegulations; // ... that found the processors contended
+    internal long FlowMoves;            // flows of saturated rings sent to another ring (Regulation.Spread)
+
+    /// <summary>Benchmark: told of each regulation published (the trace of the regulation), or null.</summary>
+    internal IRegulationTrace? RegulationTrace;
+
+    /// <summary>The thresholds of this pool's regulation (benchmark).</summary>
+    internal RegulationSettings RegulationSettings => _regulationSettings;
 
     // The state of the regulation, without a lock and without allocating. The published state is never written. A
     // ring that regulates computes the next state into a snapshot of its own, publishes it by CAS, and takes the one
     // it replaced as its own snapshot for next time. Before writing into its snapshot a ring marks it (Seq = -1): a
     // ring still computing from that state (it read it before the swap, then was preempted) sees the mark and drops
     // its work. No ring ever waits for another one.
-    private Regulation _regulation;
-    private readonly Regulation[] _regulationSnapshots; // one per ring, owned by that ring
+    private RegulationState _regulation;
+    private readonly RegulationState[] _regulationSnapshots; // one per ring, owned by that ring
 
-    private sealed class Regulation(int rings)
+    private sealed class RegulationState(int rings)
     {
         public long Seq;
         public long Time;
         public readonly long[] Idle = new long[rings];
         public readonly long[] Shed = new long[rings];
         public readonly long[] Completions = new long[rings];
-        public readonly long[] Preemptions = new long[rings];
         public readonly long[] Cpu = new long[rings];  // Linux: nanoseconds of CPU time of each ring thread
-        public long ContendedUntil;
-        public double PreemptionRate;
-        public double Load;
+        public readonly long[] Switches = new long[rings];
+        public readonly long[] Waited = Unknown(rings); // Linux: nanoseconds each ring thread has waited for a processor (-1: unknown)
+        public readonly long[] Slices = Unknown(rings); // Linux: the times each ring thread got a processor (-1: unknown)
+        public RegulationMemory Memory;                 // the moving averages, and how long contention lasts (Regulation.Decide)
+
+        private static long[] Unknown(int rings)
+        {
+            long[] values = new long[rings];
+            Array.Fill(values, -1);
+            return values;
+        }
     }
 
     // The round-robin cursor: every operation from outside the rings changes it. Alone on its line: next to it, the
@@ -427,6 +522,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         RingEngine.ThrowIfUnsupported();
         Options = (options ?? new RingPoolOptions()).Validated();
+        Faulty = new FaultyCode();
         _nextRing.Value = -1;
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
@@ -438,11 +534,12 @@ public sealed class RingPool : IAsyncDisposable
         _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
-        _regulationPeriod = Stopwatch.Frequency / 50;
-        _regulation = new Regulation(_rings.Length) { Time = Stopwatch.GetTimestamp() };
-        _regulationSnapshots = new Regulation[_rings.Length];
+        _regulationSettings = RegulationSettings.From(Options);
+        _regulationPeriod = Tuning.Ticks(Tuning.RegulationPeriodMilliseconds);
+        _regulation = new RegulationState(_rings.Length) { Time = Stopwatch.GetTimestamp() };
+        _regulationSnapshots = new RegulationState[_rings.Length];
         for (int i = 0; i < _rings.Length; i++)
-            _regulationSnapshots[i] = new Regulation(_rings.Length);
+            _regulationSnapshots[i] = new RegulationState(_rings.Length);
         _nextRegulation = _regulation.Time + _regulationPeriod;
         try
         {
@@ -701,7 +798,10 @@ public sealed class RingPool : IAsyncDisposable
     {
         RingThread ring = _rings[i];
         long turns = Volatile.Read(ref ring.Turns) + Volatile.Read(ref ring.DirectOps);
-        if (ring.IsWaitingForWork || turns != _watchTurns[i] || ring.IsStopping)
+        // _watchSince[i] == 0: the first look at this ring only notes it. Before, a ring whose thread had not made its first
+        // turn yet (a pool just started, on a loaded machine) matched the arrays' zeros and was reported held since the
+        // clock's origin (seen: 4,581,897 ms)
+        if (_watchSince[i] == 0 || ring.IsWaitingForWork || turns != _watchTurns[i] || ring.IsStopping)
         {
             _watchTurns[i] = turns;
             _watchSince[i] = now;
@@ -711,16 +811,27 @@ public sealed class RingPool : IAsyncDisposable
             return;
         }
 
-        // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses
+        // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses. Routed
+        // around from one threshold, reported from another (equal by default).
         long held = now - _watchSince[i] - (paused - _watchPaused[i]);
-        if (held < RingThread.ReportTicks)
+        long threshold = Math.Min(RingThread.BypassTicks, RingThread.ReportTicks);
+        if (held < threshold)
             return;
-        MarkHeld(i, held: true);
         if (!_watchReported[i])
+        {
+            // Nor while its thread waited for a processor (Linux: a CPU quota, an overloaded host): under a quota of two
+            // processors, 16 rings stopped for 40 to 80 ms by the quota looked held by the code they ran
+            held -= ring.WaitedSinceSample();
+            if (held < threshold)
+                return;
+        }
+        if (held >= RingThread.BypassTicks)
+            MarkHeld(i, held: true);
+        if (!_watchReported[i] && held >= RingThread.ReportTicks)
         {
             _watchReported[i] = true;
             Interlocked.Increment(ref ServiceRingHoldReports);
-            RingEvents.Log.OrdinaryCodeHeld(Id, i, held * 1000.0 / Stopwatch.Frequency, ongoing: true, null, ring.NotSubmitted);
+            RingEvents.Log.OrdinaryCodeHeld(Id, i, held * 1000.0 / Stopwatch.Frequency, ongoing: true, ring.RunningNow, ring.NotSubmitted, ring.InDirectCall);
         }
     }
 
@@ -820,28 +931,40 @@ public sealed class RingPool : IAsyncDisposable
     /// loaded the rings unequally: round robin had 1.7 to 3.7 times their throughput. A flow that resumed inline on a
     /// service ring the pool no longer routes to (the internal inline modes: no ring context) moves to an active ring
     /// with its next operation.
+    /// <para>A flow whose continuation a penalty of its ring handed over (a debt, an overrun, a faulty method) stays on
+    /// that ring, unless it is held or no longer active. Through the round robin, a ring's penalty sent its flows away for
+    /// good, since a ring that keeps up hands nothing over: under a quota of two processors, 256 flows that one debt at
+    /// the start had sent over to the other ring read 0.82M to 0.93M blocks/s instead of 1.52M. A continuation handed
+    /// over beyond the turn's budget still goes to the round robin: kept on its ring as well, 128 callers on 16 rings
+    /// read 3 % less, and 16 flows on adaptive rings spread over idle rings for a third more CPU per read.</para>
     /// </summary>
     internal RingThread RingForCaller()
     {
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this
             && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
-            return current;
+            return current.SpreadTo < 0 ? current : current.RingForFlow();
+        if (RingThread.HandedBy is { } handedBy && handedBy.Pool == this && Serves(handedBy.Index))
+            return handedBy;
         return NextRing();
     }
 
-    /// <summary>Whether callers are routed to fewer rings than the pool has: the others are idle (direct calls of callers).</summary>
-    internal bool HasIdleRings => Volatile.Read(ref _active) < _rings.Length;
+    /// <summary>Whether service ring <paramref name="index"/> takes callers: active and not held.</summary>
+    private bool Serves(int index) =>
+        index < Volatile.Read(ref _active) && (index >= 64 || (Volatile.Read(ref _heldServiceRings) & (1L << index)) == 0);
 
-    /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
+    /// <summary>Whether the last regulation found the processors contended (the meter, the benchmark).</summary>
     internal bool Contended => Volatile.Read(ref _contended) != 0;
+
+    /// <summary>The service rings outside callers are routed to now (any thread).</summary>
+    internal int ActiveRings => Volatile.Read(ref _active);
 
     /// <summary>Ring thread <paramref name="ring"/>, often: adjusts the number of active rings once per period.</summary>
     internal bool MaybeRegulate(long now, int ring)
     {
         if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation))
             return false;
-        Regulation previous = Volatile.Read(ref _regulation);
+        RegulationState previous = Volatile.Read(ref _regulation);
         long seq = Volatile.Read(ref previous.Seq);
         if (seq < 0 || now - previous.Time < _regulationPeriod)
             return false;
@@ -850,46 +973,53 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>
-    /// The active rings follow the load: one per <see cref="RingPoolOptions.RingFlows"/> operations in flight or
-    /// waiting (a moving average), so that a ring batches several of them instead of sleeping after each one.
-    /// Twice as many when the active rings are saturated (they work more than <see cref="RingPoolOptions.RingGrowBusy"/>
-    /// of the time: sleeping is not work; on Linux, the CPU time of a ring thread is, even in the call
-    /// that sleeps or in a direct call, see <see cref="RingPoolOptions.RingBusyFromCpu"/>) or hand more than an eighth of
-    /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
-    /// more than one ring fewer per period.
+    /// The active rings follow the load, and a saturated ring hands a flow to an idle one (<see cref="Regulation"/>,
+    /// where the decisions are). This reads what the rings did since the last regulation (each ring's busy share, on
+    /// Linux from its thread's CPU time too, see <see cref="RingPoolOptions.RingBusyFromCpu"/>; the operations in flight
+    /// and waiting; the continuations handed over; the time the ring threads waited for a processor), and publishes the
+    /// result.
     /// </summary>
-    private void Regulate(Regulation previous, long seq, long now, int ring)
+    private void Regulate(RegulationState previous, long seq, long now, int ring)
     {
         long window = now - previous.Time;
         if (window <= 0)
             return;
-        Regulation state = _regulationSnapshots[ring];
+        RegulationState state = _regulationSnapshots[ring];
         Interlocked.Exchange(ref state.Seq, -1); // a ring still computing from it (it was published) drops its work
         state.Time = now;
         int active = Volatile.Read(ref _active);
         double busy = 0;
-        long load = 0, shed = 0, completions = 0, preempted = 0;
+        long load = 0, shed = 0, completions = 0, waited = 0, slices = 0;
         bool fromCpu = OperatingSystem.IsLinux() && Options.RingBusyFromCpu;
         double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
+        Span<double> shares = stackalloc double[RingPoolOptions.MaxRings];
+        Span<long> switches = stackalloc long[RingPoolOptions.MaxRings];
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
             long idle = r.IdleTicksAt(now);
-            long preemptions = r.Preemptions;
+            long waitedNow = r.SampledWait(out long slicesNow);
             long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
+            long inlineSwitches = Volatile.Read(ref r.InlineSwitches);
             if (i < active)
             {
-                // Working: not waiting for work, or using the processor while it waits (io_uring submits and
-                // completes in the call that sleeps; a direct call waits for the device, in the kernel)
-                double share = Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
-                if (cpu != 0 && previous.Cpu[i] != 0)
-                    share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i]) / (window * nanosecondsPerTick), 0, 1));
+                double share = Regulation.BusyShare(idle - previous.Idle[i],
+                    cpu != 0 && previous.Cpu[i] != 0 ? cpu - previous.Cpu[i] : -1, window, nanosecondsPerTick);
                 busy += share;
-                preempted += preemptions - previous.Preemptions[i];
+                if (waitedNow >= 0 && previous.Waited[i] >= 0 && slicesNow >= 0 && previous.Slices[i] >= 0)
+                {
+                    waited += Math.Max(0, waitedNow - previous.Waited[i]);
+                    slices += Math.Max(0, slicesNow - previous.Slices[i]);
+                }
+
+                shares[i] = share;
+                switches[i] = inlineSwitches - previous.Switches[i];
             }
 
+            state.Switches[i] = inlineSwitches;
             state.Idle[i] = idle;
-            state.Preemptions[i] = preemptions;
+            state.Waited[i] = waitedNow;
+            state.Slices[i] = slicesNow;
             state.Cpu[i] = cpu;
             load += r.InFlight + r.Waiting;
             long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
@@ -899,28 +1029,23 @@ public sealed class RingPool : IAsyncDisposable
             state.Completions[i] = c;
         }
 
-        busy /= active;
-        state.Load = (previous.Load * 3 + load) / 4;
-        int next = Math.Clamp((int)Math.Ceiling(state.Load / Options.RingFlows), 1, _rings.Length);
-        if (busy > Options.RingGrowBusy || (completions >= 64 && shed * 8 > completions))
-            next = Math.Max(next, Math.Min(_rings.Length, active * 2));
-
-        // The active ring threads are preempted (a busy application, threads blocked on each read): the processors
-        // are contended, each ring thread is a share of them. Every ring, for at least a second.
-        // Measured per ring and 20 ms: 4.6 next to a busy thread pool, 31 with 64 blocking threads; 0.4 to 1.1 with
-        // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
-        // workers (write completions) on a few rings is not contention.
-        state.PreemptionRate = (previous.PreemptionRate * 3 + (double)preempted / active) / 4;
-        state.ContendedUntil = state.PreemptionRate >= 2 ? now + Stopwatch.Frequency : previous.ContendedUntil;
-        bool contended = now < state.ContendedUntil;
-        if (contended)
-            next = _rings.Length;
-        if (next < active)
+        var sample = new RegulationSample
         {
-            // One ring fewer, and only if the others would stay well below saturation: under CPU contention
-            // (a busy application) each ring thread is a share of the processors, and taking one away costs throughput.
-            next = busy * active / (active - 1) < Options.RingGrowBusy * 0.8 ? active - 1 : active;
-        }
+            Now = now,
+            Active = active,
+            Shares = shares[..active],
+            BusyNanoseconds = busy * window * nanosecondsPerTick,
+            Load = load,
+            Completions = completions,
+            Shed = shed,
+            Waited = waited,
+            Slices = slices,
+            Switches = switches[..active],
+            Held = Volatile.Read(ref _heldServiceRings),
+        };
+        RegulationSettings settings = _regulationSettings;
+        int next = Regulation.Decide(settings, sample, previous.Memory, out state.Memory, out bool contended);
+        RegulationMemory memory = state.Memory;
 
         // Dropped if the previous state was rewritten while we read it (its new owner marked it), or if another ring
         // published first. Otherwise published, and the previous state is this ring's snapshot from now on.
@@ -938,6 +1063,30 @@ public sealed class RingPool : IAsyncDisposable
             Volatile.Write(ref _active, next);
             Interlocked.Increment(ref ActiveRingChanges);
         }
+
+        Interlocked.Increment(ref Regulations);
+        if (contended)
+            Interlocked.Increment(ref ContendedRegulations);
+        Span<int> spreadTo = stackalloc int[RingPoolOptions.MaxRings];
+        int moves = Regulation.Spread(settings, sample, contended, spreadTo);
+        if (moves > 0)
+            Interlocked.Add(ref FlowMoves, moves);
+        for (int i = 0; i < _rings.Length; i++)
+        {
+            RingThread r = _rings[i];
+            int to = i < active ? spreadTo[i] : -1;
+            if (to >= 0)
+            {
+                r.SpreadTo = to;
+                r.SpreadEpoch++;
+            }
+            else if (r.SpreadTo >= 0)
+            {
+                r.SpreadTo = -1;
+            }
+        }
+
+        RegulationTrace?.Regulated(sample, memory, next, contended, spreadTo[..active]);
     }
 
     // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window
@@ -949,6 +1098,42 @@ public sealed class RingPool : IAsyncDisposable
     private const long ScanCacheBytes = 40L << 20;
     private readonly ScanWindow?[] _scanWindows;
     private long _scanCacheBytes;
+
+    /// <summary>The async methods this pool's rings hand over after they held a ring for long (RingThread.NoteOverrun).</summary>
+    internal readonly FaultyCode Faulty;
+
+    // Native memory of this pool besides its rings' slabs: scan windows, writers' and logs' buffers (RingMetrics)
+    private long _nativeBytes;
+    private int _refusalReported; // the first refused registration of the pool was said (RingEvents)
+    private long _fileHandles;    // handles the rings opened for the pool's files, beyond each file's own (Windows)
+
+    /// <summary>Any thread: <paramref name="count"/> handles opened (or closed, negative) for this pool's files by its rings.</summary>
+    internal void AddFileHandles(int count) => Interlocked.Add(ref _fileHandles, count);
+
+    /// <summary>Handles the rings opened for the pool's files beyond each file's own, open now (Windows; 0 on Linux).</summary>
+    internal long FileHandles => Volatile.Read(ref _fileHandles);
+
+    /// <summary>Ring thread: the kernel refused to register memory of ring <paramref name="ring"/>; the pool's first refusal is said.</summary>
+    internal void RegistrationRefused(int ring, string? reason)
+    {
+        if (Interlocked.Exchange(ref _refusalReported, 1) == 0)
+            RingEvents.Log.MemoryRegistrationRefused(Id, ring, reason ?? "unknown");
+    }
+
+    /// <summary>Any thread: <paramref name="bytes"/> of native memory allocated (or freed, negative) for this pool's files.</summary>
+    internal void AddNativeBytes(long bytes) => Interlocked.Add(ref _nativeBytes, bytes);
+
+    /// <summary>Native memory of this pool: its rings' slabs, its scan windows, its writers' and logs' buffers (any thread).</summary>
+    internal long NativeBytes
+    {
+        get
+        {
+            long bytes = Volatile.Read(ref _nativeBytes);
+            foreach (RingThread ring in AllRings)
+                bytes += ring.SlabBytes;
+            return bytes;
+        }
+    }
 
     private int ScanSlotHint => RingThread.Current is { } ring && ring.Pool == this ? ring.Index : 0;
 
@@ -970,7 +1155,7 @@ public sealed class RingPool : IAsyncDisposable
             cached.Free();
         }
 
-        return new ScanWindow(chunks);
+        return new ScanWindow(chunks, this);
     }
 
     internal void ReturnScanWindow(ScanWindow window)
@@ -1073,9 +1258,8 @@ public sealed class RingPool : IAsyncDisposable
             heldTicks += Volatile.Read(ref ring.HeldTicks);
             reports += ring.HoldReports;
             held += ring.IsHeld ? 1 : 0;
-            long callers = ring.CallerDirectOps; // completed on the callers' threads, not by the ring
-            operations += Volatile.Read(ref ring.Completions) + callers;
-            direct += Volatile.Read(ref ring.DirectOps) + callers;
+            operations += Volatile.Read(ref ring.Completions);
+            direct += Volatile.Read(ref ring.DirectOps);
             inline += Volatile.Read(ref ring.Inlined);
             handedOver += ring.HandedOver;
             overruns += Volatile.Read(ref ring.InlineOverruns);
@@ -1125,11 +1309,40 @@ public sealed class RingPool : IAsyncDisposable
         {
             if (ring.IsCodeRing)
                 ring.ReportIfHeld(); // the disposal waits for code that holds its ring: said, not hidden
-            await ring.Exited.ConfigureAwait(false);
         }
+
+        // A ring held by code that never returns (a synchronous wait for an operation of that very ring) never exits.
+        // The disposal waits for it a while, then frees what it can and says which code holds which ring, rather than
+        // never returning (a test suite that hung on it needed a dump to find why). Nothing can end that code: its ring's
+        // thread stays blocked, with its engine.
+        Task exited = Task.WhenAll(rings.Select(r => r.Exited));
+        long start = Stopwatch.GetTimestamp();
+        while (!exited.IsCompleted && Stopwatch.GetElapsedTime(start) < HeldRingDisposeLimit)
+            await Task.WhenAny(exited, Task.Delay(100)).ConfigureAwait(false);
+
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
         if (s_shared == this)
             Interlocked.CompareExchange(ref s_shared, null, this);
+        if (!exited.IsCompleted)
+            throw new InvalidOperationException(DescribeRingsThatDidNotStop(rings));
+    }
+
+    /// <summary>How long the disposal waits for a ring that does not stop before it gives up and says why.</summary>
+    private static readonly TimeSpan HeldRingDisposeLimit = TimeSpan.FromSeconds(5);
+
+    private string DescribeRingsThatDidNotStop(List<RingThread> rings)
+    {
+        var held = rings.Where(r => !r.Exited.IsCompleted).Select(r =>
+        {
+            object? what = r.IsCodeRing ? r.HeldByNow : r.RunningNow;
+            string code = r.InDirectCall ? "a direct call of the ring (a device that does not answer)"
+                : what is null ? "no code of the application (the library's own work)" : RingEvents.Describe(what);
+            return $"ring {r.Index} runs {code}";
+        });
+        return $"Pool {Id} could not stop within {HeldRingDisposeLimit.TotalSeconds:N0} s: {string.Join("; ", held)}, which has not returned. "
+            + "Code that waits synchronously (.Wait(), .Result, GetAwaiter().GetResult()), even through methods of its own, for an operation "
+            + "of the ring it runs on is the usual cause: only that ring could complete it. The pool's other resources were released; "
+            + "that ring's thread stays blocked.";
     }
 }

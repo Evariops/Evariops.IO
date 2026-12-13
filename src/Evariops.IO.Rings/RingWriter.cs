@@ -17,7 +17,7 @@ namespace Evariops.IO.Rings;
 /// <para>Linux: a writer that goes past the end of the file extends the file ahead of its writes, by steps of
 /// 64 MiB to 1 GiB (fallocate), and sets the final length in <see cref="CompleteAsync"/>. A write that extends a
 /// file cannot be issued without blocking, so the kernel hands every one of them to a worker thread; ahead of the
-/// end of file they are issued inline (measured: 1.00 to 0.11 punts per write, +31 % to +83 % throughput). After a
+/// end of file they are issued inline (docs/design.md). After a
 /// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros.</para>
 /// </remarks>
 public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget
@@ -30,6 +30,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private readonly int _bufferSize;
     private readonly NativeMemoryManager[] _managers;
     private readonly nint _memory;
+    private readonly long _nativeBytes; // counted in the pool's native memory until freed
     private int _freed;
     private int _nextRing;
 
@@ -94,6 +95,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
 
         _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
+        _nativeBytes = (long)bufferCount * bufferSize;
+        pool.AddNativeBytes(_nativeBytes);
         _managers = new NativeMemoryManager[bufferCount];
         _freeBits = new long[(bufferCount + 63) / 64];
         for (int i = 0; i < bufferCount; i++)
@@ -273,6 +276,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
         RawMemory.AlignedFree(_memory);
+        _file.Pool.AddNativeBytes(-_nativeBytes);
     }
 
     // =============================================================================================

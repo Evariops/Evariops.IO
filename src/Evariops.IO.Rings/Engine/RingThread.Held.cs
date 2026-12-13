@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings;
 
@@ -12,8 +13,12 @@ namespace Evariops.IO.Rings;
 // disposal of the pool. Nothing is moved, interrupted or issued again.
 internal sealed partial class RingThread
 {
-    private static readonly long s_holdTicks = Stopwatch.Frequency * 400 / 1_000_000;  // counted: what an overrun was before the code rings
-    internal static readonly long ReportTicks = Stopwatch.Frequency * 25 / 1000;        // reported: the default of Seastar's stall detector
+    // The thresholds of a hold (their values: Tuning), each one its own decision
+    private static readonly long s_holdTicks = Tuning.Ticks(Tuning.HoldCountMicroseconds / 1000);           // counted: what an overrun was before the code rings
+    internal static readonly long ReportTicks = Tuning.Ticks(Tuning.HoldReportMilliseconds);                // reported: the default of Seastar's stall detector
+    internal static readonly long BypassTicks = Tuning.Ticks(Tuning.HeldBypassMilliseconds);                // a held service ring is routed around (RingPool.WatchServiceRing)
+    private static readonly long s_faultyTicks = Tuning.Ticks(Tuning.FaultyHoldMilliseconds);               // an overrun marks its async method faulty (NoteOverrun)
+    private static readonly long s_forgivenTicks = Tuning.Ticks(Tuning.ForgivenCollectionMilliseconds);     // an overrun that met a collection is forgiven below it (NoteOverrun)
 
     private int _codeDepth;           // ring thread: pieces of ring code on its stack (a piece may complete an operation that resumes another)
     private long _codeStamp;          // ring thread: when the last piece of this turn returned (0: none yet): the next one starts there
@@ -21,6 +26,68 @@ internal sealed partial class RingThread
     internal long Holds;              // ring thread: pieces of ring code that held this ring longer than s_holdTicks (collections excluded)
     internal long HeldTicks;          // ring thread: the time they held it
     private TimeSpan _pausedAtRegulate; // ring thread: the collector's total pause time at the last regulation (a few turns ago at most)
+    private TimeSpan _compiledAtRegulate; // ring thread: the time this thread spent compiling, at the last regulation
+
+    // ---- What a hold that the clock sees is not: the qualification of an overrun or a hold ----
+    // The clock sees how long a piece of code held the ring, not whether the code ran all that time. Three things stop it
+    // without being its fault: a collection (every thread stops), a compilation on the ring's thread (the first call of a
+    // method), and, on Linux, a thread kept from the processor: preempted by other threads of an overloaded host, or
+    // stopped by its cgroup's CPU quota until the next period (tens of milliseconds). Under a quota of two processors,
+    // 16 rings had holds of 40 ms, up to 81 ms, in a method that only loops: past the 25 ms that mark a method faulty.
+    // The time the thread waited for a processor is its schedstat run delay, which counts throttled time too; sampled
+    // every 10 ms, and read again when a hold is long, it costs nothing on the hot path. Windows has no such counter: there a preempted thread still looks like its code.
+
+    /// <summary>
+    /// Ring thread, judging a hold that just ended: the collector's pauses since the last regulation (<paramref name="paused"/>),
+    /// and what else was not the code's: compilations on this thread, and on Linux the time it waited for a processor.
+    /// What is counted is used up: the next hold starts from now (one stall excuses one hold, not every hold until the next
+    /// regulation). Like the pauses, it may include a little time from before the hold: it errs towards not charging.
+    /// </summary>
+    private long NotTheCodes(out long paused)
+    {
+        TimeSpan pausedNow = GC.GetTotalPauseDuration(), compiledNow = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
+        paused = Math.Max(0, ToTicks(pausedNow - _pausedAtRegulate));
+        long other = Math.Max(0, ToTicks(compiledNow - _compiledAtRegulate));
+        _pausedAtRegulate = pausedNow;
+        _compiledAtRegulate = compiledNow;
+        if (OperatingSystem.IsLinux())
+            other += UseUpWaited();
+        return paused + other;
+    }
+
+    private static long ToTicks(TimeSpan time) => (long)(time.TotalSeconds * Stopwatch.Frequency);
+
+    private static long NanosecondsToTicks(long nanoseconds) => (long)(nanoseconds * (Stopwatch.Frequency / 1e9));
+
+    /// <summary>Ring thread, Linux: the time it waited for a processor since its last sample, which moves to now.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long UseUpWaited()
+    {
+        long now = Linux.RunDelayNanoseconds(_tid);
+        if (now < 0)
+            return 0;
+        long at = Volatile.Read(ref _shared.WaitedAtSample);
+        Volatile.Write(ref _shared.WaitedAtSample, now);
+        return at >= 0 && now > at ? NanosecondsToTicks(now - at) : 0;
+    }
+
+    /// <summary>
+    /// Any thread that sees this ring held from outside (the watch, a thread that posts to it): how long its thread has
+    /// waited for a processor since its last sample, in <see cref="Stopwatch"/> ticks (Linux; 0 elsewhere, or unknown).
+    /// </summary>
+    internal long WaitedSinceSample()
+    {
+        int tid = Volatile.Read(ref _tid);
+        return OperatingSystem.IsLinux() && tid != 0 ? WaitedSinceSample(tid) : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long WaitedSinceSample(int tid)
+    {
+        long at = Volatile.Read(ref _shared.WaitedAtSample);
+        long now = Linux.RunDelayNanoseconds(tid);
+        return at >= 0 && now > at ? NanosecondsToTicks(now - at) : 0;
+    }
 
     /// <summary>
     /// Code ring thread: a piece of ring code starts (<paramref name="what"/> names it: a state machine, a delegate, a work
@@ -74,9 +141,9 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteHold(long since, long now)
     {
-        // The collector stopped every thread meanwhile: its pauses since the last regulation (which may be a little older
-        // than the piece) are not the code's time
-        long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
+        // A collection, a compilation, a thread kept from the processor (since the last regulation, which may be a little
+        // older than the piece) are not the code's time
+        long held = now - since - NotTheCodes(out _);
         if (held <= s_holdTicks)
         {
             _shared.HeldBy = null;
@@ -104,6 +171,15 @@ internal sealed partial class RingThread
     /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
     internal long HeldSince => Volatile.Read(ref _shared.HeldSince);
 
+    /// <summary>Code ring: the piece of ring code it runs now, or null (any thread: approximate).</summary>
+    internal object? HeldByNow => Volatile.Read(ref _shared.HeldSince) != 0 ? Volatile.Read(ref _shared.HeldBy) : null;
+
+    /// <summary>Service ring: the continuation of ordinary code it runs inline now, or null (any thread: approximate).</summary>
+    internal object? RunningNow => Volatile.Read(ref _shared.HeldBy);
+
+    /// <summary>Whether the ring's thread is in a direct call now: waiting for the device (any thread: approximate).</summary>
+    internal bool InDirectCall => Volatile.Read(ref _shared.InDirectCall) != 0;
+
     /// <summary>
     /// Any thread: reports this code ring if a piece of ring code has held it for longer than <see cref="ReportTicks"/>,
     /// once per piece (whoever looks first), the collector's pauses since the ring's last regulation not counted (as
@@ -115,11 +191,13 @@ internal sealed partial class RingThread
         if (since == 0)
             return;
         long now = Stopwatch.GetTimestamp();
-        if (now - since <= ReportTicks)
+        if (now - since <= ReportTicks || Volatile.Read(ref _shared.ReportedSince) == since)
             return;
+        // The collector's pauses, and a thread kept from the processor (a CPU quota, an overloaded host), are not the code
         long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
-        if (held > ReportTicks && Volatile.Read(ref _shared.ReportedSince) != since
-            && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
+        if (held > ReportTicks)
+            held -= WaitedSinceSample();
+        if (held > ReportTicks && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
             ReportHold(since, now, ongoing: true);
     }
 

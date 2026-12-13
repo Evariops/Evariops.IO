@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Evariops.IO.Rings.Tests;
 
 /// <summary>How code that consumes the library meets the rings: where continuations run, and what protects a ring.</summary>
@@ -48,6 +50,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             return count;
         });
 
+        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 200, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         RingPoolStatistics statistics = pool.GetStatistics();
         // On a loaded machine a preempted ring thread can overrun its inline budget: the ring then stops inlining for a
         // while, by design. Only an overrun excuses fewer continuations on the ring.
@@ -89,6 +92,97 @@ public sealed class ConsumptionTests : IAsyncLifetime
             Assert.True(statistics.InlineOverruns >= 1);
             Assert.True(statistics.HandedOverContinuations >= 1);
             Assert.True(onRingAfterwards <= 1, $"{onRingAfterwards} continuations still ran on the ring right after it was blocked for 30 ms");
+        }
+    }
+
+    // A flow whose continuations its ring hands over keeps that ring: its next reads go back there, not to the round
+    // robin. Through the round robin such flows left their ring one by one and never came back, since a ring that keeps
+    // up hands nothing over: under a quota of two processors, one debt at the start sent 256 flows of two rings onto one.
+    [Fact]
+    public async Task In_the_adaptive_mode_a_flow_whose_continuations_are_handed_over_keeps_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+
+        (bool blockedOnRing, long[] reads) = await Task.Run(async () =>
+        {
+            using (IoLease first = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            bool blocked = OnRingThread;
+            Thread.Sleep(30); // a block: every ring hands this method's continuations over from now on (FaultyCode)
+
+            long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+            for (int i = 1; i <= 20; i++)
+            {
+                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+            }
+
+            return (blocked, pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k]).ToArray());
+        });
+
+        // The first continuation normally runs inline; otherwise the block held a worker, not a ring, and the flow
+        // resumed on its ring all along
+        Assert.True(reads.Max() >= 20, $"reads by ring: {string.Join(", ", reads)}");
+        if (blockedOnRing)
+            Assert.True(pool.GetStatistics().HandedOverContinuations >= 19, $"{pool.GetStatistics().HandedOverContinuations} continuations handed over after the block");
+    }
+
+    // Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16 flows of 32
+    // reads each read from two or three saturated rings of 32. A ring that several flows saturate while another has room
+    // moves them one by one to the idlest ring (RingThread.SpreadTo).
+    [Fact]
+    public async Task Deep_flows_gathered_on_one_ring_spread_over_the_others_when_they_saturate_it()
+    {
+        if (!OperatingSystem.IsLinux())
+            return; // the adaptive rings are Linux's
+        // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the
+        // test is about the spreading
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
+        using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
+        long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+
+        // Started on ring 0: every flow issues its first reads there, and resumes there
+        var started = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, 8).Select(f => DeepFlow(file, f, until))], started)));
+        Task[] flows = await started.Task;
+        await Task.Delay(400);
+        long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+        long t0 = Stopwatch.GetTimestamp();
+        await Task.WhenAll(flows);
+        long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
+        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to
+        // move: the test needs a device faster than a ring (millions of reads/s on an NVMe drive)
+        if (reads.Sum() / Stopwatch.GetElapsedTime(t0).TotalSeconds < 100_000)
+            return;
+
+        // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22); kept together: half of them or more
+        Assert.True(reads.Max() < reads.Sum() * 0.35, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
+    }
+
+    private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
+    {
+        public override void Execute() => started.SetResult(start());
+    }
+
+    private static async Task DeepFlow(RingFile file, int flow, long until)
+    {
+        using RingMemory buffer = RingMemory.Allocate(32 * 4096); // the file is unbuffered: aligned memory
+        var inFlight = new Queue<ValueTask<int>>();
+        long k = 0;
+        while (true)
+        {
+            // Read k reuses the slot of read k - 32, already awaited
+            while (inFlight.Count < 32 && Stopwatch.GetTimestamp() < until)
+            {
+                inFlight.Enqueue(file.ReadAsync((flow * 128 + k) % 1024 * 4096, buffer.Memory.Slice((int)(k % 32) * 4096, 4096)));
+                k++;
+            }
+
+            if (inFlight.Count == 0)
+                return;
+            await inFlight.Dequeue().ConfigureAwait(false); // not the ring's context: resumed inline as ordinary code
         }
     }
 
@@ -151,7 +245,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             (int shortRead, string atEnd, bool written, long directOps) = await Flow(attempt);
             Assert.Equal(10_000 - 8192, shortRead);
-            Assert.Equal("error 0x80070026", atEnd); // ERROR_HANDLE_EOF, on both paths
+            Assert.Equal("read 0 bytes", atEnd); // the end of the file, on both paths
             Assert.True(written);
             if (!direct)
             {
@@ -168,7 +262,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             string path = Path.Combine(_dir, $"solo-{direct}-{attempt}.bin");
             File.WriteAllBytes(path, content);
-            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct });
+            // whatever the device (a CI runner's disk is slower than 1 ms): direct calls are what this test checks
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096, DirectIo = direct, DirectSlowMicroseconds = 1_000_000 });
             using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, pool: pool);
 
             (int shortRead, string atEnd, bool written) = await pool.Run(async () =>
@@ -316,8 +411,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             await using var pool = new RingPool(new RingPoolOptions { Rings = 4, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(mode));
             using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool);
-            await using RingLog log = file.CreateLog(2 << 20, 2 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
-            byte[] record = new byte[256];
+            using RingMemory record = RingMemory.Allocate(4096);
+            int appended = 0;
 
             await Parallel.ForAsync(0, 48, new ParallelOptions { MaxDegreeOfParallelism = 48 }, async (task, _) =>
             {
@@ -329,8 +424,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
                             Thread.SpinWait(20_000); // heavy enough to spend the ring's inline budget: the rest is handed over
                     }
 
-                    if (i % 16 == 0 && task % 4 == 0 && log.Position < log.Length - (64 << 10))
-                        await log.AppendAsync(record);
+                    if (i % 16 == 0 && task % 4 == 0) // a durable record now and then, as a journal writes them
+                        await file.WriteAsync((2 << 20) + (Interlocked.Increment(ref appended) % 512) * 4096L, record.Memory, writeThrough: true);
                 }
 
                 long read = 0;
@@ -346,7 +441,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
     }
 
-    // The consumer of a scan, the writers of a log, and every caller of a pool asked to resume them on the thread pool
+    // The consumer of a scan, a writer of durable records, and every caller of a pool asked to resume them on the thread pool
     // resume through the pool. With every worker blocked, they stopped with it (a new thread of the pool serves one
     // round of continuations, then takes a blocking item). A drainer, a thread of the library, now keeps them going.
     // Nothing is awaited while the pool is starved: the test must not need the pool it starves.
@@ -358,7 +453,6 @@ public sealed class ConsumptionTests : IAsyncLifetime
         RingPool onThePool = new(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
         RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: defaults);
         RingFile other = RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, pool: onThePool);
-        RingLog log = file.CreateLog(4 << 20, 4 << 20, maxBatchSize: 16 << 10, maxWritesInFlight: 2);
         const int Blockers = 2048;
         var gate = new ManualResetEventSlim();
         var blockersDone = new CountdownEvent(Blockers);
@@ -388,9 +482,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             try
             {
-                byte[] record = new byte[512];
+                using RingMemory record = RingMemory.Allocate(4096);
                 for (int i = 0; i < 300; i++)
-                    appended += await log.AppendAsync(record) >= 0 ? 1 : 0;
+                    appended += await file.WriteAsync((4 << 20) + i * 4096L, record.Memory, writeThrough: true) == 4096 ? 1 : 0;
             }
             catch (Exception e)
             {
@@ -455,7 +549,6 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.Equal(300 * 4096, read);
         Assert.True(Volatile.Read(ref PoolContinuations.Drained) > drainedBefore, "no continuation went through a drainer");
 
-        await log.DisposeAsync();
         file.Dispose();
         other.Dispose();
         await defaults.DisposeAsync();
@@ -489,10 +582,173 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(pool.Rings[0].InlinePauses > 0);
     }
 
+    // A compilation on the ring's thread (the first call of a method) is not the continuation's time either: charged to it,
+    // the first calls of an application's methods on a ring were overruns, and the ring stopped inlining for 100 times them
+    [Fact]
+    public async Task In_the_adaptive_mode_a_compilation_during_an_inline_continuation_is_not_charged_to_it()
+    {
+        string path = NewContentFile(1 << 20);
+        int onRing = 0;
+        TimeSpan compiled = default, wall = default;
+
+        // The same code once first, on a pool of its own: the first resumption of this code on a ring does more than
+        // compile (types to load), which is not what this test is about
+        await using (RingPool warm = new(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive)))
+            await CompileOnTheRing(warm, [LargeMethod(-1)]);
+        onRing = 0;
+        compiled = wall = default;
+
+        Action[] methods = Enumerable.Range(0, 6).Select(LargeMethod).ToArray(); // built here: only compiled on the ring
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        await CompileOnTheRing(pool, methods);
+
+        async Task CompileOnTheRing(RingPool on, Action[] toCompile)
+        {
+            using RingFile file = RingFile.Open(path, pool: on);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            await Task.Run(async () =>
+            {
+                for (int i = 0; i < 64 && onRing < toCompile.Length; i++)
+                {
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    if (RingPool.IsOnRingThread)
+                    {
+                        TimeSpan before = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
+                        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                        toCompile[onRing++](); // its first call: compiled now, on the ring's thread
+                        wall += System.Diagnostics.Stopwatch.GetElapsedTime(start);
+                        compiled += System.Runtime.JitInfo.GetCompilationTime(currentThread: true) - before;
+                    }
+                }
+            });
+        }
+
+        Assert.True(onRing >= 4, $"only {onRing} continuations ran on the ring");
+        Assert.True(wall > TimeSpan.FromMilliseconds(1) && compiled > wall * 0.8, $"precondition: {compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms");
+        Assert.True(pool.GetStatistics().InlineOverruns == 0, $"{pool.Rings[0].DebugState} ({compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms)");
+        Assert.True(pool.Rings[0].InlineExcused > 0);
+    }
+
+    /// <summary>A method whose compilation takes milliseconds and whose run takes microseconds: a long chain of branches.</summary>
+    private static Action LargeMethod(int seed)
+    {
+        var method = new System.Reflection.Emit.DynamicMethod($"Large{seed}", typeof(void), Type.EmptyTypes, typeof(ConsumptionTests).Module);
+        System.Reflection.Emit.ILGenerator il = method.GetILGenerator();
+        il.DeclareLocal(typeof(int));
+        il.DeclareLocal(typeof(int));
+        for (int k = 0; k < 1500; k++)
+        {
+            System.Reflection.Emit.Label skip = il.DefineLabel();
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, k * 7 + seed);
+            il.Emit(System.Reflection.Emit.OpCodes.Add);
+            il.Emit(System.Reflection.Emit.OpCodes.Stloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4, k * 13);
+            il.Emit(System.Reflection.Emit.OpCodes.Bgt, skip);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_1);
+            il.Emit(System.Reflection.Emit.OpCodes.Ldloc_0);
+            il.Emit(System.Reflection.Emit.OpCodes.Xor);
+            il.Emit(System.Reflection.Emit.OpCodes.Stloc_1);
+            il.MarkLabel(skip);
+        }
+
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        return method.CreateDelegate<Action>();
+    }
+
+    // Linux: a continuation whose thread is kept from the processor (five other threads share its CPU) is charged its own
+    // time only. Charged the wall clock, 12 ms of work stretched to 32 to 36 ms was a hold past the 25 ms that mark a method faulty
+    // and report the ring held: what a CPU quota did to rings that only loop
+    [LinuxFact]
+    public async Task In_the_adaptive_mode_a_continuation_kept_from_the_processor_is_charged_only_its_own_time()
+    {
+        int cpu = Environment.ProcessorCount - 1;
+        bool stop = false;
+        using var started = new CountdownEvent(5);
+        var hogs = Enumerable.Range(0, 5).Select(_ => new Thread(() =>
+        {
+            Pin(cpu, out ulong _);
+            started.Signal();
+            while (!Volatile.Read(ref stop))
+            {
+            }
+        }) { IsBackground = true }).ToArray();
+
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        TimeSpan wall = default;
+        try
+        {
+            foreach (Thread hog in hogs)
+                hog.Start();
+            Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+            await Task.Run(async () =>
+            {
+                for (int i = 0; i < 64 && wall == default; i++)
+                {
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    if (!RingPool.IsOnRingThread)
+                        continue;
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Pin(cpu, out ulong previous);
+                    long cpuStart = ThreadCpuNanoseconds();
+                    while (ThreadCpuNanoseconds() - cpuStart < 12_000_000)
+                    {
+                        // 12 ms of the thread's own work, on a processor it shares with five others
+                    }
+
+                    Restore(previous);
+                    wall = System.Diagnostics.Stopwatch.GetElapsedTime(start);
+                }
+            });
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            foreach (Thread hog in hogs)
+                hog.Join();
+        }
+
+        double charged = pool.Rings[0].MaxOverrunTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        Assert.True(wall > TimeSpan.FromMilliseconds(25), $"precondition: the continuation took {wall.TotalMilliseconds:F1} ms");
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == 0, $"reported held: {wall.TotalMilliseconds:F1} ms of wall clock, charged {charged:F1} ms");
+        Assert.True(charged < 25, $"charged {charged:F1} ms for {wall.TotalMilliseconds:F1} ms of wall clock");
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int sched_setaffinity(int pid, nint size, ref ulong mask);
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int sched_getaffinity(int pid, nint size, out ulong mask);
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern int clock_gettime(int clock, out TimeSpec time);
+
+    private struct TimeSpec
+    {
+        public long Seconds;
+        public long Nanoseconds;
+    }
+
+    /// <summary>The calling thread on processor <paramref name="cpu"/> only; its mask before, in <paramref name="previous"/>.</summary>
+    private static void Pin(int cpu, out ulong previous)
+    {
+        Assert.Equal(0, sched_getaffinity(0, sizeof(ulong), out previous));
+        ulong mask = 1UL << cpu;
+        Assert.Equal(0, sched_setaffinity(0, sizeof(ulong), ref mask));
+    }
+
+    private static void Restore(ulong mask) => sched_setaffinity(0, sizeof(ulong), ref mask);
+
+    private static long ThreadCpuNanoseconds() =>
+        clock_gettime(3, out TimeSpec t) == 0 ? t.Seconds * 1_000_000_000 + t.Nanoseconds : 0; // CLOCK_THREAD_CPUTIME_ID
+
     [Fact]
     public async Task Thread_pool_callers_wake_a_sleeping_ring_through_its_inbox()
     {
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, CallerDirect = false }); // alone, a caller would make its reads itself: the wake-up is what is tested
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
 
@@ -503,6 +759,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             await Task.Delay(1);
         }
 
+        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 50, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
         RingPoolStatistics statistics = pool.GetStatistics();
         Assert.Equal(50, statistics.Operations);
         Assert.True(statistics.Wakeups >= 25, $"only {statistics.Wakeups} wake-ups for 50 reads posted to a sleeping ring");
