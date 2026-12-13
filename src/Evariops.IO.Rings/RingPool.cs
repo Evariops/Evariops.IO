@@ -812,7 +812,7 @@ public sealed class RingPool : IAsyncDisposable
         }
 
         // No turn since that watch, and not waiting for work: held at least that long, less the collector's pauses. Routed
-        // around from one threshold, reported from another (both 25 ms).
+        // around from one threshold, reported from another (equal by default).
         long held = now - _watchSince[i] - (paused - _watchPaused[i]);
         long threshold = Math.Min(RingThread.BypassTicks, RingThread.ReportTicks);
         if (held < threshold)

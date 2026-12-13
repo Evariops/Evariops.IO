@@ -13,7 +13,7 @@ namespace Evariops.IO.Rings;
 // disposal of the pool. Nothing is moved, interrupted or issued again.
 internal sealed partial class RingThread
 {
-    // The thresholds of a hold (Tuning): 400 µs and four of 25 ms, each one its own decision
+    // The thresholds of a hold (their values: Tuning), each one its own decision
     private static readonly long s_holdTicks = Tuning.Ticks(Tuning.HoldCountMicroseconds / 1000);           // counted: what an overrun was before the code rings
     internal static readonly long ReportTicks = Tuning.Ticks(Tuning.HoldReportMilliseconds);                // reported: the default of Seastar's stall detector
     internal static readonly long BypassTicks = Tuning.Ticks(Tuning.HeldBypassMilliseconds);                // a held service ring is routed around (RingPool.WatchServiceRing)
