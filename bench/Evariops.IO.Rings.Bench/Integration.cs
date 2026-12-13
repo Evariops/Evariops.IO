@@ -339,11 +339,13 @@ internal static partial class Quick
         var latency = new Histogram(); // filled by the cleanup, which the harness reads afterwards
         long[]? perFlowBefore = null;
         string? fairness = null;
+        Activation acted = default;
         return new Setup(() =>
         {
             long allocated0 = GC.GetTotalAllocatedBytes();
             load.Measuring = true;
             s_trace?.Mark("measure");
+            Activation actedBefore = Activation.Of(s_currentPool);
             long before = load.Total();
             if (load.Counts.Length >= 8 * 1000)
                 perFlowBefore = (long[])load.Counts.Clone(); // thousands of flows: how evenly the window served them
@@ -363,6 +365,7 @@ internal static partial class Quick
             long n = load.Total() - before;
             load.Measuring = false;
             s_trace?.Mark("end");
+            acted = Activation.Of(s_currentPool) - actedBefore;
             if (perFlowBefore is not null)
             {
                 long[] done = new long[perFlowBefore.Length / 8];
@@ -421,23 +424,39 @@ internal static partial class Quick
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
                     ["SharedFlushesPerOp"] = current.AllRings.Sum(r => r.SharedFlushes) / ops,
-                    // What the mechanisms did (activation, docs/design.md "Every mechanism"): a mechanism that never acted in a case says nothing of its threshold there
-                    ["Regulations"] = current.Regulations,
-                    ["ContendedShare"] = current.ContendedRegulations / Math.Max(1.0, current.Regulations),
-                    ["FlowMoves"] = current.FlowMoves,
-                    ["SpreadOps"] = current.AllRings.Sum(r => r.Spread),
-                    ["InlineDebts"] = current.AllRings.Sum(r => r.InlineDebts),
-                    ["FaultyHandOffs"] = current.AllRings.Sum(r => r.FaultyHandOffs),
-                    ["DirectCutoffs"] = current.AllRings.Sum(r => r.DirectCutoffs),
+                    // What the mechanisms did in the window (activation, docs/design.md "Every mechanism"): a mechanism that never
+                    // acted in a case says nothing of its threshold there. The counters above run from the pool's creation.
+                    ["Regulations"] = acted.Regulations,
+                    ["ContendedShare"] = acted.Contended / Math.Max(1.0, acted.Regulations),
+                    ["WindowRingChanges"] = acted.RingChanges,
+                    ["FlowMoves"] = acted.FlowMoves,
+                    ["SpreadOps"] = acted.SpreadOps,
+                    ["InlineDebts"] = acted.InlineDebts,
+                    ["FaultyHandOffs"] = acted.FaultyHandOffs,
+                    ["DirectCutoffs"] = acted.DirectCutoffs,
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
-                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}; contended in {current.ContendedRegulations}/{current.Regulations} regulations, {current.FlowMoves} flows moved), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
+                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}; in the window {acted.RingChanges} changes, contended in {acted.Contended}/{acted.Regulations} regulations, {acted.FlowMoves} flows moved), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
             }
             using Process self = Process.GetCurrentProcess();
             Console.WriteLine($"           p99.9 {latency.PercentileMicroseconds(99.9):N0} µs, max {latency.PercentileMicroseconds(100):N0} µs | " +
                 $"allocated {allocated / 1e6:F1} MB, working set {self.WorkingSet64 / 1e6:N0} MB, pool threads {ThreadPool.ThreadCount}{note?.Invoke()}");
             await cleanup();
         }, latency);
+    }
+
+    /// <summary>What the adaptive mechanisms of a pool have done since it was created; the window reports a difference.</summary>
+    private readonly record struct Activation(long Regulations, long Contended, long RingChanges, long FlowMoves, long SpreadOps,
+        long InlineDebts, long FaultyHandOffs, long DirectCutoffs)
+    {
+        public static Activation Of(RingPool? pool) => pool is null ? default : new(
+            Volatile.Read(ref pool.Regulations), Volatile.Read(ref pool.ContendedRegulations), Volatile.Read(ref pool.ActiveRingChanges),
+            Volatile.Read(ref pool.FlowMoves), pool.AllRings.Sum(r => r.Spread), pool.AllRings.Sum(r => r.InlineDebts),
+            pool.AllRings.Sum(r => r.FaultyHandOffs), pool.AllRings.Sum(r => Volatile.Read(ref r.DirectCutoffs)));
+
+        public static Activation operator -(Activation a, Activation b) => new(a.Regulations - b.Regulations,
+            a.Contended - b.Contended, a.RingChanges - b.RingChanges, a.FlowMoves - b.FlowMoves, a.SpreadOps - b.SpreadOps,
+            a.InlineDebts - b.InlineDebts, a.FaultyHandOffs - b.FaultyHandOffs, a.DirectCutoffs - b.DirectCutoffs);
     }
 
     /// <summary>
