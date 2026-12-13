@@ -953,8 +953,11 @@ public sealed class RingPool : IAsyncDisposable
     private bool Serves(int index) =>
         index < Volatile.Read(ref _active) && (index >= 64 || (Volatile.Read(ref _heldServiceRings) & (1L << index)) == 0);
 
-    /// <summary>Diagnostics: whether the last regulation found the processors contended.</summary>
+    /// <summary>Whether the last regulation found the processors contended (the meter, the benchmark).</summary>
     internal bool Contended => Volatile.Read(ref _contended) != 0;
+
+    /// <summary>The service rings outside callers are routed to now (any thread).</summary>
+    internal int ActiveRings => Volatile.Read(ref _active);
 
     /// <summary>Ring thread <paramref name="ring"/>, often: adjusts the number of active rings once per period.</summary>
     internal bool MaybeRegulate(long now, int ring)

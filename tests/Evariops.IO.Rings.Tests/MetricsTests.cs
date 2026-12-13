@@ -66,6 +66,8 @@ public sealed class MetricsTests : IAsyncLifetime
             "evariops.io.rings.operations.in_flight", "evariops.io.rings.operations.waiting", "evariops.io.rings.operations.refused", "evariops.io.rings.ordinary_code.inline",
             "evariops.io.rings.ordinary_code.handed_over", "evariops.io.rings.ordinary_code.overruns", "evariops.io.rings.ordinary_code.overrun_time",
             "evariops.io.rings.ordinary_code.held_rings", "evariops.io.rings.thread_pool.stalls", "evariops.io.rings.wait_timeouts", "evariops.io.rings.ring_code.held_rings",
+            "evariops.io.rings.ordinary_code.debts", "evariops.io.rings.ordinary_code.faulty_handed_over", "evariops.io.rings.routing.active_rings",
+            "evariops.io.rings.routing.active_ring_changes", "evariops.io.rings.routing.contended", "evariops.io.rings.routing.flows_moved",
         })
         {
             Assert.True(seen.ContainsKey(name), name);
@@ -75,6 +77,45 @@ public sealed class MetricsTests : IAsyncLifetime
         seen.Clear();
         listener.RecordObservableInstruments();
         Assert.Empty(seen);
+    }
+
+    // The regulation's decisions are published, so that a service sees whether a threshold fires on its machine: here a
+    // light load on 8 rings, which the adaptive rings (Linux) route to fewer of them
+    [Fact]
+    public async Task The_routing_of_the_pool_is_published()
+    {
+        string path = Path.Combine(_dir, "data.bin");
+        File.WriteAllBytes(path, new byte[1 << 20]);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8 });
+        using (RingFile file = RingFile.Open(path, buffered: true, pool: pool))
+        {
+            byte[] block = new byte[4096];
+            long until = Environment.TickCount64 + 300;
+            while (Environment.TickCount64 < until)
+                await file.ReadAsync(0, block);
+        }
+
+        // A regulation (every 20 ms) may fall between the collection and the reads of the pool: collected again then
+        Dictionary<string, long> seen = Collect(pool);
+        for (int attempt = 0; attempt < 10 && (seen["evariops.io.rings.routing.active_rings"] != pool.ActiveRings
+            || seen["evariops.io.rings.routing.active_ring_changes"] != pool.ActiveRingChanges); attempt++)
+            seen = Collect(pool);
+        Assert.Equal(pool.ActiveRings, seen["evariops.io.rings.routing.active_rings"]);
+        Assert.Equal(pool.ActiveRingChanges, seen["evariops.io.rings.routing.active_ring_changes"]);
+        Assert.Equal(pool.Contended ? 1 : 0, seen["evariops.io.rings.routing.contended"]);
+        Assert.Equal(pool.FlowMoves, seen["evariops.io.rings.routing.flows_moved"]);
+        Assert.Equal(pool.AllRings.Sum(r => r.InlineDebts), seen["evariops.io.rings.ordinary_code.debts"]);
+        Assert.Equal(pool.AllRings.Sum(r => r.FaultyHandOffs), seen["evariops.io.rings.ordinary_code.faulty_handed_over"]);
+        if (OperatingSystem.IsLinux() && !pool.Contended)
+        {
+            Assert.True(seen["evariops.io.rings.routing.active_ring_changes"] > 0, "the rings never left 8 under a single flow");
+            Assert.InRange(seen["evariops.io.rings.routing.active_rings"], 1, 7);
+        }
+        else if (!OperatingSystem.IsLinux())
+        {
+            Assert.Equal(8, seen["evariops.io.rings.routing.active_rings"]); // no regulation: every ring
+            Assert.Equal(0, seen["evariops.io.rings.routing.active_ring_changes"]);
+        }
     }
 
     /// <summary>The meter's values for one pool, by instrument and by the tags other than the pool's.</summary>
