@@ -168,6 +168,7 @@ internal static partial class Quick
             s_phase = "setup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Setup setup = c.Prepare();
+            SettleRings();
             s_phase = "run";
             s_phaseStart = Stopwatch.GetTimestamp();
             s_deadline = s_phaseStart + (long)(Stopwatch.Frequency * seconds);

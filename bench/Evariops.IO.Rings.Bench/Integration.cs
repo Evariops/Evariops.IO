@@ -440,6 +440,33 @@ internal static partial class Quick
         }, latency);
     }
 
+    /// <summary>
+    /// The adaptive rings (Linux) start with every ring active and take one away per period (20 ms): from 32 rings to 2,
+    /// 600 ms. A window opened as the workload started measured that descent too (16 flows: a fifth of a 3 s window).
+    /// It opens once the count of active rings has not moved for 100 ms, 1.5 s after the case was set up at most (RunCase).
+    /// EVARIOPS_IO_RINGS_BENCH_NOSETTLE=1: at once, as before (an A/B against a build without this wait).
+    /// </summary>
+    internal static void SettleRings()
+    {
+        if (s_currentPool is not { } pool || !pool.Options.AdaptiveRings || pool.RingCount < 2 || s_noSettle)
+            return;
+        long start = Stopwatch.GetTimestamp(), since = start, changes = Volatile.Read(ref pool.ActiveRingChanges);
+        while (Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(1.5) && Stopwatch.GetElapsedTime(since) < TimeSpan.FromMilliseconds(100))
+        {
+            Thread.Sleep(5);
+            long now = Volatile.Read(ref pool.ActiveRingChanges);
+            if (now != changes)
+            {
+                changes = now;
+                since = Stopwatch.GetTimestamp();
+            }
+        }
+
+        s_trace?.Mark("settled");
+    }
+
+    private static readonly bool s_noSettle = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_NOSETTLE") == "1";
+
     // =============================================================================================
     // Asynchronous callers
     // =============================================================================================
