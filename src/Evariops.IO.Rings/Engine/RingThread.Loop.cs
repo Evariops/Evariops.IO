@@ -38,16 +38,19 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// Linux, every 10 ms at most: how often the thread was preempted (the pool's adaptation), and how long it has waited
-    /// for a processor so far (a hold is qualified against it: RingThread.Held).
+    /// Linux, every 10 ms at most: how long the thread has waited for a processor so far (a hold is qualified against
+    /// it: RingThread.Held), and for the pool's adaptation how many times it got one and was preempted.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleContention()
     {
-        Volatile.Write(ref _shared.WaitedAtSample, Linux.RunDelayNanoseconds(_tid));
+        long waited = Linux.RunDelayNanoseconds(_tid, out long slices);
+        Volatile.Write(ref _shared.WaitedAtSample, waited);
         if (!Pool.Options.AdaptiveRings)
             return;
-        long switches = Linux.InvoluntarySwitches();
+        Volatile.Write(ref _shared.SampledWait, waited);
+        Volatile.Write(ref _shared.SampledSlices, slices);
+        long switches = Linux.InvoluntarySwitches(); // for the benchmark's report
         if (switches >= 0)
             Volatile.Write(ref _shared.Preemptions, switches);
     }

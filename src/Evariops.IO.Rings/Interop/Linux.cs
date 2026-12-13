@@ -387,8 +387,15 @@ internal static class Linux
     /// second field of /proc/self/task/tid/schedstat: waiting for a processor, the cgroup's CPU quota included), or -1.
     /// Any thread; three system calls, no allocation.
     /// </summary>
-    public static long RunDelayNanoseconds(int tid)
+    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _);
+
+    /// <summary>
+    /// <see cref="RunDelayNanoseconds(int)"/>, and in <paramref name="slices"/> the times the thread got a processor (the
+    /// third field: each ends one of those waits), or -1.
+    /// </summary>
+    public static long RunDelayNanoseconds(int tid, out long slices)
     {
+        slices = -1;
         Span<byte> path = stackalloc byte[48];
         "/proc/self/task/"u8.CopyTo(path);
         int length = 16;
@@ -414,7 +421,12 @@ internal static class Linux
             return -1;
         ReadOnlySpan<byte> fields = text[..(int)read];
         int space = fields.IndexOf((byte)' ');
-        return space > 0 && System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out _) ? waited : -1;
+        if (space <= 0 || !System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out int parsed))
+            return -1;
+        ReadOnlySpan<byte> rest = fields[(space + 1 + parsed)..];
+        if (rest.Length > 1 && rest[0] == (byte)' ' && System.Buffers.Text.Utf8Parser.TryParse(rest[1..], out long count, out _))
+            slices = count;
+        return waited;
     }
 
     public const int PRIO_PROCESS = 0;

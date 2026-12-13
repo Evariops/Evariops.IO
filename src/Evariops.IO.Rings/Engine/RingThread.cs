@@ -114,6 +114,11 @@ internal sealed partial class RingThread
         // first: a hold is qualified against it (RingThread.Held)
         [FieldOffset(208)] public long WaitedAtSample;
 
+        // Linux, adaptive rings: the same run delay and the times the thread got a processor, as of the 10 ms sample only
+        // (a pair from one read: RingPool.Regulate divides one by the other), -1 before the first
+        [FieldOffset(216)] public long SampledWait;
+        [FieldOffset(224)] public long SampledSlices;
+
         // A code ring held by its code (RingThread.Held): written by the ring before and after each piece, read by observers
         [FieldOffset(256)] public long HeldSince;       // when the piece of ring code running now started, 0 when none runs
         [FieldOffset(264)] public object? HeldBy;       // what it is (a state machine, a delegate, a work item), for the report; on a service ring, the inline continuation running now
@@ -262,6 +267,8 @@ internal sealed partial class RingThread
         _denseOps = options.InlineDenseOps;
         _poolStallTicks = Stopwatch.Frequency / 1000; // 1 ms
         _shared.WaitedAtSample = -1;
+        _shared.SampledWait = -1;
+        _shared.SampledSlices = -1;
         // Who makes the synchronous call of a single operation on an idle ring. With ResumeMode.Ring (and the measurement
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
         // service ring runs no ordinary code and must not hold its other operations behind one device: no direct call (the
@@ -401,8 +408,15 @@ internal sealed partial class RingThread
     /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
     internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
 
-    /// <summary>Linux: nanoseconds the ring thread has waited for a processor, as of its last sample (every 10 ms); -1: unknown.</summary>
-    internal long WaitedNanoseconds => Volatile.Read(ref _shared.WaitedAtSample);
+    /// <summary>
+    /// Linux, adaptive rings: nanoseconds the ring thread has waited for a processor, and the times it got one, as of its
+    /// last sample (every 10 ms); -1: unknown. Any thread: the pair may straddle a sample (a moving average absorbs it).
+    /// </summary>
+    internal long SampledWait(out long slices)
+    {
+        slices = Volatile.Read(ref _shared.SampledSlices);
+        return Volatile.Read(ref _shared.SampledWait);
+    }
 
     private nint _threadHandle;
     private int _tid;

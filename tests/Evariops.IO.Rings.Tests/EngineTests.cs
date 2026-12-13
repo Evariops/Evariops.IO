@@ -429,6 +429,24 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Interop.Native.TOKEN_PRIVILEGES>());
     }
 
+    // ---- Linux scheduler statistics ------------------------------------------------------------------------
+
+    // The adaptive rings divide the run delay by the times the thread got a processor (RingPool.Regulate): both come
+    // from one read of schedstat, and a thread that sleeps gets a processor again on waking.
+    [LinuxFact]
+    public void A_threads_run_delay_comes_with_the_times_it_got_a_processor()
+    {
+        int tid = Interop.Linux.gettid();
+        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long slices);
+        Assert.True(waited >= 0, $"run delay {waited}");
+        Assert.True(slices >= 1, $"slices {slices}");
+        Assert.True(Interop.Linux.RunDelayNanoseconds(tid) >= waited);
+        for (int i = 0; i < 3; i++)
+            Thread.Sleep(1);
+        Interop.Linux.RunDelayNanoseconds(tid, out long later);
+        Assert.True(later >= slices + 3, $"slices {slices} then {later}");
+    }
+
     [WindowsFact]
     public void A_privilege_the_token_holds_can_be_enabled() =>
         Assert.True(RingFile.TryEnablePrivilege("SeChangeNotifyPrivilege")); // bypass traverse checking: in every token
