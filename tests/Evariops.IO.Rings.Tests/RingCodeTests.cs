@@ -1105,7 +1105,9 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task Disposing_a_pool_whose_ring_is_deadlocked_by_ordinary_code_names_the_code_instead_of_hanging()
     {
-        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        // No direct calls: on an idle ring the read that deadlocks could run as a synchronous call on the ring's own
+        // thread, and complete (the test failed so, most often with the threads engine)
+        var pool = new RingPool(new RingPoolOptions { Rings = 2, DirectIo = false });
         string copy = Path.Combine(Path.GetTempPath(), "evariops-io-deadlock-" + Guid.NewGuid().ToString("N") + ".bin"); // stays open: outside the folder cleaned
         File.Copy(_path, copy);
         RingFile file = RingFile.Open(copy, pool: pool);
@@ -1142,8 +1144,10 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_method_that_held_a_ring_of_one_pool_still_resumes_inline_in_another()
     {
-        await using var first = new RingPool(new RingPoolOptions { Rings = 2 });
-        await using var second = new RingPool(new RingPoolOptions { Rings = 2 });
+        // No direct calls: one read at a time on an idle pool runs as a synchronous call on the caller's thread, and no
+        // ring resumes the method, nor hands it over (the test failed so on an idle machine, the rings not kept active)
+        await using var first = new RingPool(new RingPoolOptions { Rings = 2, DirectIo = false });
+        await using var second = new RingPool(new RingPoolOptions { Rings = 2, DirectIo = false });
         using RingFile inFirst = RingFile.Open(_path, pool: first);
         using RingFile inSecond = RingFile.Open(_path, pool: second);
         await Warm(inFirst);

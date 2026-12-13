@@ -401,6 +401,9 @@ internal sealed partial class RingThread
     /// <summary>Times the ring thread was preempted, as last sampled (any thread: approximate).</summary>
     internal long Preemptions => Volatile.Read(ref _shared.Preemptions);
 
+    /// <summary>Linux: nanoseconds the ring thread has waited for a processor, as of its last sample (every 10 ms); -1: unknown.</summary>
+    internal long WaitedNanoseconds => Volatile.Read(ref _shared.WaitedAtSample);
+
     private nint _threadHandle;
     private int _tid;
 

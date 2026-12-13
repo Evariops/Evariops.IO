@@ -289,11 +289,11 @@ public sealed record RingPoolOptions
     internal double RingSpreadBusy { get; init; } = 0.9;
 
     /// <summary>
-    /// Adaptive rings: preemptions per active ring thread and regulation period (20 ms, a moving average) from which the
-    /// processors count as contended (see RingPool.Regulate). Internal: tests that need the regulation of an idle
-    /// machine set it out of reach.
+    /// Adaptive rings, Linux: the share of their busy time the active ring threads waited for a processor (a moving
+    /// average over the regulation periods) from which the processors count as contended (see RingPool.Regulate).
+    /// Internal: tests that need the regulation of an idle machine set it out of reach (above 1).
     /// </summary>
-    internal double RingContendedPreemptions { get; init; } = 2;
+    internal double RingContendedWait { get; init; } = 0.1;
 
     /// <summary>
     /// Adaptive rings, Linux: how busy a ring is comes from its thread's CPU time too,
@@ -476,12 +476,19 @@ public sealed class RingPool : IAsyncDisposable
         public readonly long[] Idle = new long[rings];
         public readonly long[] Shed = new long[rings];
         public readonly long[] Completions = new long[rings];
-        public readonly long[] Preemptions = new long[rings];
         public readonly long[] Cpu = new long[rings];  // Linux: nanoseconds of CPU time of each ring thread
         public readonly long[] Switches = new long[rings];
+        public readonly long[] Waited = Unknown(rings); // Linux: nanoseconds each ring thread has waited for a processor (-1: unknown)
         public long ContendedUntil;
-        public double PreemptionRate;
+        public double WaitShare;
         public double Load;
+
+        private static long[] Unknown(int rings)
+        {
+            long[] values = new long[rings];
+            Array.Fill(values, -1);
+            return values;
+        }
     }
 
     // The round-robin cursor: every operation from outside the rings changes it. Alone on its line: next to it, the
@@ -964,7 +971,7 @@ public sealed class RingPool : IAsyncDisposable
         state.Time = now;
         int active = Volatile.Read(ref _active);
         double busy = 0;
-        long load = 0, shed = 0, completions = 0, preempted = 0;
+        long load = 0, shed = 0, completions = 0, waited = 0;
         bool fromCpu = OperatingSystem.IsLinux() && Options.RingBusyFromCpu;
         double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
         Span<double> shares = stackalloc double[RingPoolOptions.MaxRings];
@@ -973,7 +980,7 @@ public sealed class RingPool : IAsyncDisposable
         {
             RingThread r = _rings[i];
             long idle = r.IdleTicksAt(now);
-            long preemptions = r.Preemptions;
+            long waitedNow = r.WaitedNanoseconds;
             long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
             long inlineSwitches = Volatile.Read(ref r.InlineSwitches);
             if (i < active)
@@ -984,14 +991,15 @@ public sealed class RingPool : IAsyncDisposable
                 if (cpu != 0 && previous.Cpu[i] != 0)
                     share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i]) / (window * nanosecondsPerTick), 0, 1));
                 busy += share;
-                preempted += preemptions - previous.Preemptions[i];
+                if (waitedNow >= 0 && previous.Waited[i] >= 0)
+                    waited += Math.Max(0, waitedNow - previous.Waited[i]);
                 shares[i] = share;
                 switches[i] = inlineSwitches - previous.Switches[i];
             }
 
             state.Switches[i] = inlineSwitches;
             state.Idle[i] = idle;
-            state.Preemptions[i] = preemptions;
+            state.Waited[i] = waitedNow;
             state.Cpu[i] = cpu;
             load += r.InFlight + r.Waiting;
             long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
@@ -1001,19 +1009,25 @@ public sealed class RingPool : IAsyncDisposable
             state.Completions[i] = c;
         }
 
+        double busyNanoseconds = busy * window * nanosecondsPerTick;
         busy /= active;
         state.Load = (previous.Load * 3 + load) / 4;
         int next = Math.Clamp((int)Math.Ceiling(state.Load / Options.RingFlows), 1, _rings.Length);
         if (busy > Options.RingGrowBusy || (completions >= 64 && shed * 8 > completions))
             next = Math.Max(next, Math.Min(_rings.Length, active * 2));
 
-        // The active ring threads are preempted (a busy application, threads blocked on each read): the processors
-        // are contended, each ring thread is a share of them. Every ring, for at least a second.
-        // Measured per ring and 20 ms: 4.6 next to a busy thread pool, 31 with 64 blocking threads; 0.4 to 1.1 with
-        // 16 writers or 64 to 256 callers, which do not want more rings. A moving average: a burst of kernel
-        // workers (write completions) on a few rings is not contention.
-        state.PreemptionRate = (previous.PreemptionRate * 3 + (double)preempted / active) / 4;
-        state.ContendedUntil = state.PreemptionRate >= Options.RingContendedPreemptions ? now + Stopwatch.Frequency : previous.ContendedUntil;
+        // The active ring threads wait for a processor for a good part of the time they want one (other processes, the
+        // application's own threads, a CPU quota, which counts as such a wait): the processors are contended, each ring
+        // thread is a share of them. Every ring, for at least a second. Measured on bare metal (32 processors), the
+        // share of their busy time the ring threads waited: 0.7 to 3.4 % with 16 to 256 flows and 16 deep flows on an
+        // idle machine; 30 % when 256 flows compute 20 µs after each read (the application fills the processors), 71 %
+        // next to a busy thread pool, 78 to 83 % next to two busy loops per processor. The count of preemptions used
+        // before took ring threads that preempt one another for microseconds (4 to 11 times per 20 ms on an idle
+        // machine, with slices of 200 µs) for contention, and kept every ring: up to 6 % more CPU per read, and 16
+        // writers on 32 rings for 4.8 times the CPU of a write per write gained. A moving average.
+        double waitShare = waited <= 0 ? 0 : waited / Math.Max(busyNanoseconds, waited);
+        state.WaitShare = (previous.WaitShare * 3 + waitShare) / 4;
+        state.ContendedUntil = state.WaitShare >= Options.RingContendedWait ? now + Stopwatch.Frequency : previous.ContendedUntil;
         bool contended = now < state.ContendedUntil;
         if (contended)
             next = _rings.Length;

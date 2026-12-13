@@ -305,7 +305,7 @@ direct call).
   Waits end after a second at most, so a lost wake-up costs a second, not a hung ring (Linux 7.2 and 7.3 lost
   wake-ups with `DEFER_TASKRUN` before their fixes).
 - **Adaptive rings**: outside callers are routed to as many rings as the load needs (8 operations per active ring,
-  more when the rings are saturated or the threads preempted, adjusted every 20 ms), so that each active ring has
+  more when the rings are saturated or wait for processors, adjusted every 20 ms), so that each active ring has
   something to batch. A ring with several operations in flight on a fast device polls about as long as its next
   completion usually takes, while rings and processors are to spare. 16 callers: the same throughput as with every
   ring, at a fifth of the CPU. On Windows light load is already served by direct calls, and this brought nothing,
@@ -404,21 +404,21 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Debt on a dense ring (P6) | both | 16 operations, 100 times the excess | 4 dense rings with 150 to 400 µs continuations: ×2.2 on Linux, +14 % on Windows; no cost under a healthy load. |
 | A flow handed over by a penalty keeps its ring | both | — (not a held or inactive ring; beyond the budget: round robin) | Under a quota of two processors, 256 flows read 0.82M to 1.54M blocks/s from one run to the next: one debt at the start sent the flows of one ring to the other for good. Kept: 1.51M to 1.53M in every run. Kept after the budget too: 128 callers on 16 rings −3 %, 16 flows a third more CPU per read; penalties only: no change elsewhere. |
 | Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
-| Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay read with the preemption sample, and again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
+| Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay sampled every 10 ms, and read again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
 | Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses (and on Linux the thread's waits for a processor) not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
 | Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
 | Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
 | Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |
 | Busy from the threads' CPU time | Linux | per 20 ms | io_uring submits and completes in the call that sleeps: 16 callers 2.5M → 7.0M on a fast device. |
-| Preemption sample | Linux | 10 ms, rate 2, 1 s | A contended machine gets every ring. |
+| Contention from the run delay | Linux | 10 ms sample, 10 % of the ring threads' busy time spent waiting for a processor, 1 s | A contended machine gets every ring. Bare metal (32 processors): 0.7 to 3.4 % on an idle machine from 16 to 256 flows, 30 to 83 % with an application that fills the processors, a busy thread pool or busy loops next to it. The count of preemptions used before (rate 2 per ring and 20 ms) took ring threads preempting one another for microseconds (4 to 11 times per 20 ms with 200 µs slices) for contention, and kept every ring active: 256 flows 5 to 6 % more CPU per read; 16 writers 1.08M instead of 0.98M writes/s, each write gained costing 4.8 times a write. Under busy loops and under a quota both see contention. |
 | Spreading the flows of a saturated ring | Linux | 90 % busy, 64 flow switches per 20 ms, a ring under 50 % to take one; one flow per ring and period; not when contended | 16 flows keeping 32 reads in flight each, bare-metal NVMe: 1.57M–1.75M → 2.29M–2.30M reads/s (ring code: 2.31M), 2.2 → 3.1 µs per read: each read gained costs 2.8 times a read. It moves no flow in any other case measured, and nothing else changed. |
 | Shared flushes | Windows | — | NTFS serializes concurrent flushes: 16 committers 7.0K → 9.7K/s, 256: 10.4K → 126K/s. |
 | Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
 | Submission while fetching completions (code rings) | Linux | 16 operations, no more in the device than wait | One flow with 32 writes in flight, bare-metal NVMe: 519K → 631K writes/s at the same CPU; 256 writers unchanged. |
 | One-second sleep | both | 1 s | A lost wake-up costs a second, not a hung ring; it also lets an idle ring watch the others. |
 
-Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, preemption sample,
+Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, run-delay sample,
 shared flushes; the registered files and buffers follow what each kernel offers): each one was measured on the
 system where it is on, and found useless or harmful on the other.
 

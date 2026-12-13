@@ -136,9 +136,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
     {
         if (!OperatingSystem.IsLinux())
             return; // the adaptive rings are Linux's
-        // Ring threads that preempt one another on a machine of many processors look contended, and contended rings do
-        // not spread (on purpose): out of reach here, the test is about the spreading
-        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedPreemptions = 1e9 });
+        // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the
+        // test is about the spreading
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
         using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
         long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
 
