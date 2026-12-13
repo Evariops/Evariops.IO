@@ -463,6 +463,7 @@ public sealed class RingPool : IAsyncDisposable
     // or hand their callers' continuations over to the thread pool.
     private int _active;
     private readonly bool _adaptiveRings;
+    private readonly RegulationSettings _regulationSettings;
     private readonly long _regulationPeriod;
     private long _nextRegulation;
     private int _contended;
@@ -473,10 +474,10 @@ public sealed class RingPool : IAsyncDisposable
     // it replaced as its own snapshot for next time. Before writing into its snapshot a ring marks it (Seq = -1): a
     // ring still computing from that state (it read it before the swap, then was preempted) sees the mark and drops
     // its work. No ring ever waits for another one.
-    private Regulation _regulation;
-    private readonly Regulation[] _regulationSnapshots; // one per ring, owned by that ring
+    private RegulationState _regulation;
+    private readonly RegulationState[] _regulationSnapshots; // one per ring, owned by that ring
 
-    private sealed class Regulation(int rings)
+    private sealed class RegulationState(int rings)
     {
         public long Seq;
         public long Time;
@@ -487,10 +488,7 @@ public sealed class RingPool : IAsyncDisposable
         public readonly long[] Switches = new long[rings];
         public readonly long[] Waited = Unknown(rings); // Linux: nanoseconds each ring thread has waited for a processor (-1: unknown)
         public readonly long[] Slices = Unknown(rings); // Linux: the times each ring thread got a processor (-1: unknown)
-        public long ContendedUntil;
-        public double WaitShare;
-        public double SliceWait; // nanoseconds
-        public double Load;
+        public RegulationMemory Memory;                 // the moving averages, and how long contention lasts (Regulation.Decide)
 
         private static long[] Unknown(int rings)
         {
@@ -527,11 +525,12 @@ public sealed class RingPool : IAsyncDisposable
         _watchReported = new bool[_rings.Length];
         _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
+        _regulationSettings = RegulationSettings.From(Options);
         _regulationPeriod = Stopwatch.Frequency / 50;
-        _regulation = new Regulation(_rings.Length) { Time = Stopwatch.GetTimestamp() };
-        _regulationSnapshots = new Regulation[_rings.Length];
+        _regulation = new RegulationState(_rings.Length) { Time = Stopwatch.GetTimestamp() };
+        _regulationSnapshots = new RegulationState[_rings.Length];
         for (int i = 0; i < _rings.Length; i++)
-            _regulationSnapshots[i] = new Regulation(_rings.Length);
+            _regulationSnapshots[i] = new RegulationState(_rings.Length);
         _nextRegulation = _regulation.Time + _regulationPeriod;
         try
         {
@@ -950,7 +949,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         if (!_adaptiveRings || now < Volatile.Read(ref _nextRegulation))
             return false;
-        Regulation previous = Volatile.Read(ref _regulation);
+        RegulationState previous = Volatile.Read(ref _regulation);
         long seq = Volatile.Read(ref previous.Seq);
         if (seq < 0 || now - previous.Time < _regulationPeriod)
             return false;
@@ -959,20 +958,18 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>
-    /// The active rings follow the load: one per <see cref="RingPoolOptions.RingFlows"/> operations in flight or
-    /// waiting (a moving average), so that a ring batches several of them instead of sleeping after each one.
-    /// Twice as many when the active rings are saturated (they work more than <see cref="RingPoolOptions.RingGrowBusy"/>
-    /// of the time: sleeping is not work; on Linux, the CPU time of a ring thread is, even in the call
-    /// that sleeps or in a direct call, see <see cref="RingPoolOptions.RingBusyFromCpu"/>) or hand more than an eighth of
-    /// their callers' continuations over to the thread pool (their inline budget is too small for them). Never
-    /// more than one ring fewer per period.
+    /// The active rings follow the load, and a saturated ring hands a flow to an idle one (<see cref="Regulation"/>,
+    /// where the decisions are). This reads what the rings did since the last regulation (each ring's busy share, on
+    /// Linux from its thread's CPU time too, see <see cref="RingPoolOptions.RingBusyFromCpu"/>; the operations in flight
+    /// and waiting; the continuations handed over; the time the ring threads waited for a processor), and publishes the
+    /// result.
     /// </summary>
-    private void Regulate(Regulation previous, long seq, long now, int ring)
+    private void Regulate(RegulationState previous, long seq, long now, int ring)
     {
         long window = now - previous.Time;
         if (window <= 0)
             return;
-        Regulation state = _regulationSnapshots[ring];
+        RegulationState state = _regulationSnapshots[ring];
         Interlocked.Exchange(ref state.Seq, -1); // a ring still computing from it (it was published) drops its work
         state.Time = now;
         int active = Volatile.Read(ref _active);
@@ -991,17 +988,15 @@ public sealed class RingPool : IAsyncDisposable
             long inlineSwitches = Volatile.Read(ref r.InlineSwitches);
             if (i < active)
             {
-                // Working: not waiting for work, or using the processor while it waits (io_uring submits and
-                // completes in the call that sleeps; a direct call waits for the device, in the kernel)
-                double share = Math.Clamp(1 - (double)(idle - previous.Idle[i]) / window, 0, 1);
-                if (cpu != 0 && previous.Cpu[i] != 0)
-                    share = Math.Max(share, Math.Clamp((cpu - previous.Cpu[i]) / (window * nanosecondsPerTick), 0, 1));
+                double share = Regulation.BusyShare(idle - previous.Idle[i],
+                    cpu != 0 && previous.Cpu[i] != 0 ? cpu - previous.Cpu[i] : -1, window, nanosecondsPerTick);
                 busy += share;
                 if (waitedNow >= 0 && previous.Waited[i] >= 0 && slicesNow >= 0 && previous.Slices[i] >= 0)
                 {
                     waited += Math.Max(0, waitedNow - previous.Waited[i]);
                     slices += Math.Max(0, slicesNow - previous.Slices[i]);
                 }
+
                 shares[i] = share;
                 switches[i] = inlineSwitches - previous.Switches[i];
             }
@@ -1019,40 +1014,22 @@ public sealed class RingPool : IAsyncDisposable
             state.Completions[i] = c;
         }
 
-        double busyNanoseconds = busy * window * nanosecondsPerTick;
-        busy /= active;
-        state.Load = (previous.Load * 3 + load) / 4;
-        int next = Math.Clamp((int)Math.Ceiling(state.Load / Options.RingFlows), 1, _rings.Length);
-        if (busy > Options.RingGrowBusy || (completions >= 64 && shed * 8 > completions))
-            next = Math.Max(next, Math.Min(_rings.Length, active * 2));
-
-        // The active ring threads wait for a processor for a good part of the time they want one, and long each time
-        // (other processes, the application's own threads, a CPU quota, which counts as such a wait): the processors
-        // are contended, each ring thread is a share of them. Every ring, for at least a second. Measured on bare metal
-        // (32 processors), the share of their CPU time the ring threads waited and their mean wait each time they got a
-        // processor: 0.2 to 4 % and 0.01 to 0.3 µs from 16 to 256 flows and 16 deep flows on an idle machine; 41 % and
-        // 34 µs when 256 flows compute 20 µs after each read (the application fills the processors), 69 % and 8 µs for
-        // 256 writers resumed on a thread pool that keeps 26 processors busy, 2.2 times and 12 µs next to a busy thread
-        // pool, 3.4 times and 49 µs next to two busy loops per processor. The share alone took an idle machine for a
-        // contended one once a ring thread works a few µs each time it wakes (16 flows on 16 rings: 8 % and 0.3 µs): its
-        // waits, all short, are a large part of so little work. It gave every ring to 7 runs of 16 flows in 66 on an
-        // idle machine, for up to 5.5 µs of CPU per read instead of 3.0 (none in 36 since). Before them, the count of
-        // preemptions took ring threads that preempt one another for microseconds for contention (4 to 11 times per
-        // 20 ms with slices of 200 µs on an idle machine). Moving averages.
-        double waitShare = waited <= 0 ? 0 : waited / Math.Max(busyNanoseconds, waited);
-        state.WaitShare = (previous.WaitShare * 3 + waitShare) / 4;
-        state.SliceWait = (previous.SliceWait * 3 + (slices <= 0 ? 0 : (double)waited / slices)) / 4;
-        bool waits = state.WaitShare >= Options.RingContendedWait && state.SliceWait >= Options.RingContendedSliceWait.TotalNanoseconds;
-        state.ContendedUntil = waits ? now + Stopwatch.Frequency : previous.ContendedUntil;
-        bool contended = now < state.ContendedUntil;
-        if (contended)
-            next = _rings.Length;
-        if (next < active)
+        var sample = new RegulationSample
         {
-            // One ring fewer, and only if the others would stay well below saturation: under CPU contention
-            // (a busy application) each ring thread is a share of the processors, and taking one away costs throughput.
-            next = busy * active / (active - 1) < Options.RingGrowBusy * 0.8 ? active - 1 : active;
-        }
+            Now = now,
+            Active = active,
+            Shares = shares[..active],
+            BusyNanoseconds = busy * window * nanosecondsPerTick,
+            Load = load,
+            Completions = completions,
+            Shed = shed,
+            Waited = waited,
+            Slices = slices,
+            Switches = switches[..active],
+            Held = Volatile.Read(ref _heldServiceRings),
+        };
+        RegulationSettings settings = _regulationSettings;
+        int next = Regulation.Decide(settings, sample, previous.Memory, out state.Memory, out bool contended);
 
         // Dropped if the previous state was rewritten while we read it (its new owner marked it), or if another ring
         // published first. Otherwise published, and the previous state is this ring's snapshot from now on.
@@ -1071,33 +1048,15 @@ public sealed class RingPool : IAsyncDisposable
             Interlocked.Increment(ref ActiveRingChanges);
         }
 
-        // A ring that several flows saturate moves one of them to the idlest active ring while another has room (each
-        // saturated ring to its own, from the idlest); never when the processors are contended (a ring that waits for
-        // one looks busy, and another ring has no more of them)
-        double spreadBusy = Options.RingSpreadBusy;
-        Span<int> idlest = stackalloc int[RingPoolOptions.MaxRings];
-        int targets = 0;
-        if (spreadBusy > 0 && !contended)
-        {
-            long held = Volatile.Read(ref _heldServiceRings);
-            for (int i = 0; i < active; i++)
-            {
-                if (shares[i] >= 0.5 || (i < 64 && (held & (1L << i)) != 0))
-                    continue;
-                int j = targets++;
-                for (; j > 0 && shares[idlest[j - 1]] > shares[i]; j--)
-                    idlest[j] = idlest[j - 1];
-                idlest[j] = i;
-            }
-        }
-
-        int target = 0;
+        Span<int> spreadTo = stackalloc int[RingPoolOptions.MaxRings];
+        Regulation.Spread(settings, sample, contended, spreadTo);
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
-            if (target < targets && i < active && shares[i] >= spreadBusy && switches[i] >= SpreadSwitches)
+            int to = i < active ? spreadTo[i] : -1;
+            if (to >= 0)
             {
-                r.SpreadTo = idlest[target++];
+                r.SpreadTo = to;
                 r.SpreadEpoch++;
             }
             else if (r.SpreadTo >= 0)
@@ -1106,9 +1065,6 @@ public sealed class RingPool : IAsyncDisposable
             }
         }
     }
-
-    /// <summary>Flow switches in a period (20 ms) from which a saturated ring counts as shared by several flows.</summary>
-    private const int SpreadSwitches = 64;
 
     // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window
     // costs a short scan more than its reads. One slot per ring (a scan rents and returns its window on its ring: each
