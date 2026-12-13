@@ -164,6 +164,7 @@ internal static partial class Quick
             GC.WaitForPendingFinalizers();
             s_currentPool = null;
             s_currentCase = label;
+            s_currentCaseId = c.Id;
             s_phase = "setup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Setup setup = c.Prepare();
@@ -174,6 +175,8 @@ internal static partial class Quick
             s_phase = "cleanup";
             s_phaseStart = Stopwatch.GetTimestamp();
             Harness.WaitFor(setup.Cleanup().AsTask());
+            s_trace?.Dispose();
+            s_trace = null;
             if (s_overrunTally?.TakeSummary() is { Length: > 0 } overran)
                 Console.WriteLine($"           overruns by method: {overran}");
             s_phase = "idle";
@@ -236,6 +239,10 @@ internal static partial class Quick
     // =============================================================================================
 
     private static volatile string s_currentCase = "";
+    private static string s_currentCaseId = "";
+
+    /// <summary>The trace of the regulation of the case running now (EVARIOPS_IO_RINGS_BENCH_TRACE), or null.</summary>
+    private static RegulationTraceWriter? s_trace;
     private static volatile string s_phase = "idle";
     private static long s_phaseStart;
     private static volatile RingPool? s_currentPool;
@@ -393,6 +400,8 @@ internal static partial class Quick
             s_shiftObject = new byte[s_shift]; // the pool's own allocations land that much further (layout modes)
         var pool = new RingPool(options);
         s_currentPool = pool;
+        if (s_trace is not null || (s_trace = RegulationTraceWriter.Open(s_currentCaseId, s_currentCase)) is not null)
+            s_trace.Attach(pool);
         return pool;
     }
 

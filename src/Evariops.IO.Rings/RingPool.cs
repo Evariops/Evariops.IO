@@ -468,6 +468,15 @@ public sealed class RingPool : IAsyncDisposable
     private long _nextRegulation;
     private int _contended;
     internal long ActiveRingChanges;
+    internal long Regulations;          // regulations published
+    internal long ContendedRegulations; // ... that found the processors contended
+    internal long FlowMoves;            // flows of saturated rings sent to another ring (Regulation.Spread)
+
+    /// <summary>Benchmark: told of each regulation published (the trace of the regulation), or null.</summary>
+    internal IRegulationTrace? RegulationTrace;
+
+    /// <summary>The thresholds of this pool's regulation (benchmark).</summary>
+    internal RegulationSettings RegulationSettings => _regulationSettings;
 
     // The state of the regulation, without a lock and without allocating. The published state is never written. A
     // ring that regulates computes the next state into a snapshot of its own, publishes it by CAS, and takes the one
@@ -1030,6 +1039,7 @@ public sealed class RingPool : IAsyncDisposable
         };
         RegulationSettings settings = _regulationSettings;
         int next = Regulation.Decide(settings, sample, previous.Memory, out state.Memory, out bool contended);
+        RegulationMemory memory = state.Memory;
 
         // Dropped if the previous state was rewritten while we read it (its new owner marked it), or if another ring
         // published first. Otherwise published, and the previous state is this ring's snapshot from now on.
@@ -1048,8 +1058,13 @@ public sealed class RingPool : IAsyncDisposable
             Interlocked.Increment(ref ActiveRingChanges);
         }
 
+        Interlocked.Increment(ref Regulations);
+        if (contended)
+            Interlocked.Increment(ref ContendedRegulations);
         Span<int> spreadTo = stackalloc int[RingPoolOptions.MaxRings];
-        Regulation.Spread(settings, sample, contended, spreadTo);
+        int moves = Regulation.Spread(settings, sample, contended, spreadTo);
+        if (moves > 0)
+            Interlocked.Add(ref FlowMoves, moves);
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
@@ -1064,6 +1079,8 @@ public sealed class RingPool : IAsyncDisposable
                 r.SpreadTo = -1;
             }
         }
+
+        RegulationTrace?.Regulated(sample, memory, next, contended, spreadTo[..active]);
     }
 
     // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window

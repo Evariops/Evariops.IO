@@ -104,6 +104,16 @@ internal ref struct RegulationSample
     public long Held;
 }
 
+/// <summary>
+/// Benchmark: told of each regulation the pool publishes, with its sample, its memory after it, and its decisions
+/// (the active rings for the next period, contention, and the ring each active ring hands a flow to, or -1). Called on
+/// the ring thread that regulated.
+/// </summary>
+internal interface IRegulationTrace
+{
+    void Regulated(in RegulationSample sample, in RegulationMemory memory, int next, bool contended, ReadOnlySpan<int> spreadTo);
+}
+
 /// <summary>What the regulation keeps from one period to the next: its moving averages, and how long contention lasts.</summary>
 internal struct RegulationMemory
 {

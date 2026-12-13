@@ -39,7 +39,11 @@ internal sealed partial class RingThread
         Volatile.Write(ref DirectTicks[kind], DirectTicks[kind] + (t1 - t0));
         ExcludeFromCode(t1); // waiting for its own operation, alone on the ring, is not holding the ring (one that never returns shows)
         if (t1 - t0 > _directSlowTicks)
+        {
             _directOffUntil = t1 + Stopwatch.Frequency; // a slow device must not hold the ring: back to the I/O ring for a second
+            Volatile.Write(ref DirectCutoffs, DirectCutoffs + 1);
+        }
+
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0)); // the ring waited for the device, it did not work
 
         // A chain of direct calls can last a whole run inside one turn: the pool must still adapt. Its regulation (the CPU
@@ -93,7 +97,11 @@ internal sealed partial class RingThread
         if (++_soloTimed < DirectAfter)
             return;
         if (_soloFastest > _directSlowTicks)
+        {
             _directOffUntil = now + Stopwatch.Frequency; // the device is slow: the I/O ring for a second, before any direct call
+            Volatile.Write(ref DirectCutoffs, DirectCutoffs + 1);
+        }
+
         ForgetSoloTimes();
     }
 

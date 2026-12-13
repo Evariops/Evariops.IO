@@ -343,6 +343,7 @@ internal static partial class Quick
         {
             long allocated0 = GC.GetTotalAllocatedBytes();
             load.Measuring = true;
+            s_trace?.Mark("measure");
             long before = load.Total();
             if (load.Counts.Length >= 8 * 1000)
                 perFlowBefore = (long[])load.Counts.Clone(); // thousands of flows: how evenly the window served them
@@ -361,6 +362,7 @@ internal static partial class Quick
             afterSleep?.Invoke();
             long n = load.Total() - before;
             load.Measuring = false;
+            s_trace?.Mark("end");
             if (perFlowBefore is not null)
             {
                 long[] done = new long[perFlowBefore.Length / 8];
@@ -419,9 +421,17 @@ internal static partial class Quick
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
                     ["SharedFlushesPerOp"] = current.AllRings.Sum(r => r.SharedFlushes) / ops,
+                    // What the mechanisms did (activation, docs/design.md "Every mechanism"): a mechanism that never acted in a case says nothing of its threshold there
+                    ["Regulations"] = current.Regulations,
+                    ["ContendedShare"] = current.ContendedRegulations / Math.Max(1.0, current.Regulations),
+                    ["FlowMoves"] = current.FlowMoves,
+                    ["SpreadOps"] = current.AllRings.Sum(r => r.Spread),
+                    ["InlineDebts"] = current.AllRings.Sum(r => r.InlineDebts),
+                    ["FaultyHandOffs"] = current.AllRings.Sum(r => r.FaultyHandOffs),
+                    ["DirectCutoffs"] = current.AllRings.Sum(r => r.DirectCutoffs),
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
-                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
+                    $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}; contended in {current.ContendedRegulations}/{current.Regulations} regulations, {current.FlowMoves} flows moved), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
             }
             using Process self = Process.GetCurrentProcess();
             Console.WriteLine($"           p99.9 {latency.PercentileMicroseconds(99.9):N0} µs, max {latency.PercentileMicroseconds(100):N0} µs | " +

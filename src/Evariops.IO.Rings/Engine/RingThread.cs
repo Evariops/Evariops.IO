@@ -217,6 +217,7 @@ internal sealed partial class RingThread
     internal long InlineExcused;         // long inline continuations short of an overrun once compilations and waits for a processor are taken off
     internal long PoolStalls;
     internal long DirectOps;
+    internal long DirectCutoffs;          // times a slow device sent the ring's direct calls back to the I/O ring for a second
     internal long SharedFlushes;          // flushes served by a flush another one led (counted by the ring that elects the leader)
 
     // Direct calls by kind (DirectKind), with their time in Stopwatch ticks (the ring is their single writer)
