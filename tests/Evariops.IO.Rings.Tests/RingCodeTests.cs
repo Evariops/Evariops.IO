@@ -376,7 +376,9 @@ public sealed class RingCodeTests : IAsyncLifetime
         })));
 
         Assert.Empty(pool.CodeRings);
-        Assert.True(pool.GetStatistics().Operations >= 400);
+        // A ring counts a batch of completions once it has resumed their awaiters: the last ones may not be counted yet
+        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 400, TimeSpan.FromSeconds(5));
+        Assert.True(pool.GetStatistics().Operations >= 400, $"{pool.GetStatistics().Operations} operations");
     }
 
     [Fact]

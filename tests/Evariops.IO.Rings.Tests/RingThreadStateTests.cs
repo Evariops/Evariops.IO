@@ -37,7 +37,9 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         if (!OperatingSystem.IsLinux() || Environment.OSVersion.Version < new Version(6, 12) || !File.Exists("/proc/thread-self/sched"))
             return;
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+#pragma warning disable EVA1003 // the file describes the thread that reads it: it must be read on the ring
         string sched = await pool.Run(() => new ValueTask<string>(File.ReadAllText("/proc/thread-self/sched")));
+#pragma warning restore EVA1003
         string? line = sched.Split('\n').FirstOrDefault(l => l.StartsWith("se.slice", StringComparison.Ordinal));
         if (line is null)
             return; // a kernel that does not show it
