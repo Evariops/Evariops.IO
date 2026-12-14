@@ -92,6 +92,64 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.True(pool.GetStatistics().DirectOperations > 0, "dependent reads should run direct"); // a slow call (busy machine) turns it off for a second
     }
 
+    // A code ring submits in the call that fetches the completions the kernel holds back for it: a batch of 16 at least,
+    // once the device holds no more of its operations than wait to be submitted. One flow keeping 32 writes in flight,
+    // bare metal: 519K -> 631K writes/s at the same CPU; without the batch of 16, 256 flows spent 5 to 17 % more CPU.
+    // The count of operations in flight includes those that wait to be submitted.
+    [Theory]
+    [InlineData(16, 16, true)]  // a batch, and nothing in the device
+    [InlineData(16, 32, true)]  // as many in the device as wait
+    [InlineData(32, 64, true)]
+    [InlineData(15, 15, false)] // short of a batch
+    [InlineData(16, 33, false)] // more in the device than wait: it is not running dry
+    [InlineData(31, 64, false)]
+    public void A_code_ring_submits_while_fetching_a_batch_once_the_device_holds_no_more_than_waits(int unsubmitted, int inFlight, bool submits) =>
+        Assert.Equal(submits, UringEngine.SubmitsWhenFetching(unsubmitted, inFlight));
+
+    // Only code rings submit while fetching: on a service ring that call runs between the continuations of a turn, and a
+    // submission there ate the turn's inline budget. A deep flow of ring code reaches the case (32 chains of reads); the
+    // kernel decides when it holds completions back, so the test runs the flow again until the code ring has done it.
+    [LinuxFact]
+    public async Task A_code_ring_with_a_deep_flow_submits_while_fetching_and_a_service_ring_never_does()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 64, Buffers = 64, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
+        static async Task Chain(RingFile file, int chain)
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                using (await file.ReadAsync((chain * 64 + i) % 256 * 4096L, 4096))
+                {
+                }
+            }
+        }
+
+        // Ordinary code, on the service rings
+        await Task.WhenAll(Enumerable.Range(0, 32).Select(c => Task.Run(() => Chain(file, c))));
+
+        // Ring code, on a code ring
+        bool uring = pool.Backend.StartsWith("io_uring", StringComparison.Ordinal);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        int runs = 0;
+        do
+        {
+            await pool.Run(async () =>
+            {
+                await Task.WhenAll(Enumerable.Range(0, 32).Select(c => Chain(file, c)));
+                return true;
+            });
+            runs++;
+        }
+        while (uring && pool.AllRings.Where(r => r.IsCodeRing).Sum(r => r.FetchSubmits) == 0 && clock.Elapsed < Eventually.Guard);
+
+        Assert.All(pool.Rings, r => Assert.False(r.SubmitsWhileFetching));
+        Assert.All(pool.AllRings.Where(r => r.IsCodeRing), r => Assert.True(r.SubmitsWhileFetching));
+        Assert.Equal(0, pool.Rings.Sum(r => r.FetchSubmits));
+        if (uring)
+            Assert.True(pool.AllRings.Where(r => r.IsCodeRing).Sum(r => r.FetchSubmits) > 0,
+                $"no code ring submitted while fetching in {runs} runs of 32 chains: {string.Join(" | ", pool.AllRings.Where(r => r.IsCodeRing).Select(r => r.DebugState))}");
+    }
+
     // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct
     // calls off only after a first slow one. The reads a flow sends through the I/O ring before its
     // direct calls start are timed now, and a slow one turns them off first. Here every device is slow (1 µs).

@@ -260,6 +260,9 @@ internal abstract class RingEngine : IDisposable
     /// </summary>
     public bool SubmitWhenFetching;
 
+    /// <summary>The calls that fetched completions and submitted a batch too (<see cref="SubmitWhenFetching"/>; io_uring only).</summary>
+    public long FetchSubmits;
+
     // ---- Threads --------------------------------------------------------------------------------------
 
     /// <summary>Called once on the ring thread before its loop starts.</summary>
