@@ -326,6 +326,9 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     /// <summary>A block, the end of the sequence or a failure is waiting for the consumer (exact on the consumer, a hint on the ring).</summary>
     private bool Available => Volatile.Read(ref _readyTail) != Volatile.Read(ref _readyHead) || _finished || Volatile.Read(ref _pumpError) is not null;
 
+    /// <summary>Whether the next <see cref="MoveNextAsync"/> of a consumer off the ring would find what it asks for (tests).</summary>
+    internal bool Ready => Available;
+
     /// <summary>
     /// Consumer: takes the next ready block (true, <paramref name="hasBlock"/>), or sees the end (true, no block), or
     /// finds nothing yet (false). Throws the failure of the window or of the block.
@@ -552,8 +555,10 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
     /// <summary>
     /// Scan: the consumer has to wait for the device, so more read-ahead would help: one more operation in
-    /// flight and chunks twice as large, up to the limits. A consumer slower than the device never comes here
-    /// after the first read and keeps its small window. (Ring thread.)
+    /// flight and chunks twice as large, up to the limits. A consumer slower than the device comes here at its
+    /// first two reads only: a window of one is not read ahead after a wait (the ring sees the block that a woken
+    /// consumer takes at its next pump, which that consumer's next MoveNext posts), so the second read waits too.
+    /// Then two chunks of 256 KiB keep one ready ahead of it. (Ring thread.)
     /// </summary>
     private void Grow()
     {
