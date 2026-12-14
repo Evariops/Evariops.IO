@@ -84,19 +84,14 @@ internal struct IndexStack
     // (tag << 32) | (index + 1), 0 when empty; alone on its cache line
     [FieldOffset(64)] private long _head;
 
-    public readonly bool IsEmpty => (int)Volatile.Read(in _head) == 0;
-
-    public void Push<T>(IndexRegistry<T> registry, int index) where T : class => PushChain(registry, index, index);
-
-    /// <summary>Pushes a chain of items already linked from <paramref name="first"/> to <paramref name="last"/>, in one CAS.</summary>
-    public void PushChain<T>(IndexRegistry<T> registry, int first, int last) where T : class
+    public void Push<T>(IndexRegistry<T> registry, int index) where T : class
     {
-        ref int next = ref registry.Next(last);
+        ref int next = ref registry.Next(index);
         long head = Volatile.Read(ref _head);
         while (true)
         {
             next = (int)head - 1;
-            long seen = Interlocked.CompareExchange(ref _head, Tagged(head, first), head);
+            long seen = Interlocked.CompareExchange(ref _head, Tagged(head, index), head);
             if (seen == head)
                 return;
             head = seen;
@@ -128,22 +123,6 @@ internal struct IndexStack
         }
     }
 
-    /// <summary>Takes every item at once (no ABA: nothing is read from the items): the top's index, linked down to the oldest, or -1.</summary>
-    public int TakeAll()
-    {
-        long head = Volatile.Read(ref _head);
-        while (true)
-        {
-            int top = (int)head - 1;
-            if (top < 0)
-                return -1;
-            long seen = Interlocked.CompareExchange(ref _head, Tagged(head, -1), head);
-            if (seen == head)
-                return top;
-            head = seen;
-        }
-    }
-
     /// <summary>Items in the stack, counted by walking it (diagnostics and tests: racy, bounded by the registry).</summary>
     public readonly int CountApproximately<T>(IndexRegistry<T> registry) where T : class
     {
@@ -155,47 +134,4 @@ internal struct IndexStack
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long Tagged(long head, int index) => (((head >> 32) + 1) << 32) | (uint)(index + 1);
-}
-
-/// <summary>
-/// A lock-free FIFO of registered items, for any number of producers and consumers, without allocation. Producers
-/// push onto an inbound stack. A consumer pops from an outbound stack; when it is empty, the consumer takes the whole
-/// inbound stack (one exchange), reverses it, keeps the oldest item and pushes the rest onto the outbound stack (one
-/// CAS). Items leave in the order they came, except that two consumers refilling at the same moment may interleave
-/// their two batches; none waits behind newer items for long, since nothing is taken inbound before outbound drains.
-/// </summary>
-internal struct IndexQueue
-{
-    private IndexStack _in;
-    private IndexStack _out;
-
-    public readonly bool IsEmpty => _in.IsEmpty && _out.IsEmpty;
-
-    public void Enqueue<T>(IndexRegistry<T> registry, int index) where T : class => _in.Push(registry, index);
-
-    public bool TryDequeue<T>(IndexRegistry<T> registry, out int index) where T : class
-    {
-        if (_out.TryPop(registry, out index))
-            return true;
-        int newest = _in.TakeAll();
-        if (newest < 0)
-            return _out.TryPop(registry, out index); // another consumer may have refilled it meanwhile
-
-        // newest -> ... -> oldest becomes oldest -> ... -> newest (the chain is ours alone)
-        int oldest = -1;
-        for (int i = newest; i >= 0;)
-        {
-            ref int link = ref registry.Next(i);
-            int next = link;
-            link = oldest;
-            oldest = i;
-            i = next;
-        }
-
-        index = oldest;
-        int rest = registry.Next(oldest);
-        if (rest >= 0)
-            _out.PushChain(registry, rest, newest);
-        return true;
-    }
 }
