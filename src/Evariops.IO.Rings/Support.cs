@@ -51,7 +51,7 @@ public sealed class IoRingException : IOException
 /// Read-ahead memory of one sequential scan: a few sector-aligned chunks, owned by the scan while it runs.
 /// Scans do not use the ring's lease buffers, so a pool tuned for small random reads still scans in large
 /// requests. Each chunk is allocated when first used, at the size the scan asks for then: a scan whose
-/// consumer is slower than the device stays at two small chunks in flight, a fast one grows to a few large ones.
+/// consumer is slower than the device stays at one small chunk in flight, a fast one grows to a few large ones.
 /// </summary>
 /// <remarks>
 /// One owner at a time: the ring thread of the scan that rented it (its consumer hands every chunk back to that

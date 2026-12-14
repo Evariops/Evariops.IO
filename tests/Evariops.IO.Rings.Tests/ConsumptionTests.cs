@@ -997,12 +997,10 @@ public sealed class ConsumptionTests : IAsyncLifetime
         using RingFile file = RingFile.Open(path, pool: pool);
 
         // The scan grows each time the consumer finds no chunk ready (the first time aside), from 128 KiB up to 4 MiB. A
-        // consumer slower than the device asks for the next chunk once it is ready, and the scan stays small. Its second
-        // read waits all the same: a window of one is not read ahead after a wait (the first read), so it grows once, to
-        // 256 KiB and two in flight (measured: 128, 256, 256...). From there one chunk is always ahead: the consumer waits
-        // for it before it asks. Before, it paused 20 ms per chunk and the read ahead had to be faster: on a loaded VM it
-        // was late often enough to pass 256 KiB (a 5 ms consumer), and twice in one scan on a Windows CI runner of two
-        // processors (chunks of 1 MiB).
+        // consumer slower than the device asks for the next chunk once it is ready: it never waits, and the scan never
+        // grows. Each chunk it takes lets the ring read the next one ahead. Before 14 December a window of one read
+        // nothing ahead after a wait: a slow consumer always grew to 256 KiB, and it took a consumer that paused 20 ms per
+        // chunk, against a read ahead that had to be faster (twice too slow in one scan on a Windows CI runner: 1 MiB).
         var lengths = new List<int>();
         var chunks = (BlockEnumerator)file.ScanAsync().GetAsyncEnumerator();
         await using (chunks)
@@ -1010,13 +1008,43 @@ public sealed class ConsumptionTests : IAsyncLifetime
             while (await chunks.MoveNextAsync())
             {
                 lengths.Add(chunks.Current.Length);
-                if (chunks.Current.Length == 256 << 10) // two in flight: the next chunk is on its way
-                    Assert.True(await Eventually.Until(() => chunks.Ready), "the next chunk never came");
+                Assert.True(await Eventually.Until(() => chunks.Ready), $"the chunk after {lengths.Count} was never read ahead");
             }
         }
 
         Assert.Equal(4 << 20, lengths.Sum());
-        Assert.True(lengths.Max() <= 256 << 10, $"a consumer slower than the device got chunks of {lengths.Max()} bytes ({string.Join(", ", lengths.Select(l => l >> 10))} KiB)");
+        Assert.True(lengths.Max() == 128 << 10, $"a consumer slower than the device got chunks of {lengths.Max()} bytes ({string.Join(", ", lengths.Select(l => l >> 10))} KiB)");
+    }
+
+    [Fact]
+    public async Task A_scan_on_its_consumers_ring_keeps_a_small_window_for_a_consumer_slower_than_the_device()
+    {
+        string path = NewContentFile(4 << 20);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, pool: pool);
+
+        // The consumer lives on a ring: the scan runs there (direct mode), and the block it takes refills the window. Before
+        // 14 December the window was refilled at the next call only: a window of one read nothing ahead, and it grew.
+        var lengths = new List<int>();
+        bool direct = false, readAhead = true;
+        await pool.Run(async () =>
+        {
+            var chunks = (BlockEnumerator)file.ScanAsync().GetAsyncEnumerator();
+            await using (chunks)
+            {
+                while (await chunks.MoveNextAsync())
+                {
+                    lengths.Add(chunks.Current.Length);
+                    direct |= RingThread.Current is not null;
+                    readAhead &= await Eventually.Until(() => chunks.Ready);
+                }
+            }
+        });
+
+        Assert.True(direct, "the consumer did not run on a ring");
+        Assert.True(readAhead, $"a chunk was never read ahead ({lengths.Count} taken)");
+        Assert.Equal(4 << 20, lengths.Sum());
+        Assert.True(lengths.Max() == 128 << 10, $"a consumer slower than the device got chunks of {lengths.Max()} bytes ({string.Join(", ", lengths.Select(l => l >> 10))} KiB)");
     }
 
     [Fact]

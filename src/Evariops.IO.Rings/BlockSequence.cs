@@ -272,7 +272,11 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
         _cancellationToken.ThrowIfCancellationRequested();
         Refill();
-        return TryTake(out hasBlock);
+        if (!TryTake(out hasBlock))
+            return false;
+        if (_scan && hasBlock)
+            Refill(); // the block taken leaves room: the next chunk is read ahead while the consumer works on this one
+        return true;
     }
 
     // =============================================================================================
@@ -282,20 +286,35 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     private ValueTask<bool> PumpMoveNext()
     {
         ObjectDisposedException.ThrowIf(_consumerDisposing, this);
-        if (_current is { } op)
-        {
-            _current = null;
-            Release(op); // the ring recycles it and refills the window, without waiting for that
-        }
-        else if (!_started)
+        IoOp? previous = _current;
+        _current = null;
+        if (previous is null && !_started)
         {
             _started = true;
             SchedulePump(); // first call: start the window
         }
 
-        _cancellationToken.ThrowIfCancellationRequested();
-        if (TryConsume(out bool hasBlock))
+        bool taken, hasBlock;
+        try
+        {
+            _cancellationToken.ThrowIfCancellationRequested();
+            taken = TryConsume(out hasBlock);
+        }
+        finally
+        {
+            // The ring recycles it and refills the window, without waiting for that. Released after the take, so that the
+            // pump it posts counts the new block as taken: released first, a pump that ran before the take left the window
+            // one short until the next call (a window of one read nothing ahead, and its consumer waited at every chunk)
+            if (previous is not null)
+                Release(previous);
+        }
+
+        if (taken)
+        {
+            if (previous is null && hasBlock)
+                SchedulePump(); // nothing released (after a failed block): the take alone lets the ring read ahead
             return new ValueTask<bool>(hasBlock);
+        }
 
         // Nothing ready. A scan that can still grow tells the ring: the consumer keeps up with the device, more
         // read-ahead would help. Otherwise nothing is posted (it would wake a ring that sleeps on the device for
@@ -319,15 +338,22 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             if (!Available || Interlocked.CompareExchange(ref _consumerWaiting, 0, 1) != 1)
                 return new ValueTask<bool>(this, version); // the ring wakes us (or already took the wake-up)
             if (TryConsume(out hasBlock))
+            {
+                if (hasBlock)
+                    SchedulePump(); // taken after the pumps posted above may have run: the ring reads the next one ahead
                 return new ValueTask<bool>(hasBlock);
+            }
         }
     }
 
     /// <summary>A block, the end of the sequence or a failure is waiting for the consumer (exact on the consumer, a hint on the ring).</summary>
     private bool Available => Volatile.Read(ref _readyTail) != Volatile.Read(ref _readyHead) || _finished || Volatile.Read(ref _pumpError) is not null;
 
-    /// <summary>Whether the next <see cref="MoveNextAsync"/> of a consumer off the ring would find what it asks for (tests).</summary>
-    internal bool Ready => Available;
+    /// <summary>
+    /// Whether the next <see cref="MoveNextAsync"/> would find what it asks for, a block or the end (tests; direct mode: on
+    /// the ring's thread).
+    /// </summary>
+    internal bool Ready => _mode == Mode.Direct ? (_count > 0 && _queue[_head].Done) || (_outstanding == 0 && !HasMoreRequests) : Available;
 
     /// <summary>
     /// Consumer: takes the next ready block (true, <paramref name="hasBlock"/>), or sees the end (true, no block), or
@@ -555,10 +581,10 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
     /// <summary>
     /// Scan: the consumer has to wait for the device, so more read-ahead would help: one more operation in
-    /// flight and chunks twice as large, up to the limits. A consumer slower than the device comes here at its
-    /// first two reads only: a window of one is not read ahead after a wait (the ring sees the block that a woken
-    /// consumer takes at its next pump, which that consumer's next MoveNext posts), so the second read waits too.
-    /// Then two chunks of 256 KiB keep one ready ahead of it. (Ring thread.)
+    /// flight and chunks twice as large, up to the limits. A consumer slower than the device never comes here
+    /// after the first read and keeps its small window: each block it takes lets the ring read the next one ahead
+    /// (pump mode: a pump follows every take; direct mode: the take refills). Until 14 December a window of one
+    /// read nothing ahead after a wait, and a slow consumer always grew to 256 KiB, two in flight. (Ring thread.)
     /// </summary>
     private void Grow()
     {
@@ -685,6 +711,8 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             {
                 _waiting = Waiting.None;
                 _result = hasBlock;
+                if (_scan && hasBlock)
+                    Refill(); // read ahead while the consumer works on it (as TryAdvance does)
                 _core.SetResult(_carrier);
             }
         }
@@ -745,9 +773,12 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
         if (_mode != Mode.Pump)
             return _result;
 
-        // Pump mode: the ring only woke us; the block (or the end, or the failure) is taken here, by the consumer.
+        // Pump mode: the ring only woke us; the block (or the end, or the failure) is taken here, by the consumer. The ring
+        // counts it as taken at its next pump, and only then reads the next one ahead: one is posted for that.
         if (!TryConsume(out bool hasBlock))
             throw new InvalidOperationException("The consumer of a block sequence was woken with nothing to take.");
+        if (hasBlock)
+            SchedulePump();
         return hasBlock;
     }
 
