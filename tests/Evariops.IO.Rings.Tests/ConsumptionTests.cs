@@ -109,6 +109,141 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
     }
 
+    // An overrun of ordinary code, longer than 4 budgets (400 µs) and shorter than a block (25 ms), backs its ring off:
+    // no continuation resumes inline on that ring before 100 times the overrun has passed (the time the ring charged,
+    // read back from its counter), and then they do again. A block is not this test's subject: its async method would be
+    // handed over by every ring instead. The ring may excuse a hold (the collector's pauses, its waits for a processor),
+    // or a hold may reach a block on a loaded machine: the test holds again, until an overrun is charged.
+    [Fact]
+    public async Task In_the_adaptive_mode_an_overrun_backs_its_ring_off_for_100_times_its_length()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        RingThread ring = pool.Rings[0];
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using var token = new CancellationTokenSource(); // cancellable: no read is a direct call, each resumes a continuation
+        long block = Stopwatch.Frequency / 40; // 25 ms: past it, a hold is a block
+
+        (bool charged, long overrun, long after, int faulty, int attempts) = await Task.Run(async () =>
+        {
+            var clock = Stopwatch.StartNew();
+            int reads = 0, attempts = 0;
+            async Task<bool> Read()
+            {
+                using (IoLease page = await file.ReadAsync(reads++ % 256 * 4096L, 4096, token.Token))
+                {
+                }
+
+                return OnRingThread;
+            }
+
+            while (clock.Elapsed < Eventually.Guard)
+            {
+                // Where this code runs, not only where the read resumed: the method that awaits a task may go on elsewhere
+                if (!await Read() || !OnRingThread)
+                    continue;
+
+                // On the ring: an overrun
+                attempts++;
+                long overruns = Volatile.Read(ref ring.InlineOverruns), ticks = Volatile.Read(ref ring.OverrunTicks);
+                int faultyBefore = pool.Faulty.Count();
+                Thread.Sleep(2);
+                long end = Stopwatch.GetTimestamp();
+
+                // The ring notes it as this continuation returns, before it resumes another one: the first that resumes
+                // on the ring again tells when the backoff ended
+                while (!await Read() && clock.Elapsed < Eventually.Guard)
+                {
+                }
+
+                long back = Stopwatch.GetTimestamp();
+                long overrun = Volatile.Read(ref ring.OverrunTicks) - ticks;
+                if (Volatile.Read(ref ring.InlineOverruns) != overruns + 1 || overrun >= block)
+                    continue; // excused, or a block: hold again
+
+                return (true, overrun, back - end, pool.Faulty.Count() - faultyBefore, attempts);
+            }
+
+            return (false, 0L, 0L, 0, attempts);
+        });
+
+        static string Ms(long ticks) => $"{ticks * 1000.0 / Stopwatch.Frequency:F2} ms";
+        Assert.True(charged, $"no overrun charged in {attempts} holds of 2 ms: {ring.DebugState}");
+        Assert.True(after >= 100 * overrun, $"a continuation resumed on the ring {Ms(after)} after an overrun of {Ms(overrun)}: {ring.DebugState}");
+        Assert.Equal(0, faulty); // an overrun backs the ring off; only a block hands the method over by every ring
+    }
+
+    // On a ring with more than 16 operations in flight or to submit, a continuation longer than the budget (100 µs) and
+    // shorter than an overrun (400 µs) puts the ring in debt: no continuation resumes inline on it before 100 times the
+    // excess has passed. On a ring with fewer operations, the same continuation does not. The continuation issues the
+    // operations itself, on the ring, so that they wait to be submitted while it computes. A hold that went past 400 µs
+    // (a preemption on a loaded machine) is an overrun, which this test is not about: it computes again.
+    [Theory]
+    [InlineData(20, true)]
+    [InlineData(4, false)]
+    public async Task In_the_adaptive_mode_a_continuation_over_its_budget_puts_a_dense_ring_in_debt(int operations, bool debt)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 64, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
+        RingThread ring = pool.Rings[0];
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using var token = new CancellationTokenSource(); // cancellable: no read is a direct call, each resumes a continuation
+        long budget = Stopwatch.Frequency / 10_000, compute = Stopwatch.Frequency / 4_000; // 100 µs; 250 µs
+
+        async Task<long> Resume(long offset)
+        {
+            using (IoLease page = await file.ReadAsync(offset, 4096, token.Token))
+            {
+            }
+
+            return OnRingThread ? Stopwatch.GetTimestamp() : 0; // when it resumed on the ring
+        }
+
+        (bool measured, long debts, long end, long spent, long[] resumed, int attempts, string pending) = await Task.Run(async () =>
+        {
+            var clock = Stopwatch.StartNew();
+            int attempts = 0;
+            while (clock.Elapsed < Eventually.Guard)
+            {
+                // Where this code runs, not only where the read resumed: the method that awaits a task may go on elsewhere
+                // (it computed and issued the operations on the thread pool once, and the idle ring completed them all)
+                if (await Resume(0) == 0 || !OnRingThread)
+                    continue;
+
+                // On the ring: issue the operations, compute 250 µs, then let the ring see how long this took
+                attempts++;
+                long debts = Volatile.Read(ref ring.InlineDebts), overruns = Volatile.Read(ref ring.InlineOverruns);
+                long excused = Volatile.Read(ref ring.InlineExcused) + Volatile.Read(ref ring.InlinePauses);
+                long start = Stopwatch.GetTimestamp();
+                Task<long>[] reads = [.. Enumerable.Range(1, operations).Select(i => Resume(i * 4096L))];
+                long end;
+                do
+                {
+                    end = Stopwatch.GetTimestamp();
+                }
+                while (end - start < compute);
+
+                string pending = $"{ring.InFlight} in flight, {ring.Waiting} waiting, {reads.Count(r => !r.IsCompleted)} of {operations} not completed";
+                long[] resumed = await Task.WhenAll(reads);
+                if (Volatile.Read(ref ring.InlineOverruns) != overruns
+                    || Volatile.Read(ref ring.InlineExcused) + Volatile.Read(ref ring.InlinePauses) != excused)
+                    continue; // past 400 µs: an overrun, not this test's subject
+
+                return (true, Volatile.Read(ref ring.InlineDebts) - debts, end, end - start, resumed, attempts, pending);
+            }
+
+            return (false, 0L, 0L, 0L, Array.Empty<long>(), attempts, "");
+        });
+
+        Assert.True(measured, $"every one of {attempts} continuations of 250 µs was an overrun: {ring.DebugState}");
+        Assert.True(debts == (debt ? 1 : 0), $"{debts} debts after a continuation of {spent * 1e6 / Stopwatch.Frequency:F0} µs ({pending} as it returned): {ring.DebugState}");
+        if (debt)
+        {
+            // The debt lasts 100 times the excess over the budget: at least 100 times what this continuation spent past it
+            long earliest = end + (spent - budget) * 100;
+            Assert.All(resumed, at => Assert.True(at == 0 || at >= earliest,
+                $"a continuation resumed on the ring {(at - end) * 1000.0 / Stopwatch.Frequency:F2} ms after a debt of at least {(earliest - end) * 1000.0 / Stopwatch.Frequency:F2} ms"));
+        }
+    }
+
     // A flow whose continuations its ring hands over keeps that ring: its next reads go back there, not to the round
     // robin. Through the round robin such flows left their ring one by one and never came back, since a ring that keeps
     // up hands nothing over: under a quota of two processors, one debt at the start sent 256 flows of two rings onto one.
