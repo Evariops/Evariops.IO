@@ -434,6 +434,10 @@ internal static partial class Quick
                     ["InlineDebts"] = acted.InlineDebts,
                     ["FaultyHandOffs"] = acted.FaultyHandOffs,
                     ["DirectCutoffs"] = acted.DirectCutoffs,
+                    ["CpuBusyShare"] = acted.CpuBusy / Math.Max(1.0, acted.Regulations),
+                    ["PenaltyHandOffs"] = acted.PenaltyHandOffs,
+                    ["PartialSubmits"] = acted.PartialSubmits,
+                    ["FetchSubmits"] = acted.FetchSubmits,
                 });
                 Console.WriteLine($"           per op: kernel calls {s.KernelCalls / ops:F2}, sleeps {s.Sleeps / ops:F2}, wake-ups {s.Wakeups / ops:F3}, direct {s.DirectOperations / ops:P0}" +
                     $" | active rings {s.ActiveRings}/{current.RingCount} ({current.ActiveRingChanges} changes{(current.Contended ? ", contended" : "")}; in the window {acted.RingChanges} changes, contended in {acted.Contended}/{acted.Regulations} regulations, {acted.FlowMoves} flows moved), wait timeouts {s.WaitTimeouts}, preemptions {preemptions:N0} | {current.Backend}");
@@ -447,16 +451,19 @@ internal static partial class Quick
 
     /// <summary>What the adaptive mechanisms of a pool have done since it was created; the window reports a difference.</summary>
     private readonly record struct Activation(long Regulations, long Contended, long RingChanges, long FlowMoves, long SpreadOps,
-        long InlineDebts, long FaultyHandOffs, long DirectCutoffs)
+        long InlineDebts, long FaultyHandOffs, long DirectCutoffs, long CpuBusy, long PenaltyHandOffs, long PartialSubmits, long FetchSubmits)
     {
         public static Activation Of(RingPool? pool) => pool is null ? default : new(
             Volatile.Read(ref pool.Regulations), Volatile.Read(ref pool.ContendedRegulations), Volatile.Read(ref pool.ActiveRingChanges),
             Volatile.Read(ref pool.FlowMoves), pool.AllRings.Sum(r => r.Spread), pool.AllRings.Sum(r => r.InlineDebts),
-            pool.AllRings.Sum(r => r.FaultyHandOffs), pool.AllRings.Sum(r => Volatile.Read(ref r.DirectCutoffs)));
+            pool.AllRings.Sum(r => r.FaultyHandOffs), pool.AllRings.Sum(r => Volatile.Read(ref r.DirectCutoffs)),
+            Volatile.Read(ref pool.CpuBusyRegulations), pool.AllRings.Sum(r => Volatile.Read(ref r.PenaltyHandOffs)),
+            pool.AllRings.Sum(r => Volatile.Read(ref r.PartialSubmits)), pool.AllRings.Sum(r => r.FetchSubmits));
 
         public static Activation operator -(Activation a, Activation b) => new(a.Regulations - b.Regulations,
             a.Contended - b.Contended, a.RingChanges - b.RingChanges, a.FlowMoves - b.FlowMoves, a.SpreadOps - b.SpreadOps,
-            a.InlineDebts - b.InlineDebts, a.FaultyHandOffs - b.FaultyHandOffs, a.DirectCutoffs - b.DirectCutoffs);
+            a.InlineDebts - b.InlineDebts, a.FaultyHandOffs - b.FaultyHandOffs, a.DirectCutoffs - b.DirectCutoffs,
+            a.CpuBusy - b.CpuBusy, a.PenaltyHandOffs - b.PenaltyHandOffs, a.PartialSubmits - b.PartialSubmits, a.FetchSubmits - b.FetchSubmits);
     }
 
     /// <summary>

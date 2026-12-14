@@ -465,6 +465,7 @@ public sealed class RingPool : IAsyncDisposable
     internal long Regulations;          // regulations published
     internal long ContendedRegulations; // ... that found the processors contended
     internal long FlowMoves;            // flows of saturated rings sent to another ring (Regulation.Spread)
+    internal long CpuBusyRegulations;   // regulations in which a ring's CPU time raised its busy share (RingPoolOptions.RingBusyFromCpu)
 
     /// <summary>Benchmark: told of each regulation published (the trace of the regulation), or null.</summary>
     internal IRegulationTrace? RegulationTrace;
@@ -986,6 +987,7 @@ public sealed class RingPool : IAsyncDisposable
         state.Time = now;
         int active = Volatile.Read(ref _active);
         double busy = 0;
+        bool cpuRaised = false;
         long load = 0, shed = 0, completions = 0, waited = 0, slices = 0;
         bool fromCpu = OperatingSystem.IsLinux() && Options.RingBusyFromCpu;
         double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
@@ -1002,6 +1004,7 @@ public sealed class RingPool : IAsyncDisposable
             {
                 double share = Regulation.BusyShare(idle - previous.Idle[i],
                     cpu != 0 && previous.Cpu[i] != 0 ? cpu - previous.Cpu[i] : -1, window, nanosecondsPerTick);
+                cpuRaised |= share > Regulation.BusyShare(idle - previous.Idle[i], -1, window, nanosecondsPerTick);
                 busy += share;
                 if (waitedNow >= 0 && previous.Waited[i] >= 0 && slicesNow >= 0 && previous.Slices[i] >= 0)
                 {
@@ -1064,6 +1067,8 @@ public sealed class RingPool : IAsyncDisposable
         Interlocked.Increment(ref Regulations);
         if (contended)
             Interlocked.Increment(ref ContendedRegulations);
+        if (cpuRaised)
+            Interlocked.Increment(ref CpuBusyRegulations);
         Span<int> spreadTo = stackalloc int[RingPoolOptions.MaxRings];
         int moves = Regulation.Spread(settings, sample, contended, spreadTo);
         if (moves > 0)

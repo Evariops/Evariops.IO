@@ -308,6 +308,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(blockedOnRing, "no continuation resumed on a ring: nothing measured");
         Assert.True(handedOver >= 10, $"precondition: {handedOver} of {count} continuations handed over after {blocks} blocks; {string.Join(" | ", pool.Rings.Select(r => r.DebugState))}");
         Assert.True(reads.Max() >= count, $"{count} reads, by ring: {string.Join(", ", reads)}");
+        Assert.True(pool.Rings.Sum(r => Volatile.Read(ref r.PenaltyHandOffs)) >= 1, "no continuation counted as handed over by a penalty"); // the mechanism's counter
     }
 
     // Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16 flows of 32

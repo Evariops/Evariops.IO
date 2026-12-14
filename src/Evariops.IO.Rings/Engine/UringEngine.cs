@@ -689,6 +689,13 @@ internal sealed class UringEngine : RingEngine
     /// </summary>
     private static readonly int FetchSubmitBatch = Tuning.FetchSubmitBatch; // 16
 
+    /// <summary>
+    /// Whether a code ring submits in the call that fetches its held-back completions: a batch that pays for its call
+    /// (<see cref="FetchSubmitBatch"/>), once the device holds no more of its operations than wait to be submitted.
+    /// </summary>
+    internal static bool SubmitsWhenFetching(int unsubmitted, int inFlight) =>
+        unsubmitted >= FetchSubmitBatch && unsubmitted >= inFlight - unsubmitted;
+
     public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {
         uint head = *_cqHead;
@@ -699,7 +706,9 @@ internal sealed class UringEngine : RingEngine
                 return 0;
             // A code ring also submits there a batch that pays for its call, once the device holds no more of its
             // operations than wait to be submitted
-            bool submit = SubmitWhenFetching && _unsubmitted >= FetchSubmitBatch && _unsubmitted >= _inFlight - _unsubmitted;
+            bool submit = SubmitWhenFetching && SubmitsWhenFetching(_unsubmitted, _inFlight);
+            if (submit)
+                FetchSubmits++;
             Submitted(Enter(submit ? (uint)_unsubmitted : 0, 0, IORING_ENTER_GETEVENTS));
             tail = Volatile.Read(ref *_cqTail);
         }

@@ -275,7 +275,10 @@ internal struct RingCompletionCore
         {
             // Handed over by a penalty of its ring (a debt, an overrun, a faulty method) rather than beyond the turn's
             // budget: the flow keeps its ring (RingPool.RingForCaller)
-            Hand(carrier, continuation, state, keepsRing: mode == ExternalContinuations.Adaptive && ring.InPenalty(state));
+            bool keepsRing = mode == ExternalContinuations.Adaptive && ring.InPenalty(state);
+            if (keepsRing)
+                ring.PenaltyHandOffs++;
+            Hand(carrier, continuation, state, keepsRing);
         }
     }
 
@@ -383,6 +386,8 @@ internal struct RingCompletionCore
                 // Not rare: without this, a flow that a penalty hands over left its ring at its first late completion,
                 // as all of them did before 866258d (its test failed 8 runs in 12 on .NET 11, either engine; none on .NET 10)
                 _keepsRing = !handOff && mode == ExternalContinuations.Adaptive && ring.InPenalty(state);
+                if (_keepsRing)
+                    ring.PenaltyHandOffs++;
                 ring.NoteHandedOver(this);
                 PoolContinuations.Queue(this);
             }
