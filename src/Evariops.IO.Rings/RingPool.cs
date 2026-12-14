@@ -860,6 +860,9 @@ public sealed class RingPool : IAsyncDisposable
     /// <summary>Service rings held right now by the code they resumed (any thread: approximate).</summary>
     internal int HeldServiceRings => System.Numerics.BitOperations.PopCount((ulong)Volatile.Read(ref _heldServiceRings));
 
+    /// <summary>Whether service ring <paramref name="index"/> is held right now (tests: which ring, not how many).</summary>
+    internal bool IsServiceRingHeld(int index) => index < 64 && (Volatile.Read(ref _heldServiceRings) & (1L << index)) != 0;
+
     /// <summary>Code rings that their code holds right now, for more than 400 µs (any thread: approximate).</summary>
     internal int HeldCodeRings
     {

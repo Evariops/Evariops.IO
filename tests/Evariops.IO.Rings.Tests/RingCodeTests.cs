@@ -16,8 +16,16 @@ namespace Evariops.IO.Rings.Tests;
 public sealed class RingCodeTests : IAsyncLifetime
 {
     private const int Blocks = 64;
-    private static readonly TimeSpan Held = TimeSpan.FromMilliseconds(600);      // how long the misbehaving code holds its thread
-    private static readonly TimeSpan Tolerated = TimeSpan.FromMilliseconds(150); // what another caller's read may take (a shared machine)
+    private const int Progress = 100;                                         // the reads of the others that end a hold
+    private static readonly TimeSpan Block = TimeSpan.FromMilliseconds(200);   // 8 times the mark of a block (25 ms), whatever the ring takes off
+    private static TimeSpan Guard => Eventually.Guard;
+
+    // A hold used to last 600 ms, and the others' reads had to fit thresholds in it: each under 150 ms, more than 100 in
+    // all. On a CI runner with two processors they did not: one thread of the .NET thread pool held, the pool started none
+    // of the readers for the whole hold, and the ring had nothing to do (measured, 13 December). A hold now lasts until
+    // what the test waits for has happened (the others' reads, a time far past a threshold), with a guard that only a
+    // hang reaches: the tests see what the library does, not how fast the machine is.
+    private int _reads; // the good consumers' reads, every flow
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-ringcode-" + Guid.NewGuid().ToString("N"));
     private string _path = "";
@@ -55,114 +63,145 @@ public sealed class RingCodeTests : IAsyncLifetime
     [DllImport("libc", EntryPoint = "usleep")]
     private static extern int NativeSleepLinux(uint microseconds);
 
-    /// <summary>What a consumer does to hold its thread for <see cref="Held"/>.</summary>
-    private static Action Holder(Hold hold)
+    /// <summary>
+    /// Holds the thread the way <paramref name="hold"/> says until <paramref name="over"/> is true, or for
+    /// <see cref="Guard"/>, and returns whether <paramref name="over"/> ended it. A thread of its own polls the condition,
+    /// so that each kind of hold (a sleep, a lock, a wait in native code...) waits for it its own way.
+    /// </summary>
+    private static bool HoldUntil(Hold hold, Func<bool> over)
     {
-        int ms = (int)Held.TotalMilliseconds;
+        using var released = new ManualResetEventSlim();
+        var task = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool ended = false;
+        var poller = new Thread(() =>
+        {
+            long until = Stopwatch.GetTimestamp() + (long)(Guard.TotalSeconds * Stopwatch.Frequency);
+            while (!(ended = over()) && Stopwatch.GetTimestamp() < until)
+                Thread.Sleep(1);
+            released.Set();
+            task.SetResult();
+        }) { IsBackground = true };
+        poller.Start();
         switch (hold)
         {
             case Hold.Sleeps:
-                return () => Thread.Sleep(ms);
+                while (!released.IsSet)
+                    Thread.Sleep(5);
+                break;
             case Hold.WaitsForALock:
-                return () =>
+            {
+                object gate = new();
+                using var taken = new ManualResetEventSlim();
+                var owner = new Thread(() =>
                 {
-                    object gate = new();
-                    using var taken = new ManualResetEventSlim();
-                    var owner = new Thread(() =>
-                    {
-                        lock (gate)
-                        {
-                            taken.Set();
-                            Thread.Sleep(ms);
-                        }
-                    });
-                    owner.Start();
-                    taken.Wait();
                     lock (gate)
                     {
+                        taken.Set();
+                        released.Wait();
                     }
-                };
-            case Hold.WaitsForAnEvent:
-                return () =>
+                });
+                owner.Start();
+                taken.Wait();
+                lock (gate)
                 {
-                    using var never = new ManualResetEventSlim();
-                    never.Wait(ms);
-                };
-            case Hold.WaitsForATask:
-                return () => Task.Delay(ms).Wait();
-            case Hold.Computes:
-                return () =>
-                {
-                    long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * ms / 1000, x = 1;
-                    while (Stopwatch.GetTimestamp() < until)
-                    {
-                        for (int i = 0; i < 10_000; i++)
-                            x = x * 31 + i;
-                    }
+                }
 
-                    GC.KeepAlive(x);
-                };
+                owner.Join();
+                break;
+            }
+
+            case Hold.WaitsForAnEvent:
+                released.Wait();
+                break;
+            case Hold.WaitsForATask:
+                task.Task.Wait();
+                break;
+            case Hold.Computes:
+            {
+                long x = 1;
+                while (!released.IsSet)
+                {
+                    for (int i = 0; i < 10_000; i++)
+                        x = x * 31 + i;
+                }
+
+                GC.KeepAlive(x);
+                break;
+            }
+
             case Hold.BlocksInNativeCode:
-                return () =>
+                while (!released.IsSet)
                 {
                     if (OperatingSystem.IsWindows())
-                        NativeSleepWindows((uint)ms);
+                        NativeSleepWindows(5);
                     else
-                        NativeSleepLinux((uint)ms * 1000);
-                };
+                        NativeSleepLinux(5_000);
+                }
+
+                break;
             default:
-                return () =>
+            {
+                // One system call that waits in the kernel: a read of a pipe that gets its byte once the hold is over
+                using var server = new AnonymousPipeServerStream(PipeDirection.In);
+                using var client = new AnonymousPipeClientStream(PipeDirection.Out, server.ClientSafePipeHandle);
+                var writer = new Thread(() =>
                 {
-                    // One system call that waits in the kernel: a read of a pipe that gets its byte later
-                    using var server = new AnonymousPipeServerStream(PipeDirection.In);
-                    using var client = new AnonymousPipeClientStream(PipeDirection.Out, server.ClientSafePipeHandle);
-                    var writer = new Thread(() =>
-                    {
-                        Thread.Sleep(ms);
-                        client.WriteByte(1);
-                    });
-                    writer.Start();
-                    server.ReadByte();
-                    writer.Join();
-                };
+                    released.Wait();
+                    client.WriteByte(1);
+                });
+                writer.Start();
+                server.ReadByte();
+                writer.Join();
+                break;
+            }
         }
+
+        poller.Join();
+        return ended;
+    }
+
+    /// <summary>True once the good consumers have made <paramref name="count"/> reads from now on.</summary>
+    private Func<bool> OthersRead(int count)
+    {
+        int from = Volatile.Read(ref _reads);
+        return () => Volatile.Read(ref _reads) - from >= count;
+    }
+
+    /// <summary>True once <paramref name="time"/> has passed from now on.</summary>
+    private static Func<bool> Elapsed(TimeSpan time)
+    {
+        long until = Stopwatch.GetTimestamp() + (long)(time.TotalSeconds * Stopwatch.Frequency);
+        return () => Stopwatch.GetTimestamp() >= until;
     }
 
     /// <summary>
     /// Good consumers: reads one after the other from thread-pool code, checked, until <paramref name="until"/>
-    /// completes. Returns how many, and the longest time one of them took.
+    /// completes. Returns how many (each is counted in <see cref="_reads"/> as it completes).
     /// </summary>
-    private static async Task<(int Reads, TimeSpan Worst)> ReadUntil(RingFile file, Task until, int seed)
+    private async Task<int> ReadUntil(RingFile file, Task until, int seed)
     {
         await Task.Yield();
         int reads = 0;
-        long worst = 0;
         var random = new Random(seed);
         while (!until.IsCompleted)
         {
             int block = random.Next(Blocks);
-            long t0 = Stopwatch.GetTimestamp();
             using (IoLease lease = await file.ReadAsync(block * 4096L, 4096))
             {
-                long took = Stopwatch.GetTimestamp() - t0;
-                if (took > worst)
-                    worst = took;
                 Assert.Equal(4096, lease.Length);
                 Assert.Equal((byte)block, lease.Span[0]);
                 Assert.Equal((byte)block, lease.Span[4095]);
             }
 
             reads++;
+            Interlocked.Increment(ref _reads);
         }
 
-        return (reads, Stopwatch.GetElapsedTime(0, worst));
+        return reads;
     }
 
-    private static async Task<(int Reads, TimeSpan Worst)> ReadUntil(RingFile file, Task until, int flows, int seed)
-    {
-        (int Reads, TimeSpan Worst)[] all = await Task.WhenAll(Enumerable.Range(0, flows).Select(f => Task.Run(() => ReadUntil(file, until, seed + f))));
-        return (all.Sum(a => a.Reads), all.Max(a => a.Worst));
-    }
+    private async Task<int> ReadUntil(RingFile file, Task until, int flows, int seed) =>
+        (await Task.WhenAll(Enumerable.Range(0, flows).Select(f => Task.Run(() => ReadUntil(file, until, seed + f))))).Sum();
 
     // ---- Misbehaving code next to ordinary callers -------------------------------------------------------
 
@@ -172,21 +211,20 @@ public sealed class RingCodeTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(_path, pool: pool);
-        Action holder = Holder(hold);
+        bool released = false;
         Task bad = pool.Run(async () =>
         {
             using IoLease lease = await file.ReadAsync(0, 4096);
             Assert.True(RingThread.Current is { IsCodeRing: true });
-            holder();
+            released = HoldUntil(hold, OthersRead(Progress)); // its code ring held until the ordinary callers have read
             using IoLease after = await file.ReadAsync(4096, 4096); // the code goes on, on its ring
             Assert.Equal(1, after.Span[0]);
             Assert.True(RingThread.Current is { IsCodeRing: true });
         });
-        (int reads, TimeSpan worst) = await ReadUntil(file, bad, flows: 4, seed: 1);
+        int reads = await ReadUntil(file, bad, flows: 4, seed: 1);
         await bad;
 
-        Assert.True(worst < Tolerated, $"{hold}: a read of an ordinary caller waited {worst.TotalMilliseconds:N0} ms ({reads} reads)");
-        Assert.True(reads > 100, $"{hold}: only {reads} reads while ring code held its thread");
+        Assert.True(released, $"{hold}: ordinary callers made fewer than {Progress} reads in {Guard.TotalSeconds:N0} s while ring code held its thread ({reads} in all)");
     }
 
     /// <summary>ResumeMode.ThreadPool, through its public option: a service ring runs no application code.</summary>
@@ -217,25 +255,25 @@ public sealed class RingCodeTests : IAsyncLifetime
     {
         await using var pool = new RingPool(Strict(new RingPoolOptions { Rings = 1 }));
         using RingFile file = RingFile.Open(_path, pool: pool);
-        Action holder = Holder(hold);
-        bool heldOnRing = false;
+        bool heldOnRing = false, released = false;
         Task bad = Task.Run(async () =>
         {
             using (IoLease lease = await file.ReadAsync(0, 4096))
                 heldOnRing = OnRingThread;
-            holder();
+            released = HoldUntil(hold, OthersRead(Progress)); // a thread of the pool held until the others have read
         });
-        (int reads, TimeSpan worst) = await ReadUntil(file, bad, flows: 4, seed: 2);
+        int reads = await ReadUntil(file, bad, flows: 4, seed: 2);
         await bad;
 
         Assert.False(heldOnRing, "an ordinary caller resumed on a ring thread");
-        Assert.True(worst < Tolerated, $"{hold}: a read of another caller waited {worst.TotalMilliseconds:N0} ms ({reads} reads)");
-        Assert.True(reads > 100, $"{hold}: only {reads} reads while a caller held its thread");
+        Assert.True(released, $"{hold}: other callers made fewer than {Progress} reads in {Guard.TotalSeconds:N0} s while a caller held its thread ({reads} in all)");
     }
 
     // The default mode: ordinary code that holds its thread after an await, on the service ring that resumed it, holds that
     // ring once. The others of the ring wait that long at most, once; its async method is then handed over for a hundred
-    // times as long (FaultyCode), so the same code holding again delays nobody (docs/spec-ring-code.md).
+    // times as long (FaultyCode), so the same code holding again delays nobody (docs/spec-ring-code.md). The test used to
+    // time the others' reads (none slower than a hold, at most 4 slower than half a hold): it now looks where the second
+    // hold runs, and whether the others read meanwhile.
     [Theory]
     [InlineData(Hold.Sleeps)]
     [InlineData(Hold.Computes)]
@@ -244,7 +282,6 @@ public sealed class RingCodeTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(_path, pool: pool);
-        Action holder = Holder(hold);
         await Task.Run(async () =>
         {
             for (int i = 0; i < 200; i++) // warm: the ring's first pieces are compiled now, not during the measure
@@ -254,71 +291,64 @@ public sealed class RingCodeTests : IAsyncLifetime
         });
         await Task.Delay(200); // past the suspension a compilation may have caused
 
-        int holdsOnRing = 0;
+        using var token = new CancellationTokenSource(); // cancellable: no read of the misbehaving code is a direct call
+        int attempts = 0;
+        bool firstOnRing = false, secondOnRing = false, released = false;
+        var clock = Stopwatch.StartNew();
         Task bad = Task.Run(async () =>
         {
-            for (int k = 0; k < 2; k++)
+            // Its first continuation that resumes on the ring holds it, far past the mark of a block (one may go to the
+            // thread pool instead: the turn's budget spent by the others' continuations, or the ring's backoff after a
+            // preemption of a few milliseconds)
+            while (!firstOnRing && clock.Elapsed < Guard)
             {
-                using (IoLease lease = await file.ReadAsync(k * 4096L, 4096))
-                {
-                    if (OnRingThread)
-                        holdsOnRing++;
-                }
-
-                holder();
+                attempts++;
+                using IoLease lease = await file.ReadAsync(0, 4096, token.Token);
+                firstOnRing = OnRingThread;
+                if (firstOnRing)
+                    HoldUntil(hold, Elapsed(Block));
             }
+
+            // The same method again: handed over now, wherever its hold runs the others go on
+            using (IoLease lease = await file.ReadAsync(4096, 4096, token.Token))
+                secondOnRing = OnRingThread;
+            released = HoldUntil(hold, OthersRead(Progress));
         });
-
-        long slowTicks = Stopwatch.Frequency * (long)Held.TotalMilliseconds / 2000; // half a hold
-        int slowReads = 0;
-        (int Reads, TimeSpan Worst)[] flows = await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(async () =>
-        {
-            await Task.Yield();
-            int reads = 0;
-            long worst = 0;
-            var random = new Random(30 + f);
-            while (!bad.IsCompleted)
-            {
-                int block = random.Next(Blocks);
-                long t0 = Stopwatch.GetTimestamp();
-                using (IoLease lease = await file.ReadAsync(block * 4096L, 4096))
-                    Assert.Equal((byte)block, lease.Span[0]);
-                long took = Stopwatch.GetTimestamp() - t0;
-                worst = Math.Max(worst, took);
-                if (took > slowTicks)
-                    Interlocked.Increment(ref slowReads);
-                reads++;
-            }
-
-            return (reads, Stopwatch.GetElapsedTime(0, worst));
-        })));
+        int reads = await ReadUntil(file, bad, flows: 4, seed: 30);
         await bad;
 
-        TimeSpan worstOfAll = flows.Max(f => f.Worst);
-        Assert.True(holdsOnRing >= 1, "the misbehaving code never resumed on the ring: nothing measured");
-        Assert.True(worstOfAll < Held + Tolerated, $"{hold}: a read waited {worstOfAll.TotalMilliseconds:N0} ms, more than one hold");
-        Assert.True(slowReads <= 4, $"{hold}: {slowReads} reads waited more than half a hold: the second hold held the ring again");
-        Assert.True(flows.Sum(f => f.Reads) > 100, $"{hold}: only {flows.Sum(f => f.Reads)} reads in two holds");
+        Assert.True(firstOnRing, $"none of {attempts} continuations resumed on the ring: nothing measured");
+        Assert.False(secondOnRing, $"{hold}: the method held the ring, and resumed on it again");
+        Assert.True(released, $"{hold}: the others made fewer than {Progress} reads in {Guard.TotalSeconds:N0} s during the second hold ({reads} in all)");
     }
 
     // The backoff after an overrun is the async method's, on every ring: handed over, the misbehaving flow comes back
     // through the round robin to another ring, which hands it over too (before, each ring it reached held it once more:
     // with the default number of rings, some ring was held several times a second). The other code of the rings still
     // resumes inline meanwhile (before, the ring that was held handed everyone's code over during its backoff).
+    // The hold used to be 30 ms, 5 past the mark: what a ring takes off a hold (collections, compilations, the wait for a
+    // processor) made it no block on a busy machine with two processors, and the method held a second ring. And the test
+    // counted the others' continuations handed over, which the preemptions of a small CI machine raise on their own (a
+    // seventh to a third of them). The hold is now 8 times the mark, and the test starts a flow of the others' code on
+    // the ring that was held, once its peers have handed the method over: before, that ring shed all of it for 100 times
+    // the hold. (Only a flow started there tells: the others' flows on it, shed once by the turn the hold ended, may go
+    // on elsewhere through the round robin, and leave it nothing to inline.)
+    // The ring marks the method once the continuation has returned, and that continuation has already sent the flow on:
+    // on two processors its next read completed on another ring, which ran it before the mark (a second hold, once in 12
+    // runs). And a ring may not charge a block at all (what it takes off a hold may include time from before it). The
+    // flow waits for the mark before its next read, blocks again if none comes, and the holds counted are the later ones.
     [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task A_method_that_held_a_ring_is_handed_over_by_every_ring_and_the_others_stay_inline()
     {
         // Every ring active, and no direct call of a ring: each read of the others is a continuation, inline or handed over
         await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, DirectIo = false });
         using RingFile file = RingFile.Open(_path, pool: pool);
-        int goodReads = 0;
         async Task Reads(int f, Task until)
         {
             var random = new Random(50 + f);
             while (!until.IsCompleted)
             {
                 using IoLease lease = await file.ReadAsync(random.Next(Blocks) * 4096L, 4096);
-                Interlocked.Increment(ref goodReads);
             }
         }
 
@@ -328,36 +358,74 @@ public sealed class RingCodeTests : IAsyncLifetime
         await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, warm))));
         await Task.Delay(200);
         pool.Faulty.Clear();
-        goodReads = 0;
 
-        int holdsOnRing = 0, attempts = 0;
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task others = Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, done.Task))));
+        RingThread? held = null; // the ring whose block marked the method
+        int holds = 0, holdsAfter = 0, after = 0;
+        var clock = Stopwatch.StartNew();
         Task bad = Task.Run(async () =>
         {
-            for (int k = 0; k < 12; k++)
+            // Until a continuation resumes on a ring and its block marks the method (one may be handed over: the turn's
+            // budget spent by the others, or a ring's backoff after a preemption of a few milliseconds), then 11 more reads
+            for (int k = 0; after < 11 && (held is not null || clock.Elapsed < Guard); k++)
             {
+                RingThread? blocked = null;
+                int faultyBefore = 0;
                 using (IoLease lease = await file.ReadAsync((k % Blocks) * 4096L, 4096))
                 {
                     if (OnRingThread)
                     {
-                        holdsOnRing++;
-                        Thread.Sleep(30); // beyond the report mark (25 ms): a backoff of 3 s, past the end of the test
+                        holds++;
+                        if (held is not null)
+                            holdsAfter++;
+                        blocked = RingThread.Current!;
+                        faultyBefore = pool.Faulty.Count();
+                        Thread.Sleep(Block); // a block: its method handed over by every ring for 100 times as long
                     }
                 }
 
-                attempts++;
+                if (held is not null)
+                    after++;
                 await Task.Yield(); // its next read starts from the thread pool: the round robin, another ring
+                if (blocked is not null && held is null && await Eventually.Until(() => pool.Faulty.Count() > faultyBefore, TimeSpan.FromSeconds(1)))
+                    held = blocked;
             }
         });
-
-        long handedBefore = pool.GetStatistics().HandedOverContinuations;
-        await Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, bad))));
         await bad;
-        long handed = pool.GetStatistics().HandedOverContinuations - handedBefore - attempts; // the misbehaving flow's own
+        Assert.True(held is not null, $"no ring marked the method in {holds} holds: nothing measured");
+        Assert.True(holdsAfter == 0, $"the misbehaving method held a ring {holdsAfter} times in the {after} reads after its block, on 4 rings");
 
-        Assert.True(holdsOnRing >= 1, "the misbehaving code never resumed on a ring: nothing measured");
-        Assert.True(holdsOnRing == 1, $"the misbehaving method held a ring {holdsOnRing} times in {attempts} reads, on 4 rings");
-        // A ring that backed off for everyone would have handed over about a quarter of them
-        Assert.True(handed < goodReads / 10, $"{handed} of {goodReads} reads of the others were handed to the thread pool");
+        // Another method, started on the ring that was held: its continuations run there, ordinary code resumed inline.
+        // A ring in its backoff sheds each of them (and the flow keeps its ring: it comes back to be shed again). Should
+        // the method be handed over instead, a preemption of 25 ms charged to it on Windows, that is no shed of the ring.
+        async Task<int> Probe()
+        {
+            int onIt = 0;
+            for (int i = 0; i < 100; i++)
+            {
+                using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096).ConfigureAwait(false); // not the ring's code
+                if (RingThread.Current == held)
+                    onIt++;
+            }
+
+            return onIt;
+        }
+
+        long shedBefore = Volatile.Read(ref held!.Shed), faultyBefore = Volatile.Read(ref held.FaultyHandOffs);
+        var started = new TaskCompletionSource<Task<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(held.TryPost(new StartOn<Task<int>>(Probe, started)));
+        int probeOnRing = await await started.Task;
+        long shed = Volatile.Read(ref held.Shed) - shedBefore, faulty = Volatile.Read(ref held.FaultyHandOffs) - faultyBefore;
+        done.SetResult();
+        await others;
+
+        Assert.True(shed < 50, $"the ring that was held shed {shed} continuations while other code started on it read 100 times ({probeOnRing} resumed on it, {faulty} handed over as faulty): it backed off; {held.DebugState}");
+    }
+
+    private sealed class StartOn<T>(Func<T> start, TaskCompletionSource<T> started) : RingWorkItem
+    {
+        public override void Execute() => started.SetResult(start());
     }
 
     // ---- Code rings ---------------------------------------------------------------------------------------
@@ -466,18 +534,19 @@ public sealed class RingCodeTests : IAsyncLifetime
             }
         })).ToArray();
 
+        bool released = false;
         Task holder = pool.Run(async () =>
         {
             using IoLease lease = await file.ReadAsync(0, 4096);
             Interlocked.Increment(ref inside);
             Volatile.Write(ref heldFrom, Stopwatch.GetTimestamp());
-            Thread.Sleep(Held);
+            released = HoldUntil(Hold.Sleeps, OthersRead(Progress)); // its ring held until ordinary callers have read
             Volatile.Write(ref heldUntil, Stopwatch.GetTimestamp());
             if (Interlocked.Decrement(ref inside) != 0)
                 Interlocked.Increment(ref overlaps);
         });
 
-        (int reads, TimeSpan worst) = await ReadUntil(file, holder, flows: 2, seed: 3);
+        int reads = await ReadUntil(file, holder, flows: 2, seed: 3);
         await holder;
         await Task.Delay(50);
         stop.SetResult();
@@ -485,8 +554,7 @@ public sealed class RingCodeTests : IAsyncLifetime
 
         Assert.Equal(0, overlaps);
         Assert.Equal(0, stepsWhileHeld); // the shared fate of ring code that signed the same contract (limit 2)
-        Assert.True(worst < Tolerated, $"a read of ordinary code waited {worst.TotalMilliseconds:N0} ms");
-        Assert.True(reads > 100, $"only {reads} reads of ordinary code");
+        Assert.True(released, $"ordinary code made fewer than {Progress} reads in {Guard.TotalSeconds:N0} s while ring code held its ring ({reads} in all)");
     }
 
     [Fact]
@@ -612,13 +680,23 @@ public sealed class RingCodeTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 16, Buffers = 16, BufferSize = 4096 });
         using RingFile file = RingFile.Open(_path, pool: pool);
         var context = new RecordingContext();
+        int Posted()
+        {
+            lock (context.PostedFrom)
+                return context.PostedFrom.Count;
+        }
+
+        // Only a read that completes after its await posts: a cancellable token makes none a direct call, and the reads go
+        // on until one has posted (an idle ring completed all 10 before their await, on two processors)
+        using var token = new CancellationTokenSource();
+        var clock = Stopwatch.StartNew();
         await Task.Run(async () =>
         {
             SynchronizationContext.SetSynchronizationContext(context);
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; (i < 10 || Posted() == 0) && clock.Elapsed < Eventually.Guard; i++)
             {
                 // a fresh await each time: the context is captured, then posted to when the read completes on the ring
-                using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096);
+                using IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096, token.Token);
                 SynchronizationContext.SetSynchronizationContext(context);
             }
         });
@@ -1042,15 +1120,22 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
                 return listener.Overruns.Exists(o => o.Pool == pool.Id && o.Code.Contains("OverrunsItsRing") && o.Milliseconds >= 2);
         }
 
-        // A collection during the 2 ms makes the overrun not charged: try again (a few times at most)
-        for (int k = 0; k < 10 && !Named(); k++)
+        // A collection during the 2 ms makes the overrun not charged, and a wait for a processor charges it less than 2 ms
+        // (once in 5 runs of the suite, 10 attempts were not enough): try again until it is named
+        var clock = Stopwatch.StartNew();
+        int attempts = 0;
+        while (!Named() && clock.Elapsed < Eventually.Guard)
         {
+            attempts++;
             Volatile.Write(ref computedOnRing, false);
             await await OnAServiceRing(OverrunsItsRing, () => Volatile.Read(ref computedOnRing));
             await Task.Delay(300); // the backoff after an overrun: 100 times 2 ms
         }
 
-        Assert.True(Named(), "no OrdinaryCodeOverran event named the method");
+        string seen;
+        lock (listener.Overruns)
+            seen = string.Join("; ", listener.Overruns.Where(o => o.Pool == pool.Id).Select(o => $"{o.Code} {o.Milliseconds:F2} ms"));
+        Assert.True(Named(), $"no OrdinaryCodeOverran event named the method in {attempts} attempts; overruns of the pool: {seen}");
     }
 
     // A collection during a long hold is taken off it, not the whole hold forgiven: before, a hold during which the
@@ -1074,12 +1159,14 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             if (onRing)
             {
                 Volatile.Write(ref heldOnRing, true);
+                // 300 ms besides the collection: past the 25 ms mark whatever else the ring takes off (with 30 + 30 ms, a
+                // collection of 70 ms and a wait for a processor made it no hold, 3 runs in 6 on two processors)
                 var held = Stopwatch.StartNew();
-                Thread.Sleep(30);
+                Thread.Sleep(150);
                 TimeSpan pausedBefore = GC.GetTotalPauseDuration();
                 GC.Collect(2, GCCollectionMode.Forced, blocking: true);
                 paused = GC.GetTotalPauseDuration() - pausedBefore;
-                Thread.Sleep(30);
+                Thread.Sleep(150);
                 heldFor = held.Elapsed;
             }
         }
@@ -1110,8 +1197,11 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
     public async Task Disposing_a_pool_whose_ring_is_deadlocked_by_ordinary_code_names_the_code_instead_of_hanging()
     {
         // No direct calls: on an idle ring the read that deadlocks could run as a synchronous call on the ring's own
-        // thread, and complete (the test failed so, most often with the threads engine)
-        var pool = new RingPool(new RingPoolOptions { Rings = 2, DirectIo = false });
+        // thread, and complete (the test failed so, most often with the threads engine). Every ring active: a ring the
+        // adaptive rings left aside sends the read to another, which completes it (2 runs in 3 on two processors)
+        // And no registered buffer: the pool is never freed, and its slabs would stay pinned against the locked-memory
+        // limit of the process for the tests after it (MetricsTests registers 4 MiB of an 8 MiB limit)
+        var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false, DirectIo = false, RegisteredBuffers = false });
         string copy = Path.Combine(Path.GetTempPath(), "evariops-io-deadlock-" + Guid.NewGuid().ToString("N") + ".bin"); // stays open: outside the folder cleaned
         File.Copy(_path, copy);
         RingFile file = RingFile.Open(copy, pool: pool);
@@ -1165,13 +1255,22 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
                 onRing = RingThread.Current is { IsCodeRing: false };
             if (hold && onRing)
             {
-                Thread.Sleep(40); // beyond the 25 ms that put a method in the table
+                Thread.Sleep(200); // far beyond the 25 ms that put a method in the table (40 ms was not, once on two processors)
                 Volatile.Write(ref held, true);
             }
         }
 
-        await await OnAServiceRing(() => ReadsThenMayHold(inFirst, hold: true), () => Volatile.Read(ref held));
-        Assert.True(held, "the code did not resume on a service ring of the first pool");
+        // Held until the first pool marks the method: a ring may not charge a hold (what it takes off may include time
+        // from before it)
+        var clock = Stopwatch.StartNew();
+        while (first.Faulty.Count() == 0 && clock.Elapsed < Eventually.Guard)
+        {
+            Volatile.Write(ref held, false);
+            await await OnAServiceRing(() => ReadsThenMayHold(inFirst, hold: true), () => Volatile.Read(ref held));
+            Assert.True(held, "the code did not resume on a service ring of the first pool");
+            await Eventually.Until(() => first.Faulty.Count() > 0, TimeSpan.FromSeconds(1));
+        }
+
         for (int i = 0; i < 100 && first.AllRings.Sum(r => r.FaultyHandOffs) == 0; i++)
             await ReadsThenMayHold(inFirst, hold: false); // the method is in the first pool's table: handed over there
 
@@ -1279,6 +1378,9 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         }
 
         bool heldOnRing = false;
+        RingThread? held = null;
+        Task<int>? load = null;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         async Task WaitsForItsRing()
         {
             bool onRing;
@@ -1286,9 +1388,11 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
                 onRing = RingThread.Current is { IsCodeRing: false };
             if (onRing)
             {
+                held = RingThread.Current;
                 Volatile.Write(ref heldOnRing, true);
+                load = Load(4096);
 #pragma warning disable EVA1001 // the misbehavior under test
-                Load(4096).Wait(TimeSpan.FromSeconds(5)); // a deadlock of its ring, bounded so that the test can end
+                Task.WaitAny([load, release.Task], Eventually.Guard * 2); // a deadlock of its ring, until the test has measured
 #pragma warning restore EVA1001
             }
         }
@@ -1299,29 +1403,35 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task keepBusy = Task.WhenAll(Watcher(pool, file, done.Task), Busy(file, done.Task, flows: 8));
         Task bad = await OnAServiceRing(WaitsForItsRing, () => Volatile.Read(ref heldOnRing));
-        // Seen within 25 ms when the watchers run; up to a second or two when collections of a loaded test host make
-        // them skip their watch (seen once in a full suite on net8.0, 1 s was not enough)
-        for (int wait = 0; wait < 200 && pool.HeldServiceRings == 0; wait++)
-            await Task.Delay(10);
         Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
-        Assert.Equal(1, pool.HeldServiceRings);
 
-        var clock = Stopwatch.StartNew();
-        await Task.WhenAll(Enumerable.Range(0, 32).Select(f => Task.Run(async () =>
+        // The ring this code holds, seen held (within 25 ms when the watchers run, later when collections of a loaded test
+        // host make them skip their watch). The test counted the held rings of the pool, and found 2 on a CI runner with
+        // two processors: a peer the runner had not scheduled for 25 ms was held for a moment too.
+        bool seen = await Eventually.Until(() => pool.IsServiceRingHeld(held!.Index));
+
+        // The deadlock lasts until the test releases it: a new flow sent to the held ring waits for that, past the guard
+        Task newFlows = Task.WhenAll(Enumerable.Range(0, 32).Select(f => Task.Run(async () =>
         {
             for (int i = 0; i < 20; i++)
             {
                 using IoLease lease = await file.ReadAsync(((f + i) % Blocks) * 4096L, 4096);
             }
         })));
-        TimeSpan newFlows = clock.Elapsed;
-        Assert.False(bad.IsCompleted, "the held ring was released before the new flows were measured");
-        Assert.True(newFlows < TimeSpan.FromSeconds(1.5), $"new flows took {newFlows.TotalMilliseconds:N0} ms: some went to the held ring");
+        bool through = seen && await Task.WhenAny(newFlows, Task.Delay(Eventually.Guard)) == newFlows;
+        bool stillHeld = !bad.IsCompleted;
 
+        release.SetResult();
         await bad;
+        Assert.Equal(1, await load!); // the ring, released, completed the read its code waited for
+        await newFlows;
         done.SetResult();
         await keepBusy;
         await pool.DisposeAsync();
+
+        Assert.True(seen, $"ring {held!.Index}, held by a synchronous wait, was not seen held in {Eventually.Guard.TotalSeconds:N0} s");
+        Assert.True(stillHeld, "the held ring was released before the new flows were measured");
+        Assert.True(through, $"new flows did not get through in {Eventually.Guard.TotalSeconds:N0} s while ring {held.Index} was held: some went to it");
         lock (listener.Held)
             Assert.Contains(listener.Held, h => h.Ongoing && h.Hint.Contains("synchronous wait"));
     }

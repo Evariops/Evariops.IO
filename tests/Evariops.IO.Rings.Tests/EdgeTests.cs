@@ -978,8 +978,11 @@ public sealed class EdgeTests : IAsyncLifetime
 
         Assert.Null(failure);
 
-        // About 5 ms per read, plus one detection of the starvation (100 ms); 100 ms per read before
-        Assert.True(elapsed < TimeSpan.FromMilliseconds(100 + Reads * 25), $"{Reads} reads took {elapsed.TotalMilliseconds:N0} ms; captures {PoolContinuations.Captures} drained {PoolContinuations.Drained} stalls {pool.Rings[0].PoolStalls} handed {pool.GetStatistics().HandedOverContinuations}");
+        // One detection of the starvation (100 ms), or two: the drainer stays while the flow goes on. Before, every read
+        // paid one, 100 ms each. The test used to time the reads (under 25 ms each), which a CI runner with two
+        // processors did not meet with the drainer working (1.6 s for 40 reads, 2 detections): it counts the detections.
+        long stalls = Volatile.Read(ref pool.Rings[0].PoolStalls);
+        Assert.True(stalls <= Reads / 4, $"the ring found the thread pool starved {stalls} times in {Reads} reads ({elapsed.TotalMilliseconds:N0} ms); captures {PoolContinuations.Captures} drained {PoolContinuations.Drained} handed {pool.GetStatistics().HandedOverContinuations}");
         device.Dispose();
         await pool.DisposeAsync();
     }
@@ -1145,15 +1148,24 @@ public sealed class EdgeTests : IAsyncLifetime
             using RingMemory memory = RingMemory.Allocate(64 * 4096);
             Assert.Equal(4096, await file.ReadAsync(0, memory.Memory[..4096])); // a worker
             int failed = 0, already = ThreadEngine.WorkerThreads;
+            using var tried = new ManualResetEventSlim();
             RaceWindow.Hook = site =>
             {
                 // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
                 if (site == RaceWindow.WorkerStarting && ThreadEngine.WorkerThreads > 1 && Interlocked.Exchange(ref failed, 1) == 0)
+                {
+                    tried.Set();
                     throw new OutOfMemoryException("Injected: no thread.");
+                }
+
+                // The workers there are wait until a start was tried: the reads queue up, and the ring starts another.
+                // (Free, the one worker took the 64 reads as they came on two processors, and nothing had to start.)
+                if (site == RaceWindow.WorkerTaking && Volatile.Read(ref failed) == 0)
+                    tried.Wait(Eventually.Guard);
             };
             try
             {
-                await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask())).WaitAsync(TimeSpan.FromSeconds(10));
+                await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask())).WaitAsync(Eventually.Guard * 2);
             }
             finally
             {

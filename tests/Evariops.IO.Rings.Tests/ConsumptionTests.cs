@@ -37,26 +37,40 @@ public sealed class ConsumptionTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
 
-        int onRing = await Task.Run(async () =>
+        // Cancellable: no read is a direct call, each one suspends (an idle ring on two processors completed all 200 as
+        // they were issued, and none resumed anywhere)
+        using var token = new CancellationTokenSource();
+        (bool resumedOnRing, int first, int onRing) = await Task.Run(async () =>
         {
-            int count = 0;
-            for (int i = 0; i < 200; i++)
+            // Its first read that suspends resumes on the ring (one complete before its await goes on where it started)
+            bool on = false;
+            int reads = 0;
+            var clock = Stopwatch.StartNew();
+            while (!on && clock.Elapsed < Eventually.Guard)
             {
-                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+                using IoLease page = await file.ReadAsync(reads++ % 256 * 4096L, 4096, token.Token);
+                on = OnRingThread;
+            }
+
+            int count = 0;
+            for (int i = 0; on && i < 200; i++)
+            {
+                using IoLease page = await file.ReadAsync(i * 4096L, 4096, token.Token);
                 if (OnRingThread)
                     count++;
             }
 
-            return count;
+            return (on, reads, count);
         });
 
-        SpinWait.SpinUntil(() => pool.GetStatistics().Operations >= 200, TimeSpan.FromSeconds(5)); // a ring counts a batch once it has resumed its awaiters
+        Assert.True(resumedOnRing, $"none of {first} continuations resumed on the ring");
+        await Eventually.Until(() => pool.GetStatistics().Operations >= first + 200); // a ring counts a batch once it has resumed its awaiters
         RingPoolStatistics statistics = pool.GetStatistics();
         // On a loaded machine a preempted ring thread can overrun its inline budget: the ring then stops inlining for a
         // while, by design. Only an overrun excuses fewer continuations on the ring.
         Assert.True(onRing > 100 || statistics.InlineOverruns > 0, $"only {onRing} of 200 continuations ran on a ring thread, and no overrun explains it");
         Assert.True(statistics.InlineContinuations >= 1); // then the flow lives on the ring: its next reads may not even suspend
-        Assert.True(statistics.Operations >= 200);
+        Assert.True(statistics.Operations >= first + 200);
     }
 
     [Fact]
@@ -98,35 +112,67 @@ public sealed class ConsumptionTests : IAsyncLifetime
     // A flow whose continuations its ring hands over keeps that ring: its next reads go back there, not to the round
     // robin. Through the round robin such flows left their ring one by one and never came back, since a ring that keeps
     // up hands nothing over: under a quota of two processors, one debt at the start sent 256 flows of two rings onto one.
+    // On a CI runner with two processors, the test read the rings' counts before the ring had counted the last read (a
+    // ring counts a batch once it has resumed its awaiters), and found fewer continuations handed over than it asked
+    // for: a ring keeps them while the thread pool starts no thread. It now reads until ten have been handed over, and
+    // waits for the counts.
     [Fact]
     public async Task In_the_adaptive_mode_a_flow_whose_continuations_are_handed_over_keeps_its_ring()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false, Depth = 16, Buffers = 16, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using var token = new CancellationTokenSource(); // cancellable: no read is a direct call, each resumes a continuation
 
-        (bool blockedOnRing, long[] reads) = await Task.Run(async () =>
+        (bool blockedOnRing, int blocks, int handedOver, int count, long[] before) = await Task.Run(async () =>
         {
-            using (IoLease first = await file.ReadAsync(0, 4096))
+            // Until a continuation resumes on its ring (one may go to the thread pool, which this test is not about)
+            bool blocked = false;
+            var clock = Stopwatch.StartNew();
+            while (!blocked && clock.Elapsed < Eventually.Guard)
             {
+                using (IoLease first = await file.ReadAsync(0, 4096, token.Token))
+                    blocked = OnRingThread;
             }
 
-            bool blocked = OnRingThread;
-            Thread.Sleep(30); // a block: every ring hands this method's continuations over from now on (FaultyCode)
+            if (!blocked)
+                return (false, 0, 0, 0, Array.Empty<long>());
 
-            long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
-            for (int i = 1; i <= 20; i++)
+            // A block: every ring hands this method's continuations over from now on. Unless the ring did not charge it:
+            // what it takes off a hold (the collector's pauses since its last regulation, its waits for a processor) may
+            // include time from before it, and the ring errs towards not charging (2 million continuations stayed inline
+            // after one block, once in 8 runs of the suite on two processors). Still inline 20 continuations on: blocked again.
+            Thread.Sleep(200);
+            int blocks = 1, handed = 0, reads = 0, inlineSince = 0;
+            long[] from = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+            clock.Restart();
+            while (handed < 10 && clock.Elapsed < Eventually.Guard)
             {
-                using IoLease page = await file.ReadAsync(i * 4096L, 4096);
+                using (IoLease page = await file.ReadAsync((1 + reads % 255) * 4096L, 4096, token.Token))
+                {
+                }
+
+                reads++;
+                if (!OnRingThread)
+                {
+                    handed++;
+                }
+                else if (handed == 0 && ++inlineSince == 20)
+                {
+                    Thread.Sleep(200);
+                    blocks++;
+                    inlineSince = 0;
+                }
             }
 
-            return (blocked, pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k]).ToArray());
+            return (true, blocks, handed, reads, from);
         });
 
-        // The first continuation normally runs inline; otherwise the block held a worker, not a ring, and the flow
-        // resumed on its ring all along
-        Assert.True(reads.Max() >= 20, $"reads by ring: {string.Join(", ", reads)}");
-        if (blockedOnRing)
-            Assert.True(pool.GetStatistics().HandedOverContinuations >= 19, $"{pool.GetStatistics().HandedOverContinuations} continuations handed over after the block");
+        long[] Reads() => [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
+        await Eventually.Until(() => Reads().Sum() >= count);
+        long[] reads = Reads();
+        Assert.True(blockedOnRing, "no continuation resumed on a ring: nothing measured");
+        Assert.True(handedOver >= 10, $"precondition: {handedOver} of {count} continuations handed over after {blocks} blocks; {string.Join(" | ", pool.Rings.Select(r => r.DebugState))}");
+        Assert.True(reads.Max() >= count, $"{count} reads, by ring: {string.Join(", ", reads)}");
     }
 
     // Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16 flows of 32
@@ -137,6 +183,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
     {
         if (!OperatingSystem.IsLinux())
             return; // the adaptive rings are Linux's
+        if (Environment.ProcessorCount < 8)
+            return; // 8 rings on fewer processors saturate the processors, not a ring: none has room to take flows
         // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the
         // test is about the spreading
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
@@ -157,8 +205,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         if (reads.Sum() / Stopwatch.GetElapsedTime(t0).TotalSeconds < 100_000)
             return;
 
-        // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22); kept together: half of them or more
-        Assert.True(reads.Max() < reads.Sum() * 0.35, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
+        // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22, and 0.36 once under the suite's load);
+        // kept together: half of them or more. A share of reads, not a sequence a test can hold: the bound is between.
+        Assert.True(reads.Max() < reads.Sum() / 2, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
     }
 
     private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
@@ -563,12 +612,15 @@ public sealed class ConsumptionTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 }.With(ExternalContinuations.Adaptive));
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
-        int onRing = 0;
+        using var token = new CancellationTokenSource(); // cancellable: no read is a direct call (an idle ring completed
+                                                         // them as they were issued, on two processors)
+        int onRing = 0, reads = 0;
+        var clock = Stopwatch.StartNew();
         await Task.Run(async () =>
         {
-            for (int i = 0; i < 12; i++)
+            for (; onRing < 6 && clock.Elapsed < Eventually.Guard; reads++)
             {
-                await file.ReadAsync(i * 4096L, memory.Memory);
+                await file.ReadAsync(reads % 256 * 4096L, memory.Memory, token.Token);
                 if (RingPool.IsOnRingThread)
                 {
                     onRing++;
@@ -577,7 +629,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             }
         });
 
-        Assert.True(onRing >= 6, $"only {onRing} of 12 continuations ran on the ring");
+        Assert.True(onRing >= 6, $"precondition: only {onRing} of {reads} continuations ran on the ring");
         Assert.Equal(0, pool.GetStatistics().InlineOverruns);
         Assert.True(pool.Rings[0].InlinePauses > 0);
     }
@@ -606,11 +658,14 @@ public sealed class ConsumptionTests : IAsyncLifetime
         {
             using RingFile file = RingFile.Open(path, pool: on);
             using RingMemory memory = RingMemory.Allocate(4096);
+            using var token = new CancellationTokenSource(); // cancellable: no read is a direct call (an idle ring completed
+                                                             // them as they were issued, on two processors)
             await Task.Run(async () =>
             {
-                for (int i = 0; i < 64 && onRing < toCompile.Length; i++)
+                var clock = Stopwatch.StartNew();
+                for (int i = 0; onRing < toCompile.Length && clock.Elapsed < Eventually.Guard; i++)
                 {
-                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory, token.Token);
                     if (RingPool.IsOnRingThread)
                     {
                         TimeSpan before = System.Runtime.JitInfo.GetCompilationTime(currentThread: true);
@@ -623,7 +678,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             });
         }
 
-        Assert.True(onRing >= 4, $"only {onRing} continuations ran on the ring");
+        Assert.True(onRing == methods.Length, $"precondition: only {onRing} of {methods.Length} continuations ran on the ring");
         Assert.True(wall > TimeSpan.FromMilliseconds(1) && compiled > wall * 0.8, $"precondition: {compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms");
         Assert.True(pool.GetStatistics().InlineOverruns == 0, $"{pool.Rings[0].DebugState} ({compiled.TotalMilliseconds:F2} ms compiled in {wall.TotalMilliseconds:F2} ms)");
         Assert.True(pool.Rings[0].InlineExcused > 0);
@@ -679,6 +734,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
         TimeSpan wall = default;
+        using var token = new CancellationTokenSource(); // cancellable: no read is a direct call, each resumes a continuation
         try
         {
             foreach (Thread hog in hogs)
@@ -686,9 +742,10 @@ public sealed class ConsumptionTests : IAsyncLifetime
             Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
             await Task.Run(async () =>
             {
-                for (int i = 0; i < 64 && wall == default; i++)
+                var clock = Stopwatch.StartNew();
+                for (int i = 0; wall == default && clock.Elapsed < Eventually.Guard; i++)
                 {
-                    await file.ReadAsync(i % 256 * 4096L, memory.Memory);
+                    await file.ReadAsync(i % 256 * 4096L, memory.Memory, token.Token);
                     if (!RingPool.IsOnRingThread)
                         continue;
                     long start = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -774,20 +831,26 @@ public sealed class ConsumptionTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(path, pool: pool);
 
+        // The consumer looks at one byte in 4 KiB (and the last): it is done long before the device has read the next
+        // chunk, so it always waits for it. Comparing every byte took about as long as reading them from the page cache:
+        // on two processors it found the next chunk ready often enough that the scan stopped at 1.4 MiB (once in 12 runs).
         var lengths = new List<int>();
         long position = 0;
         bool intact = true;
         await foreach (IoBlock chunk in file.ScanAsync())
         {
             lengths.Add(chunk.Length);
-            intact &= chunk.Offset == position && chunk.Span.SequenceEqual(content.AsSpan((int)position, chunk.Length));
+            intact &= chunk.Offset == position;
+            for (int i = 0; i < chunk.Length; i += 4096)
+                intact &= chunk.Span[i] == content[position + i];
+            intact &= chunk.Span[^1] == content[position + chunk.Length - 1];
             position += chunk.Length;
         }
 
         Assert.True(intact);
         Assert.Equal(content.Length, position);
         Assert.Equal(128 << 10, lengths[0]);
-        Assert.Equal(4 << 20, lengths.Max()); // a consumer that only compares bytes waits for the device: the chunks grow to the limit
+        Assert.Equal(4 << 20, lengths.Max()); // a consumer that waits for the device: the chunks grow to the limit
     }
 
     [Fact]
