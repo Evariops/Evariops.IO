@@ -4,10 +4,12 @@
 # ("Test Run Aborted"): the tests are counted first (--list-tests), and each run must report that total, no failure and
 # no abort. With FILTER set, the total is not checked.
 #
-# From the copy made by sync-build.sh: tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
+# tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
 #   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
-#   RUNTIME_ASYNC=1: the build compiled with runtime async (dotnet build -p:RuntimeAsync=true, net11.0 only)
+#   RUNTIME_ASYNC=1: the build compiled with runtime async (-p:RuntimeAsync=true, net11.0 only, in bin/rtasync)
+#   NO_BUILD=1: run what is built. By default each framework is built first (incremental): the runtime-async build
+#   has its own folders, which a plain build does not touch, and a run once tested a build from before the last commit.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
@@ -20,6 +22,11 @@ PROPS=()
 failed=0
 
 for framework in $FRAMEWORKS; do
+  if [ "${NO_BUILD:-0}" != 1 ] && ! dotnet build $PROJECT -c Release -f "$framework" "${PROPS[@]}" -nologo -v q > /dev/null; then
+    echo "$framework: FAILED (build)"
+    failed=1
+    continue
+  fi
   expected=-1
   if [ -z "$FILTER" ]; then
     expected=$(dotnet test $PROJECT -c Release --no-build -f "$framework" "${PROPS[@]}" --list-tests 2>&1 \
