@@ -867,14 +867,18 @@ public sealed class HeldRingTests : IAsyncLifetime
         });
 
         await Reads(); // the first pieces of a new ring and of new code are compiled on the way: a hold or two each
-        long warmUp = pool.GetStatistics().RingCodeHolds;
+        RingPoolStatistics warm = pool.GetStatistics();
+        long warmUp = warm.RingCodeHolds;
+        // Reports counted from here: a piece that compiles may be reported while it lasts, by another thread, which cannot
+        // take off the ring thread's compilation time (ReportIfHeld; seen on a CI runner of two processors: 32 and 33 ms)
+        long warmReports = warm.RingCodeHoldReports;
         await Reads();
 
         RingPoolStatistics statistics = pool.GetStatistics();
         string reports;
         lock (listener.Held)
             reports = string.Join(" ; ", listener.Held);
-        Assert.True(statistics.RingCodeHoldReports == 0, $"reported: {reports}");
+        Assert.True(statistics.RingCodeHoldReports == warmReports, $"reported ({warmReports} while warming up): {reports}");
         Assert.True(warmUp <= 10, $"{warmUp} holds while two rings warmed up (compiling their first pieces)");
         Assert.True(statistics.RingCodeHolds - warmUp <= 4, $"{statistics.RingCodeHolds - warmUp} holds of 4,000 pieces of warm code that never blocks (a preemption or an interrupt may count a few)");
         Assert.Equal(0, statistics.HeldCodeRings);
@@ -1324,13 +1328,17 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         await Warm(file);
         long before = Volatile.Read(ref pool.ServiceRingHoldReports);
 
+        // Linux takes off the time a ring's thread waited for a processor (its run delay); elsewhere it cannot be read, and a
+        // ring kept from the processor looks held: 16 flows on two processors had one reported on a Windows CI runner. There
+        // the load is no larger than the processors.
+        int flows = OperatingSystem.IsLinux() ? 16 : Math.Min(16, Environment.ProcessorCount);
         Task window = Task.Delay(1000);
-        await Busy(file, window, flows: 16);
+        await Busy(file, window, flows);
 
         string reports;
         lock (listener.Held)
             reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
-        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported ({flows} flows): {reports}");
     }
 
     // A flow alone on its ring: each read is a direct call of the ring, issued by the continuation of the previous one,
