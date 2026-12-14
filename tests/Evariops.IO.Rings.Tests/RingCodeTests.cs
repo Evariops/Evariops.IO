@@ -857,7 +857,11 @@ public sealed class HeldRingTests : IAsyncLifetime
     {
         using var listener = new Listener();
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
-        using RingFile file = RingFile.Open(_path, pool: pool);
+        // Buffered: nearly every read is a direct call on its ring's thread, and an unbuffered one waits for the device. A
+        // wait that lasts is reported while it lasts, as a hold of the piece of code that issued it (one that never returns
+        // must show): 88 ms in warm code on a CI runner, likely the 31 to 33 ms seen before too. From the page cache, the
+        // clock sees the code alone.
+        using RingFile file = RingFile.Open(_path, buffered: true, pool: pool);
         Task Reads() => pool.ForEachRing(async ring =>
         {
             for (int i = 0; i < 2000; i++)
@@ -870,7 +874,7 @@ public sealed class HeldRingTests : IAsyncLifetime
         RingPoolStatistics warm = pool.GetStatistics();
         long warmUp = warm.RingCodeHolds;
         // Reports counted from here: a piece that compiles may be reported while it lasts, by another thread, which cannot
-        // take off the ring thread's compilation time (ReportIfHeld; seen on a CI runner of two processors: 32 and 33 ms)
+        // take off the ring thread's compilation time (ReportIfHeld)
         long warmReports = warm.RingCodeHoldReports;
         await Reads();
 
