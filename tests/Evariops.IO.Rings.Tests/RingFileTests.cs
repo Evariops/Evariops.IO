@@ -397,22 +397,42 @@ public sealed class RingFileTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 8, BufferSize = 4096 }.With(ExternalContinuations.Inline));
         using RingFile file = RingFile.Open(NewContentFile(64 * 1024), pool: pool);
-        // Only a read that the caller waited for has a continuation to move: one complete before its await (the ring was
-        // faster than the caller, seen once under the full suite's load) goes on synchronously where it started
-        bool? onRing = await Task.Run(async () =>
-        {
-            for (int i = 0; i < 100; i++)
-            {
-                ValueTask<IoLease> read = file.ReadAsync(0, 4096);
-                bool waits = !read.IsCompleted;
-                using IoLease lease = await read;
-                if (waits)
-                    return RingPool.IsOnRingThread;
-            }
+        using var token = new CancellationTokenSource(); // cancellable: not a direct call, completed as it is issued
 
-            return (bool?)null;
-        });
-        Assert.True(onRing == true, $"on the ring: {onRing?.ToString() ?? "no read waited"}");
+        // Only a read that the caller waited for has a continuation to move. One complete before its await goes on
+        // synchronously where it started: the ring was faster than the caller, in all of 100 reads on a CI runner with
+        // two processors. The ring is now held by ring code of the test until the caller awaits: the read cannot
+        // complete before. (The gate opens 20 ms after the read is issued: a caller kept from the processor that long
+        // before its await tries again.)
+        bool? onRing = null;
+        int attempts = 0;
+        while (onRing != true && attempts++ < 10)
+        {
+            using var entered = new ManualResetEventSlim();
+            using var gate = new ManualResetEventSlim();
+            Assert.True(pool.Rings[0].TryPost(new Gate(entered, gate)));
+            Assert.True(entered.Wait(Eventually.Guard), "the ring did not run the work item that holds it");
+            onRing = await Task.Run(async () =>
+            {
+                ValueTask<IoLease> read = file.ReadAsync(0, 4096, token.Token);
+                bool waits = !read.IsCompleted;
+                _ = Task.Delay(20).ContinueWith(_ => gate.Set(), TaskScheduler.Default);
+                using IoLease lease = await read;
+                return waits ? RingPool.IsOnRingThread : (bool?)null;
+            });
+        }
+
+        Assert.True(onRing == true, $"on the ring after {attempts} attempts: {onRing?.ToString() ?? "the read completed before its await, with the ring held"}");
+    }
+
+    /// <summary>Holds its ring's thread until <paramref name="gate"/> opens.</summary>
+    private sealed class Gate(ManualResetEventSlim entered, ManualResetEventSlim gate) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            entered.Set();
+            gate.Wait(Eventually.Guard);
+        }
     }
 
     [Fact]
@@ -502,13 +522,24 @@ public sealed class RingFileTests : IAsyncLifetime
                 using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
             }
 
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 2000; i++)
+            // A cost of the reads shows in every window of 2000 reads; what the tests running meanwhile make the ring do
+            // once does not (112 and 152 bytes, 3 runs in 12 on two processors: a worker of the fallback engine started
+            // by the ring, an event written for a listener of another test). A window that allocated is measured again.
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            long bytes;
+            do
             {
-                using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
-            }
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 2000; i++)
+                {
+                    using IoLease lease = await file.ReadAsync((i % 256) * 4096L, 4096);
+                }
 
-            return GC.GetAllocatedBytesForCurrentThread() - before;
+                bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            while (bytes != 0 && clock.Elapsed < Eventually.Guard);
+
+            return bytes;
         });
         Assert.Equal(0, allocated);
     }
@@ -655,10 +686,22 @@ public sealed class RingFileTests : IAsyncLifetime
         string path = NewPath();
         using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, pool: _pool);
         RingWriter writer = file.CreateWriter(0, parallelism: 2, bufferCount: 2, bufferSize: 4096);
+
+        // The rings held by ring code of the test while the producer fills: no write completes, no buffer comes back.
+        // (Free, a ring on two processors completed each write before the producer asked for the next buffer.)
+        using var gate = new ManualResetEventSlim();
+        foreach (RingThread ring in _pool.Rings)
+        {
+            using var entered = new ManualResetEventSlim();
+            Assert.True(ring.TryPost(new Gate(entered, gate)));
+            Assert.True(entered.Wait(Eventually.Guard), "a ring did not run the work item that holds it");
+        }
+
         bool threw = false;
+        int filled = 0;
         try
         {
-            for (int i = 0; i < 100; i++)
+            for (; filled < 100; filled++)
             {
                 writer.GetSpan(4096);
                 writer.Advance(4096);
@@ -668,8 +711,13 @@ public sealed class RingFileTests : IAsyncLifetime
         {
             threw = true;
         }
+        finally
+        {
+            gate.Set();
+        }
 
-        Assert.True(threw);
+        Assert.True(threw, $"{filled} buffers filled, 2 in all, while no write could complete");
+        Assert.Equal(2, filled);
         await writer.DisposeAsync();
     }
 }

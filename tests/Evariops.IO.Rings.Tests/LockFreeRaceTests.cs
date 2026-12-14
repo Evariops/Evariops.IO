@@ -71,6 +71,9 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
     // The completion of a write reads "the producer waits for a buffer", then is held. Meanwhile the producer takes
     // the buffer that completion gave back, fills it, and waits again. The completion's wake-up, decided before, must
     // not resume the producer now: it has no buffer to take.
+    // The ring is held from the start until the producer waits: its writes complete after that, and the completion
+    // that gives a buffer back reads the wait. (Free, a ring on two processors completed them before the producer
+    // published each of its waits: the window was not reached, 2 runs in 3.)
     [Fact]
     public async Task A_writer_is_not_woken_for_a_buffer_it_already_took()
     {
@@ -85,14 +88,14 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
                 case RaceWindow.WriterWaitPublished:
                     Interlocked.Increment(ref published);
                     if (Volatile.Read(ref stage) == 0)
-                        read.Wait(Hold); // the first wait: a completion reads it before the producer looks again
+                        read.Wait(Eventually.Guard); // the first wait: a completion reads it before the producer looks again
                     break;
                 case RaceWindow.WriterWake:
                     if (Interlocked.CompareExchange(ref stage, 1, 0) == 0)
                     {
                         int seen = Volatile.Read(ref published);
                         read.Set();
-                        SpinWait.SpinUntil(() => Volatile.Read(ref published) > seen, 4 * Hold); // until the producer waits again
+                        SpinWait.SpinUntil(() => Volatile.Read(ref published) > seen, Eventually.Guard); // until the producer waits again
                         Volatile.Write(ref stage, 2);
                     }
 
@@ -104,6 +107,7 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
             }
         });
 
+        Assert.True(_pool.Rings[0].TryPost(new HoldRing(() => Volatile.Read(ref published) > 0)));
         using (RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool))
         {
             await Task.Run(async () =>
@@ -118,6 +122,17 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         race.Dispose();
         Assert.True(Volatile.Read(ref stage) >= 2, "the race window was not reached");
         Assert.Equal(content, File.ReadAllBytes(path));
+    }
+
+    /// <summary>Holds its ring's thread until <paramref name="until"/> is true (<see cref="Eventually.Guard"/> at most).</summary>
+    private sealed class HoldRing(Func<bool> until) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (!until() && clock.Elapsed < Eventually.Guard)
+                Thread.Sleep(1);
+        }
     }
 
     // The ring sees a block ready for the consumer, then is held. Meanwhile the consumer (busy until then) takes that

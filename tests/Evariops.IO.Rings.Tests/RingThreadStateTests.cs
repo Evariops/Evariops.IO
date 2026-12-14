@@ -53,14 +53,17 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         using RingFile file = RingFile.Open(_path, pool: pool);
 
         // A continuation that is not resumed inline (the ring's first pieces are compiled on the way and count as an
-        // overrun, which suspends inline resumption for a while) acts nowhere and is tried again
+        // overrun, which suspends inline resumption for a while) acts nowhere and is tried again. Cancellable: no read is
+        // a direct call (an idle ring on two processors completed 300 of them as they were issued, in 3 s)
+        using var token = new CancellationTokenSource();
         async Task<T> OnTheRing(Action? act)
         {
-            for (int attempt = 0; attempt < 300; attempt++)
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            for (int attempt = 0; clock.Elapsed < Eventually.Guard; attempt++)
             {
                 (bool inline, T seen) = await Task.Run(async () =>
                 {
-                    using (IoLease lease = await file.ReadAsync((attempt % 16) * 4096L, 4096))
+                    using (IoLease lease = await file.ReadAsync((attempt % 16) * 4096L, 4096, token.Token))
                     {
                     }
 
