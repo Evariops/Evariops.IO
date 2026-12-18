@@ -152,7 +152,7 @@ internal sealed partial class ThreadEngine : RingEngine
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
-    public override void Sleep(bool brief = false) => WaitSignal(brief ? BriefMilliseconds * 1_000_000L : 1_000_000_000, expected: brief);
+    public override void Sleep(long nanoseconds, bool safety) => WaitSignal(nanoseconds, expected: !safety);
 
     private void WaitSignal(long timeoutNanoseconds, bool expected = false)
     {

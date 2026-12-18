@@ -102,6 +102,8 @@ internal sealed partial class RingThread
                 _codeStamp = 0;   // and the next piece of ring code reads the clock (it may follow a submission, a sleep)
                 bool progress = DrainInbox();
                 progress |= DrainReturnedBuffers();
+                if (_alarmCount > 0)
+                    progress |= FireAlarms(); // RingThread.Alarms
                 if (_slotWaits.Count + _bufferWaits.Count > 0)
                     StartWaiting();
 
@@ -157,6 +159,7 @@ internal sealed partial class RingThread
         }
         finally
         {
+            DropAlarms(); // a ring that stopped runs none
             _engine.Dispose();
             if (_engine.SlabReleasable && OrphanLentBuffers())
                 _engine.FreeSlab(); // otherwise the last lease given back frees it
@@ -264,7 +267,7 @@ internal sealed partial class RingThread
         {
             long t0 = Stopwatch.GetTimestamp();
             Volatile.Write(ref _shared.IdleSince, t0);
-            WaitForWork();
+            WaitForWork(t0);
             t1 = Stopwatch.GetTimestamp();
             // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
             // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
@@ -283,9 +286,10 @@ internal sealed partial class RingThread
     /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and never polls for work (a
     /// ring that waits does not use a processor). The adaptive spin it had on Linux until 6 December (polling for about as
     /// long as the next event usually took) read 22 % more at 16 callers on the 50 µs test bed, for twice the CPU per read.
-    /// The engine was prepared for the sleep and the completions looked at once more (<see cref="Sleep"/>).
+    /// The engine was prepared for the sleep and the completions looked at once more (<see cref="Sleep"/>). With an alarm
+    /// armed, the sleep ends at its time at the latest (RingThread.Alarms).
     /// </summary>
-    private void WaitForWork()
+    private void WaitForWork(long now)
     {
         Sleeps++;
 
@@ -300,7 +304,21 @@ internal sealed partial class RingThread
         }
 
         // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
-        _engine.Sleep(brief: _handedOver != _shedRunSeen);
+        bool brief = _handedOver != _shedRunSeen;
+        long nanoseconds = brief ? RingEngine.BriefMilliseconds * 1_000_000L : RingEngine.SafetyNanoseconds;
+        bool safety = !brief;
+        if (_alarmCount > 0)
+        {
+            long toAlarm = NanosecondsToAlarm(now);
+            if (toAlarm < nanoseconds)
+            {
+                nanoseconds = toAlarm;
+                safety = false;
+            }
+        }
+
+        if (nanoseconds > 0)
+            _engine.Sleep(nanoseconds, safety); // an alarm due already: the next turn runs it
 
         Volatile.Write(ref _shared.Sleeping, 0);
     }

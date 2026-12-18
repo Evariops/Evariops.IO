@@ -24,7 +24,6 @@ internal sealed class UringEngine : RingEngine
 {
     private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id
     private const ulong EngineCancelUserData = 0xFFFF_FFFC; // cancels the wake-up request when the ring closes
-    private const long WaitTimeoutSeconds = 1;              // a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs at most this
 
     private int _fd = -1;
     private int _enterFd = -1;   // the ring's descriptor, or its index once registered with this thread
@@ -742,12 +741,12 @@ internal sealed class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override unsafe void Sleep(bool brief = false)
+    public override unsafe void Sleep(long nanoseconds, bool safety)
     {
-        kernel_timespec timeout = brief ? new() { tv_nsec = BriefMilliseconds * 1_000_000 } : new() { tv_sec = WaitTimeoutSeconds };
+        kernel_timespec timeout = new() { tv_sec = nanoseconds / 1_000_000_000, tv_nsec = nanoseconds % 1_000_000_000 };
         io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
         int r = Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg));
-        if (r == -ETIME && _inFlight > 0 && !brief)
+        if (r == -ETIME && _inFlight > 0 && safety)
             WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
         Submitted(r);
     }

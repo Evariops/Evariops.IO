@@ -48,6 +48,15 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   thread pool), and takes its box from its thread's own stock, given back by the thread that reads its result, up to 256 a
   method and a thread. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
   of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated).
+- **Ring alarms** (`RingAlarm`): a one-shot timer set on the calling thread's ring, run there at its time unless it was
+  cancelled first, for the timers a request arms and nearly always drops (a hedge: one more read when the others are
+  late). A binary heap by time that only the ring thread touches: each turn runs the alarms due, and a sleep ends at the
+  next one's time at the latest (a sleep its alarm ended is no lost wake-up). Cancelled on the ring, an alarm leaves the
+  heap at once; from another thread, an atomic state settles which of the cancellation and the ring wins, and the ring
+  drops the alarm when it comes to it. The object store armed a `Task.Delay` and its cancellation source for each read of
+  a part, and cancelled it: a task, a timer of the runtime whose thread was woken to re-arm it, and the cancellation,
+  thrown, on the thread pool. Its GET of 1 MiB at 16 connections, with a ring alarm: 280 → 261–269 µs of CPU, 2.2
+  context switches of the thread pool and the timer thread a GET → 0.02.
 - **The inbox**: other threads post work to a ring through a lock-free stack, one atomic operation per post, and
   wake the ring if it sleeps. A ring takes the whole stack at once.
 - **Lease buffers**: each ring owns a slab of buffers (32 x 64 KiB by default). `ReadAsync(offset, length)` reads
@@ -57,7 +66,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   twice, it throws instead of giving back a buffer that another reader holds now.
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
-- **The public surface** holds what an application cannot do without: ten types. Options whose default was
+- **The public surface** holds what an application cannot do without: seventeen types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   and diagnostics are internal: the tests and the benchmark reach them, applications get the measured
   defaults. Counters are published as .NET metrics (meter `Evariops.IO.Rings`) rather than through a type of the library.
@@ -417,6 +426,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
 | Submission while fetching completions (code rings) | Linux | 16 operations, no more in the device than wait | One flow with 32 writes in flight, bare-metal NVMe: 519K → 631K writes/s at the same CPU; 256 writers unchanged. |
 | One-second sleep | both | 1 s | A lost wake-up costs a second, not a hung ring; it also lets an idle ring watch the others. |
+| Ring alarms | both | — (a sleep ends at the next alarm's time) | The object store's speculative reads, a `Task.Delay` per read of a part: 2.2 context switches of the thread pool and the timer thread a GET of 1 MiB, 280 µs of CPU; on the ring, 0.02 and 261–269 µs. |
 
 Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, run-delay sample,
 shared flushes; the registered files and buffers follow what each kernel offers): each one was measured on the

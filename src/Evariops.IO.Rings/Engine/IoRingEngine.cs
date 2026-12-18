@@ -236,19 +236,19 @@ internal sealed class IoRingEngine : RingEngine
 
     /// <summary>
     /// Waits for a completion or a wake-up, a second at most: a lost wake-up (ours or the system's) costs a second and
-    /// shows in WaitTimeouts, as on Linux, instead of a ring that never wakes. Brief: rounded up to the timer tick.
+    /// shows in WaitTimeouts, as on Linux, instead of a ring that never wakes. A shorter bound (a brief look again, an alarm) is rounded up to the millisecond, then to the timer tick.
     /// </summary>
-    public override void Sleep(bool brief = false)
+    public override void Sleep(long nanoseconds, bool safety)
     {
         KernelCalls++;
-        uint result = WaitForEither(_completionEvent, _wakeEvent, brief ? BriefMilliseconds : WaitTimeoutMilliseconds);
-        if (result == WAIT_TIMEOUT && !brief && _inFlight > 0)
+        uint result = WaitForEither(_completionEvent, _wakeEvent, (uint)Math.Min(WaitTimeoutMilliseconds, (nanoseconds + 999_999) / 1_000_000));
+        if (result == WAIT_TIMEOUT && safety && _inFlight > 0)
             WaitTimeouts++;
         else if (result == WAIT_FAILED)
             ThrowLastError();
     }
 
-    private const uint WaitTimeoutMilliseconds = 1000;
+    private const uint WaitTimeoutMilliseconds = (uint)(SafetyNanoseconds / 1_000_000);
     private const uint WAIT_TIMEOUT = 0x102, WAIT_FAILED = 0xFFFFFFFF;
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]

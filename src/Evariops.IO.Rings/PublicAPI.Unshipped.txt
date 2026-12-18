@@ -137,3 +137,7 @@ Evariops.IO.Rings.RingFlowBuilder.SetStateMachine(System.Runtime.CompilerService
 Evariops.IO.Rings.RingFlowBuilder.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
 Evariops.IO.Rings.RingFlowBuilder.Task.get -> Evariops.IO.Rings.RingFlow
 static Evariops.IO.Rings.RingFlowBuilder.Create() -> Evariops.IO.Rings.RingFlowBuilder
+Evariops.IO.Rings.RingAlarm
+Evariops.IO.Rings.RingAlarm.Cancel() -> bool
+Evariops.IO.Rings.RingAlarm.Dispose() -> void
+static Evariops.IO.Rings.RingAlarm.TrySet(System.TimeSpan after, System.Action<object?>! action, object? state = null) -> Evariops.IO.Rings.RingAlarm?

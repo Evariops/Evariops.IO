@@ -277,13 +277,18 @@ internal abstract class RingEngine : IDisposable
     public virtual bool PrepareSleep() => false;
 
     /// <summary>
-    /// Ring thread: blocks until a completion is queued or <see cref="Wake"/> is called.
-    /// <paramref name="brief"/>: also wake after <see cref="BriefMilliseconds"/> at the latest.
+    /// Ring thread: blocks until a completion is queued, <see cref="Wake"/> is called, or <paramref name="nanoseconds"/> have
+    /// passed: the bound against a lost wake-up (<see cref="SafetyNanoseconds"/>), a brief look again (<see
+    /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm. <paramref name="safety"/>: the bound is the one
+    /// against a lost wake-up, whose end with operations in flight is counted (WaitTimeouts).
     /// </summary>
-    public abstract void Sleep(bool brief = false);
+    public abstract void Sleep(long nanoseconds, bool safety);
+
+    /// <summary>A sleep ends after this long at the latest: a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs this at most.</summary>
+    internal const long SafetyNanoseconds = 1_000_000_000;
 
     /// <summary>A brief sleep ends after about this long at the latest (the caller has something to look at again).</summary>
-    protected const int BriefMilliseconds = 2;
+    internal const int BriefMilliseconds = 2;
 
     // What a wake-up signals (an event, an eventfd, a futex word) is used by other threads: counted, so that it is
     // freed by the last one out, never under a thread that took the right to wake the ring and is about to signal it.

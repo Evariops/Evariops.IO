@@ -285,6 +285,14 @@ are not concerned. The library does not move or interrupt the code, but it says 
 - `pool.Run` places new code on a code ring that is not held at that moment;
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
+A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a
+`RingAlarm`: `RingAlarm.TrySet(after, action, state)` sets it on the calling thread's ring, where its action runs at
+its time unless `Cancel` (or `Dispose`) came first, from any thread; null off a ring. It costs the alarm and its place in
+the ring's heap: no task, no cancellation source, no lock, nothing for the thread pool, no timer thread to wake. A
+`Task.Delay` cancelled from a ring costs all of these, its cancellation thrown on the thread pool. An alarm cancelled
+from another thread stays in the ring's heap until its time (a ring asleep then wakes for nothing); one of a ring that
+stops never runs.
+
 Waiting synchronously, in code on a ring, for an operation of that same ring is a deadlock: only that thread could
 complete it. One more trap: `ConfigureAwait(false)` on a task inside such code leaves the ring for the rest of the flow.
 
