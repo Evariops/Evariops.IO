@@ -319,7 +319,12 @@ public sealed class MetricsTests : IAsyncLifetime
         {
             using var cts = new CancellationTokenSource(); // a cancellable token: never a direct call, which registers nothing
             using (RingFile file = RingFile.Open(path, pool: pool))
+            {
+                // A block's first operation registers nothing (a block used once is not worth two system calls): each one twice
                 await Task.WhenAll(blocks.Select((b, i) => file.ReadAsync((i % 256) * 4096L, b.Memory, cts.Token).AsTask()));
+                Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
+                await Task.WhenAll(blocks.Select((b, i) => file.ReadAsync((i % 256) * 4096L, b.Memory, cts.Token).AsTask()));
+            }
 
             Dictionary<string, long> seen = Collect(pool);
             Assert.Equal(1, seen["evariops.io.rings.memory.registrations_refused"]);

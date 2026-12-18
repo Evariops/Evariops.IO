@@ -136,9 +136,9 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.Equal(Expected(12288 + 4095), memory.GetSpan()[4095]);
     }
 
-    // Linux: a ring registers each RingMemory it reads into or writes from (1,024 places per ring). More blocks than
-    // places, places freed by Dispose (on the ring and from another thread) and taken again, slices inside a block, and
-    // writes: every byte must be where it belongs.
+    // Linux: a ring registers each RingMemory it reads into or writes from once it is used again (1,024 places per ring).
+    // More blocks than places, places freed by Dispose (on the ring and from another thread) and taken again, slices inside
+    // a block, and writes: every byte must be where it belongs.
     [Fact]
     public async Task Caller_memory_reads_and_writes_right_through_registered_places_and_beyond()
     {
@@ -156,7 +156,8 @@ public sealed class RingFileTests : IAsyncLifetime
                 RingMemory block = RingMemory.Allocate(4096);
                 blocks.Add(block);
                 long offset = (i % 256) * 4096L;
-                Assert.Equal(4096, await file.ReadAsync(offset, block.Memory));
+                Assert.Equal(4096, await file.ReadAsync((offset + 4096) % (1 << 20), block.Memory)); // its first use: a plain read
+                Assert.Equal(4096, await file.ReadAsync(offset, block.Memory)); // again: through its registered place
                 Assert.Equal(Expected(offset), block.GetSpan()[0]);
                 Assert.Equal(Expected(offset + 4095), block.GetSpan()[4095]);
             }

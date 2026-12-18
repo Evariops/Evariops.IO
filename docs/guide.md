@@ -58,7 +58,7 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 | You need | Call | Notes |
 |---|---|---|
 | One block, then decide what to read next | `using IoLease page = await file.ReadAsync(offset, length)` | The bytes land in a buffer owned by the ring: no copy, no allocation. Dispose the lease once the bytes are consumed. |
-| A block in your own memory (a cache, a page frame) | `await file.ReadAsync(offset, memory)` | Use `RingMemory.Allocate` for aligned memory. On Linux a ring registers each `RingMemory` it reads into with the kernel, the first time (up to 1,024 blocks per ring): its pages are no longer pinned for every read (+24 % on a fast device). Allocate few large blocks and reuse them, rather than one per read. |
+| A block in your own memory (a cache, a page frame) | `await file.ReadAsync(offset, memory)` | Use `RingMemory.Allocate` for aligned memory. On Linux a ring registers each `RingMemory` it reads into with the kernel, once the block is used again (up to 1,024 blocks per ring; a block used once is not registered): its pages are no longer pinned for every read (+24 % on a fast device). Allocate few large blocks and reuse them, rather than one per read. |
 | Many independent blocks | `await foreach (IoBlock b in file.ReadManyAsync(offsets, length))` | Blocks arrive as they complete, not in order: `b.Index` says which offset. |
 | A whole file or a large range, in order | `await foreach (IoBlock chunk in file.ScanAsync())` | The read-ahead follows the consumer (below). |
 | A contiguous range into separate pages | `await file.ReadScatterAsync(offset, pages)` | One request for contiguous 4 KiB pages held in separate buffers: 16 pages cost about 6 times less CPU per page than 16 reads. |
@@ -125,8 +125,8 @@ library's bench (the `w.` cases, `docs/benchmarks.md`).
   fewer) serve as much or more, with a shorter tail: measure with your load. Under a CPU quota (a container), leave
   `Rings` to its default, which follows the quota: more rings than the quota stops them for tens of milliseconds.
 - **Scratch memory.** Read into your own memory (`ReadAsync(offset, memory)`), from a pool of yours. Make the pool one
-  `RingMemory` and hand out slices of it: on Linux a ring registers at most 1,024 blocks, and each block it uses costs a
-  system call to register and another when it is freed. If you never lease ring buffers, set `Buffers = 0`: no slab of
+  `RingMemory` and hand out slices of it: on Linux a ring registers at most 1,024 blocks, and each block it uses more than once costs
+  a system call to register and another when it is freed. If you never lease ring buffers, set `Buffers = 0`: no slab of
   2 MiB per ring (on Linux a ring pins its slab only when it lends its first buffer: without leases, none is pinned). Leases suit a few short-lived reads: their bound is per ring, and a read beyond it waits.
 - **One read in flight per piece of memory.** Two reads into the same memory at once (two readers filling one slot
   of a cache) may leave bytes of neither on a virtual machine whose disk copies data through bounce buffers: seen on

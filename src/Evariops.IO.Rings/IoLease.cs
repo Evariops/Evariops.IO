@@ -149,10 +149,16 @@ public sealed class RingMemory : MemoryManager<byte>
     /// <summary>The rings this memory is registered with: an array replaced at each change (once per ring at most).</summary>
     private MemoryRegistration[]? _registrations;
     private static readonly MemoryRegistration[] s_disposed = [];
+    private int _brought; // 1 once an operation brought this memory to a ring: the next one registers it
 
     /// <summary>
     /// Ring thread: the index of this memory in <paramref name="ring"/>'s registered buffers, registering it the first
-    /// time; -1 when the ring cannot register it (that answer is kept too: a ring asks once).
+    /// time the ring meets it after its first operation; -1 when the ring cannot register it (that answer is kept too: a
+    /// ring asks once), and for the first operation that brings it. A block used once (a read's own buffer, allocated and
+    /// freed around it) is never registered: its registration and its removal when it is freed are two system calls, for
+    /// the pinning of one operation's pages that a plain read or write does as well. Each GET of the object store
+    /// registered the journal read's buffer: 0.35 µs of a request in the system call, and as many again once the locked-
+    /// memory limit refused it (the limit read, the refusal's message built).
     /// </summary>
     internal int RegisteredIndex(RingThread ring)
     {
@@ -165,6 +171,9 @@ public sealed class RingMemory : MemoryManager<byte>
                     return registration.Index;
             }
         }
+
+        if (Volatile.Read(ref _brought) == 0 && Interlocked.CompareExchange(ref _brought, 1, 0) == 0)
+            return -1; // its first operation: a plain one
 
         return Register(ring);
     }

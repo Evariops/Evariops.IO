@@ -310,8 +310,10 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   calls, and this brought nothing, so it is on for Linux only.
 - **Registered buffers**: each ring registers a table with the kernel when it starts: places for its slab, filled when
   it lends its first buffer (an application that reads only into its own memory pins no slab, and keeps the
-  locked-memory limit for its own blocks), then 1,024 places for caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there, and frees it
-  when disposed; reads and writes into registered memory are `READ_FIXED` and `WRITE_FIXED`, whose pages are not
+  locked-memory limit for its own blocks), then 1,024 places for caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there once it has been used
+  already (its very first operation is a plain one: a block used once, a read's own buffer, would cost two system calls,
+  its registration and its removal, for the pinning of one operation's pages; each GET of the object store paid them,
+  0.35 µs, and as much again once the locked-memory limit refused it), and frees it when disposed; reads and writes into registered memory are `READ_FIXED` and `WRITE_FIXED`, whose pages are not
   pinned again for each operation (+29 % for leased reads, +24 % into a `RingMemory`, on a device that answers at
   once). A refusal (locked memory) leaves that ring as it was. The Windows rings register their slab too (+3 to +4 %
   on the NVMe); caller memory is not registered there, where a registration replaces the whole set.
