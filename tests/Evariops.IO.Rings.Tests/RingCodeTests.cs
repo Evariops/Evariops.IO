@@ -878,6 +878,21 @@ public sealed class HeldRingTests : IAsyncLifetime
     [Fact]
     public async Task Healthy_ring_code_is_never_reported()
     {
+        // The process's code run first by a pool of its own: run alone, the test's first pieces also paid the runtime's first
+        // calls (types loaded, stubs resolved: 32 to 45 holds counted, where its compilations are taken off), which the tests
+        // before it had paid in the suite. What is measured is the first pieces of new rings, and of the test's own code.
+        await using (var first = new RingPool(new RingPoolOptions { Rings = 2 }))
+        {
+            using RingFile warming = RingFile.Open(_path, buffered: true, pool: first);
+            await first.ForEachRing(async ring =>
+            {
+                for (int i = 0; i < 2000; i++)
+                {
+                    using IoLease lease = await warming.ReadAsync((i % 64) * 4096L, 4096);
+                }
+            });
+        }
+
         using var listener = new Listener();
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         // Buffered: nearly every read is a direct call on its ring's thread, and an unbuffered one waits for the device. A
