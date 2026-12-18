@@ -167,7 +167,23 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
     protected abstract void GiveBack();
 }
 
-internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TResult> where TStateMachine : IAsyncStateMachine
+/// <summary>
+/// A box whose state machine runs under a captured <see cref="ExecutionContext"/>: one callback for every box. A static
+/// callback of each generic box was a static constructor and a closure class per async method, which ReadyToRun leaves
+/// to the JIT: 24 methods compiled at the first read of an object's data, in the middle of its first requests (a node's
+/// first GETs, 7 to 16 ms).
+/// </summary>
+internal interface IRingBox
+{
+    void RunStateMachine();
+}
+
+internal static class RingBoxes
+{
+    public static readonly ContextCallback RunStateMachine = static box => ((IRingBox)box!).RunStateMachine();
+}
+
+internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TResult>, IRingBox where TStateMachine : IAsyncStateMachine
 {
     private const int Kept = 256; // a thread's boxes of one method: as many as its flows of it in flight, at most
 
@@ -177,13 +193,13 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
     [ThreadStatic]
     private static int t_count;
 
-    private static readonly ContextCallback s_moveNext = static box => ((RingMethodBox<TResult, TStateMachine>)box!).StateMachine.MoveNext();
-
     public TStateMachine StateMachine = default!;
     public ExecutionContext? Context;
     public readonly Action MoveNextAction;
 
     private RingMethodBox() => MoveNextAction = MoveNext;
+
+    void IRingBox.RunStateMachine() => StateMachine.MoveNext();
 
     /// <summary>The thread's last box given back, or a new one.</summary>
     public static RingMethodBox<TResult, TStateMachine> Take()
@@ -205,7 +221,7 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
         if (context is null)
             StateMachine.MoveNext();
         else
-            ExecutionContext.Run(context, s_moveNext, this);
+            ExecutionContext.Run(context, RingBoxes.RunStateMachine, this);
     }
 
     // Its result read: cleared (nothing of the flow kept alive by the stock), its version moved on, kept by this thread
@@ -293,7 +309,7 @@ internal abstract class RingFlowBox
     public abstract void End();
 }
 
-internal sealed class RingFlowBox<TStateMachine> : RingFlowBox where TStateMachine : IAsyncStateMachine
+internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where TStateMachine : IAsyncStateMachine
 {
     private const int Kept = 256;
 
@@ -303,14 +319,14 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox where TStateMachi
     [ThreadStatic]
     private static int t_count;
 
-    private static readonly ContextCallback s_moveNext = static box => ((RingFlowBox<TStateMachine>)box!).StateMachine.MoveNext();
-
     public TStateMachine StateMachine = default!;
     public ExecutionContext? Context;
     public readonly Action MoveNextAction;
     private bool _ended;
 
     private RingFlowBox() => MoveNextAction = MoveNext;
+
+    void IRingBox.RunStateMachine() => StateMachine.MoveNext();
 
     public static RingFlowBox<TStateMachine> Take()
     {
@@ -334,7 +350,7 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox where TStateMachi
         if (context is null)
             StateMachine.MoveNext();
         else
-            ExecutionContext.Run(context, s_moveNext, this);
+            ExecutionContext.Run(context, RingBoxes.RunStateMachine, this);
         if (!_ended)
             return;
         _ended = false;

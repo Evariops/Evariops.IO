@@ -89,11 +89,12 @@ public sealed class RingMemory : MemoryManager<byte>
     private nint _address;
     private readonly int _length;
 
-    private RingMemory(int length)
+    private RingMemory(int length, bool clear)
     {
         _address = RawMemory.AlignedAlloc((nuint)Math.Max(length, 1), 4096);
         _length = length;
-        RawMemory.Clear(_address, (nuint)length);
+        if (clear)
+            RawMemory.Clear(_address, (nuint)length);
         Interlocked.Add(ref s_liveBytes, length);
     }
 
@@ -102,11 +103,24 @@ public sealed class RingMemory : MemoryManager<byte>
     /// <summary>Bytes of the blocks allocated and not disposed yet, in the process (RingMetrics).</summary>
     internal static long LiveBytes => Volatile.Read(ref s_liveBytes);
 
-    /// <summary>Allocates <paramref name="length"/> bytes aligned on 4 KiB. Dispose to free them.</summary>
+    /// <summary>Allocates <paramref name="length"/> bytes aligned on 4 KiB, cleared. Dispose to free them.</summary>
     public static RingMemory Allocate(int length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return new RingMemory(length);
+        return new RingMemory(length, clear: true);
+    }
+
+    /// <summary>
+    /// Allocates <paramref name="length"/> bytes aligned on 4 KiB, not cleared: they hold what the allocator had there, this
+    /// process's own bytes of before as well as zeros. For memory the caller writes before it reads it, or hands to the
+    /// kernel to fill: a read's destination, a pool of I/O buffers taken again without being cleared. Clearing a slab of a
+    /// MiB went through each of its pages twice (the fault, then the clear), in the first requests that needed it (the
+    /// object store's first GETs, a third of their cycles). Dispose to free them.
+    /// </summary>
+    public static RingMemory AllocateUninitialized(int length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        return new RingMemory(length, clear: false);
     }
 
     /// <inheritdoc/>
