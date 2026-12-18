@@ -86,7 +86,7 @@ internal static class Tuning
 
     // ---- Direct calls and submission ----
 
-    /// <summary>Single operations issued in a row on an empty ring before the next ones go direct.</summary>
+    /// <summary>Single operations issued in a row on an empty ring before the next ones go direct; <see cref="int.MaxValue"/>: never.</summary>
     public static readonly int DirectAfter = (int)Read(nameof(DirectAfter), 4);
 
     /// <summary>How long a slow device sends a ring's direct calls back to the I/O ring, in milliseconds.</summary>

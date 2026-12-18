@@ -273,7 +273,8 @@ internal sealed partial class RingThread
         // mode), the code that issued it resumes on the ring anyway: the ring makes the call. With ResumeMode.ThreadPool, a
         // service ring runs no ordinary code and must not hold its other operations behind one device: no direct call (the
         // callers' own, on their threads, blocked the thread pool's workers under load). Code rings always make theirs.
-        _directIo = options.DirectIo && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
+        // DirectAfter at its most: never a direct call, and no operation timed for one (two clock reads per solo operation)
+        _directIo = options.DirectIo && DirectAfter != int.MaxValue && (codeRing || options.ExternalContinuations != ExternalContinuations.ThreadPool);
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Math.Max(1, Stopwatch.Frequency * options.DirectSlowMicroseconds / 1_000_000);
         _priority = options.Priority;
