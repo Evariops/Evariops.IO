@@ -26,7 +26,7 @@ internal struct RingCompletionCore
     private ExecutionContext? _executionContext;
     private object? _scheduler;
     private Exception? _error;
-    private bool _pinned;                    // the awaiter runs under the signaling ring's context: always inline
+    private bool _pinned;                    // the awaiter lives on the signaling ring (its context, or code of that code ring): always inline
     private Action<object?>? _queued;        // continuation handed to the thread pool through a carrier (its state stays in _state)
     private RingThread? _queuedBy;           // the ring that handed it over, and watches whether the pool starts it
     private bool _queuedKeepsRing;           // handed over by a penalty of that ring: the flow's next operations go back there
@@ -122,6 +122,14 @@ internal struct RingCompletionCore
             {
                 _scheduler = TaskScheduler.Current;
             }
+        }
+        else if (owner is { IsCodeRing: true } && owner.IsCurrent)
+        {
+            // Code of a code ring that awaits an operation of that ring without its context (ConfigureAwait(false)): it needs
+            // no context, and the thread that completes the operation is the one it runs on. It stays: handed to the thread
+            // pool past the turn's budget, a code ring's flow left its core for another, and came back through a post (an
+            // S3 GET at 256 connections: 4.7 % of the node's CPU on the pool, and its hops).
+            _pinned = true;
         }
 
         _state = state;

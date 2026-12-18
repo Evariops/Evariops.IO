@@ -505,6 +505,29 @@ public sealed class RingCodeTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Ring_code_that_awaits_its_ring_s_operations_without_the_context_keeps_its_thread_past_the_budget()
+    {
+        // Every read through the ring (no direct call, which would complete it in line): its continuation is signaled
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, DirectIo = false });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        int moved = await pool.Run(async () =>
+        {
+            int thread = Environment.CurrentManagedThreadId, away = 0;
+            for (int i = 0; i < 30; i++)
+            {
+                using (IoLease lease = await file.ReadAsync((i % Blocks) * 4096L, 4096).ConfigureAwait(false))
+                    away += Environment.CurrentManagedThreadId == thread ? 0 : 1;
+                if (i % 10 == 0)
+                    Thread.Sleep(5); // fifty budgets of the ring's turn: ordinary code would be handed to the thread pool
+            }
+
+            return away;
+        });
+
+        Assert.Equal(0, moved);
+    }
+
+    [Fact]
     public async Task Ring_code_never_runs_in_parallel_with_other_ring_code_of_its_ring_and_ordinary_callers_go_on_meanwhile()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
