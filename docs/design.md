@@ -42,6 +42,12 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **Operations** are pooled `IValueTaskSource` objects. A steady stream of awaits allocates nothing; tests check it.
   A ring keeps at most 64 x `Depth` of them: the operations a burst creates beyond go to the garbage collector,
   instead of a peak becoming the floor for the life of the pool.
+- **Ring code's async methods** (`RingMethodBuilder`): an async method that returns a `ValueTask`, named with it, completes
+  its caller in line (the default builder completes through a task, whose continuations .NET never runs in line on a
+  thread that has a synchronization context of its own: on a ring, a caller that awaits it without the context went to the
+  thread pool), and takes its box from its thread's own stock, given back by the thread that reads its result, up to 256 a
+  method and a thread. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
+  of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated).
 - **The inbox**: other threads post work to a ring through a lock-free stack, one atomic operation per post, and
   wake the ring if it sleeps. A ring takes the whole stack at once.
 - **Lease buffers**: each ring owns a slab of buffers (32 x 64 KiB by default). `ReadAsync(offset, length)` reads

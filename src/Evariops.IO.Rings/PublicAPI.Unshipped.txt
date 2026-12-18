@@ -105,3 +105,23 @@ static Evariops.IO.Rings.RingPoolOptions.operator ==(Evariops.IO.Rings.RingPoolO
 Evariops.IO.Rings.ResumeMode
 Evariops.IO.Rings.ResumeMode.Ring = 0 -> Evariops.IO.Rings.ResumeMode
 Evariops.IO.Rings.ResumeMode.ThreadPool = 1 -> Evariops.IO.Rings.ResumeMode
+Evariops.IO.Rings.RingMethodBuilder
+Evariops.IO.Rings.RingMethodBuilder<TResult>
+Evariops.IO.Rings.RingMethodBuilder<TResult>.AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.RingMethodBuilder() -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.SetException(System.Exception! exception) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.SetResult(TResult result) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine! stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder<TResult>.Task.get -> System.Threading.Tasks.ValueTask<TResult>
+Evariops.IO.Rings.RingMethodBuilder.AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder.AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder.RingMethodBuilder() -> void
+Evariops.IO.Rings.RingMethodBuilder.SetException(System.Exception! exception) -> void
+Evariops.IO.Rings.RingMethodBuilder.SetResult() -> void
+Evariops.IO.Rings.RingMethodBuilder.SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine! stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingMethodBuilder.Task.get -> System.Threading.Tasks.ValueTask
+static Evariops.IO.Rings.RingMethodBuilder<TResult>.Create() -> Evariops.IO.Rings.RingMethodBuilder<TResult>
+static Evariops.IO.Rings.RingMethodBuilder.Create() -> Evariops.IO.Rings.RingMethodBuilder
