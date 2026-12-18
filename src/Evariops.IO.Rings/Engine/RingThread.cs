@@ -199,6 +199,7 @@ internal sealed partial class RingThread
 
     // counters (single writer: the ring thread)
     internal long Turns;
+    internal long Posted; // items taken from the inbox: work handed to this ring by another thread (or posted to itself)
     internal long Sleeps;
     internal long Submits;
     internal long PartialSubmits;

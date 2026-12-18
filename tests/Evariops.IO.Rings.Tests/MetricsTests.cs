@@ -414,6 +414,8 @@ public sealed class MetricsTests : IAsyncLifetime
             Assert.Equal(Sum(pool, r => r.KernelCalls), seen["evariops.io.rings.kernel_calls"]);
             Assert.Equal(Sum(pool, r => r.WakesSent), seen["evariops.io.rings.wakeups"]);
             Assert.Equal(Sum(pool, r => Volatile.Read(ref r.Sleeps)), seen["evariops.io.rings.sleeps"]);
+            Assert.Equal(Sum(pool, r => Volatile.Read(ref r.Posted)), seen["evariops.io.rings.posted"]);
+            Assert.True(seen["evariops.io.rings.posted"] > 0, "the reads of the thread pool's callers were not posted to the rings");
             Assert.True(seen["evariops.io.rings.submissions"] > 0, "no submission counted");
             Assert.True(seen["evariops.io.rings.operations.submitted"] >= seen["evariops.io.rings.submissions"], "fewer operations than submissions");
             Assert.Equal(Sum(pool, r => Volatile.Read(ref r.DirectOps)), seen["evariops.io.rings.direct_calls|read"]);

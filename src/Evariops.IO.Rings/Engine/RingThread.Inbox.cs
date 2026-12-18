@@ -70,6 +70,7 @@ internal sealed partial class RingThread
 
             _inboxBatch = item.NextInInbox;
             item.NextInInbox = null; // before it runs: it may be posted again
+            Posted++;
             any = true;
             if (item.IsApplicationCode)
             {

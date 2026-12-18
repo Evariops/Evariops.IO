@@ -52,6 +52,7 @@ internal static class RingMetrics
         Counter("evariops.io.rings.kernel_calls", "{call}", "System calls the rings made to submit operations or to wait for them.", r => r.KernelCalls);
         Counter("evariops.io.rings.wakeups", "{wakeup}", "Wake-ups other threads sent to a sleeping ring (a system call each).", r => r.WakesSent);
         Counter("evariops.io.rings.sleeps", "{sleep}", "Times a ring thread went to sleep with nothing to do.", r => Volatile.Read(ref r.Sleeps));
+        Counter("evariops.io.rings.posted", "{item}", "Work items the rings took from their inboxes: work another thread handed to a ring (or a ring posted to itself), each one a hand-off of its state between processors.", r => Volatile.Read(ref r.Posted));
 
         // Native memory, to account for a process's working set beside the GC heap
         PoolGauge("evariops.io.rings.memory.allocated", "By", "Native memory of the pool: its rings' buffers (the leases' slab), its scans' windows, its writers' buffers.", p => p.NativeBytes);
