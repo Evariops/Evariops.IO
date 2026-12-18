@@ -219,3 +219,129 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
             kept[t_count++] = this;
     }
 }
+
+/// <summary>
+/// What an async method of ring code returns when nobody awaits it (a flow started and left to itself: a read that answers
+/// its request when it ends): its box goes back to its thread's stock as soon as it ends, where a <see cref="ValueTask"/>
+/// nobody reads kept it for the collector. Such a method handles its failures itself: one that escapes stops the process,
+/// as from an <c>async void</c> method.
+/// </summary>
+[AsyncMethodBuilder(typeof(RingFlowBuilder))]
+public readonly struct RingFlow;
+
+/// <summary>The builder of <see cref="RingFlow"/> methods: <see cref="RingMethodBuilder"/>'s, the box given back at the end.</summary>
+public struct RingFlowBuilder
+{
+    private RingFlowBox? _box;
+
+    /// <summary>For the compiler.</summary>
+    public static RingFlowBuilder Create() => default;
+
+    /// <summary>For the compiler: nothing to wait for.</summary>
+    public RingFlow Task => default;
+
+    /// <summary>For the compiler.</summary>
+    public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine =>
+        AsyncValueTaskMethodBuilder.Create().Start(ref stateMachine);
+
+    /// <summary>For the compiler.</summary>
+    public void SetStateMachine(IAsyncStateMachine stateMachine)
+    {
+    }
+
+    /// <summary>For the compiler: the flow ended; its box, if it took one, goes back.</summary>
+    public void SetResult() => _box?.End();
+
+    /// <summary>For the compiler: a failure the flow did not handle stops the process, as an async void method's does.</summary>
+    public void SetException(Exception exception)
+    {
+        _box?.End();
+        var failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(exception);
+        ThreadPool.UnsafeQueueUserWorkItem(static f => f.Throw(), failure, preferLocal: false);
+    }
+
+    /// <summary>For the compiler.</summary>
+    public void AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : INotifyCompletion where TStateMachine : IAsyncStateMachine =>
+        awaiter.OnCompleted(BoxOf(ref stateMachine).MoveNextAction);
+
+    /// <summary>For the compiler.</summary>
+    public void AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine)
+        where TAwaiter : ICriticalNotifyCompletion where TStateMachine : IAsyncStateMachine =>
+        awaiter.UnsafeOnCompleted(BoxOf(ref stateMachine).MoveNextAction);
+
+    private RingFlowBox<TStateMachine> BoxOf<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine
+    {
+        ExecutionContext? context = ExecutionContext.Capture();
+        if (_box is RingFlowBox<TStateMachine> box)
+        {
+            box.Context = context;
+            return box;
+        }
+
+        box = RingFlowBox<TStateMachine>.Take();
+        _box = box;
+        box.StateMachine = stateMachine;
+        box.Context = context;
+        return box;
+    }
+}
+
+internal abstract class RingFlowBox
+{
+    /// <summary>The flow ended, in its box's own MoveNext: the box goes back once that call returns.</summary>
+    public abstract void End();
+}
+
+internal sealed class RingFlowBox<TStateMachine> : RingFlowBox where TStateMachine : IAsyncStateMachine
+{
+    private const int Kept = 256;
+
+    [ThreadStatic]
+    private static RingFlowBox<TStateMachine>?[]? t_kept;
+
+    [ThreadStatic]
+    private static int t_count;
+
+    private static readonly ContextCallback s_moveNext = static box => ((RingFlowBox<TStateMachine>)box!).StateMachine.MoveNext();
+
+    public TStateMachine StateMachine = default!;
+    public ExecutionContext? Context;
+    public readonly Action MoveNextAction;
+    private bool _ended;
+
+    private RingFlowBox() => MoveNextAction = MoveNext;
+
+    public static RingFlowBox<TStateMachine> Take()
+    {
+        if (t_kept is { } kept && t_count > 0)
+        {
+            int last = --t_count;
+            RingFlowBox<TStateMachine> box = kept[last]!;
+            kept[last] = null;
+            return box;
+        }
+
+        return new RingFlowBox<TStateMachine>();
+    }
+
+    // The state machine still runs when it ends (SetResult is its last call): the box goes back after MoveNext returns
+    public override void End() => _ended = true;
+
+    private void MoveNext()
+    {
+        ExecutionContext? context = Context;
+        if (context is null)
+            StateMachine.MoveNext();
+        else
+            ExecutionContext.Run(context, s_moveNext, this);
+        if (!_ended)
+            return;
+        _ended = false;
+        StateMachine = default!;
+        Context = null;
+        RingFlowBox<TStateMachine>?[] kept = t_kept ??= new RingFlowBox<TStateMachine>?[Kept];
+        if (t_count < kept.Length)
+            kept[t_count++] = this;
+    }
+}

@@ -125,3 +125,15 @@ Evariops.IO.Rings.RingMethodBuilder.Start<TStateMachine>(ref TStateMachine state
 Evariops.IO.Rings.RingMethodBuilder.Task.get -> System.Threading.Tasks.ValueTask
 static Evariops.IO.Rings.RingMethodBuilder<TResult>.Create() -> Evariops.IO.Rings.RingMethodBuilder<TResult>
 static Evariops.IO.Rings.RingMethodBuilder.Create() -> Evariops.IO.Rings.RingMethodBuilder
+Evariops.IO.Rings.RingFlow
+Evariops.IO.Rings.RingFlow.RingFlow() -> void
+Evariops.IO.Rings.RingFlowBuilder
+Evariops.IO.Rings.RingFlowBuilder.AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingFlowBuilder.AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingFlowBuilder.RingFlowBuilder() -> void
+Evariops.IO.Rings.RingFlowBuilder.SetException(System.Exception! exception) -> void
+Evariops.IO.Rings.RingFlowBuilder.SetResult() -> void
+Evariops.IO.Rings.RingFlowBuilder.SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine! stateMachine) -> void
+Evariops.IO.Rings.RingFlowBuilder.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
+Evariops.IO.Rings.RingFlowBuilder.Task.get -> Evariops.IO.Rings.RingFlow
+static Evariops.IO.Rings.RingFlowBuilder.Create() -> Evariops.IO.Rings.RingFlowBuilder

@@ -125,4 +125,37 @@ public sealed class RingMethodBuilderTests
         long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
         Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 suspensions whose boxes the thread had kept");
     }
+
+    private static int s_flowSum;
+
+    private static async RingFlow Detached(Gate gate)
+    {
+        int got = await gate.Wait().ConfigureAwait(false); // read the sum after the await, not before it
+        s_flowSum += got;
+    }
+
+    [Fact]
+    public Task A_detached_flow_gives_its_box_back_when_it_ends() => Task.Run(() =>
+    {
+        // Nobody awaits a RingFlow: its box goes back as it ends, and the next flows of the thread allocate none
+        var gates = Enumerable.Range(0, 50).Select(_ => new Gate()).ToArray();
+        void Round()
+        {
+            foreach (var g in gates)
+                Detached(g);
+            for (int i = 0; i < gates.Length; i++)
+                gates[i].Open(1);
+        }
+
+        s_flowSum = 0;
+        Round();
+        Round();
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int r = 0; r < 20; r++)
+            Round();
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        if (s_flowSum != 22 * 50)
+            throw new InvalidOperationException($"{s_flowSum} flows ended");
+        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 detached flows whose boxes the thread had kept");
+    });
 }
