@@ -6,7 +6,7 @@ namespace Evariops.IO.Rings;
 /// The counters of every live pool as .NET metrics: the meter <c>Evariops.IO.Rings</c>, one series per pool (tag
 /// <c>evariops.io.rings.pool</c>), read by dotnet-counters, OpenTelemetry or any <see cref="MeterListener"/>. Every instrument is
 /// observable: the counters are summed over the rings only when a listener collects them, nothing is recorded on the
-/// rings' paths. The names are a contract, documented in docs/guide.md.
+/// rings' paths. The names are a contract, documented in docs/rings/guide.md.
 /// </summary>
 internal static class RingMetrics
 {

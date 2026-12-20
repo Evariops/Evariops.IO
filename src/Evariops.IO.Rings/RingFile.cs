@@ -278,7 +278,7 @@ public sealed class RingFile : IDisposable
     /// What other handles may do. Default: <see cref="FileShare.Read"/> for a file opened for reading,
     /// <see cref="FileShare.ReadWrite"/> for a file opened for writing. A ring can only have its own file
     /// object when the share mode allows the file's own access, and writes through one file object serialize in the
-    /// kernel (docs/design.md, Defaults). Linux has no share modes: ignored there.
+    /// kernel (docs/rings/design.md, Defaults). Linux has no share modes: ignored there.
     /// </param>
     /// <param name="buffered">
     /// Use the OS file cache. Default false: the cache is bypassed (FILE_FLAG_NO_BUFFERING, O_DIRECT on Linux), and
@@ -581,7 +581,7 @@ public sealed class RingFile : IDisposable
     /// (an elevated administrator), returns false when it is not available. Linux: the new range is written with
     /// zeros (FALLOC_FL_WRITE_ZEROES when the kernel and the device offer it, otherwise an actual pass of zeros,
     /// about a second per few GB): write-through writes into it then complete as a single FUA write, without
-    /// a flush or a worker thread (docs/guide.md, Durable writes on Linux).
+    /// a flush or a worker thread (docs/rings/guide.md, Durable writes on Linux).
     /// </summary>
     /// <remarks>
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.

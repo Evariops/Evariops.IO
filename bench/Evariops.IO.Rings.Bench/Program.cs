@@ -2,7 +2,7 @@ using System.Globalization;
 using Evariops.IO.Rings.Bench;
 
 // dotnet run -c Release --project bench/Evariops.IO.Rings.Bench -- <command> [options]
-//   quick    --dir D [--reps 5] [--seconds 2] [--filter prefixes] [--out file.json]   CPU and throughput per case (docs/benchmarks.md)
+//   quick    --dir D [--reps 5] [--seconds 2] [--filter prefixes] [--out file.json]   CPU and throughput per case (docs/rings/benchmarks.md)
 //   cases                                                                         list the quick case ids
 //   bench    --dir D [--reps 3] [--seconds 3] [--write-seconds 2] [--filter text]    campaign against every .NET file API
 //   matrix   --campaign a.json,b.json --quick x.json,y.json --out file.md          the comparison tables, runtimes side by side

@@ -73,7 +73,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 
 ## Where continuations run
 
-Three modes, one vocabulary (docs/guide.md, "Where your code runs"): ordinary code resumed on the ring
+Three modes, one vocabulary (docs/rings/guide.md, "Where your code runs"): ordinary code resumed on the ring
 (`ResumeMode.Ring`, the default), ordinary code resumed on the thread pool (`ResumeMode.ThreadPool`), and ring code
 (`pool.Run`). Internally, *service rings* carry ordinary code and *code rings* host ring code; a ring is one or the
 other, never both.

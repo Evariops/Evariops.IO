@@ -9,7 +9,7 @@ namespace Evariops.IO.Rings.Bench;
 /// <summary>
 /// The inner loop (≤ 2 min): per-operation CPU cost of each execution model, measured in exact cycles
 /// plus DPC/ISR time, 5 alternating repetitions. Every default of the library
-/// was chosen with it (docs/benchmarks.md). <c>bench quick [--reps 5] [--seconds 2] [--filter id] [--out file.json]</c>
+/// was chosen with it (docs/rings/benchmarks.md). <c>bench quick [--reps 5] [--seconds 2] [--filter id] [--out file.json]</c>
 /// </summary>
 internal static partial class Quick
 {
@@ -310,7 +310,7 @@ internal static partial class Quick
 
     /// <summary>
     /// Every case, by family (the id's first segment). Without a filter, quick runs the cost family: f0, s1, s2 and
-    /// s8. The others run on request with --filter (docs/benchmarks.md lists them).
+    /// s8. The others run on request with --filter (docs/rings/benchmarks.md lists them).
     /// </summary>
     private static IEnumerable<QuickCase> Cases()
     {

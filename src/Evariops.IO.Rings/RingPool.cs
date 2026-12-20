@@ -17,7 +17,7 @@ internal enum LinuxBackend
 /// <summary>
 /// Where ordinary code resumes after it awaits an operation of the library (<see cref="RingPoolOptions.Resume"/>). Code
 /// started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>, the third mode, always resumes on its own ring,
-/// whatever this says (docs/guide.md, "Where your code runs").
+/// whatever this says (docs/rings/guide.md, "Where your code runs").
 /// </summary>
 public enum ResumeMode
 {
@@ -70,7 +70,7 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Number of rings, one dedicated thread each. Default: one per logical processor, up to 32: the kernel path of an
     /// I/O costs several microseconds, so throughput scales with rings rather than with queue depth. An idle ring costs a
-    /// sleeping thread. Use fewer when the application computes beside its I/O (docs/guide.md). At most 64.
+    /// sleeping thread. Use fewer when the application computes beside its I/O (docs/rings/guide.md). At most 64.
     /// </summary>
     public int Rings { get; init; }
 
@@ -83,7 +83,7 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Maximum operations a ring keeps in the kernel; the rest wait their turn in the ring, first in first out.
     /// Default 64: deeper queues add no throughput on a fast drive and lengthen the tail under overload
-    /// (docs/design.md, Defaults). Raise it for devices with a latency of a millisecond or more.
+    /// (docs/rings/design.md, Defaults). Raise it for devices with a latency of a millisecond or more.
     /// </summary>
     public int Depth { get; init; } = 64;
 
@@ -92,7 +92,7 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Ring-owned buffers per ring, the memory behind leases: how many leases a ring can have out at once.
-    /// Default 32 (docs/design.md, Defaults). Their pages are only committed when first used. Set 0 if you never
+    /// Default 32 (docs/rings/design.md, Defaults). Their pages are only committed when first used. Set 0 if you never
     /// lease a buffer.
     /// </summary>
     public int Buffers { get; init; } = 32;
@@ -101,7 +101,7 @@ public sealed record RingPoolOptions
     /// Admission control: operations that may wait for one ring, beyond the <see cref="Depth"/> it keeps in
     /// the kernel. An operation issued while that many already wait is refused with
     /// <see cref="RingOverloadedException"/> instead of queued. Default 0: no limit, every operation waits its
-    /// turn, and the wait grows with the backlog (docs/design.md, Defaults). With a limit,
+    /// turn, and the wait grows with the backlog (docs/rings/design.md, Defaults). With a limit,
     /// the latency of what is accepted stays near (Depth + QueueLimit) / throughput of a ring. Scans and
     /// writers are not subject to it: their windows bound them.
     /// </summary>
@@ -110,16 +110,16 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Where ordinary code resumes after it awaits an operation of this pool. Default <see cref="ResumeMode.Ring"/>: on
     /// the ring that completed the operation, without a thread hop, while it is short; code that blocks or computes for
-    /// long is moved to the thread pool and reported, after it held that ring once (docs/guide.md, "Where your code
+    /// long is moved to the thread pool and reported, after it held that ring once (docs/rings/guide.md, "Where your code
     /// runs"). <see cref="ResumeMode.ThreadPool"/>: always on the thread pool, as .NET's own file I/O does; no caller can
     /// then delay another, and code that waits synchronously for an operation of this pool cannot deadlock a ring; each
-    /// completion costs a thread hop (what it costs: docs/design.md, Defaults). <see cref="RingPool.Shared"/> uses the default: to
+    /// completion costs a thread hop (what it costs: docs/rings/design.md, Defaults). <see cref="RingPool.Shared"/> uses the default: to
     /// choose, create a pool and pass it to <see cref="RingFile.Open"/>. Code started with
     /// <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> always resumes on its own ring, in both modes.
     /// </summary>
     public ResumeMode Resume { get; init; }
 
-    // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/design.md) ---
+    // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/rings/design.md) ---
 
     /// <summary>
     /// Ring threads run above normal priority: they sleep most of the time and must run promptly when an
@@ -443,7 +443,7 @@ public sealed class RingPool : IAsyncDisposable
 {
     private static RingPool? s_shared;
 
-    // A ring serves callers or hosts code, never both (docs/spec-ring-code.md). Service rings carry the operations of
+    // A ring serves callers or hosts code, never both (docs/rings/spec-ring-code.md). Service rings carry the operations of
     // ordinary code and resume it inline while it is short. Code rings host the code started with Run, and carry only
     // its operations; one is created the first time Run needs it, up to as many as there are service rings.
     private readonly RingThread[] _rings;

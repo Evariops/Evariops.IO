@@ -1,7 +1,7 @@
 namespace Evariops.IO.Rings.Bench;
 
 // Default sweeps ("def." cases): every default value of the library against the integration scenarios it could
-// matter for, one option at a time, everything else at its default. docs/design.md summarizes the decisions.
+// matter for, one option at a time, everything else at its default. docs/rings/design.md summarizes the decisions.
 internal static partial class Quick
 {
     private static IEnumerable<QuickCase> DefaultsCases()

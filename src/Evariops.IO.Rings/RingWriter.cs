@@ -17,7 +17,7 @@ namespace Evariops.IO.Rings;
 /// <para>Linux: a writer that goes past the end of the file extends the file ahead of its writes, by steps of
 /// 64 MiB to 1 GiB (fallocate), and sets the final length in <see cref="CompleteAsync"/>. A write that extends a
 /// file cannot be issued without blocking, so the kernel hands every one of them to a worker thread; ahead of the
-/// end of file they are issued inline (docs/design.md). After a
+/// end of file they are issued inline (docs/rings/design.md). After a
 /// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros.</para>
 /// </remarks>
 public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget

@@ -424,7 +424,7 @@ internal static partial class Quick
                     ["WaitTimeouts"] = s.WaitTimeouts,
                     ["PreemptionsPerOp"] = preemptions / ops,
                     ["SharedFlushesPerOp"] = current.AllRings.Sum(r => r.SharedFlushes) / ops,
-                    // What the mechanisms did in the window (activation, docs/design.md "Every mechanism"): a mechanism that never
+                    // What the mechanisms did in the window (activation, docs/rings/design.md "Every mechanism"): a mechanism that never
                     // acted in a case says nothing of its threshold there. The counters above run from the pool's creation.
                     ["Regulations"] = acted.Regulations,
                     ["ContendedShare"] = acted.Contended / Math.Max(1.0, acted.Regulations),

@@ -6,7 +6,7 @@ namespace Evariops.IO.Rings;
 /// The thresholds of the adaptive rings (Linux): how many service rings outside callers are routed to, when the
 /// processors count as contended, and when a saturated ring hands a flow to another one. The pool builds them from its
 /// options and the library's constants (<see cref="From"/>, <see cref="Tuning"/>); the tests vary them. The values and
-/// what each one is worth are in docs/design.md ("Every mechanism, and why it is there").
+/// what each one is worth are in docs/rings/design.md ("Every mechanism, and why it is there").
 /// </summary>
 internal sealed record RegulationSettings
 {

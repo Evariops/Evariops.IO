@@ -7,7 +7,7 @@ namespace Evariops.IO.Rings;
 /// Constants of the library that a benchmark varies without a build of its own: each is read once, from the AppContext
 /// data <c>Evariops.IO.Rings.Tuning.&lt;name&gt;</c> if a process set it before its first pool, else the value here.
 /// Static read-only fields: tiered compilation turns each one into a constant. Not options: an application has no reason
-/// to set them, and they are no contract. Each one is a threshold of the inventory of the mechanisms (docs/design.md,
+/// to set them, and they are no contract. Each one is a threshold of the inventory of the mechanisms (docs/rings/design.md,
 /// "Every mechanism, and why it is there"); one that the sweeps find without effect goes back to a plain constant.
 /// </summary>
 internal static class Tuning

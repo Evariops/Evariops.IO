@@ -14,7 +14,7 @@ namespace Evariops.IO.Rings.Bench;
 // native tools go around the cache.
 internal static partial class Quick
 {
-    /// <summary>How a flow does its I/O (docs/performance.md describes each one).</summary>
+    /// <summary>How a flow does its I/O (docs/rings/performance.md describes each one).</summary>
     internal enum Way
     {
         /// <summary>S1: <c>new FileStream(path, FileMode.Open, access)</c>, Position + Read/Write, one stream per flow, a thread per flow.</summary>

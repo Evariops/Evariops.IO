@@ -111,7 +111,7 @@ against 237K). Pass `FileShare.Read` only if other processes must be kept out.
 ## A storage engine on the library
 
 What the first application built on the library (an object store's metadata layer) taught, each point measured in the
-library's bench (the `w.` cases, `docs/benchmarks.md`).
+library's bench (the `w.` cases, `docs/rings/benchmarks.md`).
 
 - **Many files kept open (Windows).** Each ring opens its own handle of a file only when the file is used a lot
   (256 operations within 10 ms: a file read or written by hundreds of flows); a file used less shares its own handle

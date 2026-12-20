@@ -4,7 +4,7 @@ namespace Evariops.IO.Rings.Tests;
 
 /// <summary>
 /// The decisions of the adaptive rings (Regulation), fed synthetic periods: what they do does not depend on the machine
-/// that runs the suite. The measured points they cite are in docs/design.md ("Every mechanism, and why it is there").
+/// that runs the suite. The measured points they cite are in docs/rings/design.md ("Every mechanism, and why it is there").
 /// </summary>
 public sealed class RegulationTests
 {

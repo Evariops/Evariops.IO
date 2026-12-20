@@ -3,7 +3,7 @@ using System.Diagnostics.Tracing;
 namespace Evariops.IO.Rings.Tests;
 
 /// <summary>
-/// The event said before an exception that escapes a ring's thread stops the process (docs/guide.md): an EventListener of
+/// The event said before an exception that escapes a ring's thread stops the process (docs/rings/guide.md): an EventListener of
 /// the process receives it, with what the wrapped exception's message carries. The stop itself ends the process, so it is
 /// not run here; the ring's loop calls this method in its catch block.
 /// </summary>

@@ -37,7 +37,7 @@ internal static partial class Quick
         // A page of a LIST (30 reads in 30 of 2,048 files) and the misses of a cohort (32 reads in 8 files), issued together by
         // a request that starts on the thread pool (Cadastre's GET and LIST), 128 callers, 16 rings. Kept on one ring, as a
         // batch across files would put them, a page cost 8 % less CPU per read on Linux and none on Windows, for a p99
-        // three times longer (docs/design.md "Measured and dropped")
+        // three times longer (docs/rings/design.md "Measured and dropped")
         foreach ((string shape, int perPage, int filesPerPage) in new[] { ("list", 30, 30), ("cohort", 32, 8) })
             yield return new($"w.{shape}.c128.r16.ring", $"{perPage} reads in {filesPerPage} of 2048 files issued together, 128 callers, 16 rings · {WayName(Way.Ring)}",
                 () => Pages(perPage, filesPerPage));

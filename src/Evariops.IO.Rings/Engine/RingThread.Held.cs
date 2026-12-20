@@ -4,7 +4,7 @@ using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings;
 
-// A held ring says so (docs/spec-ring-code.md). The library cannot keep code that lives on a ring from holding its
+// A held ring says so (docs/rings/spec-ring-code.md). The library cannot keep code that lives on a ring from holding its
 // thread; it makes sure it never goes unnoticed, and that the code has a name. A code ring stamps the time before each
 // piece of its code (a continuation it resumes, a body or a callback posted to it) and clears the stamp after: whoever
 // looks at the ring meanwhile sees how long it has been held, and by what. A piece that held it longer than a threshold

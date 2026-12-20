@@ -8,7 +8,7 @@ using System.Runtime.InteropServices;
 namespace Evariops.IO.Rings.Tests;
 
 /// <summary>
-/// Ring code by contract (docs/spec-ring-code.md): a ring serves callers or hosts code, never both; a service ring runs
+/// Ring code by contract (docs/rings/spec-ring-code.md): a ring serves callers or hosts code, never both; a service ring runs
 /// no application code; code started with Run lives on a code ring and answers for itself. Whatever code holds its
 /// thread, ordinary callers' operations do not wait for it.
 /// </summary>
@@ -271,7 +271,7 @@ public sealed class RingCodeTests : IAsyncLifetime
 
     // The default mode: ordinary code that holds its thread after an await, on the service ring that resumed it, holds that
     // ring once. The others of the ring wait that long at most, once; its async method is then handed over for a hundred
-    // times as long (FaultyCode), so the same code holding again delays nobody (docs/spec-ring-code.md). The test used to
+    // times as long (FaultyCode), so the same code holding again delays nobody (docs/rings/spec-ring-code.md). The test used to
     // time the others' reads (none slower than a hold, at most 4 slower than half a hold): it now looks where the second
     // hold runs, and whether the others read meanwhile.
     [Theory]
@@ -754,7 +754,7 @@ public sealed class RingCodeTests : IAsyncLifetime
     }
 }
 
-/// <summary>A held ring says so (docs/spec-ring-code.md): counted when the code returns, reported with its name while it lasts.</summary>
+/// <summary>A held ring says so (docs/rings/spec-ring-code.md): counted when the code returns, reported with its name while it lasts.</summary>
 [Collection("Alone")]
 public sealed class HeldRingTests : IAsyncLifetime
 {
@@ -958,7 +958,7 @@ public sealed class HeldRingTests : IAsyncLifetime
 
 /// <summary>
 /// A service ring held by the ordinary code it resumed inline (the default mode) says so, and the pool routes around it
-/// (docs/spec-ring-code.md): nothing is written on the hot path for it; a peer sees a ring that does not wait for work and
+/// (docs/rings/spec-ring-code.md): nothing is written on the hot path for it; a peer sees a ring that does not wait for work and
 /// whose turns stopped.
 /// </summary>
 [Collection("Alone")]

@@ -30,7 +30,7 @@ internal static partial class Quick
     private static bool OnRingThread => Thread.CurrentThread.Name?.StartsWith("Evariops.IO ring", StringComparison.Ordinal) == true;
 
     /// <summary>
-    /// Consumers of the library, good and bad, and both at once (docs/spec-ring-code.md). The measure is always what the
+    /// Consumers of the library, good and bad, and both at once (docs/rings/spec-ring-code.md). The measure is always what the
     /// good consumers get: their reads per second, and how long their reads take (the maximum is what a held ring shows
     /// first). 4 rings and 64 good consumers, so that a ring that stops shows: a quarter of the reads go through it.
     /// The same ids as the family measured on the engine before the code rings (where each id ended in ".off").
