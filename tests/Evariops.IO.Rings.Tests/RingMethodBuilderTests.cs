@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 
@@ -95,7 +96,7 @@ public sealed class RingMethodBuilderTests
         Assert.Equal("set before the await", await pending);
     }
 
-    [Fact(Skip = RuntimeAsync.NoBoxes)]
+    [Fact(Skip = RuntimeAsync.NoBuilder)]
     public Task A_thread_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight() => Task.Run(TakesBack);
 
     private static void TakesBack()
@@ -127,6 +128,22 @@ public sealed class RingMethodBuilderTests
     }
 
     private static int s_flowSum;
+
+    [Fact]
+    public void Under_runtime_async_a_ValueTask_method_is_the_runtimes_and_a_RingFlow_keeps_its_builder()
+    {
+        MethodInfo twice = typeof(RingMethodBuilderTests).GetMethod(nameof(Twice), BindingFlags.NonPublic | BindingFlags.Static)!;
+        MethodInfo detached = typeof(RingMethodBuilderTests).GetMethod(nameof(Detached), BindingFlags.NonPublic | BindingFlags.Static)!;
+        // A RingFlow is a task type of the library: the compiler always builds its method with RingFlowBuilder
+        Assert.NotNull(detached.GetCustomAttribute<AsyncStateMachineAttribute>());
+#if RUNTIME_ASYNC && NET11_0_OR_GREATER
+        // Runtime async (.NET 11, opt-in): the compiler leaves a ValueTask method to the runtime despite its
+        // [AsyncMethodBuilder], so no RingMethodBuilder box and no completion in line (the guard flips the day it honors it)
+        Assert.True(twice.GetCustomAttribute<AsyncStateMachineAttribute>() is null, "a state machine under runtime async: the builder is honored now");
+#else
+        Assert.NotNull(twice.GetCustomAttribute<AsyncStateMachineAttribute>());
+#endif
+    }
 
     private static async RingFlow Detached(Gate gate)
     {

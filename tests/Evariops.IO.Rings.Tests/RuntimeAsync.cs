@@ -10,7 +10,11 @@ internal static class RuntimeAsync
 {
 #if RUNTIME_ASYNC && NET11_0_OR_GREATER
     public const string NoBoxes = "Runtime async: no state machine box, so no method key and no method name (docs/rings/guide.md, Runtime async).";
+
+    /// <summary>The compiler leaves a ValueTask method to the runtime and never calls its RingMethodBuilder: RingMethodBuilderTests keeps the guard.</summary>
+    public const string NoBuilder = "Runtime async: a ValueTask method is the runtime's, its RingMethodBuilder never called (docs/rings/guide.md, Runtime async).";
 #else
     public const string? NoBoxes = null;
+    public const string? NoBuilder = null;
 #endif
 }
