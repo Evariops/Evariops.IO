@@ -45,13 +45,14 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **Operations** are pooled `IValueTaskSource` objects. A steady stream of awaits allocates nothing; tests check it.
   A ring keeps at most 64 x `Depth` of them: the operations a burst creates beyond go to the garbage collector,
   instead of a peak becoming the floor for the life of the pool.
-- **Ring code's async methods** (`RingMethodBuilder`): an async method that returns a `ValueTask`, named with it, completes
-  its caller in line (the default builder completes through a task, whose continuations .NET never runs in line on a
+- **Ring code's async methods** (`RingTask`, built by `RingMethodBuilder`): an async method that returns a `RingTask`
+  completes its caller in line (the default builder completes through a task, whose continuations .NET never runs in line on a
   thread that has a synchronization context of its own: on a ring, a caller that awaits it without the context went to the
   thread pool), and takes its box from its thread's own stock, given back by the thread that reads its result, up to 256 a
   method and a thread. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
-  of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated). Under runtime async (.NET 11,
-  opt-in) the compiler leaves such a method to the runtime and never calls the builder; a `RingFlow` method keeps it.
+  of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated). The builder is named on the
+  library's task type rather than on each method: runtime async (.NET 11, opt-in) leaves a method that returns a
+  `ValueTask` to the runtime and ignores a builder named on it, and keeps the one of a `RingTask` or a `RingFlow`.
 - **Ring alarms** (`RingAlarm`): a one-shot timer set on the calling thread's ring, run there at its time unless it was
   cancelled first, for the timers a request arms and nearly always drops (a hedge: one more read when the others are
   late). A binary heap by time that only the ring thread touches: each turn runs the alarms due, and a sleep ends at the
