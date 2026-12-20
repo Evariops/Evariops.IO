@@ -95,7 +95,7 @@ public sealed class RingMethodBuilderTests
         Assert.Equal("set before the await", await pending);
     }
 
-    [Fact]
+    [Fact(Skip = RuntimeAsync.NoBoxes)]
     public Task A_thread_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight() => Task.Run(TakesBack);
 
     private static void TakesBack()
