@@ -27,6 +27,9 @@ public class AnalyzerTests
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.FlushAsync().AsTask(); Task.WhenAll(a, b).GetAwaiter().GetResult();", "GetResult")]
     [InlineData("pool.Run(async () => { await file.FlushAsync(); }).Wait();", "Wait")]
     [InlineData("stream.DisposeAsync().AsTask().GetAwaiter().GetResult();", "GetResult")]
+    // ring code's own methods: a RingTask is the library's, blocking on it holds a ring as well
+    [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).GetAwaiter().GetResult();", "GetResult")]
+    [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).AsValueTask().Result;", "Result")]
     public async Task Blocking_on_an_operation_is_reported(string statements, string member)
     {
         Diagnostic diagnostic = Assert.Single(await Analyze(statements));
@@ -43,6 +46,8 @@ public class AnalyzerTests
     [InlineData("var pending = file.ReadAsync(0, memory).AsTask(); await pending.ConfigureAwait(false); int n = pending.Result;")]
     [InlineData("var pending = file.ReadAsync(0, memory); int n = pending.IsCompletedSuccessfully ? pending.Result : await pending;")]
     [InlineData("var pending = file.ReadAsync(0, memory).AsTask(); if (pending.IsCompleted) { int n = pending.GetAwaiter().GetResult(); }")]
+    [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = await Read(file, memory);")]
+    [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); var pending = Read(file, memory); int n = pending.IsCompleted ? pending.GetAwaiter().GetResult() : await pending;")]
     // tasks that are not operations of the library
     [InlineData("int n = Task.Run(() => 1).Result;")]
     [InlineData("var foreign = Task.FromResult(1); foreign.Wait(); int n = foreign.GetAwaiter().GetResult();")]

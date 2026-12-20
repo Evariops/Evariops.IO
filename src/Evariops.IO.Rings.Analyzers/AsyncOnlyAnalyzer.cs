@@ -17,8 +17,8 @@ namespace Evariops.IO.Rings.Analyzers;
 /// </summary>
 /// <remarks>
 /// The rules follow the operations of Evariops.IO.Rings itself: a call into the library, possibly wrapped
-/// (<c>AsTask</c>, <c>ConfigureAwait</c>, <c>Task.WhenAll</c>) or kept in a local variable. They do not follow
-/// the consumer's own methods. Reading the result of a task that the method has awaited or tested for
+/// (<c>AsTask</c>, <c>ConfigureAwait</c>, <c>Task.WhenAll</c>) or kept in a local variable, and a <c>RingTask</c>,
+/// whatever method returned it. They do not follow the consumer's other methods. Reading the result of a task that the method has awaited or tested for
 /// completion is not a blocking wait, and is not reported.
 /// </remarks>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
@@ -272,17 +272,19 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                     current = parenthesized.Operand;
                     continue;
                 case IPropertyReferenceOperation property:
-                    return FromLibrary(property.Property);
+                    return FromLibrary(property.Property) || IsRingTask(property.Type);
                 case IInvocationOperation invocation:
                     IMethodSymbol method = invocation.TargetMethod;
-                    if (FromLibrary(method))
+                    if (invocation.Instance is not null && IsWrapper(method))
+                    {
+                        current = invocation.Instance; // the same operation in another shape: a RingTask's awaiter is its own
+                        continue;
+                    }
+                    if (FromLibrary(method) || IsRingTask(method.ReturnType))
                         return true;
                     if (IsCombinator(method))
                         return invocation.Arguments.Any(argument => AnyElement(argument.Value, element => BlocksOnLibrary(element, site, cancellationToken)));
-                    if (invocation.Instance is null || !IsWrapper(method))
-                        return false;
-                    current = invocation.Instance;
-                    continue;
+                    return false;
                 case ILocalReferenceOperation local:
                     root ??= Root(site);
                     if (CompletionObserved(root, local.Local, cancellationToken))
@@ -299,9 +301,12 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
 
     private static bool FromLibrary(ISymbol symbol) => symbol.ContainingAssembly?.Name == Library;
 
+    /// <summary>What a method of ring code returns (<c>RingTask</c>, <c>RingTask&lt;T&gt;</c>): whatever method returned it, its result comes from the rings.</summary>
+    private static bool IsRingTask(ITypeSymbol? type) => type is INamedTypeSymbol { Name: "RingTask" } named && FromLibrary(named);
+
     /// <summary>Calls that hand the same operation on in another shape.</summary>
     private static bool IsWrapper(IMethodSymbol method) =>
-        method.Name is "AsTask" or "GetAwaiter" or "ConfigureAwait" or "Preserve" or "WaitAsync";
+        method.Name is "AsTask" or "AsValueTask" or "GetAwaiter" or "ConfigureAwait" or "Preserve" or "WaitAsync";
 
     private static bool IsCombinator(IMethodSymbol method) =>
         method.IsStatic && method.Name is "WhenAll" or "WhenAny" && IsType(method.ContainingType, Tasks, "Task");
