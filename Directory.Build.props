@@ -1,26 +1,56 @@
 <Project>
+
   <PropertyGroup>
-    <TargetFramework>net10.0-windows</TargetFramework>
-    <LangVersion>latest</LangVersion>
+    <!-- C# 14, .NET 10's, for every project: a released language, whose rules a newer SDK does not change under the
+         code, as `latest` would. -->
+    <LangVersion>14</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- The rings call the kernel directly (P/Invoke, submission and completion queues in shared memory). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Optimize Condition="'$(Configuration)' == 'Release'">true</Optimize>
+    <Deterministic>true</Deterministic>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ContinuousIntegrationBuild Condition="'$(GITHUB_ACTIONS)' == 'true'">true</ContinuousIntegrationBuild>
   </PropertyGroup>
 
   <!--
     -p:RuntimeAsync=true builds the net11.0 targets with runtime async (the runtime, not the compiler,
     implements async methods). Opt-in in .NET 11; its own bin/obj folders so both builds stay side by side:
-      dotnet build bench/Evariops.IO.Rings.Bench -c Release -f net11.0-windows -p:RuntimeAsync=true
-      -> bench/Evariops.IO.Rings.Bench/bin/rtasync/Release/net11.0-windows/Evariops.IO.Rings.Bench.exe
+      dotnet build bench/Evariops.IO.Rings.Bench -c Release -f net11.0 -p:RuntimeAsync=true
+      -> bench/Evariops.IO.Rings.Bench/bin/rtasync/Release/net11.0/Evariops.IO.Rings.Bench
   -->
   <PropertyGroup Condition="'$(RuntimeAsync)' == 'true'">
-    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\obj\rtasync\</BaseIntermediateOutputPath>
-    <BaseOutputPath>$(MSBuildProjectDirectory)\bin\rtasync\</BaseOutputPath>
-    <DefaultItemExcludes>$(DefaultItemExcludes);obj\**;bin\**</DefaultItemExcludes>
+    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)/obj/rtasync/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(MSBuildProjectDirectory)/bin/rtasync/</BaseOutputPath>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
     <DefineConstants>$(DefineConstants);RUNTIME_ASYNC</DefineConstants>
   </PropertyGroup>
   <PropertyGroup Condition="'$(RuntimeAsync)' == 'true' and $(TargetFramework.StartsWith('net11'))">
     <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
+
+  <!-- Package metadata, for the libraries. Nothing here sets a version: the number belongs to a release, and CI passes
+       the one a release names. A local `dotnet pack` therefore produces the SDK's default 1.0.0, which is a file name
+       and not a claim. Not packable by default: a library asks for it, the tests, benchmarks and tools never do. -->
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+    <Authors>Evariops</Authors>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryType>git</RepositoryType>
+    <!-- PublishRepositoryUrl reads RepositoryUrl off the `origin` remote; PackageProjectUrl has no equivalent, so it is
+         written down. -->
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <PackageProjectUrl>https://github.com/Evariops/Evariops.IO</PackageProjectUrl>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <!-- The license travels with every package; inert wherever IsPackable stays false. -->
+  <ItemGroup>
+    <None Include="$(MSBuildThisFileDirectory)LICENSE" Pack="true" PackagePath="/" Visible="false" />
+  </ItemGroup>
+
 </Project>

@@ -2,18 +2,12 @@
 
   <PropertyGroup>
     <!-- The library only uses P/Invoke, no Windows-specific BCL API: plain TFMs, Windows declared below. -->
-    <TargetFramework />
     <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <IsPackable>true</IsPackable>
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-
-    <PackageId>Evariops.IO.Rings</PackageId>
-    <Version>0.3.0-preview</Version>
-    <Authors>Raphaël Ducom</Authors>
     <Description>Async-only disk I/O for .NET on the kernel I/O ring (IoRing on Windows 11, io_uring on Linux): continuations resume on the ring thread whenever that is safe: no thread hop, no allocation per operation, nothing to tune.</Description>
     <PackageTags>ioring;io_uring;windows;nvme;async;file;io;performance</PackageTags>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
@@ -27,7 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" Version="5.6.0" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
     <AdditionalFiles Include="PublicAPI.Shipped.txt" />
     <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
     <!-- Its own readme on the package page: the repository's covers every library. -->

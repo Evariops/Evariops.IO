@@ -29,3 +29,7 @@ Thumbs.db
 *.bin
 *.etl
 bench/results/
+
+# Packages
+*.nupkg
+*.snupkg
