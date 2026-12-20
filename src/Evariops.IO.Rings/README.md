@@ -45,32 +45,27 @@ await foreach (IoBlock chunk in file.ScanAsync())
 Called from ordinary thread-pool code, with every option at its default, against the best of four ways to tune .NET
 (`RandomAccess` on an unbuffered handle and aligned memory: asynchronous on a shared handle, asynchronous on a handle
 per caller, asynchronous with the thread pool's minimum raised to the number of callers, or synchronous with a thread
-per caller). .NET 10, 10 December 2026 (sequential read and 100,000 callers: 6 December); throughput per second, then
-CPU per operation. **Bold**: ahead by more than 10 % in throughput or CPU.
+per caller). Linux, .NET 10, 10 December 2026 (sequential read and 100,000 callers: 6 December); throughput per second,
+then CPU per operation. **Bold**: ahead by more than 10 % in throughput or CPU.
 
-| Scenario | Windows: best tuned .NET | Windows: Evariops.IO.Rings | Linux: best tuned .NET | Linux: Evariops.IO.Rings |
-|---|---:|---:|---:|---:|
-| One caller reading block after block | 11.9K · 21 µs · p50 79 µs ¹ | 11.7K · 22 µs · p50 81 µs | 13.3K · 14 µs ¹ | 13.1K · 15 µs |
-| 16 callers reading 4 KiB blocks | 185K · 14 µs ¹ | 181K · 15 µs | 184K · 21 µs ¹ | **177K · 5.4 µs** |
-| 256 callers | 982K · 25 µs ¹ | 1.03M · 22 µs | 1.23M · 13 µs ¹ | **1.31M · 10 µs** |
-| 100,000 callers | 708K · 141 B/op | **873K · 36 B/op** | 273K | **1.05M** |
-| Sequential read | 13.3 GB/s · 112 µs/MiB | **13.3 GB/s · 65 µs/MiB** | 14.3 GB/s · 554 µs/MiB | **16.2 GB/s · 87 µs/MiB** |
-| 256 writers, 4 KiB | 520K · 51 µs ¹ | **502K · 38 µs** | 729K · 15 µs ¹ | **1.30M · 5.5 µs** |
+| Scenario | Best tuned .NET | Evariops.IO.Rings |
+|---|---:|---:|
+| One caller reading block after block | 13.3K · 14 µs ¹ | 13.1K · 15 µs |
+| 16 callers reading 4 KiB blocks | 184K · 21 µs ¹ | **177K · 5.4 µs** |
+| 256 callers | 1.23M · 13 µs ¹ | **1.31M · 10 µs** |
+| 100,000 callers | 273K | **1.05M** |
+| Sequential read | 14.3 GB/s · 554 µs/MiB | **16.2 GB/s · 87 µs/MiB** |
+| 256 writers, 4 KiB | 729K · 15 µs ¹ | **1.30M · 5.5 µs** |
 
 ¹ The synchronous `RandomAccess.Read` or `Write` on an unbuffered handle, one thread per caller.
 
-Windows: an NVMe drive (PCIe 5.0) with BitLocker and an endpoint security agent. Linux: WSL 2 on the same machine,
-with a RAM-backed device that has a 50 µs latency, so those numbers show the software path rather than a drive.
-Against DiskSpd, the native tool, on the same file: the same CPU per read within a few µs, and as much throughput or
-more. Against .NET's asynchronous path the library saves 44 to 83 % of the CPU at one and sixteen callers;
-against a synchronous call on a thread per caller it is level, except on Linux from sixteen callers, where it uses a
-quarter to three quarters of the CPU. Evariops.IO.Rings does not win everywhere: its latency tail on Windows (p99 at
-256 writers 4.7 ms against 1 ms for a thread per writer; at 100,000 callers 609 ms against 298 ms, and some of those
-callers wait seconds; ring code serves them evenly), durable commits on Windows (1 to 11 % below a tuned .NET), a
-device that answers at once with one to sixteen callers (a synchronous thread per caller is 7 to 19 % faster), several
-deep flows of ordinary code on Windows (start them with `pool.Run`), a pool limited to a few rings with code that
-computes after its awaits. [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md) has every method, both tables per system, the
-losses and the method; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs) says where your code runs.
+WSL 2 with a RAM-backed device that has a 50 µs latency, so these numbers show the software path rather than a drive.
+Against a synchronous call on a thread per caller, the library is level at one caller, and from sixteen callers it uses
+a quarter to three quarters of the CPU. Evariops.IO.Rings does not win everywhere: a device that answers at once with
+one to sixteen callers (a synchronous thread per caller is 7 to 19 % faster), a pool limited to a few rings with code
+that computes after its awaits. [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md)
+has every method, the tables, the losses and the method; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs)
+says where your code runs. The library runs on Windows too; its figures there are not published.
 
 ## Is it for you?
 
