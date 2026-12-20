@@ -32,7 +32,7 @@ internal static partial class Quick
     private static long s_deadline;
     private static bool Expired => Stopwatch.GetTimestamp() > s_deadline;
 
-    /// <summary>Prints every case id and name (tools/trace.ps1 checks its case against this list).</summary>
+    /// <summary>Prints every case id and name.</summary>
     public static void ListCases()
     {
         foreach (QuickCase c in Cases())
@@ -1087,7 +1087,7 @@ internal static partial class Quick
     // =============================================================================================
 
     /// <summary>
-    /// A/B of two builds run in alternation (tools/ab.ps1, tools/linux/ab.sh): every JSON of each side is pooled,
+    /// A/B of two builds run in alternation, each side's reports in a folder of its own: every JSON of each side is pooled,
     /// case by case and sample by sample. A difference counts only if it exceeds twice the combined standard
     /// deviation of the samples, on throughput and on CPU per operation separately. Prints a Markdown table.
     /// </summary>

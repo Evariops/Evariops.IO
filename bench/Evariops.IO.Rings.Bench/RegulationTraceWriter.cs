@@ -11,8 +11,8 @@ namespace Evariops.IO.Rings.Bench;
 /// line holds the period's sample (each active ring's busy share and flow switches, the load, the completions and those
 /// handed over, the time the ring threads waited for a processor and the slices they got, their busy time), the
 /// moving averages after it, and the decisions: the active rings for the next period, contention, the ring each
-/// active ring hands a flow to. With the raw inputs, a trace replays offline against other thresholds
-/// (tools/linux/replay.py). "measure" and "end" lines mark the measured window.
+/// active ring hands a flow to. With the raw inputs, a trace replays offline against other thresholds.
+/// "measure" and "end" lines mark the measured window.
 /// </summary>
 internal sealed class RegulationTraceWriter : IRegulationTrace, IDisposable
 {

@@ -61,4 +61,4 @@ the repository stores no key. A new library gets its own file in `.github/releas
 | `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
 | `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
 | `docs/rings` | the guide, how Rings works, its performance, its benchmarks, and the specification of ring code |
-| `tools/` | Rings' test runners, measurement campaigns, comparisons of two builds and kernel traces (Windows and Linux) |
+| `tools/` | the test runners: `linux/test.sh` (both engines) and `test.ps1` (Windows) |

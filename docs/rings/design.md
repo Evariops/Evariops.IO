@@ -458,5 +458,5 @@ To settle before publication: keep it, or ask .NET for a public way to read the 
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.
 - **Performance changes** are measured with an A/B of two builds run in alternation on the same cases
-  (`tools/ab.ps1`, `tools/linux/ab.sh`): a difference counts only beyond twice the combined standard deviation, and
+  (the benchmark's `ab`, [benchmarks.md](benchmarks.md#comparing-two-builds)): a difference counts only beyond twice the combined standard deviation, and
   p99 is read along with p50, since a lower median without more throughput usually means latency moved elsewhere.

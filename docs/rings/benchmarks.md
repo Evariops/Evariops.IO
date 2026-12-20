@@ -1,11 +1,9 @@
-# Benchmarks and measurement tools
+# Benchmarks
 
-How to measure Evariops.IO.Rings on your own machine, and the tools used to decide every change and every default.
+How to measure Evariops.IO.Rings on your own machine.
 
 - [The benchmark](#the-benchmark) · [Case families](#case-families) · [Reading the output](#reading-the-output)
-- [Comparing two builds](#comparing-two-builds)
-- [Kernel traces on Windows](#kernel-traces-on-windows)
-- [A Linux test bed in WSL](#a-linux-test-bed-in-wsl)
+- [Comparing two builds](#comparing-two-builds) · [Endurance](#endurance)
 - [Pitfalls](#pitfalls)
 
 ## The benchmark
@@ -14,21 +12,21 @@ How to measure Evariops.IO.Rings on your own machine, and the tools used to deci
 room for its test files: 56 GiB for `quick`, about 100 GiB with `bench`. `--small` divides the `quick` files by 8
 for a first look (the device's caches then weigh more in the results).
 
-```powershell
+```sh
 # A first look: the cost family, on small files
-dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --small
+dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --small
 
 # The integration scenarios: callers on the thread pool, pressure on the pool, overload (about 10 minutes)
-dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter i.
+dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter i.
 
 # Several families, fewer repetitions
-dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter commit.,gc. --reps 3 --seconds 1
+dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- quick --dir <bench dir> --filter commit.,gc. --reps 3 --seconds 1
 
 # Every case id with its description
-dotnet run -c Release -f net10.0-windows --project bench/Evariops.IO.Rings.Bench -- cases
+dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- cases
 ```
 
-On Linux, use `-f net10.0`. `--dir` can also come from the `EVARIOPS_IO_RINGS_BENCH_DIR` environment variable.
+On Windows, use `-f net10.0-windows`. `--dir` can also come from the `EVARIOPS_IO_RINGS_BENCH_DIR` environment variable.
 
 | Command | What it does |
 |---|---|
@@ -36,7 +34,7 @@ On Linux, use `-f net10.0`. `--dir` can also come from the `EVARIOPS_IO_RINGS_BE
 | `bench` | The campaign against every .NET file API (`FileStream`, `RandomAccess`, memory-mapped files), cached and uncached, on Windows. |
 | `matrix` | Builds comparison tables from campaign and `quick` reports of several runtimes. |
 | `compare a.json b.json` | The significant differences between two `quick` reports. |
-| `ab dirA dirB` | Pools the reports of two A/B sides (used by the A/B scripts). |
+| `ab dirA dirB` | Pools the reports of the two sides of an A/B comparison, one folder each ([Comparing two builds](#comparing-two-builds)). |
 | `diag` | Shows the NTFS cached/uncached trap on a fresh file. |
 
 Raw reports stay out of the repository (`bench/results/` is ignored).
@@ -85,15 +83,10 @@ The older families keep their suffixes, so that past results still match: in `i.
 `.tp` is `ResumeMode.ThreadPool`, `.on` is ring code and `.resume` the internal measurement mode that resumes
 everything inline; in `cdm.` and `cons.` cases, `.ring` is ring code.
 
-`tools\diskspd.ps1` (DiskSpd, Windows) and `tools/linux/fio-shapes.sh` (fio, Linux) run the native tools on the shapes
-of the `cdm.` and `m.` cases, with their CPU, and write reports that `tools\summarize.ps1` reads with the benchmark's.
-fio runs in up to three variants (`VARIANTS="fio fio.reg fio.batch"`): plain, with registered files and buffers, and
-with those plus submissions in batches of 32.
-
-`tools\tables.ps1 <folders>` prints the tables of performance.md from the reports of the `m.` cases and of the native
-tools, the best tuned way named; `-Losses` lists instead every cell where a mode of the library is behind the best
-tuned .NET beyond the noise floor (10 % for throughput and CPU, 20 % for p50 and p99; CPU and latencies compared only
-with ways that serve as many operations), the draft of "Where it does not win".
+The native references of [performance.md](performance.md) are fio's on the shapes of the `cdm.` and `m.` cases, with
+its CPU, in three variants: plain, with registered files and buffers, and with those plus submissions in batches of 32.
+A mode of the library counts as behind the best tuned .NET beyond the noise floor: 10 % for throughput and CPU, 20 % for
+p50 and p99, CPU and latencies compared only with ways that serve as many operations.
 
 ## Reading the output
 
@@ -105,33 +98,10 @@ watchdog dumps the state of the rings if a case stalls.
 
 ## Comparing two builds
 
-A change is kept when it measures better, so the tools compare two builds in alternation on the same cases: A then
-B, then B then A, so that a drift of the machine does not land on one side only.
-
-```powershell
-tools\ab.ps1 -Dir <bench dir> -Base main -Filter i.load.c16,i.load.c256 -Passes 5
-```
-
-`-Base` and `-Head` are commits (built in temporary worktrees) or `WORKTREE` (the working tree, the default for
-`-Head`). The report, in `reports\ab\<name>\ab.md`, gives each case's throughput and CPU per operation on both
-sides, and a verdict: a difference counts when it exceeds twice the combined standard deviation. `tools/linux/ab.sh`
-does the same on Linux.
-
-`tools\options.ps1` (Windows) and `tools/linux/options.sh` (Linux) measure one build under several sets of internal
-options, in passes that alternate them, one JSON report per run; `tools\summarize.ps1 <folder>` turns those reports
-into a table of medians (throughput, CPU per operation, cores, p50 and p99). `tools/linux/beds.sh` recreates the two
-Linux test beds after a restart of the VM.
-
-On another machine, one command per system records the machine (processor, memory, volume and device, kernel or
-build, locked-memory limit, BitLocker), builds, runs the targeted campaign of the references and the trials of an
-overloaded host and a cold start (and on Linux a CPU quota of two processors, where systemd can set one), and keeps
-each result folder with its commit under `reports\runs-kit\<name>`: `tools\kit.ps1 -Dir <bench dir>` or
-`tools/linux/kit.sh /data/rings-bench`, run as the user the application will run as. Before each run the Linux kit
-reads the data file for a second at queue depth 1 and keeps the result in `device.txt`: a drive with a write cache
-reads data written in the last minutes faster than data at rest, and moves it in the background (a Samsung 9100 PRO:
-34 µs against 56 µs per read, 421K against 260K reads/s from 16 flows), so a campaign that starts on new data files
-can end on data at rest. The kit says when a run was measured more than 15 % away from the first. `AS_USER=name MEMLOCK=8192 tools/linux/options.sh` runs the cases as an
-ordinary user with that locked-memory limit (KiB), what a service without privileges gets.
+A change is kept when it measures better: run the same cases on both builds in alternation, A then B, then B then A,
+so that a drift of the machine does not land on one side only, each side's reports in a folder of its own. Then
+`ab dirA dirB` pools them, case by case and sample by sample, and prints each case's throughput and CPU per operation
+on both sides with a verdict: a difference counts only when it exceeds twice the combined standard deviation.
 
 Two environment variables let one build measure variants of an internal option in alternation:
 `EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS=ThreadPool|Adaptive|Inline` sets where ordinary code resumes for every case that
@@ -142,8 +112,8 @@ does not name it (`Adaptive` measures the engine as it was before the code rings
 The ceiling of the library on Linux, without the data file: `EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE=/dev/floor:24` sends the
 random reads to a block device of 24 GiB, unverified, and the `s1.rings.N` cases read it from N code rings at queue
 depth 128 each, the shape of fio's jobs. The device is a `null_blk` that keeps no data (`memory_backed=0`,
-`irqmode=1`): the memory-backed one of `ramdisk.sh` serializes its requests under one lock and caps any program, fio
-included, at about 1.6M reads/s.
+`irqmode=1`): a memory-backed one serializes its requests under one lock and caps any program, fio included, at about
+1.6M reads/s.
 
 `EVARIOPS_IO_RINGS_BENCH_COLD=1` measures the first case as the process starts, without the unmeasured warm-up run.
 
@@ -158,43 +128,20 @@ an operation in flight for more than 10 s (the rings' state is printed), operati
 freed, or a working set that grew by half. `EVARIOPS_IO_RINGS_SOAK_SKIP=cancel,opens,pools,hung,races` leaves flows out
 to find a culprit (it found the cancellation of one ring's operation aborting another ring's, in ten seconds).
 
-## Kernel traces on Windows
-
-`tools\trace.ps1 -Case <case id> -Dir <bench dir>` records an ETW trace of one case from an elevated terminal: CPU
-samples, DPC and interrupt times, disk I/O. The light default barely slows the run; `-Full` adds call stacks and
-file events, at a third of the throughput. `tools/EtlSummary` then breaks the trace down per disk I/O: CPU by
-context (benchmark threads, DPCs, interrupts, system threads) and by module, `--symbols ntoskrnl.exe,storport.sys`
-down to functions, and `--split <module>` for the share of one driver in other processes.
-
-## A Linux test bed in WSL
-
-`tools/linux` sets up a Linux test machine in WSL 2, with a RAM-backed device that behaves like an NVMe drive. Its
-numbers show the software path (the library, .NET, io_uring and the block layer), not a device.
-
-| Script | Purpose |
-|---|---|
-| `provision.sh` | Installs the tools and the .NET SDK on a fresh Ubuntu. |
-| `null-blk-module.sh` | Builds the `null_blk` module the WSL kernel lacks, from the running kernel's own source. |
-| `ramdisk.sh` | Creates a `null_blk` device with a chosen size and completion latency, formats it XFS, mounts it on `/mnt/evariops-io`. |
-| `sync-build.sh` | Copies the Windows working tree into the Linux file system and builds it there. |
-| `fio-reference.sh` | fio with io_uring on the benchmark's files: what a native program gets. |
-| `trace-counters.sh` | Kernel counters while a command runs: io_uring calls, waits, requests handed to kernel workers, wake-ups. |
-| `profile.sh` | A `perf` profile of one benchmark case, with managed frames, summarized by module and symbol. |
-| `ab.sh` | The A/B comparison, on Linux. |
-
-The scripts default to `/mnt/evariops-io/bench` for the benchmark's files.
-
 ## Pitfalls
 
-- **Run alone.** Another process using CPU skews everything. On Windows, stop WSL first: the VM shares the
-  processors.
+- **Run alone.** Another process using CPU skews everything.
 - **Compare like with like.** The first case of a process would pay the JIT's first compilations: every ring waits
   for them at once, counts an overrun and stops running continuations inline for a while (Linux, 256 callers with
   leases: 487K to 665K reads/s instead of 757K to 883K). `quick` runs its first case once, unmeasured, before the
   measured repetitions. Compare two builds with the same filter, in alternation.
-- **Know the noise floor.** Two builds of the same code compared with `ab` differ by up to 4 % (file opens on
-  Windows) or 3 to 5 % (256 callers on the Linux test bed): a smaller difference between two builds means nothing.
+- **Know the noise floor.** Two builds of the same code compared with `ab` differ by 3 to 5 % (256 callers on the
+  Linux test bed): a smaller difference between two builds means nothing.
   On a shared machine, check `BusyProcesses` in each result file and drop the passes another workload disturbed.
+- **Know the state of the drive.** A drive with a write cache reads data written in the last minutes faster than data
+  at rest, and moves it in the background (a Samsung 9100 PRO: 34 µs against 56 µs per read, 421K against 260K reads/s
+  from 16 flows): a campaign that starts on new data files can end on data at rest. Read the data file for a second at
+  queue depth 1 before each run, and compare runs made in the same state.
 - **Read p99 and throughput, not only p50.** In a closed loop on a saturated machine, a change that lowers the p50
   without raising the throughput only moves latency from some callers to others.
 - **Do not share files between cached and uncached APIs.** On NTFS, uncached I/O on a file that has a cache section
