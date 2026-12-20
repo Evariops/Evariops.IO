@@ -137,7 +137,7 @@ public sealed class RegulationTests
     }
 
     /// <summary>
-    /// The defect fixed by d412261: a ring thread that works a few µs each time it wakes waits, on an idle machine, for a
+    /// The defect fixed by 385f051: a ring thread that works a few µs each time it wakes waits, on an idle machine, for a
     /// share of that little work as large as under contention (16 flows on 16 rings: 8 %, up to 10 % and more), but
     /// each wait is short (0.3 µs). The share alone gave every ring to 7 runs of 16 flows in 66, for up to 5.5 µs of
     /// CPU per read instead of 3.0. It takes long waits too.
@@ -151,7 +151,7 @@ public sealed class RegulationTests
     }
 
     /// <summary>
-    /// The defect fixed by 8b9cfe9: with slices of 200 µs (RingSlice), ring threads preempt one another for
+    /// The defect fixed by 0d7fdfa: with slices of 200 µs (RingSlice), ring threads preempt one another for
     /// microseconds on an idle machine, 4 to 11 times per 20 ms, and the count of preemptions it used kept every ring
     /// active (2 per ring and period was its threshold). Eleven preemptions of a microsecond each, next to the wake-ups
     /// of a ring that works a third of the time, are neither a share nor a length of wait.

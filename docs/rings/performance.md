@@ -86,7 +86,7 @@ tuned .NET opens its files `O_DIRECT`.
 | Small files, 16 callers | 107K · 87 µs | 114K · 79 µs | **125K · 54 µs** | 118K · 67 µs | 127K · 52 µs |
 | Small files, 64 callers | 131K · 74 µs | 131K · 69 µs | **281K · 50 µs** | 138K · 97 µs | 259K · 52 µs |
 
-† Measured again on 10 December with the new references (commit `9df54e2`).
+† Measured again on 10 December with the new references (commit `ee1bda2`).
 ¹ The standard ways go through the page cache: their writes go to memory and reach the device at the final flush,
 in large requests; their reads at high throughput read blocks again within the run, from memory (p50 of 1 to 2 µs).
 Those cells measure memory, not the device: 0.5M to 10.9M operations per second.
@@ -103,7 +103,7 @@ On the device without latency (the software's own ceiling; only the tuned .NET a
 | 100,000 flows | 6.2M · 2.5 µs | **8.0M · 1.7 µs** | 3.6M · 3.5 µs | 10.6M · 1.5 µs |
 
 **Without privileges.** The tables above run as root. The same cases as an ordinary user (no capability), with the
-locked-memory limit of common distributions (8 MiB) and with the test bed's (4 GiB), 10 December, commit `0cd2ed8`
+locked-memory limit of common distributions (8 MiB) and with the test bed's (4 GiB), 10 December, commit `ee1bda2`
 (the library's code is that of the tables), medians of 3 passes of 2 s, reads per second:
 
 | Scenario | root | user, 8 MiB locked | user, 4 GiB locked |
@@ -117,7 +117,7 @@ locked-memory limit of common distributions (8 MiB) and with the test bed's (4 G
 Within the noise wherever the rings are not short of processors. Next to a busy thread pool an unprivileged process
 loses 12 to 34 %: its ring threads cannot be given a higher priority than the pool's (`CAP_SYS_NICE`). At 8 MiB some
 rings of that case could not register their buffers, which the 4 GiB column rules out as the cause. On the device
-without latency, 5 to 10 %. On Linux 6.12 and later, since `3548493`, ring threads ask the scheduler for slices of
+without latency, 5 to 10 %. On Linux 6.12 and later, since `14900d8`, ring threads ask the scheduler for slices of
 200 µs instead, which needs no privilege: on bare metal as an ordinary user, this case went from 754K to 1.03M reads/s
 at 30 instead of 42 µs of CPU per read (.NET: 0.89M to 0.93M; `ResumeMode.ThreadPool` 71K to 241K).
 
@@ -153,7 +153,7 @@ and 7.95M from 16 and 256, 0.7 to 0.84× `FileStream`.
 The tables above run in a VM on a device in memory. These run on bare metal: AMD Ryzen 9 7950X (16 cores, 32 logical
 processors), 61 GiB, Samsung 9100 PRO 4 TB (PCIe 5), XFS without encryption, kernel 7.3.8, as an ordinary user with the
 common locked-memory limit (8 MiB), the power profile "performance" and the default idle states. 13 December, library
-and benchmark at `5e692cc`, the measurement kit ([benchmarks.md](benchmarks.md)): 3 passes of 3 s, medians; fio 3.43 on
+and benchmark at `0d7fdfa`, the `m.` cases ([benchmarks.md](benchmarks.md)): 3 passes of 3 s, medians; fio 3.43 on
 the same files and shapes.
 
 | Scenario | Best tuned .NET | `ResumeMode.Ring` (default) | `ResumeMode.ThreadPool` | `pool.Run` | fio ³ |
@@ -174,15 +174,15 @@ of its process.
 ⁴ The adaptive rings put the 16 flows on two rings (83 % of the operations), for a third less CPU than ring code: each
 flow waits for the others' turn (p50 44 µs against 36). Two operations per ring instead of eight: 408K at 4.0 µs;
 every ring: 420K at 4.6 µs. Each read gained cost 4 to 5 times a normal read: the default stays.
-⁵ Until `e1edd79` the deep flows gathered on the two or three rings where they resumed and saturated them: 1.81M
+⁵ Until `5960434` the deep flows gathered on the two or three rings where they resumed and saturated them: 1.81M
 (1.57M to 1.75M in an A/B). A ring that several flows saturate now moves them one by one to the idlest ring (see
 [design.md](design.md)); each read gained costs 2.8 times a read.
-⁶ 1.40M to 1.62M from one pass to the next (at `e1edd79`, 1.35M to 1.70M); 1.89M before ring threads asked for slices
-of 200 µs (`3548493`): 256 writers resumed on the thread pool keep 26 processors busy, and the short slices of the rings cost them 22 % (0.5 ms: 7 %; 1 ms: 4 %). The io-wq workers, which
+⁶ 1.40M to 1.62M from one pass to the next (at `5960434`, 1.35M to 1.70M); 1.89M before ring threads asked for slices
+of 200 µs (`14900d8`): 256 writers resumed on the thread pool keep 26 processors busy, and the short slices of the rings cost them 22 % (0.5 ms: 7 %; 1 ms: 4 %). The io-wq workers, which
 inherit the slice, are not the cause: given the system's slice back, 2 %. Kept: in the same mode the same slices bring a
 busy thread pool from 67K to 218K reads/s (0.5 ms: 123K; 1 ms: 72K), and the default mode loses nothing.
 ⁷ The adaptive rings keep 8 to 10 rings for the 16 writers (two flows per ring), for a sixth less CPU per write than a
-synchronous thread per flow (p50 16 µs against 14). Until `5e692cc` the ring threads, which preempt one another for
+synchronous thread per flow (p50 16 µs against 14). Until `0d7fdfa` the ring threads, which preempt one another for
 microseconds on an idle machine, counted as a contended machine and kept all 32 rings: 1.09M at 5.7 µs, each write
 gained costing 4 to 5 times a write (see [design.md](design.md)). Ring code keeps one ring per flow.
 
@@ -190,12 +190,12 @@ gained costing 4 to 5 times a write (see [design.md](design.md)). Ring code keep
 the hour, which the drive still holds in its write cache (SLC): 34 µs per read at queue depth 1. Once the drive has
 moved it to its main memory, the same file reads at 56 µs, and 16 flows read 256K (default, 3.9 µs), 260K (ring code)
 and 261K (synchronous thread per flow, 4.5 µs) blocks per second: the device sets the pace, and the default is level.
-The drive moves the data in the background, after large writes rather than after a time; the kit probes the state
-before each run (`device.txt`). The drive's ceiling is 2.33M random reads per second, reached by every way from 256
+The drive moves the data in the background, after large writes rather than after a time; its state was probed
+before each run ([benchmarks.md](benchmarks.md#pitfalls)). The drive's ceiling is 2.33M random reads per second, reached by every way from 256
 flows and by the default mode, ring code and the thread pool from 16 deep flows.
 
 **One deep flow on one core.** The library's ring is not limited by its processor there (1.1 cores at 502K): until
-`d0b6541` a code ring did not submit while the completions of a deep flow kept coming, and the device ran dry (ring code
+`0b62242` a code ring did not submit while the completions of a deep flow kept coming, and the device ran dry (ring code
 wrote 519K to 545K, now 628K; see [design.md](design.md)). fio with batches still reads 26 % and writes 20 % more on one
 core; the tuned .NET goes further with ten to sixteen threads. What separates the ring from fio, read at the drive
 (/sys/block): the ring submits 7 to 9 reads per call against 4 to 5, and a read waits for the whole batch to be built
@@ -212,13 +212,13 @@ processor waits behind whatever holds it, and the gain measured here is small an
 same core; there is one NUMA node, and the drive declares no locality. One deep flow with the ring threads kept off the
 15 processors that take the interrupts (an affinity mask): 528K reads/s against 515K, 2 %; kept to the three processors
 whose queue interrupts another core, 543K; kept to one CCD and its L3, 507K against 510K. 16 flows: within the noise,
-for up to 15 % more CPU per read (at `c68c895`, 3 passes of 4 s).
+for up to 15 % more CPU per read (at `57c2234`, 3 passes of 4 s).
 
 **Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 1.50M to 1.52M
-blocks per second at `866258d`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from
+blocks per second at `ce81abb`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from
 one run to the next: the pool sees two processors and makes two rings, and a debt of one ring at the start (a
 continuation over its budget) sent its flows to the other ring for good, where they shared one processor (see
-[design.md](design.md)). On a host overloaded by 64 busy loops, 256 flows read 1.53M in the default mode at `3548493`
+[design.md](design.md)). On a host overloaded by 64 busy loops, 256 flows read 1.53M in the default mode at `14900d8`
 against 1.54M to 1.58M for a synchronous thread per flow, 16 flows 288K against 196K to 269K, and with 20 µs of work
 0.82M against 0.85M to 1.20M for the best tuned .NET. Before it, 0.98M to 1.08M, 198K to 207K and 0.49M to 0.71M: a ring
 woken by a completion waited behind the busy loops, which a thread per flow does too but with eight times as many
@@ -313,7 +313,7 @@ pool and the next read comes back through a ring). With few rings, the default g
   tuned .NET with a thread-pool minimum at the number of flows, for 30 % less CPU per read. With as many threads as
   flows, .NET takes a larger share of the processors from the scheduler than the rings do; without that minimum its
   thread pool starves first (0.21M to 0.25M at the start of a run). On bare metal (64 busy loops on 32 processors),
-  since ring threads ask for short slices (`3548493`): 0.82M in the default mode against 0.85M to 1.20M.
+  since ring threads ask for short slices (`14900d8`): 0.82M in the default mode against 0.85M to 1.20M.
 - **Data already in the cache**: the library bypasses the system cache by default; `buffered: true` brings it level
   with `FileStream`; the memory-mapped file stays out of reach.
 - **Synchronous code**: blocking on an operation is not supported. .NET's synchronous file API serves a blocked thread
@@ -329,10 +329,10 @@ pool and the next read comes back through a ring). With few rings, the default g
 
 ## How it was measured
 
-- **Code**: the library at commit `d8b9bfc`, the benchmark at `1d32d2e` (two corrections of its own measurement). The
+- **Code**: the library at commit `c427a19`, the benchmark at `f14d48f` (two corrections of its own measurement). The
   campaign also found a defect of the watch of held rings, which skipped its turn after any collection; the fix
   changes no figure of these tables. Rows marked † were measured again on 10 December, library and benchmark at
-  `9df54e2`, with the new references; the other rows are not measured again yet.
+  `ee1bda2`, with the new references; the other rows are not measured again yet.
 - **Method**: `quick` cases of the `m.` family ([benchmarks.md](benchmarks.md)), 3 passes of 3 s (2 s for the work
   table), medians; the cache emptied before each case; every block read verified; every write made durable within
   the measured time. CPU: the benchmark process (every thread, io_uring's workers included) plus the machine's
