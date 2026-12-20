@@ -4,6 +4,9 @@ This page explains the design: what runs where, why each mechanism exists, and t
 choice, including the ideas that were measured and dropped. Read [guide.md](guide.md) first if you want to use
 the library rather than change it.
 
+The measurements date from the decision they justify, on the machines of the time (Windows and Linux), and are not
+kept up to date: the current figures are in [performance.md](performance.md), for Linux.
+
 - [The problem](#the-problem)
 - [The pieces](#the-pieces)
 - [Where continuations run](#where-continuations-run)

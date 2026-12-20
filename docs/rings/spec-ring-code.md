@@ -1,8 +1,12 @@
 # Ring code by contract
 
-The title of the first version said that a ring never waits for code it did not admit. That holds for ring code and for`nResumeMode.ThreadPool`; the default mode, `ResumeMode.Ring`, does the opposite on purpose: it runs ordinary code it did
+The title of the first version said that a ring never waits for code it did not admit. That holds for ring code and for
+`ResumeMode.ThreadPool`; the default mode, `ResumeMode.Ring`, does the opposite on purpose: it runs ordinary code it did
 not admit on the ring, under the protections described below (a budget per turn, the backoff after an overrun, the
 hand-over of a method that held a ring, the watch of held rings), and a ring can wait for that code.
+
+The measurements below date from the campaign that chose the modes, on the machines of the time (Windows and Linux),
+and are not kept up to date: the current figures are in [performance.md](performance.md), for Linux.
 
 Status: implemented (5 and 6 December 2026). The three modes an application sees have their names in the API since
 6 December: ordinary code **resumed on the ring** (`ResumeMode.Ring`, the default, called option D or the adaptive
