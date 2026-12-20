@@ -1,0 +1,486 @@
+using System.Buffers;
+using System.Numerics;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks.Sources;
+
+namespace Evariops.IO.Rings;
+
+/// <summary>
+/// Sequential write-behind, shaped like a <c>PipeWriter</c>: fill memory with <see cref="GetSpan"/> /
+/// <see cref="Advance"/>, every full buffer goes to the device while you fill the next one, and
+/// <see cref="FlushAsync"/> applies back-pressure. Unaligned tails are carried over, so any write pattern
+/// works on unbuffered files. <see cref="CompleteAsync"/> writes the rest and waits for everything.
+/// </summary>
+/// <remarks>
+/// <para><see cref="GetSpan"/> never blocks: when every buffer is in flight it throws. Await
+/// <see cref="FlushAsync"/> (or use <see cref="WriteAsync"/>) between buffers.</para>
+/// <para>Linux: a writer that goes past the end of the file extends the file ahead of its writes, by steps of
+/// 64 MiB to 1 GiB (fallocate), and sets the final length in <see cref="CompleteAsync"/>. A write that extends a
+/// file cannot be issued without blocking, so the kernel hands every one of them to a worker thread; ahead of the
+/// end of file they are issued inline (docs/rings/design.md). After a
+/// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros.</para>
+/// </remarks>
+public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget
+{
+    private const long MinExtendStep = 64L << 20;
+    private const long MaxExtendStep = 1L << 30;
+
+    private readonly RingFile _file;
+    private readonly RingThread[] _rings;
+    private readonly int _bufferSize;
+    private readonly NativeMemoryManager[] _managers;
+    private readonly nint _memory;
+    private readonly long _nativeBytes; // counted in the pool's native memory until freed
+    private int _freed;
+    private int _nextRing;
+
+    // Linux: the file is extended ahead of the writes
+    private readonly long _start;
+    private readonly long _initialLength;
+    private long _extendedTo;
+    private bool _extendAhead;
+    private bool _extended;
+
+    // Shared with the ring threads that complete the writes (several with parallelism), without a lock: the producer
+    // takes free buffers (it alone clears bits), completions give them back (they only set bits).
+    private const int WaitBuffer = 1, WaitDrain = 2;
+    private readonly long[] _freeBits;   // one bit per free buffer
+    private int _inFlight;
+    private WriteError? _error;          // the first failure not reported yet
+    private int _waiting;                // 0, WaitBuffer or WaitDrain: published by the producer, taken back by whoever wakes it
+    private RingCompletionCore _core;
+    private readonly QueuedContinuation _carrier;
+
+    private sealed class WriteError(int hr, long offset)
+    {
+        public readonly int Hr = hr;
+        public readonly long Offset = offset;
+    }
+
+    // consumer side
+    private int _current = -1;
+    private int _filled;
+    private long _position;
+    private bool _completed;
+
+    internal RingWriter(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(parallelism, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(bufferCount, 2);
+        if (bufferSize == 0)
+            bufferSize = 1 << 20;
+        if (bufferSize < 4096 || (bufferSize & 4095) != 0)
+            throw new ArgumentOutOfRangeException(nameof(bufferSize), "bufferSize must be a positive multiple of 4096.");
+        file.CheckAligned(offset, 0);
+
+        _file = file;
+        _carrier = new QueuedContinuation(this);
+        _position = offset;
+        _bufferSize = bufferSize;
+
+        RingPool pool = file.Pool;
+        RingThread first = pool.RingForCaller();
+        parallelism = Math.Min(parallelism, pool.RingCount);
+        _rings = new RingThread[parallelism];
+        int start = first.Index % pool.RingCount; // code rings are numbered after the service rings
+        for (int i = 0; i < parallelism; i++) // the rings of the caller's group: code that lives on a ring writes through code rings
+            _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.Rings[(start + i) % pool.RingCount];
+
+        _start = offset;
+        if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)
+        {
+            _initialLength = file.Length;
+            _extendedTo = _initialLength;
+            _extendAhead = true;
+        }
+
+        _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
+        _nativeBytes = (long)bufferCount * bufferSize;
+        pool.AddNativeBytes(_nativeBytes);
+        _managers = new NativeMemoryManager[bufferCount];
+        _freeBits = new long[(bufferCount + 63) / 64];
+        for (int i = 0; i < bufferCount; i++)
+        {
+            _managers[i] = new NativeMemoryManager(Buffer(i), bufferSize);
+            _freeBits[i >> 6] |= 1L << (i & 63);
+        }
+    }
+
+    /// <summary>File offset of the next byte written.</summary>
+    public long Position => _position + _filled;
+
+    /// <summary>The length the file will have once complete (the file itself may already be longer: extended ahead).</summary>
+    internal long Length => _extended ? Math.Max(_initialLength, Position) : Math.Max(_file.Length, Position);
+
+    private nint Buffer(int index) => _memory + (nint)index * _bufferSize;
+
+    private Span<byte> BufferSpan(int index) => _managers[index].GetSpan();
+
+    // =============================================================================================
+    // IBufferWriter
+    // =============================================================================================
+
+    /// <inheritdoc/>
+    public Span<byte> GetSpan(int sizeHint = 0)
+    {
+        EnsureSpace(sizeHint);
+        return BufferSpan(_current)[_filled..];
+    }
+
+    /// <inheritdoc/>
+    public Memory<byte> GetMemory(int sizeHint = 0)
+    {
+        EnsureSpace(sizeHint);
+        return _managers[_current].Memory[_filled..];
+    }
+
+    /// <inheritdoc/>
+    public void Advance(int count)
+    {
+        if (_current < 0 || (uint)count > (uint)(_bufferSize - _filled))
+            throw new ArgumentOutOfRangeException(nameof(count));
+        _filled += count;
+        if (_filled == _bufferSize)
+        {
+            int buffer = _current;
+            _current = -1;
+            _filled = 0;
+            Issue(buffer, _position, _bufferSize);
+            _position += _bufferSize;
+        }
+    }
+
+    /// <summary>
+    /// Back-pressure: completes once a spare buffer is free, so the next <see cref="GetSpan"/> succeeds
+    /// whatever its size hint. Synchronous (no allocation, no wait) while the device keeps up.
+    /// </summary>
+    public ValueTask FlushAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfFailed();
+        if (HasFreeBuffer)
+            return default;
+        return Wait(WaitBuffer);
+    }
+
+    /// <summary>Copies <paramref name="data"/> into the stream, waiting for buffers as needed.</summary>
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+    {
+        while (!data.IsEmpty)
+        {
+            await FlushAsync(cancellationToken);
+            int n = CopyIn(data.Span);
+            data = data[n..];
+        }
+    }
+
+    private int CopyIn(ReadOnlySpan<byte> data)
+    {
+        Span<byte> span = GetSpan();
+        int n = Math.Min(span.Length, data.Length);
+        data[..n].CopyTo(span);
+        Advance(n);
+        return n;
+    }
+
+    /// <summary>
+    /// Writes what is left (zero-padded to the sector size, the padding is then trimmed), waits for every
+    /// write and, if asked, makes them durable.
+    /// </summary>
+    public async ValueTask CompleteAsync(bool flushToDisk = false)
+    {
+        if (_completed)
+            return;
+        _completed = true;
+
+        (long end, long paddedEnd, long lengthBefore) = WriteTail();
+        try
+        {
+            await DrainAsync();
+            ThrowIfFailed();
+        }
+        finally
+        {
+            // the final length: without the padding of the last sector, without what was extended ahead
+            if (_extended)
+                _file.SetLength(Math.Max(_initialLength, end));
+            else if (paddedEnd != end && paddedEnd > lengthBefore)
+                _file.SetLength(Math.Max(lengthBefore, end));
+        }
+
+        if (flushToDisk)
+            await _file.FlushAsync();
+    }
+
+    /// <summary>
+    /// Linux, before a write that ends at <paramref name="end"/> beyond what was extended: extends the file
+    /// (fallocate, size included) by a step that grows with what has been written, from 64 MiB to 1 GiB.
+    /// </summary>
+    private void ExtendAhead(long end)
+    {
+        long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep);
+        long target = (end + step + (1L << 20) - 1) & ~((1L << 20) - 1);
+        if (Interop.Linux.fallocate((int)_file.Handle.DangerousGetHandle(), 0, _extendedTo, target - _extendedTo) != 0)
+        {
+            _extendAhead = false; // not supported by this file system: writes extend the file one by one
+            return;
+        }
+
+        _extendedTo = target;
+        _extended = true;
+    }
+
+    private (long End, long PaddedEnd, long LengthBefore) WriteTail()
+    {
+        long end = Position;
+        long paddedEnd = end;
+        long lengthBefore = 0;
+        if (_current >= 0)
+        {
+            int buffer = _current;
+            _current = -1;
+            if (_filled > 0)
+            {
+                int ioLength = (_filled + _file.Alignment - 1) & -_file.Alignment;
+                BufferSpan(buffer)[_filled..ioLength].Clear();
+                paddedEnd = _position + ioLength;
+                if (paddedEnd != end)
+                    lengthBefore = _file.Length;
+                Issue(buffer, _position, ioLength);
+            }
+            else
+            {
+                ReturnBuffer(buffer);
+            }
+        }
+
+        return (end, paddedEnd, lengthBefore);
+    }
+
+    /// <summary>Completes the writer if <see cref="CompleteAsync"/> was not called, then frees its buffers.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            await CompleteAsync();
+        }
+        finally
+        {
+            FreeIfIdle();
+        }
+    }
+
+    private void FreeIfIdle()
+    {
+        if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
+            return;
+        RawMemory.AlignedFree(_memory);
+        _file.Pool.AddNativeBytes(-_nativeBytes);
+    }
+
+    // =============================================================================================
+    // Plumbing
+    // =============================================================================================
+
+    private void EnsureSpace(int sizeHint)
+    {
+        ObjectDisposedException.ThrowIf(_completed, this);
+        if (sizeHint > _bufferSize)
+            throw new ArgumentOutOfRangeException(nameof(sizeHint), sizeHint, $"Cannot exceed the writer buffer size ({_bufferSize}).");
+        if (_current < 0)
+        {
+            _current = TakeFree();
+            _filled = 0;
+        }
+        else if (_bufferSize - _filled < Math.Max(sizeHint, 1))
+        {
+            Rotate();
+        }
+    }
+
+    // Writes the aligned part of the current buffer and carries the unaligned tail into a fresh one.
+    private void Rotate()
+    {
+        int next = TakeFree(); // throws before any state changes
+        int aligned = _filled & -_file.Alignment;
+        int tail = _filled - aligned;
+        BufferSpan(_current).Slice(aligned, tail).CopyTo(BufferSpan(next));
+        int buffer = _current;
+        if (aligned > 0)
+        {
+            Issue(buffer, _position, aligned);
+        }
+        else
+        {
+            ReturnBuffer(buffer);
+        }
+
+        _position += aligned;
+        _current = next;
+        _filled = tail;
+    }
+
+    /// <summary>Producer: takes a free buffer. Completions only set bits, so a failed exchange means one more is free.</summary>
+    private int TakeFree()
+    {
+        ThrowIfFailed();
+        long[] words = _freeBits;
+        for (int w = 0; w < words.Length; w++)
+        {
+            long bits = Volatile.Read(ref words[w]);
+            while (bits != 0)
+            {
+                long taken = bits & (bits - 1); // the lowest free buffer
+                long seen = Interlocked.CompareExchange(ref words[w], taken, bits);
+                if (seen == bits)
+                    return w * 64 + BitOperations.TrailingZeroCount(bits);
+                bits = seen;
+            }
+        }
+
+        throw new InvalidOperationException("Every writer buffer is in flight: await FlushAsync() before asking for more memory.");
+    }
+
+    private void ReturnBuffer(int buffer) => Interlocked.Or(ref _freeBits[buffer >> 6], 1L << (buffer & 63));
+
+    private bool HasFreeBuffer
+    {
+        get
+        {
+            foreach (ref long word in _freeBits.AsSpan())
+            {
+                if (Volatile.Read(ref word) != 0)
+                    return true;
+            }
+
+            return false;
+        }
+    }
+
+    private void Issue(int buffer, long offset, int length)
+    {
+        if (_extendAhead && offset + length > _extendedTo)
+            ExtendAhead(offset + length);
+        RingThread ring = _rings[_nextRing];
+        _nextRing = _nextRing + 1 == _rings.Length ? 0 : _nextRing + 1;
+        bool onRing = ring.IsCurrent;
+        IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
+        op.Bind(_file, OpKind.Write, offset, length);
+        op.Address = Buffer(buffer);
+        op.Target = this;
+        op.Tag = buffer;
+        Interlocked.Increment(ref _inFlight);
+        if (!ring.Accept(op, onRing))
+        {
+            Interlocked.Decrement(ref _inFlight);
+            ReturnBuffer(buffer);
+            _file.ThrowNotAccepted();
+        }
+    }
+
+    /// <summary>A ring thread (any of the writer's rings): a write completed.</summary>
+    void IOpTarget.OnOpCompleted(IoOp op)
+    {
+        int buffer = op.Tag;
+        int hr = op.Result;
+        bool shortWrite = op.Succeeded && op.Bytes != op.Length;
+        long offset = op.Offset;
+        op.Ring.Recycle(op);
+
+        if (hr < 0 || shortWrite)
+            Interlocked.CompareExchange(ref _error, new WriteError(hr < 0 ? hr : unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, offset), null);
+        ReturnBuffer(buffer);
+        Interlocked.Decrement(ref _inFlight);
+        WakeProducer();
+    }
+
+    /// <summary>
+    /// A ring thread, after it gave a buffer back (both writes above are full fences before the wait is read; the
+    /// producer publishes its wait before it looks at the buffers and at _inFlight again). The wake-up is decided
+    /// once it is owned: whoever turns _waiting back to 0 holds the producer parked, so what it reads then is exact.
+    /// A view taken before is not: the producer may have taken the buffer this completion gave back, and be waiting
+    /// for the next one (replayed by LockFreeRaceTests).
+    /// </summary>
+    private void WakeProducer()
+    {
+        while (true)
+        {
+            int waiting = Volatile.Read(ref _waiting);
+            if (waiting == 0 || !Ready(waiting))
+                return;
+            RaceWindow.At(RaceWindow.WriterWake);
+            if (Interlocked.CompareExchange(ref _waiting, 0, waiting) != waiting)
+                return; // the producer took its own wake-up, or another completion owns it (and looks after this one's buffer)
+            if (Ready(waiting))
+            {
+                _core.SetResult(_carrier);
+                RaceWindow.At(RaceWindow.WriterWoken);
+                return;
+            }
+
+            // Taken for nothing: given back (a full fence), then looked at again, for what came back meanwhile
+            Interlocked.Exchange(ref _waiting, waiting);
+        }
+    }
+
+    private bool Ready(int waiting) => waiting == WaitBuffer ? HasFreeBuffer : Volatile.Read(ref _inFlight) == 0;
+
+    private ValueTask DrainAsync() => Volatile.Read(ref _inFlight) == 0 ? default : Wait(WaitDrain);
+
+    /// <summary>Producer: waits for a free buffer or for every write, unless it came while the wait was being published.</summary>
+    private ValueTask Wait(int reason)
+    {
+        Arm();
+        short version = _core.Version;
+        Interlocked.Exchange(ref _waiting, reason);
+        RaceWindow.At(RaceWindow.WriterWaitPublished);
+        if (Ready(reason) && Interlocked.CompareExchange(ref _waiting, 0, reason) == reason)
+            return default; // nobody will signal: the core stays unused
+        return new ValueTask(_carrier, version);
+    }
+
+    /// <summary>
+    /// The awaitable of the producer's waits, which also carries its continuation to the thread pool when the ring
+    /// hands it over. A private object rather than the writer itself: the writer is public, and a public
+    /// <see cref="IValueTaskSource"/> would let any code complete or observe its waits.
+    /// </summary>
+    private sealed class QueuedContinuation(RingWriter owner) : IPoolCarrier, IValueTaskSource
+    {
+        private IPoolCarrier? _nextCaptive;
+
+        public ref IPoolCarrier? NextCaptive => ref _nextCaptive;
+
+        public void Execute() => owner._core.RunQueued();
+
+        public ValueTaskSourceStatus GetStatus(short token) => owner._core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            owner._core.OnCompleted(owner.CompletionOwner, this, continuation, state, token, flags);
+
+        public void GetResult(short token)
+        {
+            owner._core.Validate(token);
+            owner._core.ThrowIfFailed();
+        }
+    }
+
+    private void Arm()
+    {
+        _core.Reset();
+        RingThread? current = RingThread.Current;
+        _core.RunAsynchronously = (current is null || current.Pool != _file.Pool)
+            && _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
+    }
+
+    /// <summary>Reports a failed write once (the next failure, if any, is reported by a later call).</summary>
+    private void ThrowIfFailed()
+    {
+        if (Volatile.Read(ref _error) is not null && Interlocked.Exchange(ref _error, null) is { } error)
+            throw new IoRingException(error.Hr, error.Offset);
+    }
+
+    // A single-ring writer resumes awaiters of that ring inline; with several rings the completion can
+    // arrive on any of them, so the awaiter's own ring context is captured instead.
+    private RingThread? CompletionOwner => _rings.Length == 1 ? _rings[0] : null;
+}

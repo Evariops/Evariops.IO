@@ -1,0 +1,72 @@
+namespace Evariops.IO.Rings;
+
+/// <summary>Work handed to a ring thread through its inbox.</summary>
+internal abstract class RingWorkItem
+{
+    /// <summary>The link of the inbox (RingThread.Post): an item is in one inbox at a time.</summary>
+    internal RingWorkItem? NextInInbox;
+
+    public abstract void Execute();
+
+    /// <summary>Whether the item runs the application's code (a body of RingPool.Run, a posted callback): a code ring times it.</summary>
+    internal virtual bool IsApplicationCode => false;
+
+    /// <summary>The code it runs, for a report (RingEvents).</summary>
+    internal virtual string Describe() => GetType().Name;
+
+    /// <summary>The state of the awaiter's continuation it wraps, if it wraps one (<see cref="FaultyCode"/>).</summary>
+    internal virtual object? ContinuationState => null;
+}
+
+/// <summary>Receives the completion of operations it issued (enumerators, writers) instead of an awaiter.</summary>
+internal interface IOpTarget
+{
+    void OnOpCompleted(IoOp op);
+}
+
+/// <summary>
+/// The object that owns a <see cref="RingCompletionCore"/> and carries its continuation to the thread pool
+/// (<see cref="PoolContinuations"/>): pooled with the operation, so handing a continuation over allocates nothing.
+/// </summary>
+internal interface IPoolCarrier : IThreadPoolWorkItem
+{
+    /// <summary>The link of the stack of continuations kept while the pool is starved: a carrier is handed once at a time.</summary>
+    ref IPoolCarrier? NextCaptive { get; }
+}
+
+/// <summary>A body given to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: it runs on the ring in its caller's ExecutionContext, as Task.Run runs in its caller's.</summary>
+internal sealed class RunItem<T>(Func<ValueTask<T>> body) : RingWorkItem
+{
+    private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly ExecutionContext? _context = ExecutionContext.Capture();
+
+    public Task<T> Task => _completion.Task;
+
+    internal override bool IsApplicationCode => true;
+
+    internal override string Describe() => RingEvents.Describe(body) + " (started by RingPool.Run)";
+
+    public override void Execute()
+    {
+        if (_context is null)
+            _ = DriveAsync();
+        else
+            ExecutionContext.Run(_context, static s => _ = ((RunItem<T>)s!).DriveAsync(), this);
+    }
+
+    private async Task DriveAsync()
+    {
+        try
+        {
+            _completion.TrySetResult(await body());
+        }
+        catch (OperationCanceledException e)
+        {
+            _completion.TrySetCanceled(e.CancellationToken);
+        }
+        catch (Exception e)
+        {
+            _completion.TrySetException(e);
+        }
+    }
+}

@@ -1,0 +1,29 @@
+# Release Drafter configuration of Rings: every package of the family released together, with one version, today
+# Evariops.IO.Rings (the library and its analyzer, in one package). Its releases are named "Evariops.IO.Rings <version>"
+# and tagged rings/v<version>; the rest comes from common.yml.
+
+_extends:
+  from: common.yml
+  strategy:
+    categories: prepend
+
+name-template: 'Evariops.IO.Rings $RESOLVED_VERSION'
+tag-template: 'rings/v$RESOLVED_VERSION'
+# The previous release and the draft are this library's only: those whose tag starts with this prefix.
+tag-prefix: 'rings/v'
+
+categories:
+  # Only the pull requests that change this library's files, or what builds every library.
+  - type: pre-include
+    when:
+      paths:
+        - 'src/Evariops.IO.Rings/**'
+        - 'src/Evariops.IO.Rings.*/**'
+        - 'tests/Evariops.IO.Rings.*/**'
+        - 'bench/Evariops.IO.Rings.*/**'
+        - 'docs/rings/**'
+        - 'tools/**'
+        - 'Directory.Build.props'
+        - 'Directory.Packages.props'
+        - 'global.json'
+        - 'nuget.config'

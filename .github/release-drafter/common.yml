@@ -1,0 +1,81 @@
+# What every library's Release Drafter configuration shares: the categories, the version increments and the
+# template. Each library has its own file next to this one, which extends it (rings.yml for instance), and its own
+# draft, tags and releases; .github/workflows/release-drafter.yml updates the drafts.
+#
+# Every merge to main updates each library's draft, with the pull requests that change its files. Publishing a draft
+# creates its tag, <library>/v<version>, and fires the release run of ci.yml, which runs every check again on that tag
+# and builds the library's package with its version, then pushes it to nuget.org once every check has passed.
+#
+# Only merged pull requests reach the notes: a commit pushed straight to main never appears. A pull
+# request is filed by its title, read as a Conventional Commits header like the commit messages,
+# under the first category that matches it; the `skip-changelog` label leaves it out.
+
+# Below 1.0.0 a breaking change moves the minor version, as SemVer allows there; it moves the major
+# from 1.0 on. A feature moves the minor. A category without `semver-increment` moves the patch: a
+# performance change among them, since it changes no API. A library's first release is 0.1.0 whatever
+# its pull requests: the workflow sets that version while the library has no published release.
+categories:
+  - type: pre-exclude
+    when:
+      label: skip-changelog
+  - title: '💥 Breaking changes'
+    exclusive: true
+    semver-increment: minor
+    when:
+      - conventional:
+          breaking: true
+      - label: breaking
+  - title: '🚀 Features'
+    exclusive: true
+    semver-increment: minor
+    when:
+      conventional:
+        type: feat
+  - title: '🐛 Bug fixes'
+    exclusive: true
+    when:
+      conventional:
+        type: fix
+  - title: '⚡ Performance'
+    exclusive: true
+    when:
+      conventional:
+        type: perf
+  - title: '📚 Documentation'
+    exclusive: true
+    when:
+      conventional:
+        type: docs
+  - title: '📦 Dependencies'
+    exclusive: true
+    collapse-after: 3
+    when:
+      - conventional:
+          scope: deps
+      - label: dependencies
+  - title: '🔧 Build, CI and tooling'
+    exclusive: true
+    when:
+      conventional:
+        types: [build, ci]
+  - title: '🧹 Maintenance'
+    exclusive: true
+    collapse-after: 5
+    when:
+      conventional:
+        types: [refactor, test, chore, bench]
+  - title: 'Other changes'
+
+change-template: '- $TITLE (#$NUMBER)'
+change-title-escapes: '\<*_&' # markdown metacharacters in pull request titles
+
+template: |
+  ## What's Changed
+
+  $CHANGES
+
+  ---
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...$RESOLVED_TAG
+
+no-changes-template: '- No merged pull requests since the last release.'
