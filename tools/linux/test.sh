@@ -4,7 +4,7 @@
 # ("Test Run Aborted"): the tests are counted first (--list-tests), and each run must report that total, no failure and
 # no abort. With FILTER set, the total is not checked.
 #
-# tools/linux/test.sh [frameworks...]   (default: net8.0 net10.0 net11.0)
+# tools/linux/test.sh [frameworks...]   (default: net10.0 net11.0)
 #   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (-p:RuntimeAsync=true, net11.0 only, in bin/rtasync)
@@ -14,7 +14,7 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
 PROJECT=tests/Evariops.IO.Rings.Tests
-FRAMEWORKS=${*:-net8.0 net10.0 net11.0}
+FRAMEWORKS=${*:-net10.0 net11.0}
 ENGINES=${ENGINES:-uring threads}
 FILTER=${FILTER:-}
 PROPS=()

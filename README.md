@@ -89,7 +89,7 @@ It is not for you if:
 
 ## Requirements
 
-- .NET 8, 10 or 11, 64-bit.
+- .NET 10 or 11, 64-bit.
 - Windows 11 24H2 or later, or Windows Server 2025 (I/O ring version 4).
 - Linux 6.1 or later, on x64 (arm64 builds but has not run yet); 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
@@ -120,7 +120,7 @@ It is not for you if:
 
 ```sh
 dotnet build -c Release                       # library, analyzer, tests, benchmark, tools
-dotnet test tests/Evariops.IO.Rings.Tests -c Release   # net8.0, net10.0 and net11.0
+dotnet test tests/Evariops.IO.Rings.Tests -c Release   # net10.0 and net11.0
 ```
 
 On Linux, `EVARIOPS_IO_RINGS_DISABLEIOURING=1 dotnet test ...` runs the whole suite on the worker-thread engine.

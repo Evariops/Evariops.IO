@@ -8,12 +8,12 @@ counts the tests first (--list-tests), then requires each run to report that tot
 with 1 otherwise. With -Filter, the total is not checked (a filtered run reports fewer tests).
 
 .EXAMPLE
-tools\test.ps1                                   # net8.0, net10.0 and net11.0 (Windows)
+tools\test.ps1                                   # net10.0 and net11.0 (Windows)
 tools\test.ps1 -Frameworks net10.0-windows -Filter "FullyQualifiedName~EdgeTests"
 tools\test.ps1 -RuntimeAsync                     # net11.0 compiled with runtime async (bin\rtasync)
 #>
 param(
-    [string[]] $Frameworks = @('net8.0-windows', 'net10.0-windows', 'net11.0-windows'),
+    [string[]] $Frameworks = @('net10.0-windows', 'net11.0-windows'),
     [string] $Filter = '',
     [switch] $NoBuild,
     [switch] $RuntimeAsync
