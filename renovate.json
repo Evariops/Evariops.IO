@@ -1,0 +1,74 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    ":semanticCommits",
+    ":timezone(Europe/Paris)"
+  ],
+  "schedule": [
+    "before 7am on monday"
+  ],
+  "minimumReleaseAge": "2 days",
+  "labels": [
+    "dependencies"
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "schedule": [
+      "at any time"
+    ],
+    "labels": [
+      "security"
+    ]
+  },
+  "pre-commit": {
+    "enabled": true
+  },
+  "customManagers": [
+    {
+      "description": "CI pins zizmor inline (pipx run zizmor==X); the pre-commit manager cannot see it.",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "zizmor==(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "zizmorcore/zizmor",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github-actions",
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ]
+    },
+    {
+      "description": "Keep the inline CI pin and the pre-commit hook in one PR so they never drift.",
+      "matchPackageNames": [
+        "zizmorcore/zizmor",
+        "zizmorcore/zizmor-pre-commit"
+      ],
+      "groupName": "zizmor"
+    },
+    {
+      "description": "setup-dotnet's dotnet-version in ci.yml is not the SDK, which global.json names: it installs the .NET 10 runtime that runs the net10.0 tests. It follows the oldest target framework, by hand, and not the SDK's releases.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepNames": [
+        "dotnet-sdk"
+      ],
+      "enabled": false
+    }
+  ]
+}
