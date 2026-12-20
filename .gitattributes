@@ -1,0 +1,3 @@
+# Text is stored with LF and checked out with LF, on every platform: a CRLF checkout would break the shell scripts'
+# shebang lines and make diffs lie.
+* text=auto eol=lf

@@ -1,0 +1,11 @@
+# Managed with prek (https://github.com/j178/prek). Install: `prek install`. CI runs the same hooks.
+repos:
+  - repo: https://github.com/betterleaks/betterleaks
+    rev: v1.10.1
+    hooks:
+      - id: betterleaks
+  - repo: https://github.com/zizmorcore/zizmor-pre-commit
+    rev: v1.33.1
+    hooks:
+      - id: zizmor
+        files: ^\.github/

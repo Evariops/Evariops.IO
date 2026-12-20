@@ -1,0 +1,13 @@
+root = true
+
+# What the files hold already: UTF-8 without BOM, LF, a final newline, no trailing spaces, spaces for indentation.
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{csproj,props,targets,slnx,config,xml,json,yml,yaml}]
+indent_size = 2

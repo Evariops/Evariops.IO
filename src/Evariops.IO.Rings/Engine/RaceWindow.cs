@@ -1,0 +1,45 @@
+using System.Runtime.CompilerServices;
+
+namespace Evariops.IO.Rings;
+
+/// <summary>
+/// Test hooks: called inside the windows where two threads race, so that a test can hold one of them there while the
+/// other acts (LockFreeRaceTests), or widen a window (a completion published, its continuation not run yet).
+/// </summary>
+/// <remarks>
+/// The hooks exist only in a process that sets the AppContext switch <c>Evariops.IO.Rings.RaceWindows</c> (the test
+/// project does). The switch is read once into a static read-only field, which tiered compilation turns into a
+/// constant: in any other process every site compiles to nothing.
+/// </remarks>
+internal static class RaceWindow
+{
+    public const int WriterWaitPublished = 1, WriterWake = 2, WriterWoken = 3;
+    public const int PumpWaitPublished = 4, PumpWake = 5, PumpWoken = 6;
+    public const int PoolRingCreated = 12, UringCreating = 13; // failures injected while a pool is built
+    public const int WakeTaken = 14;                            // a thread took the right to wake a sleeping ring, before it does
+    public const int WorkerStarting = 15;                       // a worker of the fallback engine is about to start (failures injected)
+    public const int RingStarting = 16;                         // the pool is about to start a ring's thread (failures injected)
+    public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
+
+    public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
+
+    /// <summary>Called with the site number of a protocol window (the constants above).</summary>
+    public static Action<int>? Hook;
+
+    /// <summary>Called right after a completion is published, before its continuation runs (RingCompletionCore.Signal).</summary>
+    public static Action? SignalHook;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void At(int site)
+    {
+        if (Enabled)
+            Hook?.Invoke(site);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void AtSignal()
+    {
+        if (Enabled)
+            SignalHook?.Invoke();
+    }
+}

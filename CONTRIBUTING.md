@@ -1,0 +1,64 @@
+# Contributing
+
+## Building and testing
+
+You need the .NET 11 SDK (see `global.json`) and the .NET 10 runtime, since the library targets both. The tests run the
+rings for real, so they need a system that has them: Linux 6.1 or later, or Windows 11 24H2 or Windows Server 2025.
+
+```sh
+dotnet build Evariops.IO.slnx -c Release
+tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_uring and worker threads
+RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
+```
+
+On Windows, `tools\test.ps1` runs the suite on the I/O ring, for net10.0 and net11.0.
+
+Prefer these scripts to a bare `dotnet test`: they count the tests first, then fail unless each run accounted for every
+one of them. `dotnet test` prints "Passed!" even when the test host died and took a class with it. On Linux the suite
+runs twice, on io_uring and on the worker-thread engine that takes over where io_uring is not available
+(`EVARIOPS_IO_RINGS_DISABLEIOURING=1` selects it by hand).
+
+[docs/rings/benchmarks.md](docs/rings/benchmarks.md) says how to measure a change, and [docs/rings/design.md](docs/rings/design.md#how-the-code-is-checked)
+how the code is checked.
+
+## Pull requests
+
+The repository's hooks run with [prek](https://github.com/j178/prek): betterleaks for secrets and zizmor for the
+workflows. Run `prek install` once to have them run before each commit; CI runs them too.
+
+The public API of each library is listed in its `PublicAPI.Unshipped.txt`, and Rings' analyzer's diagnostics in
+`src/Evariops.IO.Rings.Analyzers/AnalyzerReleases.Unshipped.md`: a change to either fails the build until the file says
+it.
+
+Give the pull request a [Conventional Commits](https://www.conventionalcommits.org/) title, such as `fix(engine): ...` or
+`perf(scan): ...`. The title files the change in the release notes and decides the next version: a feature moves the
+minor version, and so does a breaking change until 1.0; anything else moves the patch. The `skip-changelog` label leaves
+a pull request out of the notes.
+
+CI builds everything and runs the tests on Linux x64 (on io_uring, on the worker-thread engine, and with runtime async)
+and on Windows (on the I/O ring), then packs the libraries and checks the packages. It does not run the
+benchmarks, whose figures mean nothing on a shared runner.
+
+## Releases
+
+Each library has its own releases, with its own version and tags: `rings/v0.1.0` for the first release of
+Evariops.IO.Rings, for instance. A library's first release is 0.1.0.
+
+A library's packages share its releases: every package of a library is published with the version of its release, so
+that each depends on the others at the version it was released with.
+
+Each merged pull request updates the draft release of every library whose files it changes. Publishing a draft creates
+its tag and runs every check again on it. Once they all pass, the packages go to nuget.org, through Trusted Publishing:
+the repository stores no key. A new library gets its own file in `.github/release-drafter/`, an entry in the matrix of
+`.github/workflows/release-drafter.yml`, and its tag in the release step of `.github/workflows/ci.yml`.
+
+## Repository layout
+
+| Path | Contents |
+|:--|:--|
+| `src/Evariops.IO.Rings` | the library, with its README |
+| `src/Evariops.IO.Rings.Analyzers` | the analyzer that reports blocking on an operation, shipped in the library's package |
+| `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
+| `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
+| `docs/rings` | the guide, how Rings works, its performance, its benchmarks, and the specification of ring code |
+| `tools/` | the test runners: `linux/test.sh` (both engines) and `test.ps1` (Windows) |
