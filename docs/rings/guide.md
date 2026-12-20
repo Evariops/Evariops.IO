@@ -238,10 +238,9 @@ The limits, which the library reports rather than hides (events below):
   method that held a ring by the box the compiler makes for it; under runtime async there is no such box, and the
   runtime does not describe its continuations. What changes: a method that blocks is no longer handed over by every
   ring, its ring backs off instead, and every ring it reaches hands everyone's continuations to the thread pool for 100
-  times the hold, its good neighbours' included; and the events and reports cannot name the method. A method named
-  with `RingMethodBuilder` is left to the runtime too, whatever its attribute says: it allocates at each suspension and
-  no longer completes its caller in line (a `RingFlow` method keeps its builder). Keep compiler async for code that runs
-  on the rings until a runtime names its continuations.
+  times the hold, its good neighbours' included; and the events and reports cannot name the method. A method that
+  returns a `RingTask` or a `RingFlow` keeps the library's builder ([Ring code](#ring-code)). Keep compiler async for
+  code that runs on the rings until a runtime names its continuations.
 
 ### Ordinary code, resumed on the thread pool
 
@@ -283,6 +282,15 @@ the ring's heap: no task, no cancellation source, no lock, nothing for the threa
 `Task.Delay` cancelled from a ring costs all of these, its cancellation thrown on the thread pool. An alarm cancelled
 from another thread stays in the ring's heap until its time (a ring asleep then wakes for nothing); one of a ring that
 stops never runs.
+
+The async methods that ring code calls return a `RingTask` (or `RingTask<T>`) when their caller awaits them, and a
+`RingFlow` when it starts them and leaves them: `async RingTask<int> ReadRecordAsync(...)`. Their builder takes each
+method's box from its thread's own stock and gives it back when the result is read, so a ring that carries dozens of
+flows of one method allocates none, and it completes the caller in line, on the ring. That holds under runtime async
+too, which leaves a method that returns a `Task` or a `ValueTask` to the runtime whatever builder it names. Await a
+`RingTask` once, as a `ValueTask`; `AsValueTask()` gives one to code that needs it, and blocking on it is reported as
+on an operation of the library (`EVA1001`). A `RingFlow` method handles its own failures: one that escapes ends the
+process, as from an `async void` method.
 
 Waiting synchronously, in code on a ring, for an operation of that same ring is a deadlock: only that thread could
 complete it. One more trap: `ConfigureAwait(false)` on a task inside such code leaves the ring for the rest of the flow.

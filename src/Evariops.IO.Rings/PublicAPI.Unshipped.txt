@@ -114,7 +114,7 @@ Evariops.IO.Rings.RingMethodBuilder<TResult>.SetException(System.Exception! exce
 Evariops.IO.Rings.RingMethodBuilder<TResult>.SetResult(TResult result) -> void
 Evariops.IO.Rings.RingMethodBuilder<TResult>.SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine! stateMachine) -> void
 Evariops.IO.Rings.RingMethodBuilder<TResult>.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
-Evariops.IO.Rings.RingMethodBuilder<TResult>.Task.get -> System.Threading.Tasks.ValueTask<TResult>
+Evariops.IO.Rings.RingMethodBuilder<TResult>.Task.get -> Evariops.IO.Rings.RingTask<TResult>
 Evariops.IO.Rings.RingMethodBuilder.AwaitOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
 Evariops.IO.Rings.RingMethodBuilder.AwaitUnsafeOnCompleted<TAwaiter, TStateMachine>(ref TAwaiter awaiter, ref TStateMachine stateMachine) -> void
 Evariops.IO.Rings.RingMethodBuilder.RingMethodBuilder() -> void
@@ -122,7 +122,7 @@ Evariops.IO.Rings.RingMethodBuilder.SetException(System.Exception! exception) ->
 Evariops.IO.Rings.RingMethodBuilder.SetResult() -> void
 Evariops.IO.Rings.RingMethodBuilder.SetStateMachine(System.Runtime.CompilerServices.IAsyncStateMachine! stateMachine) -> void
 Evariops.IO.Rings.RingMethodBuilder.Start<TStateMachine>(ref TStateMachine stateMachine) -> void
-Evariops.IO.Rings.RingMethodBuilder.Task.get -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingMethodBuilder.Task.get -> Evariops.IO.Rings.RingTask
 static Evariops.IO.Rings.RingMethodBuilder<TResult>.Create() -> Evariops.IO.Rings.RingMethodBuilder<TResult>
 static Evariops.IO.Rings.RingMethodBuilder.Create() -> Evariops.IO.Rings.RingMethodBuilder
 Evariops.IO.Rings.RingFlow
@@ -142,3 +142,21 @@ Evariops.IO.Rings.RingAlarm.Cancel() -> bool
 Evariops.IO.Rings.RingAlarm.Dispose() -> void
 static Evariops.IO.Rings.RingAlarm.TrySet(System.TimeSpan after, System.Action<object?>! action, object? state = null) -> Evariops.IO.Rings.RingAlarm?
 static Evariops.IO.Rings.RingMemory.AllocateUninitialized(int length) -> Evariops.IO.Rings.RingMemory!
+Evariops.IO.Rings.RingTask
+Evariops.IO.Rings.RingTask.AsValueTask() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.RingTask.ConfigureAwait(bool continueOnCapturedContext) -> System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable
+Evariops.IO.Rings.RingTask.GetAwaiter() -> System.Runtime.CompilerServices.ValueTaskAwaiter
+Evariops.IO.Rings.RingTask.IsCanceled.get -> bool
+Evariops.IO.Rings.RingTask.IsCompleted.get -> bool
+Evariops.IO.Rings.RingTask.IsCompletedSuccessfully.get -> bool
+Evariops.IO.Rings.RingTask.IsFaulted.get -> bool
+Evariops.IO.Rings.RingTask.RingTask() -> void
+Evariops.IO.Rings.RingTask<TResult>
+Evariops.IO.Rings.RingTask<TResult>.AsValueTask() -> System.Threading.Tasks.ValueTask<TResult>
+Evariops.IO.Rings.RingTask<TResult>.ConfigureAwait(bool continueOnCapturedContext) -> System.Runtime.CompilerServices.ConfiguredValueTaskAwaitable<TResult>
+Evariops.IO.Rings.RingTask<TResult>.GetAwaiter() -> System.Runtime.CompilerServices.ValueTaskAwaiter<TResult>
+Evariops.IO.Rings.RingTask<TResult>.IsCanceled.get -> bool
+Evariops.IO.Rings.RingTask<TResult>.IsCompleted.get -> bool
+Evariops.IO.Rings.RingTask<TResult>.IsCompletedSuccessfully.get -> bool
+Evariops.IO.Rings.RingTask<TResult>.IsFaulted.get -> bool
+Evariops.IO.Rings.RingTask<TResult>.RingTask() -> void

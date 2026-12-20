@@ -4,7 +4,7 @@ using System.Threading.Tasks.Sources;
 
 namespace Evariops.IO.Rings.Tests;
 
-/// <summary>The builder of ring code's async methods (<see cref="RingMethodBuilder"/>): results, failures, context, and boxes kept per thread.</summary>
+/// <summary>Ring code's async methods (<see cref="RingTask"/>, built by <see cref="RingMethodBuilder"/>): results, failures, context, and boxes kept per thread.</summary>
 public sealed class RingMethodBuilderTests
 {
     /// <summary>An awaitable the test completes: its continuation runs in line, on the completing thread.</summary>
@@ -36,15 +36,13 @@ public sealed class RingMethodBuilderTests
             _core.OnCompleted(continuation, state, token, flags);
     }
 
-    [AsyncMethodBuilder(typeof(RingMethodBuilder<>))]
-    private static async ValueTask<int> Twice(Gate? gate, int value)
+    private static async RingTask<int> Twice(Gate? gate, int value)
     {
         int v = gate is null ? value : await gate.Wait().ConfigureAwait(false);
         return v * 2;
     }
 
-    [AsyncMethodBuilder(typeof(RingMethodBuilder))]
-    private static async ValueTask Throws(Gate? gate)
+    private static async RingTask Throws(Gate? gate)
     {
         if (gate is not null)
             await gate.Wait().ConfigureAwait(false);
@@ -53,8 +51,7 @@ public sealed class RingMethodBuilderTests
 
     private static readonly AsyncLocal<string?> Local = new();
 
-    [AsyncMethodBuilder(typeof(RingMethodBuilder<>))]
-    private static async ValueTask<string?> LocalAfter(Gate gate)
+    private static async RingTask<string?> LocalAfter(Gate gate)
     {
         Local.Value = "set before the await";
         await gate.Wait().ConfigureAwait(false);
@@ -96,7 +93,7 @@ public sealed class RingMethodBuilderTests
         Assert.Equal("set before the await", await pending);
     }
 
-    [Fact(Skip = RuntimeAsync.NoBuilder)]
+    [Fact]
     public Task A_thread_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight() => Task.Run(TakesBack);
 
     private static void TakesBack()
@@ -104,7 +101,7 @@ public sealed class RingMethodBuilderTests
         // Fifty flows of one method in flight on this thread, then their results read: their boxes kept by the thread, and
         // the next fifty allocate none (the runtime's pooled builder keeps one a thread and one a core)
         var gates = Enumerable.Range(0, 50).Select(_ => new Gate()).ToArray();
-        var flows = new ValueTask<int>[gates.Length];
+        var flows = new RingTask<int>[gates.Length];
         void Round()
         {
             for (int i = 0; i < gates.Length; i++)
@@ -113,8 +110,11 @@ public sealed class RingMethodBuilderTests
                 gates[i].Open(i);
             for (int i = 0; i < gates.Length; i++)
             {
-                if (flows[i].Result != 2 * i) // completed: read once, as an await would (an assertion of the runner's allocates)
-                    throw new InvalidOperationException($"flow {i}: {flows[i]}");
+#pragma warning disable EVA1001 // completed: read once, as an await would (an assertion of the runner's allocates)
+                int result = flows[i].GetAwaiter().GetResult();
+#pragma warning restore EVA1001
+                if (result != 2 * i)
+                    throw new InvalidOperationException($"flow {i}: {result}");
             }
         }
 
@@ -130,19 +130,15 @@ public sealed class RingMethodBuilderTests
     private static int s_flowSum;
 
     [Fact]
-    public void Under_runtime_async_a_ValueTask_method_is_the_runtimes_and_a_RingFlow_keeps_its_builder()
+    public void A_RingTask_or_RingFlow_method_is_built_by_its_builder_with_or_without_runtime_async()
     {
-        MethodInfo twice = typeof(RingMethodBuilderTests).GetMethod(nameof(Twice), BindingFlags.NonPublic | BindingFlags.Static)!;
-        MethodInfo detached = typeof(RingMethodBuilderTests).GetMethod(nameof(Detached), BindingFlags.NonPublic | BindingFlags.Static)!;
-        // A RingFlow is a task type of the library: the compiler always builds its method with RingFlowBuilder
-        Assert.NotNull(detached.GetCustomAttribute<AsyncStateMachineAttribute>());
-#if RUNTIME_ASYNC && NET11_0_OR_GREATER
-        // Runtime async (.NET 11, opt-in): the compiler leaves a ValueTask method to the runtime despite its
-        // [AsyncMethodBuilder], so no RingMethodBuilder box and no completion in line (the guard flips the day it honors it)
-        Assert.True(twice.GetCustomAttribute<AsyncStateMachineAttribute>() is null, "a state machine under runtime async: the builder is honored now");
-#else
-        Assert.NotNull(twice.GetCustomAttribute<AsyncStateMachineAttribute>());
-#endif
+        // Runtime async (.NET 11) leaves a method that returns a Task or a ValueTask to the runtime, whatever builder the
+        // method names; a task type of the library keeps the builder it names, which is why ring code returns RingTask
+        foreach (string name in new[] { nameof(Twice), nameof(Throws), nameof(LocalAfter), nameof(Detached) })
+        {
+            MethodInfo method = typeof(RingMethodBuilderTests).GetMethod(name, BindingFlags.NonPublic | BindingFlags.Static)!;
+            Assert.True(method.GetCustomAttribute<AsyncStateMachineAttribute>() is not null, $"{name} is the runtime's, not built by its builder");
+        }
     }
 
     private static async RingFlow Detached(Gate gate)
