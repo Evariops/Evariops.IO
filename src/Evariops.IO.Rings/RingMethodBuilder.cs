@@ -4,16 +4,13 @@ using System.Threading.Tasks.Sources;
 namespace Evariops.IO.Rings;
 
 /// <summary>
-/// The builder of an async method that returns a <see cref="ValueTask"/> and runs as ring code, many flows of it in flight on
-/// one thread: its box (the method's state, once it awaited something not done) is taken from the thread's own stock and
-/// given back to the stock of the thread that reads its result, last given first, up to 256 a method and a thread. The
-/// method completes its caller in line, as <see cref="PoolingAsyncValueTaskMethodBuilder"/> does; the runtime's pool keeps
-/// one box a thread and one a core for each method, which a ring that carries dozens of flows of the same method empties at
-/// once: nearly every suspension of a request's methods allocated its box. Name it on the method:
-/// <c>[AsyncMethodBuilder(typeof(RingMethodBuilder))]</c>. Under runtime async (.NET 11,
-/// <c>&lt;Features&gt;runtime-async=on&lt;/Features&gt;</c>) the compiler leaves such a method to the runtime and never
-/// calls this builder: no box from the thread's stock, no completion in line. A <see cref="RingFlow"/> method keeps its
-/// builder.
+/// The builder of an async method of ring code that returns a <see cref="RingTask"/>, many flows of it in flight on one
+/// thread: its box (the method's state, once it awaited something not done) is taken from the thread's own stock and given
+/// back to the stock of the thread that reads its result, last given first, up to 256 a method and a thread. The method
+/// completes its caller in line, as <see cref="PoolingAsyncValueTaskMethodBuilder"/> does; the runtime's pool keeps one box
+/// a thread and one a core for each method, which a ring that carries dozens of flows of the same method empties at once:
+/// nearly every suspension of a request's methods allocated its box. <see cref="RingTask"/> names it: the compiler uses it
+/// for every method that returns one, runtime async included.
 /// </summary>
 public struct RingMethodBuilder
 {
@@ -23,7 +20,7 @@ public struct RingMethodBuilder
     public static RingMethodBuilder Create() => default;
 
     /// <summary>The method's task: done already if it completed without awaiting.</summary>
-    public ValueTask Task => _inner.Box is { } box ? new ValueTask(box, box.Version) : _inner.Exception is { } e ? ValueTask.FromException(e) : default;
+    public RingTask Task => new(_inner.Box is { } box ? new ValueTask(box, box.Version) : _inner.Exception is { } e ? ValueTask.FromException(e) : default);
 
     /// <summary>For the compiler.</summary>
     public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine =>
@@ -52,8 +49,8 @@ public struct RingMethodBuilder
 }
 
 /// <summary>
-/// The builder of an async method that returns a <see cref="ValueTask{TResult}"/> and runs as ring code: see
-/// <see cref="RingMethodBuilder"/>. <c>[AsyncMethodBuilder(typeof(RingMethodBuilder&lt;&gt;))]</c>.
+/// The builder of an async method of ring code that returns a <see cref="RingTask{TResult}"/>: see
+/// <see cref="RingMethodBuilder"/>.
 /// </summary>
 public struct RingMethodBuilder<TResult>
 {
@@ -65,8 +62,8 @@ public struct RingMethodBuilder<TResult>
     public static RingMethodBuilder<TResult> Create() => default;
 
     /// <summary>The method's task: done already if it completed without awaiting.</summary>
-    public ValueTask<TResult> Task => Box is { } box ? new ValueTask<TResult>(box, box.Version)
-        : Exception is { } e ? ValueTask.FromException<TResult>(e) : new ValueTask<TResult>(_result);
+    public RingTask<TResult> Task => new(Box is { } box ? new ValueTask<TResult>(box, box.Version)
+        : Exception is { } e ? ValueTask.FromException<TResult>(e) : new ValueTask<TResult>(_result));
 
     /// <summary>For the compiler: the method runs until its first await that is not done, as any async method's does.</summary>
     public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine =>
