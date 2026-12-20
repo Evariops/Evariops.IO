@@ -50,7 +50,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   thread that has a synchronization context of its own: on a ring, a caller that awaits it without the context went to the
   thread pool), and takes its box from its thread's own stock, given back by the thread that reads its result, up to 256 a
   method and a thread. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
-  of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated).
+  of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated). Under runtime async (.NET 11,
+  opt-in) the compiler leaves such a method to the runtime and never calls the builder; a `RingFlow` method keeps it.
 - **Ring alarms** (`RingAlarm`): a one-shot timer set on the calling thread's ring, run there at its time unless it was
   cancelled first, for the timers a request arms and nearly always drops (a hedge: one more read when the others are
   late). A binary heap by time that only the ring thread touches: each turn runs the alarms due, and a sleep ends at the
