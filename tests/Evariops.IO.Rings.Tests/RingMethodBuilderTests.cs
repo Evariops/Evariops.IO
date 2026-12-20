@@ -142,7 +142,7 @@ public sealed class RingMethodBuilderTests
         void Round()
         {
             foreach (var g in gates)
-                Detached(g);
+                _ = Detached(g);
             for (int i = 0; i < gates.Length; i++)
                 gates[i].Open(1);
         }
