@@ -10,7 +10,10 @@ namespace Evariops.IO.Rings;
 /// method completes its caller in line, as <see cref="PoolingAsyncValueTaskMethodBuilder"/> does; the runtime's pool keeps
 /// one box a thread and one a core for each method, which a ring that carries dozens of flows of the same method empties at
 /// once: nearly every suspension of a request's methods allocated its box. Name it on the method:
-/// <c>[AsyncMethodBuilder(typeof(RingMethodBuilder))]</c>.
+/// <c>[AsyncMethodBuilder(typeof(RingMethodBuilder))]</c>. Under runtime async (.NET 11,
+/// <c>&lt;Features&gt;runtime-async=on&lt;/Features&gt;</c>) the compiler leaves such a method to the runtime and never
+/// calls this builder: no box from the thread's stock, no completion in line. A <see cref="RingFlow"/> method keeps its
+/// builder.
 /// </summary>
 public struct RingMethodBuilder
 {

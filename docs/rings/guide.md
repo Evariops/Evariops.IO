@@ -238,8 +238,10 @@ The limits, which the library reports rather than hides (events below):
   method that held a ring by the box the compiler makes for it; under runtime async there is no such box, and the
   runtime does not describe its continuations. What changes: a method that blocks is no longer handed over by every
   ring, its ring backs off instead, and every ring it reaches hands everyone's continuations to the thread pool for 100
-  times the hold, its good neighbours' included; and the events and reports cannot name the method. Keep compiler async
-  for code that runs on the rings until a runtime names its continuations.
+  times the hold, its good neighbours' included; and the events and reports cannot name the method. A method named
+  with `RingMethodBuilder` is left to the runtime too, whatever its attribute says: it allocates at each suspension and
+  no longer completes its caller in line (a `RingFlow` method keeps its builder). Keep compiler async for code that runs
+  on the rings until a runtime names its continuations.
 
 ### Ordinary code, resumed on the thread pool
 
