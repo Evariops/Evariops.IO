@@ -107,6 +107,7 @@ internal sealed partial class RingThread
                 long since = EnterCode(item); // a code ring times the application's code (RingThread.Held)
                 item.Execute();
                 LeaveCode(since);
+                item.Ran();
             }
             else
             {

@@ -230,6 +230,23 @@ public sealed class RingCodeTests : IAsyncLifetime
     /// <summary>ResumeMode.ThreadPool, through its public option: a service ring runs no application code.</summary>
     private static RingPoolOptions Strict(RingPoolOptions options) => options with { Resume = ResumeMode.ThreadPool };
 
+    // A piece of ring code posted by the ring's own code (a yield, a task that completes on the ring): 40 bytes each before.
+    [Fact]
+    public async Task Yields_on_a_ring_allocate_nothing()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        long allocated = await pool.Run(async () =>
+        {
+            for (int i = 0; i < 100; i++)
+                await Task.Yield();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+                await Task.Yield();
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        });
+        Assert.True(allocated < 4096, $"{allocated} bytes allocated by 1,000 yields");
+    }
+
     // The pool knows which service rings are held by one bit each, in a 64-bit word: beyond 64 rings a held ring was
     // neither marked nor avoided. Refused, rather than half protected
     [Fact]

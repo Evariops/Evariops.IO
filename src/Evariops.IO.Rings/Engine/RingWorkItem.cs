@@ -14,6 +14,11 @@ internal abstract class RingWorkItem
     /// <summary>The code it runs, for a report (RingEvents).</summary>
     internal virtual string Describe() => GetType().Name;
 
+    /// <summary>Ring thread: the application's code of this item (<see cref="IsApplicationCode"/>) returned, and nobody names it any more.</summary>
+    internal virtual void Ran()
+    {
+    }
+
     /// <summary>The state of the awaiter's continuation it wraps, if it wraps one (<see cref="FaultyCode"/>).</summary>
     internal virtual object? ContinuationState => null;
 }
