@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
 
 namespace Evariops.IO.Rings.Kestrel;
 
@@ -17,9 +18,11 @@ internal sealed class Block
     private readonly byte[] _array;
     private readonly int _offset;
     private readonly Block? _of;  // the block this one is a part of (Part)
+    private readonly SafeFileHandle? _file; // a piece of a file, sent from the system's cache (OfFile)...
+    private readonly long _position;        // ... from there on
     private int _holders;         // the last to be done with it gives it back; 0: it is free
-    public readonly int Capacity;
     public readonly nint Address;
+    public int Capacity { get; private set; }
 
     public int Written;  // up to there, by the connection's writer
     public int Start;    // what is to be sent of it: from there...
@@ -44,6 +47,37 @@ internal sealed class Block
         Capacity = Written = of.Written; // nothing more is written in it
         Start = start;
     }
+
+    private Block(SafeFileHandle file, long position, int length)
+    {
+        _array = [];
+        _file = file;
+        _position = position;
+        Capacity = length;
+        _holders = 1;
+    }
+
+    /// <summary>
+    /// A piece of a file, that takes the place of the memory it would be read into: written by whoever asked for that memory,
+    /// who never looks at it (<see cref="FileMemory"/>), and sent by the kernel from its cache. The file stays open until then.
+    /// </summary>
+    public static Block OfFile(SafeFileHandle file, long position, int length)
+    {
+        bool held = false;
+        file.DangerousAddRef(ref held);
+        return new Block(file, position, length);
+    }
+
+    public bool IsFile => _file is not null;
+
+    /// <summary>The descriptor of the file, open as long as the block is held.</summary>
+    public int Descriptor => (int)_file!.DangerousGetHandle();
+
+    /// <summary>Where what is left to be sent of it begins in the file.</summary>
+    public long Position => _position + Start;
+
+    /// <summary>The writer: nothing more is written in it.</summary>
+    public void Seal() => Capacity = Written;
 
     /// <summary>A block that stands for a state (<see cref="RingOutput"/>), never written.</summary>
     public static Block Mark() => new(GC.AllocateUninitializedArray<byte>(1, pinned: true), 0, 0);
@@ -98,6 +132,12 @@ internal sealed class Block
 
         if (Interlocked.Decrement(ref _holders) != 0)
             return;
+        if (_file is not null)
+        {
+            _file.DangerousRelease();
+            return;
+        }
+
         Written = Start = End = 0;
         Last = null;
         if (Capacity == Small)
@@ -106,12 +146,15 @@ internal sealed class Block
             FreeBlocks.OfThread.Large.Return(this);
     }
 
-    /// <summary>Fills <paramref name="blocks"/> with new ones, cut from one array.</summary>
+    /// <summary>Fills <paramref name="blocks"/> with new ones, cut from one array and aligned on its pages: a file that bypasses the system's cache is read straight into them.</summary>
     public static void Allocate(Block?[] blocks, int size)
     {
-        byte[] array = GC.AllocateUninitializedArray<byte>(blocks.Length * size, pinned: true); // its pages come when they are written
+        const int Page = 4096;
+        byte[] array = GC.AllocateUninitializedArray<byte>(blocks.Length * size + Page, pinned: true); // its pages come when they are written
+        int first;
+        unsafe { first = (int)(-(nint)Unsafe.AsPointer(ref array[0]) & (Page - 1)); }
         for (int i = 0; i < blocks.Length; i++)
-            blocks[i] = new Block(array, i * size, size);
+            blocks[i] = new Block(array, first + i * size, size);
     }
 }
 

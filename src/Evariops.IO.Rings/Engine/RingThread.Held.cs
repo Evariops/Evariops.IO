@@ -154,6 +154,13 @@ internal sealed partial class RingThread
         Volatile.Write(ref _shared.HeldSince, now);
     }
 
+    /// <summary>Ring thread: from <paramref name="since"/> on, the kernel worked for the ring (it sent a large piece of a file), not for the code that asked for it.</summary>
+    internal void ExcludeSending(long since)
+    {
+        if (_codeDepth != 0 && !_blocked)
+            _pieceStart += Stopwatch.GetTimestamp() - since;
+    }
+
     /// <summary>A piece of ring code held this ring longer than the threshold: counted, and reported if it was long.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteHold(long since, long now)

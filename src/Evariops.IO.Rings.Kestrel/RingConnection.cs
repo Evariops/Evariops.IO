@@ -80,6 +80,9 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     public PipeWriter Output => _output;
 
+    /// <summary>What its writer writes to, for who has a piece of a file to write there.</summary>
+    public RingOutput Direct => _output;
+
     public override IDuplexPipe Transport { get; set; }
 
     public override CancellationToken ConnectionClosed { get; set; }
