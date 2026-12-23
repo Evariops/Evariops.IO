@@ -175,6 +175,54 @@ jobs:
           path: artifacts/package/
           if-no-files-found: error
 
+  linux-arm64:
+    name: Build and test (Linux arm64)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: 10.0.x
+
+      - name: Test (net10.0 and net11.0)
+        run: tools/linux/test.sh
+
+  linux-container:
+    name: Test in a constrained container (glibc 2.28)
+    # What the runner's own machine never shows, all at once: a C library older than some of the functions of today's (RHEL
+    # 8), a seccomp profile that refuses io_uring (Docker's default one), one processor and a limit of threads. The
+    # processor is reserved (--cpuset-cpus): a quota (--cpus) stops every thread for tens of milliseconds, the owner of a
+    # lock included, and a test that looks for held rings then finds one now and then.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      # AlmaLinux 8 as .NET's own tests run on it
+      IMAGE: mcr.microsoft.com/dotnet-buildtools/prereqs:almalinux-8-helix-amd64@sha256:9ad756708028567100f95ffd64254ffdc4c2ae89558781433655d0227d49d5b2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: dotnet build tests/Evariops.IO.Rings.Tests -c Release
+
+      - name: Test (net10.0 and net11.0, worker threads)
+        run: |
+          docker run --rm --user 0 --cpuset-cpus=0 --pids-limit=256 --volume "$PWD:/repo" --workdir /repo \
+            --volume "$DOTNET_ROOT:/dotnet:ro" --env DOTNET_ROOT=/dotnet --env PATH=/dotnet:/usr/bin:/bin \
+            --env DOTNET_NOLOGO --env DOTNET_CLI_TELEMETRY_OPTOUT --env NO_BUILD=1 --env ENGINES=threads \
+            "$IMAGE" tools/linux/test.sh
+
   windows:
     name: Build and test (Windows)
     # The I/O ring needs Windows 11 / Server 2025 (build 26100: I/O ring v4, writes and scatter/gather).
