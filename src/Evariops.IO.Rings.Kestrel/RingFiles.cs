@@ -30,9 +30,6 @@ namespace Evariops.IO.Rings.Kestrel
         /// <summary>What is read at once: a block of the connection (Block.Large).</summary>
         private const int ReadSize = 64 * 1024;
 
-        /// <summary>The system reads ahead, and forgets, by about that much: one byte tells for the others.</summary>
-        private const int Sample = 128 * 1024;
-
         /// <summary>Sends that part of <paramref name="source"/>, and disposes it.</summary>
         public static async Task Send(HttpContext context, IHttpResponseBodyFeature body, Source source, long offset, long count, CancellationToken cancellationToken)
         {
@@ -46,7 +43,7 @@ namespace Evariops.IO.Rings.Kestrel
             while (count > 0)
             {
                 int length = (int)Math.Min(count, Piece);
-                if (output is not null && OperatingSystem.IsLinux() && length >= WorthSending && IsCached(source, offset, length))
+                if (output is not null && OperatingSystem.IsLinux() && length >= WorthSending && SystemCache.Holds(source.Handle, ref source.Identity, offset, length))
                 {
                     if (!output.TryWriteFile(writer, source.Handle, offset, length))
                     {
@@ -56,7 +53,7 @@ namespace Evariops.IO.Rings.Kestrel
                 }
                 else
                 {
-                    length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), cancellationToken);
+                    length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), isLast: count <= ReadSize, cancellationToken);
                 }
 
                 offset += length;
@@ -78,19 +75,7 @@ namespace Evariops.IO.Rings.Kestrel
                 ? (context.Features.Get<IRingConnectionFeature>() as RingConnection)?.Direct
                 : null;
 
-        private static unsafe bool IsCached(Source source, long offset, int length)
-        {
-            byte seen;
-            for (long at = offset, end = offset + length; at < end; at += Sample)
-            {
-                if (!source.TryReadCached((nint)(&seen), 1, at, out int read) || read == 0)
-                    return false;
-            }
-
-            return source.TryReadCached((nint)(&seen), 1, offset + length - 1, out int last) && last == 1;
-        }
-
-        private static ValueTask<int> Read(PipeWriter writer, Source source, long offset, int length, CancellationToken cancellationToken)
+        private static ValueTask<int> Read(PipeWriter writer, Source source, long offset, int length, bool isLast, CancellationToken cancellationToken)
         {
             // A file that bypasses the cache is read by whole sectors: into a block of its own, which begins on a page
             int alignment = source.Alignment;
@@ -98,7 +83,7 @@ namespace Evariops.IO.Rings.Kestrel
             if (alignment == 1)
             {
                 memory = memory[..length];
-                int read = ReadCached(source, memory, offset);
+                int read = OperatingSystem.IsLinux() ? SystemCache.Read(source.Handle, ref source.Identity, memory.Span, offset) : -1;
                 if (read > 0)
                 {
                     writer.Advance(read);
@@ -109,16 +94,10 @@ namespace Evariops.IO.Rings.Kestrel
                     return ValueTask.FromException<int>(Shorter(source));
             }
 
-            return Wait(writer, source, memory, offset, length, cancellationToken);
+            return Wait(writer, source, memory, offset, length, isLast, cancellationToken);
         }
 
-        private static unsafe int ReadCached(Source source, Memory<byte> memory, long offset)
-        {
-            fixed (byte* address = memory.Span)
-                return source.TryReadCached((nint)address, memory.Length, offset, out int read) ? read : -1;
-        }
-
-        private static async ValueTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, CancellationToken cancellationToken)
+        private static async ValueTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, bool isLast, CancellationToken cancellationToken)
         {
             RingFile file = source.File;
             int alignment = file.Alignment;
@@ -127,6 +106,8 @@ namespace Evariops.IO.Rings.Kestrel
             if (alignment == 1)
             {
                 read = await file.ReadAsync(offset, memory, cancellationToken);
+                if (OperatingSystem.IsLinux())
+                    SystemCache.WasRead(source.Identity, offset, read, isLast);
             }
             else if (before == 0 && IsAligned(memory, alignment) && length <= (memory.Length & -alignment))
             {
@@ -167,6 +148,11 @@ namespace Evariops.IO.Rings.Kestrel
         public readonly string Path;
         public readonly int Alignment;
 
+        private ulong _identity;
+
+        /// <summary>Which file it is, for <see cref="SystemCache"/>: 0 until it is asked.</summary>
+        public ref ulong Identity => ref _isOurs ? ref _identity : ref _file!.CacheIdentity;
+
         public Source(RingFile file)
         {
             _file = file;
@@ -196,19 +182,6 @@ namespace Evariops.IO.Rings.Kestrel
         public RingFile File => _file ??= new RingFile(Handle, Path, unbuffered: false, _pool);
 
         public bool IsCachedBySystem => Alignment == 1 && OperatingSystem.IsLinux();
-
-        /// <summary>Reads what the system's cache holds: false when nothing of it is there. 0 bytes is the end of the file.</summary>
-        public bool TryReadCached(nint address, int length, long offset, out int read)
-        {
-            read = 0;
-            if (!OperatingSystem.IsLinux())
-                return false;
-            bool held = false;
-            Handle.DangerousAddRef(ref held);
-            read = (int)Linux.ReadCached((int)Handle.DangerousGetHandle(), address, length, offset);
-            Handle.DangerousRelease();
-            return read >= 0;
-        }
 
         /// <summary>The pieces that wait to be sent keep it open for themselves.</summary>
         public void Dispose()

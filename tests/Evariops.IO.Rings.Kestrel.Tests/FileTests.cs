@@ -19,7 +19,14 @@ public sealed class FileTests : IDisposable
 {
     private readonly string _directory = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"files-{Guid.NewGuid():n}")).FullName;
 
-    public void Dispose() => Directory.Delete(_directory, recursive: true);
+    private string? _elsewhere;
+
+    public void Dispose()
+    {
+        Directory.Delete(_directory, recursive: true);
+        if (_elsewhere is not null)
+            File.Delete(_elsewhere);
+    }
 
     private string Make(byte[] content, string name = "file.bin")
     {
@@ -55,19 +62,32 @@ public sealed class FileTests : IDisposable
         return await client.Answer();
     }
 
-    // Each size on each side of a limit: a small read, a block, what is worth sending without a copy, a piece, several
+    // Each size on each side of a limit: a small read, a block, what is worth sending without a copy, a piece, several. And
+    // a file system that says what it caches, then one that does not (tmpfs; that of a container's image is as mute)
     [RingsTheory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(5_000)]
-    [InlineData(65_536)]
-    [InlineData(65_537)]
-    [InlineData(1 << 20)]
-    [InlineData((3 << 20) + 12_345)]
-    public async Task A_file_arrives_whole_however_it_is_sent(int size)
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(5_000, false)]
+    [InlineData(65_536, false)]
+    [InlineData(65_537, false)]
+    [InlineData(1 << 20, false)]
+    [InlineData((3 << 20) + 12_345, false)]
+    [InlineData(0, true)]
+    [InlineData(5_000, true)]
+    [InlineData(65_536, true)]
+    [InlineData((3 << 20) + 12_345, true)]
+    public async Task A_file_arrives_whole_however_it_is_sent(int size, bool mute)
     {
         byte[] content = Wire.Bytes(size);
         string path = Make(content);
+        if (mute && Directory.Exists("/dev/shm"))
+        {
+            string other = Path.Combine("/dev/shm", Path.GetFileName(_directory));
+            File.Move(path, other);
+            path = other;
+            _elsewhere = other;
+        }
+
         var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         using RingFile buffered = RingFile.Open(path, FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
         using RingFile direct = RingFile.Open(path, FileMode.Open, FileAccess.Read, pool: pool);
@@ -99,6 +119,56 @@ public sealed class FileTests : IDisposable
         }
 
         Assert.Equal(size >= 65_536, FromFiles(server) > 0);
+    }
+
+    // Asked for a file whose file system does not say what it caches, a ring read it each time, on a thread of the kernel:
+    // every file of a container's image
+    [RingsFact]
+    public void What_was_read_lately_is_taken_as_cached_where_the_file_system_does_not_say()
+    {
+        string path = Path.Combine("/dev/shm", Path.GetFileName(_directory));
+        if (!Directory.Exists("/dev/shm"))
+            return;
+        _elsewhere = path;
+        const int Size = 1_000_000;
+        byte[] content = Wire.Bytes(Size), read = new byte[1000];
+        File.WriteAllBytes(path, content);
+        using var file = File.OpenHandle(path);
+        using var again = File.OpenHandle(path);
+        ulong identity = 0, same = 0;
+        Assert.False(SystemCache.Holds(file, ref identity, 0, Size));
+        Assert.Equal(-1, SystemCache.Read(file, ref identity, read, 0));
+        for (int at = 0; at < Size; at += 65_536)
+            SystemCache.WasRead(identity, at, Math.Min(65_536, Size - at), isLast: at + 65_536 >= Size);
+        Assert.True(SystemCache.Holds(file, ref identity, 0, Size));
+        Assert.True(SystemCache.Holds(again, ref same, 400_000, 600_000));
+        Assert.Equal(identity, same); // the file, not who opened it
+        Assert.Equal(1000, SystemCache.Read(again, ref same, read, 500_000));
+        Wire.Same(content[500_000..501_000], read);
+        Assert.Equal(1, SystemCache.Read(again, ref same, read, Size - 1));
+        Assert.Equal(0, SystemCache.Read(again, ref same, read, Size)); // the end of the file
+
+        string other = Make(content);
+        using var known = File.OpenHandle(other); // the disk's says it itself, or is mute as well
+        ulong its = 0;
+        SystemCache.Holds(known, ref its, 0, Size);
+        Assert.NotEqual(identity, its);
+    }
+
+    // A file system of a server, or of a program (NFS, FUSE), does not say what it caches either. Read on a ring's thread, a
+    // file of theirs would hold every connection of the ring until that server answers. /proc stands for them here
+    [RingsFact]
+    public void Nothing_is_taken_as_cached_where_a_read_may_wait_for_more_than_a_disk()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var file = File.OpenHandle("/proc/self/status");
+        ulong identity = 0;
+        Assert.False(SystemCache.Holds(file, ref identity, 0, 100));
+        Assert.Equal(SystemCache.Unknown, identity);
+        SystemCache.WasRead(identity, 0, 100, isLast: true);
+        Assert.False(SystemCache.Holds(file, ref identity, 0, 100));
+        Assert.Equal(-1, SystemCache.Read(file, ref identity, new byte[100], 0));
     }
 
     // A response goes on after a file, and the next ones after it, in order, on a connection that asks for all of them at once

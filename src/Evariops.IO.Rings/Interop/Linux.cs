@@ -82,6 +82,9 @@ internal struct IoVec
 internal struct statx_t
 {
     [FieldOffset(0)] public uint stx_mask;
+    [FieldOffset(32)] public ulong stx_ino;
+    [FieldOffset(136)] public uint stx_dev_major;
+    [FieldOffset(140)] public uint stx_dev_minor;
     [FieldOffset(152)] public uint stx_dio_mem_align;
     [FieldOffset(156)] public uint stx_dio_offset_align;
 }
@@ -312,6 +315,7 @@ internal static class Linux
     public const int ENOSYS = 38;
     public const int ENODATA = 61;
     public const int ETIME = 62;
+    public const int EOPNOTSUPP = 95;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
     public const int ENOBUFS = 105;
@@ -402,9 +406,23 @@ internal static class Linux
 
     public const int AT_EMPTY_PATH = 0x1000;
     public const uint STATX_DIOALIGN = 0x2000;
+    public const uint STATX_INO = 0x100;
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
+
+    public const long OVERLAYFS_SUPER_MAGIC = 0x794c7630;
+    public const long TMPFS_MAGIC = 0x01021994;
+
+    [DllImport(Libc)]
+    private static extern unsafe int fstatfs(int fd, long* buffer);
+
+    /// <summary>The kind of file system the file is on (the *_MAGIC above), or -1.</summary>
+    public static unsafe long FileSystemOf(int fd)
+    {
+        long* buffer = stackalloc long[32]; // struct statfs: 120 bytes, of which the first word tells
+        return fstatfs(fd, buffer) == 0 ? buffer[0] : -1;
+    }
 
     private const int F_GETFL = 3;
     private const int F_SETFL = 4;
