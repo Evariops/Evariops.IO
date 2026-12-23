@@ -111,8 +111,12 @@ internal sealed partial class RingThread
                 {
                     if (_slotWaits.Count + _bufferWaits.Count > 0)
                         StartWaiting();
-                    if (_engine.Unsubmitted >= _submitBatch)
+                    // A ring that always has something else to run never reaches its sleep, which submits: what is built goes
+                    // after a few turns (a flow that yields in a loop, or code posted without end, held every read of its ring)
+                    if (_engine.Unsubmitted >= _submitBatch || (_engine.Unsubmitted > 0 && ++_turnsUnsubmitted >= TurnsBeforeSubmit))
                         Submit();
+                    if (_stopping && !_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
+                        Abandon(); // it may never be idle
                     continue;
                 }
 
@@ -247,8 +251,12 @@ internal sealed partial class RingThread
             Submit();
     }
 
+    private const int TurnsBeforeSubmit = 8;
+    private int _turnsUnsubmitted; // turns that went on with operations built and not submitted
+
     private void Submit()
     {
+        _turnsUnsubmitted = 0;
         Submits++;
         _engine.Submit();
     }

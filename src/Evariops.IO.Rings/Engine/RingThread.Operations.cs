@@ -219,6 +219,12 @@ internal sealed partial class RingThread
             return Outcome.Started;
         }
 
+        if (_abandoned) // code that lives on this ring and goes on issuing operations kept a stopped pool alive
+        {
+            Finish(op, IoOp.StatusPoolDisposed, 0);
+            return Outcome.Started;
+        }
+
         if (op.Kind is OpKind.Write or OpKind.WriteGather && op.File!.IsBeingCut && MustWaitForCut(op.File))
             return Outcome.NoSlot; // waits here, as for a slot
 

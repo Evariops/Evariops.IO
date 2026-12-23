@@ -38,6 +38,9 @@ internal sealed partial class RingThread
         return ran;
     }
 
+    /// <summary>Ring thread: an alarm waits to be run.</summary>
+    private bool AlarmDue => _alarms[0].Deadline <= Stopwatch.GetTimestamp();
+
     /// <summary>Ring thread, about to sleep: how long until the next alarm still armed, 0 if it is due, long.MaxValue without one.</summary>
     private long NanosecondsToAlarm(long now)
     {

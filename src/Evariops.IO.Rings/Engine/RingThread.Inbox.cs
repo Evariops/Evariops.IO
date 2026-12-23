@@ -85,14 +85,16 @@ internal sealed partial class RingThread
     private bool DrainInbox()
     {
         int budget = 1024;
-        bool any = false;
+        bool any = false, taken = false;
         while (budget-- > 0)
         {
             RingWorkItem? item = _inboxBatch;
             if (item is null)
             {
-                if (Volatile.Read(ref _shared.InboxHead) is null)
+                // Once per turn: what these items post waits for the next one, after the completions and the alarms
+                if (taken || Volatile.Read(ref _shared.InboxHead) is null)
                     break;
+                taken = true;
                 item = TakeInbox();
             }
 

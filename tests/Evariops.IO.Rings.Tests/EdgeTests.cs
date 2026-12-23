@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -512,6 +513,82 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, memory.Memory); });
         Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, 4096); });
         Assert.Throws<ObjectDisposedException>(() => { _ = pool.Run(() => new ValueTask<int>(1)); });
+    }
+
+    // ---- A ring that always has something else to run -----------------------------------------------------
+
+    // Operations are submitted when the ring has nothing left to run. A flow that yields in a loop always leaves it
+    // something: no read of its ring reached the device before the flow ended.
+    [Fact]
+    public async Task A_flow_that_yields_in_a_loop_does_not_hold_the_reads_of_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool stop = false;
+        Task busy = pool.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+                await Task.Yield();
+        });
+        Task<int> read = pool.Run(async () => await file.ReadAsync(3 * 4096, memory.Memory));
+        try
+        {
+            Assert.Equal(4096, await read.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(3, memory.Memory.Span[0]);
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            await busy;
+        }
+    }
+
+    // A chain of direct calls never goes back to the loop of its ring, which runs the alarms: set for 20 ms, one rang when
+    // the chain ended.
+    [Fact]
+    public async Task An_alarm_rings_at_its_time_beside_a_chain_of_direct_calls()
+    {
+        // A direct call however long the machine takes for it: a runner under load ended the chain by itself
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, DirectSlowMicroseconds = 1_000_000 });
+        using RingFile file = RingFile.Open(NewBlockFile(1), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool rang = false;
+        bool inTime = await pool.Run(async () =>
+        {
+            long start = Stopwatch.GetTimestamp();
+            Assert.NotNull(RingAlarm.TrySet(TimeSpan.FromMilliseconds(20), _ => rang = true));
+            while (!rang && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(3))
+                await file.ReadAsync(0, memory.Memory);
+            return rang;
+        });
+        Assert.True(inTime, "the alarm waited for the end of the chain");
+    }
+
+    // Code that lives on a ring and reads in a loop kept a stopped pool alive: its reads were served for ever, and the
+    // disposal gave up after 5 seconds with a TimeoutException.
+    [Fact]
+    public async Task Disposing_a_pool_ends_the_code_that_reads_in_a_loop_on_its_ring()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(1), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool stop = false;
+        Task loop = pool.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+                await file.ReadAsync(0, memory.Memory);
+        });
+        await Task.Delay(100); // the loop runs
+        try
+        {
+            await pool.DisposeAsync().AsTask().WaitAsync(Eventually.Guard);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => loop.WaitAsync(Eventually.Guard));
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+        }
     }
 
     // ---- R8: disposing a pool whose device does not answer ---------------------------------------------

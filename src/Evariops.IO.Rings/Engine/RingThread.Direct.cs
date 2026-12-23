@@ -19,6 +19,9 @@ internal sealed partial class RingThread
         if (op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (linux && op.Kind == OpKind.Flush))
             || Volatile.Read(ref _shared.UnconsumedDirect) != 0 || !InboxEmpty)
             return false;
+        // Back to the loop, which a chain of direct calls never reaches: a pool that stops, an alarm whose time has come
+        if (_stopping || (_alarmCount > 0 && AlarmDue))
+            return false;
         if (_directOffUntil != 0 && Stopwatch.GetTimestamp() < _directOffUntil)
             return false;
         nint handle = op.File!.DirectHandleFor(this, op.WriteThrough); // opens the file object the first time
