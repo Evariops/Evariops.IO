@@ -68,6 +68,7 @@ internal sealed partial class RingThread
                 Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
 
+            RunDue(); // RingThread.Requests: from here on, nothing of this batch is in the middle of anything
             if (_deferredCount > 0)
                 RunDeferred(); // RingThread.Streams
             ReceiveBuffers?.Refill();

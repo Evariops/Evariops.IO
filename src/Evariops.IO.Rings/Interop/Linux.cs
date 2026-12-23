@@ -277,6 +277,24 @@ internal static class Linux
         unsafe { WriteIgnoringErrno(fd, (nint)(&one), sizeof(ulong)); }
     }
 
+    [DllImport(Libc, SetLastError = true)]
+    private static extern nint read(int fd, nint buffer, nuint count);
+
+    /// <summary>Waits in the kernel until an eventfd's counter is not 0, and puts it back to 0; false when it can no longer be read.</summary>
+    public static bool AwaitEventFd(int fd)
+    {
+        ulong count;
+        while (true)
+        {
+            nint got;
+            unsafe { got = read(fd, (nint)(&count), sizeof(ulong)); }
+            if (got == sizeof(ulong))
+                return true;
+            if (got >= 0 || Marshal.GetLastPInvokeError() != EINTR)
+                return false;
+        }
+    }
+
     // ---- errno ----------------------------------------------------------------------------------
 
     public const int EPERM = 1;

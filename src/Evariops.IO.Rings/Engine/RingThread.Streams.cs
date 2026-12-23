@@ -148,13 +148,13 @@ internal sealed partial class RingThread
     }
 
     // ---- The code of the application that a stream resumes -----------------------------------------------
-    // It runs on the ring, without the ring's context, while its pieces are short. One that held the ring (it blocked, or
+    // It runs on the ring (RingThread.Requests) while its pieces are short. One that held the ring (it blocked, or
     // computed for long) sends the code of every stream of the ring to the thread pool for a hundred times as long: whatever
     // the application does, a ring loses a hundredth of its time to it, and otherwise serves as a transport that always
     // resumes on the pool. The backoff is the ring's and not an async method's (RingThread.NoteOverrun): the method a
     // stream resumes is its server's loop, the same for every request.
 
-    private long _streamCodeAfter; // no code of a stream runs on this ring before that time (0: it may)
+    private long _streamCodeAfter; // no code of a stream runs on this ring before that time (0: it may); written by the ring, a hint elsewhere
     private long _qualifiedHold;   // the last hold NoteHold judged to be its code's
 
     /// <summary>Pieces of a stream's code that held the ring and suspended it for the others (ring thread; read by diagnostics).</summary>
@@ -176,21 +176,14 @@ internal sealed partial class RingThread
         return true;
     }
 
-    /// <summary>Ring thread, after <see cref="TakesStreamCode"/> said yes: runs the code that waited for a stream.</summary>
-    internal void RunStreamCode(Action<object?> continuation, object? state)
-    {
-        _qualifiedHold = 0;
-        long since = EnterCode(state);
-        SynchronizationContext.SetSynchronizationContext(null);
-        continuation(state);
-        SynchronizationContext.SetSynchronizationContext(_context);
-        LeaveCode(since);
-        if (_qualifiedHold != 0)
-        {
-            StreamHolds++;
-            _streamCodeAfter = _codeStamp + _qualifiedHold * _inlineBackoff;
-        }
-    }
+    /// <summary>
+    /// Any thread: whether code posted to the ring for a stream would run there soon, as far as one can tell. Not while a
+    /// piece holds it: that one may wait for this very code in a way that nobody is told of (a loop on Thread.Sleep).
+    /// </summary>
+    internal bool MayTakeCode => Volatile.Read(ref _streamCodeAfter) is var after && (after == 0 || Stopwatch.GetTimestamp() >= after) && !IsHeld;
+
+    /// <summary>Ring thread, after <see cref="TakesStreamCode"/> said yes: the code that waited for a stream goes on here, once the batch is handled.</summary>
+    internal void RunStreamCode(Action<object?> continuation, object? state) => RunSoon(continuation, state, request: false);
 
     private static readonly long s_soon = Stopwatch.Frequency / 20_000; // 50 us
     private const int Crowded = 3 * 16;

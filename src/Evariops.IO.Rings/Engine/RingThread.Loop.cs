@@ -105,6 +105,7 @@ internal sealed partial class RingThread
                     progress |= FireAlarms(); // RingThread.Alarms
                 if (_slotWaits.Count + _bufferWaits.Count > 0)
                     StartWaiting();
+                progress |= RunDue(); // RingThread.Requests
                 if (_deferredCount > 0)
                 {
                     RunDeferred(); // RingThread.Streams
@@ -170,6 +171,7 @@ internal sealed partial class RingThread
         finally
         {
             DropAlarms(); // a ring that stopped runs none
+            _attendant?.End(); // RingThread.Requests
             _engine.Dispose();
             if (_engine.SlabReleasable)
                 ReceiveBuffers?.Free(); // otherwise the kernel may still read it

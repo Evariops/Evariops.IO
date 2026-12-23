@@ -75,6 +75,7 @@ namespace Microsoft.AspNetCore.Hosting
                 // Kestrel asks the factories in turn, the last registered first, whether they take an address
                 services.TryAddEnumerable(ServiceDescriptor.Singleton<IConnectionListenerFactory, SocketTransportFactory>());
                 services.TryAddEnumerable(ServiceDescriptor.Singleton<IConnectionListenerFactory, RingTransportFactory>());
+                services.TryAddEnumerable(ServiceDescriptor.Singleton<IStartupFilter, RingRequests>());
                 if (configure is not null)
                     services.Configure(configure);
             });
