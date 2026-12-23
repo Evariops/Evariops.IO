@@ -36,7 +36,8 @@ public class ConnectionTests
         {
             var pool = new RingPool(new RingPoolOptions { Rings = 1 });
             IConnectionListener listener = await Listen(pool, configure);
-            var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            // Of IPv4, as the listener: where the machine has IPv6, a socket of no given family gives its own address as ::ffff:127.0.0.1
+            var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
             await client.ConnectAsync(listener.EndPoint);
             ConnectionContext? server = await listener.AcceptAsync().AsTask().WaitAsync(Guard);
             return new Pair { Pool = pool, Listener = listener, Server = server!, Client = client };
