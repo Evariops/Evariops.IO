@@ -107,8 +107,10 @@ the cheapest to the rarest case:
   Nor are a compilation on the ring's thread (the first call of a method) and, on Linux, the time the thread waited
   for a processor (its schedstat run delay: preempted on an overloaded host, or stopped by a CPU quota until the next
   period): taken off strictly, a continuation whose remainder is under 400 µs is no overrun. Under a quota of two
-  processors, 16 rings stopped for 40 to 81 ms by the quota marked as faulty a method that only loops. Windows has
-  no such counter for a thread: there a preempted continuation still looks like its code.
+  processors, 16 rings stopped for 40 to 81 ms by the quota marked as faulty a method that only loops. The kernel
+  counts a wait once it has ended: for a ring that still waits, the time it did not run is taken off too. What remains
+  under a quota is a ring that waits for a lock whose owner the quota has stopped. Windows has no such counter for a
+  thread: there a preempted continuation still looks like its code.
 - **A block** (more than 25 ms) puts the continuation's async method in a table every ring reads (`FaultyCode`: the
   type of its state machine box, nothing read from the code): every ring hands that method over for a hundred times
   the block, and keeps running the rest inline. Shorter overruns stay the ring's: under a healthy load, preemptions
@@ -230,8 +232,8 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   requests twice as large each time the consumer waits (up to 4 x 4 MiB). A fast consumer reaches the device's
   ceiling at 56 µs of CPU per MiB; a slow one keeps 256 KiB in flight. A range of at most 1 MiB is read in one
   request: a small file read whole took five requests in sequence before (1 MiB files, 1 caller: 2.1K to 2.6K files
-  per second). Scan windows are cached: those that have
-  just served, and 40 MiB at most once they have not for a second.
+  per second). Scan windows are cached: those that have just served, and 40 MiB at most once they have not for a
+  second.
 - **`RingWriter`** writes behind in 1 MiB buffers spread over 2 rings. On Windows, BitLocker encrypts on the
   submitting thread, which makes a single ring the bottleneck of a fast device (1, 2 and 4 rings: 9.6, 11.0 and
   11.7 GB/s).

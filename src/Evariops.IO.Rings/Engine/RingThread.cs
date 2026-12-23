@@ -111,8 +111,11 @@ internal sealed partial class RingThread
         [FieldOffset(128)] public RingWorkItem? InboxHead;
 
         // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
-        // first: a hold is qualified against it (RingThread.Held)
+        // first: a hold is qualified against it (RingThread.Held). With it, the time the thread had run and when that was:
+        // a wait that has not ended yet is what is missing between them.
         [FieldOffset(208)] public long WaitedAtSample;
+        [FieldOffset(232)] public long RanAtSample;
+        [FieldOffset(240)] public long SampledAt;
 
         // Linux, adaptive rings: the same run delay and the times the thread got a processor, as of the 10 ms sample only
         // (a pair from one read: RingPool.Regulate divides one by the other), -1 before the first

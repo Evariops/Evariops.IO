@@ -818,7 +818,9 @@ public sealed class RingPool : IAsyncDisposable
             // Nor while its thread waited for a processor (Linux: a CPU quota, an overloaded host): under a quota of two
             // processors, 16 rings stopped for 40 to 80 ms by the quota looked held by the code they ran
             held -= ring.WaitedSinceSample();
-            if (held < threshold)
+            // Its turns again, after its wait: this thread may have been stopped by the same quota since it read them. The
+            // ring that went on meanwhile counts its waits from a new sample, and looked held for the time both were stopped.
+            if (held < threshold || Volatile.Read(ref ring.Turns) + Volatile.Read(ref ring.DirectOps) != turns)
                 return;
         }
         if (held >= RingThread.BypassTicks)

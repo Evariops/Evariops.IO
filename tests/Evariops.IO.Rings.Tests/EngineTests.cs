@@ -573,14 +573,29 @@ public sealed class EngineTests : IAsyncLifetime
     public void A_threads_run_delay_comes_with_the_times_it_got_a_processor()
     {
         int tid = Interop.Linux.gettid();
-        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long slices);
+        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long ran, out long slices);
         Assert.True(waited >= 0, $"run delay {waited}");
         Assert.True(slices >= 1, $"slices {slices}");
+        Assert.True(ran > 0, $"ran {ran}");
+        Assert.True(Interop.Linux.IsRunnable(tid));
         Assert.True(Interop.Linux.RunDelayNanoseconds(tid) >= waited);
         for (int i = 0; i < 3; i++)
             Thread.Sleep(1);
-        Interop.Linux.RunDelayNanoseconds(tid, out long later);
+        Interop.Linux.RunDelayNanoseconds(tid, out _, out long later);
         Assert.True(later >= slices + 3, $"slices {slices} then {later}");
+
+        int sleeper = 0;
+        using var release = new ManualResetEventSlim();
+        var thread = new Thread(() =>
+        {
+            Volatile.Write(ref sleeper, Interop.Linux.gettid());
+            release.Wait();
+        });
+        thread.Start();
+        bool slept = SpinWait.SpinUntil(() => Volatile.Read(ref sleeper) is var id && id != 0 && !Interop.Linux.IsRunnable(id), TimeSpan.FromSeconds(10));
+        release.Set();
+        thread.Join();
+        Assert.True(slept, "a thread that waits for an event looks runnable");
     }
 
     [WindowsFact]

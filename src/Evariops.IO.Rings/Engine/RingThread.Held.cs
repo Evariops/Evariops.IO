@@ -25,6 +25,7 @@ internal sealed partial class RingThread
     private long _pieceStart;         // ring thread: when the piece running now started (moved by the library's own slow work, ExcludeFromCode)
     internal long Holds;              // ring thread: pieces of ring code that held this ring longer than s_holdTicks (collections excluded)
     internal long HeldTicks;          // ring thread: the time they held it
+    private long _waitUsedUp;         // ring thread, Linux: its wait for a processor (ns) that excused a hold already
     private TimeSpan _pausedAtRegulate; // ring thread: the collector's total pause time at the last regulation (a few turns ago at most)
     private TimeSpan _compiledAtRegulate; // ring thread: the time this thread spent compiling, at the last regulation
 
@@ -59,16 +60,26 @@ internal sealed partial class RingThread
 
     private static long NanosecondsToTicks(long nanoseconds) => (long)(nanoseconds * (Stopwatch.Frequency / 1e9));
 
-    /// <summary>Ring thread, Linux: the time it waited for a processor since its last sample, which moves to now.</summary>
+    /// <summary>Ring thread, Linux: the time it waited for a processor since its last sample, or since it was last asked.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private long UseUpWaited()
     {
+        long at = Math.Max(_shared.WaitedAtSample, _waitUsedUp);
         long now = Linux.RunDelayNanoseconds(_tid);
-        if (now < 0)
+        if (at < 0 || now < 0)
             return 0;
-        long at = Volatile.Read(ref _shared.WaitedAtSample);
-        Volatile.Write(ref _shared.WaitedAtSample, now);
-        return at >= 0 && now > at ? NanosecondsToTicks(now - at) : 0;
+        _waitUsedUp = now; // the sample stays: a ring that looks at this one in the same turn needs all it has waited since
+        return NanosecondsToTicks(now - at);
+    }
+
+    /// <summary>Ring thread, Linux: the time it has waited for a processor so far (-1: unknown), kept for whoever looks at this ring.</summary>
+    private long SampleWait(out long slices)
+    {
+        long waited = Linux.RunDelayNanoseconds(_tid, out long ran, out slices);
+        Volatile.Write(ref _shared.WaitedAtSample, waited);
+        Volatile.Write(ref _shared.RanAtSample, ran);
+        Volatile.Write(ref _shared.SampledAt, Stopwatch.GetTimestamp());
+        return waited;
     }
 
     /// <summary>
@@ -84,9 +95,15 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private long WaitedSinceSample(int tid)
     {
-        long at = Volatile.Read(ref _shared.WaitedAtSample);
-        long now = Linux.RunDelayNanoseconds(tid);
-        return at >= 0 && now > at ? NanosecondsToTicks(now - at) : 0;
+        long at = Volatile.Read(ref _shared.WaitedAtSample), ranAt = Volatile.Read(ref _shared.RanAtSample), sampledAt = Volatile.Read(ref _shared.SampledAt);
+        long now = Linux.RunDelayNanoseconds(tid, out long ran, out _);
+        if (at < 0 || now < 0)
+            return 0;
+        // The kernel counts a wait when it ends. When a quota's period begins, the ring that looks may run again before the
+        // one it looks at, which waits still: 75 ms that no counter showed, one time in four. A thread that is runnable and
+        // has not run has waited, whether that is counted yet or not.
+        long waited = NanosecondsToTicks(now - at);
+        return Linux.IsRunnable(tid) ? Math.Max(waited, Stopwatch.GetTimestamp() - sampledAt - NanosecondsToTicks(ran - ranAt)) : waited;
     }
 
     /// <summary>
@@ -197,6 +214,8 @@ internal sealed partial class RingThread
         long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
         if (held > ReportTicks)
             held -= WaitedSinceSample();
+        if (Volatile.Read(ref _shared.HeldSince) != since)
+            return; // the piece returned meanwhile, and was judged there
         if (held > ReportTicks && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
             ReportHold(since, now, ongoing: true);
     }

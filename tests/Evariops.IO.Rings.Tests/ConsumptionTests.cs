@@ -854,7 +854,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [LinuxFact]
     public async Task In_the_adaptive_mode_a_continuation_kept_from_the_processor_is_charged_only_its_own_time()
     {
-        int cpu = Environment.ProcessorCount - 1;
+        int cpu = LastProcessor();
         bool stop = false;
         using var started = new CountdownEvent(5);
         var hogs = Enumerable.Range(0, 5).Select(_ => new Thread(() =>
@@ -925,15 +925,22 @@ public sealed class ConsumptionTests : IAsyncLifetime
         public long Nanoseconds;
     }
 
+    /// <summary>The last processor this thread may run on: a container may have been given others than the first ones.</summary>
+    internal static int LastProcessor()
+    {
+        Assert.Equal(0, sched_getaffinity(0, sizeof(ulong), out ulong mask));
+        return 63 - System.Numerics.BitOperations.LeadingZeroCount(mask);
+    }
+
     /// <summary>The calling thread on processor <paramref name="cpu"/> only; its mask before, in <paramref name="previous"/>.</summary>
-    private static void Pin(int cpu, out ulong previous)
+    internal static void Pin(int cpu, out ulong previous)
     {
         Assert.Equal(0, sched_getaffinity(0, sizeof(ulong), out previous));
         ulong mask = 1UL << cpu;
         Assert.Equal(0, sched_setaffinity(0, sizeof(ulong), ref mask));
     }
 
-    private static void Restore(ulong mask) => sched_setaffinity(0, sizeof(ulong), ref mask);
+    internal static void Restore(ulong mask) => sched_setaffinity(0, sizeof(ulong), ref mask);
 
     private static long ThreadCpuNanoseconds() =>
         clock_gettime(3, out TimeSpec t) == 0 ? t.Seconds * 1_000_000_000 + t.Nanoseconds : 0; // CLOCK_THREAD_CPUTIME_ID

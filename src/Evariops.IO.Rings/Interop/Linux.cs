@@ -378,48 +378,62 @@ internal static class Linux
     /// <summary>
     /// The time thread <paramref name="tid"/> of this process has spent runnable but not running, in nanoseconds (the
     /// second field of /proc/self/task/tid/schedstat: waiting for a processor, the cgroup's CPU quota included), or -1.
-    /// Any thread; three system calls, no allocation.
+    /// A wait is counted once it has ended (<see cref="IsRunnable"/>). Any thread; three system calls, no allocation.
     /// </summary>
-    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _);
+    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _, out _);
 
     /// <summary>
-    /// <see cref="RunDelayNanoseconds(int)"/>, and in <paramref name="slices"/> the times the thread got a processor (the
-    /// third field: each ends one of those waits), or -1.
+    /// <see cref="RunDelayNanoseconds(int)"/>, with <paramref name="ran"/>, the time the thread has run (the first field, in
+    /// nanoseconds), and <paramref name="slices"/>, the times it got a processor (the third: each ends one of those
+    /// waits). -1 when unknown.
     /// </summary>
-    public static long RunDelayNanoseconds(int tid, out long slices)
+    public static long RunDelayNanoseconds(int tid, out long ran, out long slices)
     {
-        slices = -1;
+        ran = slices = -1;
+        Span<byte> text = stackalloc byte[96];
+        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/schedstat\0"u8, text)];
+        if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long run, out int parsed) || fields.Length <= parsed + 1)
+            return -1;
+        fields = fields[(parsed + 1)..];
+        if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long waited, out parsed))
+            return -1;
+        ran = run;
+        if (fields.Length > parsed + 1 && System.Buffers.Text.Utf8Parser.TryParse(fields[(parsed + 1)..], out long count, out _))
+            slices = count;
+        return waited;
+    }
+
+    /// <summary>
+    /// Whether thread <paramref name="tid"/> of this process runs or waits for a processor now, rather than for something
+    /// else (the state of /proc/self/task/tid/stat). Any thread; three system calls, no allocation.
+    /// </summary>
+    public static bool IsRunnable(int tid)
+    {
+        Span<byte> text = stackalloc byte[64]; // "tid (name) S": a name has 15 characters at most
+        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/stat\0"u8, text)];
+        int name = fields.LastIndexOf((byte)')');
+        return name >= 0 && fields.Length > name + 2 && fields[name + 2] == (byte)'R';
+    }
+
+    /// <summary>Reads the start of /proc/self/task/tid<paramref name="file"/>. Returns the bytes read, 0 on failure.</summary>
+    private static unsafe int ReadOfThread(int tid, ReadOnlySpan<byte> file, Span<byte> text)
+    {
         Span<byte> path = stackalloc byte[48];
         "/proc/self/task/"u8.CopyTo(path);
         int length = 16;
         if (!tid.TryFormat(path[length..], out int digits, provider: System.Globalization.CultureInfo.InvariantCulture))
-            return -1;
-        length += digits;
-        "/schedstat\0"u8.CopyTo(path[length..]);
-        Span<byte> text = stackalloc byte[96];
+            return 0;
+        file.CopyTo(path[(length + digits)..]);
+        int fd;
+        fixed (byte* p = path)
+            fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            return 0;
         nint read;
-        unsafe
-        {
-            int fd;
-            fixed (byte* p = path)
-                fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
-            if (fd < 0)
-                return -1;
-            fixed (byte* t = text)
-                read = ReadInto(fd, t, (nuint)text.Length);
-            close(fd);
-        }
-
-        if (read <= 0)
-            return -1;
-        ReadOnlySpan<byte> fields = text[..(int)read];
-        int space = fields.IndexOf((byte)' ');
-        if (space <= 0 || !System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out int parsed))
-            return -1;
-        ReadOnlySpan<byte> rest = fields[(space + 1 + parsed)..];
-        if (rest.Length > 1 && rest[0] == (byte)' ' && System.Buffers.Text.Utf8Parser.TryParse(rest[1..], out long count, out _))
-            slices = count;
-        return waited;
+        fixed (byte* t = text)
+            read = ReadInto(fd, t, (nuint)text.Length);
+        close(fd);
+        return Math.Max(0, (int)read);
     }
 
     public const int PRIO_PROCESS = 0;

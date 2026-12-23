@@ -958,7 +958,8 @@ public sealed class HeldRingTests : IAsyncLifetime
         Assert.True(statistics.RingCodeHoldReports == warmReports, $"reported ({warmReports} while warming up): {reports}");
         Assert.True(warmUp <= 10, $"{warmUp} holds while two rings warmed up (compiling their first pieces)");
         Assert.True(statistics.RingCodeHolds - warmUp <= 4, $"{statistics.RingCodeHolds - warmUp} holds of 4,000 pieces of warm code that never blocks (a preemption or an interrupt may count a few)");
-        Assert.Equal(0, statistics.HeldCodeRings);
+        // The piece that ended the reads may be there still, its thread preempted by this one (seen on one processor)
+        Assert.True(await Eventually.Until(() => pool.GetStatistics().HeldCodeRings == 0), "a code ring still held");
     }
 
     [Fact]
@@ -1423,6 +1424,75 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         lock (listener.Held)
             reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
         Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported ({flows} flows): {reports}");
+    }
+
+    // Linux: a ring kept from the processor for tens of milliseconds, by a CPU quota or by other threads, is not held by the
+    // code it runs. The kernel counts such a wait once it has ended: a ring that looked meanwhile saw no wait, reported the
+    // other one held and sent its callers elsewhere.
+    [LinuxFact]
+    public async Task A_ring_that_waits_for_a_processor_is_not_reported_while_it_waits()
+    {
+        int cpu = ConsumptionTests.LastProcessor();
+        bool stop = false;
+        using var started = new CountdownEvent(6);
+        var hogs = Enumerable.Range(0, 6).Select(_ => new Thread(() =>
+        {
+            ConsumptionTests.Pin(cpu, out ulong _);
+            started.Signal();
+            while (!Volatile.Read(ref stop))
+            {
+            }
+        }) { IsBackground = true }).ToArray();
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+        long before = Volatile.Read(ref pool.ServiceRingHoldReports), longest = 0;
+        var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task watcher = Watcher(pool, file, window.Task);
+        try
+        {
+            Array.ForEach(hogs, hog => hog.Start());
+            Assert.True(started.Wait(Eventually.Guard));
+            await (await OnAServiceRing(Loops)).WaitAsync(Eventually.Guard);
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            Array.ForEach(hogs, hog => hog.Join());
+            window.SetResult();
+        }
+
+        await watcher;
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}")) + " | " + string.Join(" ; ", listener.Details);
+        Assert.True(TimeSpan.FromTicks(longest).TotalMilliseconds > 50, $"precondition: the ring waited {TimeSpan.FromTicks(longest).TotalMilliseconds:F0} ms at most");
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+
+        async Task Loops(Func<bool> take)
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            if (RingThread.Current is not { IsCodeRing: false } || !take())
+                return;
+            // A small part of a processor that seven threads share: it waits for some hundreds of milliseconds, then runs now and then
+            Interop.Linux.setpriority(Interop.Linux.PRIO_PROCESS, (uint)Interop.Linux.gettid(), 10);
+            ConsumptionTests.Pin(cpu, out ulong previous);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan last = default, most = default;
+            while (last < TimeSpan.FromMilliseconds(600))
+            {
+                TimeSpan now = clock.Elapsed;
+                most = now - last > most ? now - last : most;
+                last = now;
+            }
+
+            ConsumptionTests.Restore(previous);
+            Volatile.Write(ref longest, most.Ticks);
+        }
     }
 
     // A flow alone on its ring: each read is a direct call of the ring, issued by the continuation of the previous one,
