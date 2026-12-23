@@ -55,6 +55,8 @@ internal sealed partial class RingThread
     private long _shedRunSeen;
     private long _shedProgressStamp;
     private bool _poolStalled;
+    private bool _stallLooked; // since the thread pool last started something this ring handed over, it was looked at once
+    private long _stallPaused; // the collector's total pause time at that look (RingPool.PausedTicks)
 
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
     private static readonly int DirectAfter = Tuning.DirectAfter; // consecutive operations issued on an empty ring before going direct (4)

@@ -1237,6 +1237,133 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(after < 300, $"resumed {after:N0} ms after its registration ({mode})");
     }
 
+    // A drainer runs callers' code. One that blocks waits, if what it waits for is behind it, for good: the drainers were
+    // all lost that way, one per processor, and with them every continuation of the process, long after the thread pool
+    // had recovered. What a drainer took and has not run goes to the next one now, and to the thread pool without one.
+    [Fact]
+    public async Task Code_that_blocks_its_drainer_ends_once_the_thread_pool_recovers()
+    {
+        int flows = Environment.ProcessorCount * 4, ended = 0;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(flows), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(flows * 4096);
+        using (new StarvedThreadPool())
+        {
+            var starter = new Thread(() =>
+            {
+                for (int i = 0; i < flows; i++)
+                    _ = Flow(i);
+            });
+            starter.Start();
+            starter.Join();
+            Thread.Sleep(300 + 150 * Environment.ProcessorCount); // each drainer has started, and is blocked
+        }
+
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref ended) == flows), $"{ended} flows of {flows} ended");
+
+        async Task Flow(int i)
+        {
+            Memory<byte> page = memory.Memory.Slice(i * 4096, 4096);
+            await file.ReadAsync(i * 4096L, page).ConfigureAwait(false);
+#pragma warning disable xUnit1031, EVA1001 // the fault this test is about: a caller that blocks where it resumes
+            file.ReadAsync(0, page).AsTask().Wait();
+#pragma warning restore xUnit1031, EVA1001
+            Interlocked.Increment(ref ended);
+        }
+    }
+
+    // The wait before a drainer starts began again at each collection, for the pause may explain it: in a process that
+    // collects more often than the wait lasts (100 ms), it never ended, and a starved pool got no drainer.
+    [Fact]
+    public async Task A_starved_thread_pool_gets_a_drainer_however_often_the_process_collects()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(32), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var done = new ManualResetEventSlim();
+        bool stop = false;
+        int reads = 0;
+        var collector = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                GC.Collect(0);
+                Thread.Sleep(20);
+            }
+        }) { IsBackground = true };
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                collector.Start();
+                var starter = new Thread(() => _ = Flow());
+                starter.Start();
+                starter.Join();
+                Assert.True(done.Wait(TimeSpan.FromSeconds(10)), $"{reads} reads of 32 in 10 s");
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            collector.Join();
+        }
+
+        async Task Flow()
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                await file.ReadAsync(i * 4096L, memory.Memory).ConfigureAwait(false);
+                reads = i + 1;
+            }
+
+            done.Set();
+        }
+    }
+
+    // A drainer is started by a ring's thread. With no thread to be had (the pids limit of a container, which is also how a
+    // pool starves), the failure left on that thread and ended the process.
+    [Fact]
+    public async Task A_drainer_that_cannot_start_leaves_the_continuations_to_the_thread_pool()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var tried = new ManualResetEventSlim();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.DrainerStarting)
+                return;
+            tried.Set();
+            throw new OutOfMemoryException("Injected: no thread.");
+        };
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                var starter = new Thread(() => _ = Flow());
+                starter.Start();
+                starter.Join();
+                Assert.True(tried.Wait(Eventually.Guard), "no drainer was asked for");
+            }
+
+            await done.Task.WaitAsync(Eventually.Guard);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        Assert.Equal(3, memory.Memory.Span[0]);
+
+        async Task Flow()
+        {
+            for (int i = 0; i < 4; i++)
+                await file.ReadAsync(i * 4096L, memory.Memory).ConfigureAwait(false);
+            done.SetResult();
+        }
+    }
+
     /// <summary>
     /// Blocks every worker of the thread pool until disposed (nothing the test awaits meanwhile may need the pool),
     /// then waits until they are free again: a blocker left in the queue would start on a disposed gate.

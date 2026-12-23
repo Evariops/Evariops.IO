@@ -58,6 +58,10 @@ internal static class ThreadPoolHighPriority
 /// per logical processor at most) while rings still see their continuations wait: heavy or blocking continuations
 /// then run in parallel. Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like
 /// the thread pool.</para>
+/// <para>A drainer runs callers' code, which may block it, for good if what it waits for is behind it. So what a drainer
+/// took and has not run yet stays where the next one takes it, and when every drainer is blocked (or none can start: the
+/// process is at its limit of threads) what is kept goes back to the thread pool, where the continuations that follow go
+/// too until a drainer comes back: the library is then no worse than a starved pool, and recovers with it.</para>
 /// </remarks>
 internal static class PoolContinuations
 {
@@ -72,6 +76,9 @@ internal static class PoolContinuations
     private static readonly IPoolCarrier s_bottom = new Bottom();
 
     private static IPoolCarrier? s_head;                 // kept continuations: pushed by any thread, taken whole by a drainer
+    private static readonly IPoolCarrier?[] s_rests = new IPoolCarrier?[s_maxDrainers]; // what each drainer took and has not run yet
+    private static readonly int[] s_places = new int[s_maxDrainers]; // 1: taken by a drainer (its place in s_rests)
+    private static int s_stuck;                          // 1: no drainer serves, the thread pool gets everything
     private static int s_drainers;                       // drainers running: above 0, continuations are kept here
     private static long s_probeSent;                     // when the probe was queued (0: none is out)
     private static long s_probeLatency = long.MaxValue;  // how long the last probe waited for a worker (MaxValue: no verdict yet)
@@ -85,13 +92,18 @@ internal static class PoolContinuations
 
     public static void Queue(IPoolCarrier carrier)
     {
-        if (Volatile.Read(ref s_drainers) == 0 && !StillStarved)
+        if ((Volatile.Read(ref s_drainers) == 0 && !StillStarved) || Volatile.Read(ref s_stuck) != 0)
         {
             ThreadPoolHighPriority.Queue(carrier);
             return;
         }
 
         Keep(carrier);
+        if (Volatile.Read(ref s_stuck) != 0)
+        {
+            GiveBackToPool(); // said since: the thread that said it may have looked before this one was kept
+            return;
+        }
 
         // Against the last drainer leaving: it lowers the count (a full fence) before it takes what is left, and Keep
         // is a full fence before the count is read: one of the two sees the other. Seen gone, a drainer starts again
@@ -138,9 +150,17 @@ internal static class PoolContinuations
     /// The thread pool does not start what the rings hand over (a ring found it, or a continuation came while it still
     /// does not): a drainer, if there is none (<paramref name="another"/>: one more, if there is room; they do not keep up).
     /// </summary>
-    public static void Capture(bool another)
+    /// <param name="another">One more, beside those that run.</param>
+    /// <param name="stalled">A ring asks: nothing of what it handed over has started for a while.</param>
+    public static void Capture(bool another, bool stalled = false)
     {
         int drainers = Volatile.Read(ref s_drainers);
+        if (stalled && drainers >= s_maxDrainers)
+        {
+            Stuck(); // every drainer is there, and what is kept still waits: they are blocked by what they run
+            return;
+        }
+
         while (drainers < (another ? s_maxDrainers : 1))
         {
             int seen = Interlocked.CompareExchange(ref s_drainers, drainers + 1, drainers);
@@ -150,7 +170,19 @@ internal static class PoolContinuations
                     Volatile.Write(ref s_probeLatency, long.MaxValue); // a new episode: no verdict from an older one
                 Interlocked.Increment(ref Captures);
                 // The default stack and no ExecutionContext: it runs callers' continuations, as a thread-pool worker does
-                new Thread(Drain) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
+                try
+                {
+                    RaceWindow.At(RaceWindow.DrainerStarting);
+                    new Thread(Drain) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
+                }
+                catch (Exception)
+                {
+                    // No thread: the process is at its limit (the pids limit of a container), which is also how a pool
+                    // starves. Thrown here, on a ring's thread, it ended the process.
+                    Interlocked.Decrement(ref s_drainers);
+                    Stuck();
+                }
+
                 return;
             }
 
@@ -158,9 +190,48 @@ internal static class PoolContinuations
         }
     }
 
+    /// <summary>No drainer serves what is kept: the thread pool gets it, and what follows, until a drainer has run something.</summary>
+    private static void Stuck()
+    {
+        Interlocked.Exchange(ref s_stuck, 1); // before what is kept is taken: a carrier kept meanwhile sees it (Queue)
+        GiveBackToPool();
+    }
+
+    /// <summary>A drainer is here, not blocked: what follows is kept for it again.</summary>
+    private static void Serves()
+    {
+        if (Volatile.Read(ref s_stuck) != 0)
+            Volatile.Write(ref s_stuck, 0);
+    }
+
+    private static void GiveBackToPool()
+    {
+        GiveBack(Interlocked.Exchange(ref s_head, null)); // newest first: the pool's queue has no order to keep then
+        for (int i = 0; i < s_rests.Length; i++)
+            GiveBack(TakeRest(i));
+
+        static void GiveBack(IPoolCarrier? first)
+        {
+            while (first is not null && !ReferenceEquals(first, s_bottom))
+            {
+                IPoolCarrier next = first.NextCaptive!;
+                Interlocked.Exchange(ref first.NextCaptive, null);
+                ThreadPoolHighPriority.Queue(first);
+                first = next;
+            }
+        }
+    }
+
+    private static IPoolCarrier? TakeRest(int place) =>
+        Volatile.Read(ref s_rests[place]) is null ? null : Interlocked.Exchange(ref s_rests[place], null);
+
     /// <summary>A drainer thread, for as long as the thread pool is starved and continuations come.</summary>
     private static void Drain()
     {
+        int place = 0;
+        while (Interlocked.CompareExchange(ref s_places[place], 1, 0) != 0)
+            place = (place + 1) % s_places.Length; // one is free, or about to be: there are never more drainers than places
+
         // What the rings handed to the thread pool before one of them saw that it had stopped (the rings of every pool:
         // the thread pool is the process's): it would wait there for the next thread the pool creates
         foreach (RingPool pool in RingMetrics.LivePools)
@@ -172,15 +243,23 @@ internal static class PoolContinuations
             }
         }
 
+        // What the drainers before this one took and have not run: they may be blocked
+        for (int i = 0; i < s_rests.Length; i++)
+        {
+            if (TakeRest(i) is { } rest)
+                RunInOrder(rest, place);
+        }
+
         long dry = 0; // when it last found nothing (0: it just ran something)
         while (true)
         {
+            Serves();
             // Looked at before it is taken: an exchange on an empty stack would pull its line away from the rings
             // that push onto it, on every round of every drainer
             IPoolCarrier? batch = Volatile.Read(ref s_head) is null ? null : Interlocked.Exchange(ref s_head, null);
             if (batch is not null)
             {
-                if (Run(batch) >= Backlog)
+                if (Run(batch, place) >= Backlog)
                     Capture(another: true); // that many waited for one thread: they do not keep up
                 dry = 0;
             }
@@ -191,8 +270,17 @@ internal static class PoolContinuations
             bool leave = (batch is null && now - dry > s_lingerTicks) || PoolIsFine(now);
             if (leave)
             {
-                if (Interlocked.Decrement(ref s_drainers) == 0 && Interlocked.Exchange(ref s_head, null) is { } last)
-                    Run(last); // pushed before the count reached 0: nobody else would take them out of the stack
+                Volatile.Write(ref s_places[place], 0); // before the count: a drainer counted finds a place
+                if (Interlocked.Decrement(ref s_drainers) == 0 && Volatile.Read(ref s_head) is not null)
+                {
+                    // Pushed before the count reached 0: nobody else would take them out of the stack. Not run here: this
+                    // thread is no longer counted, and could be blocked by one with the others behind it.
+                    if (StillStarved)
+                        Capture(another: false);
+                    else
+                        GiveBackToPool();
+                }
+
                 return;
             }
 
@@ -204,7 +292,7 @@ internal static class PoolContinuations
     private const int Backlog = 64;
 
     /// <summary>Runs a batch, taken newest first, in the order it was handed over. Returns how many it held.</summary>
-    private static int Run(IPoolCarrier newest)
+    private static int Run(IPoolCarrier newest, int place)
     {
         // Reversed in place. Every link stays non-null meanwhile: these carriers are still "in the stack" for Keep.
         IPoolCarrier first = s_bottom;
@@ -218,15 +306,28 @@ internal static class PoolContinuations
         }
 
         Interlocked.Add(ref Drained, count);
+        RunInOrder(first, place);
+        return count;
+    }
+
+    /// <summary>Runs them one by one, those that follow left in the drainer's place meanwhile: another drainer takes them if this one is blocked.</summary>
+    private static void RunInOrder(IPoolCarrier first, int place)
+    {
         while (!ReferenceEquals(first, s_bottom))
         {
             IPoolCarrier next = first.NextCaptive!;
-            Volatile.Write(ref first.NextCaptive, null); // out of the stack, then looked at: a hand-over from now on pushes it again
+            if (!ReferenceEquals(next, s_bottom))
+                Interlocked.Exchange(ref s_rests[place], next);
+            // Out of the stack (a full fence), then looked at: a hand-over from now on pushes it again. With a plain write,
+            // still in this processor's store buffer when the carrier was looked at, a hand-over could see it linked and
+            // leave it here, and this thread see it empty: nobody ran the continuation.
+            Interlocked.Exchange(ref first.NextCaptive, null);
             first.Execute();
-            first = next;
+            Serves();
+            if (ReferenceEquals(next, s_bottom) || TakeRest(place) is not { } rest)
+                return;
+            first = rest;
         }
-
-        return count;
     }
 
     private sealed class Bottom : IPoolCarrier
