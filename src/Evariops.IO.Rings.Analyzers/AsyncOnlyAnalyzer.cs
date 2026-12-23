@@ -329,7 +329,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
     }
 
     /// <summary>The method awaits this local, or reads its completion: reading its result then is not a blocking wait.</summary>
-    private static bool CompletionObserved(IOperation root, ILocalSymbol local, CancellationToken cancellationToken)
+    private static bool CompletionObserved(IOperation root, ILocalSymbol local, CancellationToken cancellationToken, int depth = 0)
     {
         foreach (IOperation operation in root.Descendants())
         {
@@ -340,10 +340,36 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                 return true;
             if (IsAwaited(reference))
                 return true;
+            // Kept in another variable, alone or combined (Task both = Task.WhenAll(a, b)), and that one observed
+            if (depth < 4 && KeptIn(reference) is { } holder && !SymbolEqualityComparer.Default.Equals(holder, local)
+                && CompletionObserved(root, holder, cancellationToken, depth + 1))
+                return true;
         }
 
         return false;
     }
+
+    /// <summary>The variable that <paramref name="reference"/> goes into, as it is, wrapped or combined.</summary>
+    private static ILocalSymbol? KeptIn(IOperation reference)
+    {
+        for (IOperation? current = reference.Parent; current is not null; current = current.Parent)
+        {
+            switch (current)
+            {
+                case IVariableDeclaratorOperation declarator:
+                    return declarator.Symbol;
+                case ISimpleAssignmentOperation { Target: ILocalReferenceOperation target }:
+                    return target.Local;
+                case IInvocationOperation invocation when !IsWrapper(invocation.TargetMethod) && !IsWhenAll(invocation.TargetMethod):
+                case IPropertyReferenceOperation or IAnonymousFunctionOperation or IBlockOperation or IExpressionStatementOperation or IAwaitOperation:
+                    return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsWhenAll(IMethodSymbol method) => IsCombinator(method) && method.Name == "WhenAll";
 
     private static bool IsAwaited(IOperation reference)
     {

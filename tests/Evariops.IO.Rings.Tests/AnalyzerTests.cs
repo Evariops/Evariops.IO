@@ -25,6 +25,9 @@ public class AnalyzerTests
     [InlineData("Task.WaitAll(file.ReadAsync(0, memory).AsTask(), Task.CompletedTask);", "WaitAll")]
     [InlineData("Task.WhenAll(file.ReadAsync(0, memory).AsTask(), file.FlushAsync().AsTask()).Wait();", "Wait")]
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.FlushAsync().AsTask(); Task.WhenAll(a, b).GetAwaiter().GetResult();", "GetResult")]
+    // awaiting any of them says nothing of the others, nor does a variable nobody awaits
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); Task first = Task.WhenAny(a, Task.Delay(1)); await first; int n = a.Result;", "Result")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); Task both = Task.WhenAll(a, Task.Delay(1)); int n = a.Result;", "Result")]
     [InlineData("pool.Run(async () => { await file.FlushAsync(); }).Wait();", "Wait")]
     [InlineData("stream.DisposeAsync().AsTask().GetAwaiter().GetResult();", "GetResult")]
     // ring code's own methods: a RingTask is the library's, blocking on it holds a ring as well
@@ -43,6 +46,9 @@ public class AnalyzerTests
     [InlineData("await file.FlushAsync().ConfigureAwait(false);")]
     // the result of a task that was awaited, alone or with others, is there: reading it does not block
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); await Task.WhenAll(a, b); int n = a.Result + b.Result;")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); Task both = Task.WhenAll(a, b); await both; int n = a.Result + b.Result;")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); Task all; all = Task.WhenAll(a, Task.Delay(1)); await all.ConfigureAwait(false); int n = a.Result;")]
+    [InlineData("var pending = file.ReadAsync(0, memory); var task = pending.AsTask(); await task; int n = pending.Result;")]
     [InlineData("var pending = file.ReadAsync(0, memory).AsTask(); await pending.ConfigureAwait(false); int n = pending.Result;")]
     [InlineData("var pending = file.ReadAsync(0, memory); int n = pending.IsCompletedSuccessfully ? pending.Result : await pending;")]
     [InlineData("var pending = file.ReadAsync(0, memory).AsTask(); if (pending.IsCompleted) { int n = pending.GetAwaiter().GetResult(); }")]
