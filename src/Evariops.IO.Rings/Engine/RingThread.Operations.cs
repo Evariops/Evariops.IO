@@ -99,7 +99,12 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void WriteRest(IoOp op, int bytes)
     {
-        op.Advance(bytes);
+        if (!op.Advance(bytes))
+        {
+            Finish(op, unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, 0); // less than a page of a gather (Windows)
+            return;
+        }
+
         if (op.Direct)
         {
             op.Direct = false;

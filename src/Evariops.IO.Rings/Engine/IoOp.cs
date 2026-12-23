@@ -117,16 +117,23 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     public void UnpinPages() => _pages?.Unpin();
 
-    /// <summary>The first <paramref name="bytes"/> are written: the operation is the rest.</summary>
-    public void Advance(int bytes)
+    /// <summary>The first <paramref name="bytes"/> are written: the operation is the rest. False when it is still the whole.</summary>
+    public bool Advance(int bytes)
     {
+        if (Kind == OpKind.WriteGather)
+        {
+            bytes = _pages!.Skip(bytes);
+            Address = _pages.Address;
+        }
+        else
+        {
+            Address += bytes;
+        }
+
         Written += bytes;
         Offset += bytes;
         Length -= bytes;
-        if (Kind == OpKind.WriteGather)
-            Address = _pages!.Skip(bytes);
-        else
-            Address += bytes;
+        return bytes != 0;
     }
 
     /// <summary>The operation is the whole write again. Returns the bytes written in all, <paramref name="bytes"/> by the last call.</summary>

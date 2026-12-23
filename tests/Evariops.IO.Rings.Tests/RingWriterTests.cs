@@ -168,4 +168,60 @@ public sealed class RingWriterTests : IAsyncLifetime
         Assert.Throws<ArgumentOutOfRangeException>(() => writer.GetSpan(65_536).Length);
         Assert.True(writer.GetSpan(65_536 - 100).Length >= 65_536 - 100);
     }
+
+    // The writer had made the file longer than its data itself, and took what lay there for the data of others: it wanted
+    // to read it back, which this file does not allow, and its last bytes were never written.
+    [Theory]
+    [InlineData(FileAccess.Write)]
+    [InlineData(FileAccess.ReadWrite)]
+    public async Task A_writer_of_several_buffers_ends_where_its_data_does(FileAccess access)
+    {
+        string path = NewPath();
+        byte[] content = Content((3 << 20) + 100);
+        using (RingFile file = RingFile.Open(path, FileMode.CreateNew, access, pool: _pool))
+        {
+            RingWriter writer = file.CreateWriter();
+            await writer.WriteAsync(content);
+            await writer.CompleteAsync();
+            await writer.DisposeAsync();
+        }
+
+        Assert.True(File.ReadAllBytes(path).AsSpan().SequenceEqual(content));
+    }
+
+    // On Linux a writer makes the file longer ahead of its writes, and cuts it when it completes. It cannot in a closed
+    // file, and said nothing: the file ended with tens of megabytes of zeros.
+    [LinuxFact]
+    public async Task A_writer_whose_file_was_closed_says_that_its_end_was_not_set()
+    {
+        RingFile file = RingFile.Open(NewPath(), FileMode.CreateNew, FileAccess.ReadWrite, pool: _pool);
+        RingWriter writer = file.CreateWriter();
+        await writer.WriteAsync(Content(2 << 20)); // whole buffers: nothing is left to write
+        file.Dispose();
+        for (int i = 0; i < 2; i++)
+            await Assert.ThrowsAsync<ObjectDisposedException>(async () => await writer.CompleteAsync());
+        await writer.DisposeAsync();
+    }
+
+    // Thrown to the caller that filled the buffer, then forgotten: the completion succeeded without it.
+    [Fact]
+    public async Task A_buffer_that_was_refused_is_reported_by_the_completion_too()
+    {
+        RingFile file = RingFile.Open(NewContentFile(65_536), FileMode.Open, FileAccess.ReadWrite, pool: _pool);
+        RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096);
+        file.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await writer.WriteAsync(new byte[4096]));
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await writer.CompleteAsync());
+        await writer.DisposeAsync();
+    }
+
+    [Fact]
+    public void A_writer_that_cannot_start_keeps_no_memory()
+    {
+        RingFile file = RingFile.Open(NewPath(), FileMode.CreateNew, FileAccess.ReadWrite, pool: _pool);
+        file.Dispose();
+        long before = _pool.NativeBytes;
+        Assert.Throws<ObjectDisposedException>(() => file.CreateWriter());
+        Assert.Equal(before, _pool.NativeBytes);
+    }
 }

@@ -68,9 +68,21 @@ internal sealed class PageList
         Address = RawMemory.AddressOfPinned(segments);
     }
 
-    /// <summary>Linux: drops the first <paramref name="bytes"/>, written already. Returns the address of what is left.</summary>
-    public nint Skip(int bytes)
+    /// <summary>
+    /// Drops the first <paramref name="bytes"/>, written already, or fewer: on Windows an entry is a whole page, and the one
+    /// that was written in part is written again. <see cref="Address"/> is then what is left. Returns the bytes dropped.
+    /// </summary>
+    public int Skip(int bytes)
     {
+        if (!OperatingSystem.IsLinux())
+        {
+            int pages = bytes / 4096;
+            Count -= pages;
+            Address += pages * sizeof(ulong);
+            return pages * 4096;
+        }
+
+        int dropped = bytes;
         ulong[] segments = _segments;
         int first = (int)(Address - RawMemory.AddressOfPinned(segments)) / 16;
         while ((ulong)bytes >= segments[first * 2 + 1])
@@ -82,7 +94,8 @@ internal sealed class PageList
 
         segments[first * 2] += (ulong)bytes;
         segments[first * 2 + 1] -= (ulong)bytes;
-        return Address = RawMemory.AddressOfPinned(segments) + first * 16;
+        Address = RawMemory.AddressOfPinned(segments) + first * 16;
+        return dropped;
     }
 
     /// <summary>Releases the pins (the operation completed, or could not be prepared).</summary>

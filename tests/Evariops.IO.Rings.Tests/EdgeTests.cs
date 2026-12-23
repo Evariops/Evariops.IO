@@ -1501,6 +1501,49 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // ---- Scans and writers: a failure, a coincidence --------------------------------------------------------
+
+    // A write that completed as a first writer started, between its look at the length and its look at what is in flight:
+    // the writer took the file for cut meanwhile, forgot the write, and cut it off when it completed.
+    [Fact]
+    public async Task A_write_that_ends_as_a_writer_starts_stays_in_the_file()
+    {
+        const long Beyond = 10 << 20;
+        string path = NewBlockFile(1);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using (RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool))
+        {
+            using RingMemory memory = RingMemory.Allocate(4096);
+            memory.Memory.Span.Fill(7);
+            Task<int>? write = null;
+            RaceWindow.Hook = site =>
+            {
+                if (site == RaceWindow.WriterStarting && write is null)
+                {
+                    write = Task.Run(async () => await file.WriteAsync(Beyond, memory.Memory));
+                    SpinWait.SpinUntil(() => write.IsCompleted, TimeSpan.FromSeconds(10));
+                }
+            };
+            RingWriter writer;
+            try
+            {
+                writer = file.CreateWriter();
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+
+            Assert.Equal(4096, await write!);
+            await writer.WriteAsync(new byte[2 << 20]);
+            await writer.DisposeAsync();
+        }
+
+        byte[] after = File.ReadAllBytes(path);
+        Assert.Equal(Beyond + 4096, after.Length);
+        Assert.All(after.AsSpan((int)Beyond).ToArray(), b => Assert.Equal(7, b));
+    }
+
     // ---- Large native memory ----------------------------------------------------------------------------
 
     // Sixteen scans at once found two windows kept for them, and allocated the others each time. Those that have just

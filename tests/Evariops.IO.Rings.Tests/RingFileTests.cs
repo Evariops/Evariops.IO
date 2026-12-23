@@ -355,6 +355,23 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.True(check.Span.IndexOfAnyExcept((byte)0x13) < 0);
     }
 
+    // A gather written in part goes on with its rest: whole pages on Windows, where a page written in part is written again,
+    // and any byte on Linux, where an entry is a run of memory.
+    [Fact]
+    public void A_list_of_pages_goes_on_after_those_that_are_written()
+    {
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        var list = new PageList();
+        list.Set(Enumerable.Range(0, 4).Select(i => memory.Memory.Slice(i * 2 * 4096, 4096)).ToArray());
+        nint whole = list.Address;
+        int entry = OperatingSystem.IsLinux() ? 16 : 8;
+        Assert.Equal(2 * 4096, list.Skip(2 * 4096));
+        Assert.Equal((2, whole + 2 * entry), (list.Count, list.Address));
+        Assert.Equal(OperatingSystem.IsLinux() ? 4096 + 512 : 4096, list.Skip(4096 + 512));
+        Assert.Equal((1, whole + 3 * entry), (list.Count, list.Address));
+        list.Unpin();
+    }
+
     // One call to the kernel writes 2 GiB less 4 KiB at most, or what is left of the file system: the count came back to a
     // caller that seldom looks at it, and the rest was lost. (/dev/null reads nothing of the memory: no page of it exists.)
     [LinuxTheory]
@@ -368,6 +385,46 @@ public sealed class RingFileTests : IAsyncLifetime
             ? await _pool.Run(async () => await file.WriteAsync(0, memory.Memory))
             : await file.WriteAsync(0, memory.Memory);
         Assert.Equal(int.MaxValue, written);
+    }
+
+    // A pipe, a console, NUL on Windows: no length to ask for. Asked by the first write, for the writers that extend and cut
+    // files, its refusal failed every write, and kept the file's handle and the caller's memory for good.
+    [LinuxFact]
+    public async Task A_file_that_has_no_length_is_written_like_another()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        Assert.Equal(0, mkfifo(path, 0x180)); // rw for its owner
+        try
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, DirectIo = false });
+            bool uring = pool.Backend.StartsWith("io_uring", StringComparison.Ordinal);
+            RingFile file = RingFile.Open(path, access: FileAccess.ReadWrite, buffered: true, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            for (int i = 0; i < 3; i++)
+            {
+                try
+                {
+                    Assert.Equal(4096, await file.WriteAsync(i * 4096L, memory.Memory));
+                    Assert.True(uring);
+                }
+                catch (IoRingException) when (!uring)
+                {
+                    // pwrite has no meaning on a pipe: the system's own answer
+                }
+            }
+
+            RingWriter writer = file.CreateWriter();
+            await writer.DisposeAsync();
+            file.Dispose();
+            Assert.True(file.Handle.IsClosed, "a write kept the file open");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        [System.Runtime.InteropServices.DllImport("libc")]
+        static extern int mkfifo([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, uint mode);
     }
 
     [LinuxFact]

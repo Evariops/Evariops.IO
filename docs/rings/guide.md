@@ -108,7 +108,8 @@ object once the file is used a lot: writes through a single one serialize in the
   the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents.
 - `RingWriter` extends a growing file ahead of its writes and sets the exact length in `CompleteAsync`: a write
   that extends a file cannot be issued without blocking. After a crash before `CompleteAsync`, the file may end
-  with zeros.
+  with zeros. Complete the writer before you close its file: closed first, the file keeps those zeros, and
+  `CompleteAsync` throws `ObjectDisposedException`.
 - On Windows, `TrySetValidLength` needs an elevated process (`SeManageVolumePrivilege`), and the range then shows
   whatever the disk held before until it is written. It returns false when the privilege is not available.
 

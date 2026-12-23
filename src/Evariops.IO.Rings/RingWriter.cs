@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
@@ -105,7 +106,16 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             _freeBits[i >> 6] |= 1L << (i & 63);
         }
 
-        _initialLength = file.AddWriter(); // last: nothing after it can fail
+        try
+        {
+            _initialLength = file.AddWriter(); // last: nothing after it can fail
+        }
+        catch
+        {
+            FreeIfIdle(); // the file was closed meanwhile
+            throw;
+        }
+
         if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)
         {
             _extendedTo = _initialLength;
@@ -218,11 +228,16 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             }
             catch (Exception e)
             {
-                _failure = e;
+                _failure ??= e;
             }
-            finally
+
+            try
             {
                 _file.RemoveWriter(cut: _extended || padded); // without the padding of the last sector, nor what was extended ahead
+            }
+            catch (Exception e)
+            {
+                _failure ??= e; // the file keeps zeros after its data: every call says so, as for a write that failed
             }
         }
 
@@ -290,7 +305,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (length != _filled)
         {
             BufferSpan(buffer)[_filled..length].Clear();
-            if (_file.Length > Position)
+            if (_file.HoldsDataBeyond(Position))
                 await KeepRestOfSectorAsync(buffer, length);
             _file.NoteExtended(_position + length);
         }
@@ -456,7 +471,23 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         {
             Interlocked.Decrement(ref _inFlight);
             ReturnBuffer(buffer);
+            ThrowRefused();
+        }
+    }
+
+    // Kept, as the failure of a write: what the buffer held is lost
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowRefused()
+    {
+        try
+        {
             _file.ThrowNotAccepted();
+        }
+        catch (ObjectDisposedException e)
+        {
+            _failure ??= e;
+            _reported = true;
+            throw;
         }
     }
 

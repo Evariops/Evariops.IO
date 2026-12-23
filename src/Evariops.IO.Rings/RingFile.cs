@@ -297,6 +297,7 @@ public sealed class RingFile : IDisposable
     private int _writers;
     private int _cuts;                   // running now
     private long _extendedEnd;           // as far as the writers made the file longer than its data
+    private volatile bool _hasNoLength;  // a pipe, a console, NUL, a raw volume: never cut
 
     /// <summary>A write that ends at <paramref name="end"/> is about to be issued (any thread).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -316,7 +317,7 @@ public sealed class RingFile : IDisposable
         {
             // From now on, only the writes that make the file longer come here. The length is looked at before the
             // writers: without one after it, nothing had extended the file ahead of its data.
-            long length = RandomAccess.GetLength(Handle);
+            long length = LengthIfAny();
             Interlocked.MemoryBarrier();
             if (Volatile.Read(ref _writers) == 0)
             {
@@ -326,6 +327,20 @@ public sealed class RingFile : IDisposable
         }
 
         Raise(ref _dataEnd, end);
+    }
+
+    /// <summary>The file's length, or 0 when it has none to give: such a file is written like another, and never cut.</summary>
+    private long LengthIfAny()
+    {
+        try
+        {
+            return Length;
+        }
+        catch (Exception e) when (e is NotSupportedException or IOException)
+        {
+            _hasNoLength = true;
+            return 0;
+        }
     }
 
     private static void Raise(ref long value, long to)
@@ -343,22 +358,43 @@ public sealed class RingFile : IDisposable
     /// <summary>A writer starts: what the file holds now is data. Returns its length.</summary>
     internal long AddWriter()
     {
-        long before = RandomAccess.GetLength(Handle);
+        long before = LengthIfAny();
         bool first = Interlocked.Increment(ref _writers) == 1; // the others may have extended the file: its length says nothing
         // The shorter of the two: a writer that ended between them had extended the file, one that started may extend it
-        long length = Math.Min(before, RandomAccess.GetLength(Handle));
+        long length = Math.Min(before, LengthIfAny());
         if (first)
         {
             _dataEndKnown = true;
+            RaceWindow.At(RaceWindow.WriterStarting);
             long end = Volatile.Read(ref _dataEnd);
             if (length > end)
                 Raise(ref _dataEnd, length);
-            else if (length < end && NoOperation())
-                Interlocked.CompareExchange(ref _dataEnd, length, end); // cut meanwhile through another handle
+            else if (length < end && NothingElseWrites() && Interlocked.CompareExchange(ref _dataEnd, length, end) == end)
+            {
+                // Cut meanwhile through another handle, unless a write that ended just now put its data beyond the length
+                // read above: looked at again, the file is then longer, or something still writes
+                if (!NothingElseWrites() || LengthIfAny() != length)
+                    Raise(ref _dataEnd, end);
+            }
+
             Raise(ref _extendedEnd, length);
         }
 
         return length;
+    }
+
+    private bool NothingElseWrites() => Volatile.Read(ref _writers) == 1 && NoOperation();
+
+    /// <summary>
+    /// Whether the file holds data beyond <paramref name="end"/>, where a writer ends. Its length alone does not say it: the
+    /// writers make the file longer than its data.
+    /// </summary>
+    internal bool HoldsDataBeyond(long end)
+    {
+        if (Volatile.Read(ref _dataEnd) > end)
+            return true;
+        long length = LengthIfAny();
+        return length > end && length > Volatile.Read(ref _extendedEnd); // something else made it longer
     }
 
     /// <summary>A writer makes the file longer than its data, up to <paramref name="end"/>: cut when it completes.</summary>
@@ -369,8 +405,12 @@ public sealed class RingFile : IDisposable
     {
         try
         {
-            if (cut && Volatile.Read(ref _closed) == 0)
+            if (cut && !_hasNoLength)
+            {
+                if (Volatile.Read(ref _closed) != 0)
+                    ThrowDisposed(); // the zeros stay after its data
                 CutAfterData();
+            }
         }
         finally
         {
@@ -999,16 +1039,7 @@ public sealed class RingFile : IDisposable
     {
         if (length < 0)
             return Length;
-        long end = 0, last = offset + Math.Min(length, (long.MaxValue & -(long)ScanWindow.MaxChunk) - offset);
-        try
-        {
-            end = Length;
-        }
-        catch (Exception e) when (e is NotSupportedException or IOException)
-        {
-            // a pipe, a volume
-        }
-
+        long end = LengthIfAny(), last = offset + Math.Min(length, (long.MaxValue & -(long)ScanWindow.MaxChunk) - offset);
         return end > 0 ? Math.Min(last, end) : last;
     }
 
