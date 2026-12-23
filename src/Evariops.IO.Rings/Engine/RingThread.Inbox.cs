@@ -38,6 +38,8 @@ internal sealed partial class RingThread
         }
 
         op.UseSlot = Index;
+        if (op.Kind is OpKind.Write or OpKind.WriteGather && op.Target is null) // a RingWriter counts its own, padding left out
+            file.NoteWrite(op.Offset + op.Length);
 
         if (onRing)
         {
@@ -52,6 +54,22 @@ internal sealed partial class RingThread
         file.ReleaseUse(Index);
         Recycle(op);
         return false;
+    }
+
+    private int _awaitsCut; // an operation of this ring waits for the end of a cut of its file (RingFile.CutAfterData)
+
+    // Said before the cut is looked at again, both full fences: the thread that ends it sees one of the two, and wakes this ring
+    private bool MustWaitForCut(RingFile file)
+    {
+        Interlocked.Exchange(ref _awaitsCut, 1);
+        return file.IsBeingCut;
+    }
+
+    /// <summary>Any thread, after a cut: the ring looks again at the operations that waited for it.</summary>
+    public void CutEnded()
+    {
+        if (Volatile.Read(ref _awaitsCut) != 0 && Interlocked.Exchange(ref _awaitsCut, 0) != 0)
+            TryPost(new NoOp());
     }
 
     private bool DrainInbox()

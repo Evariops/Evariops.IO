@@ -278,7 +278,123 @@ public sealed class RingFile : IDisposable
     public long Length => RandomAccess.GetLength(Handle);
 
     /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
-    public void SetLength(long length) => RandomAccess.SetLength(Handle, length);
+    public void SetLength(long length)
+    {
+        RandomAccess.SetLength(Handle, length);
+        Interlocked.Exchange(ref _dataEnd, length);
+        _dataEndKnown = true;
+    }
+
+    // Where the data ends, for the writers of this file. A writer that extended the file ahead of its writes (Linux), or
+    // padded its last sector, cuts the file when it completes. It must keep what the other writers and the file's own writes
+    // put beyond its end: cut at its own end, it lost them.
+    //
+    // Why it holds: a write that goes beyond the data raises the end (a full fence), then looks whether a cut runs
+    // (RingThread.TryStart); a cut says that it runs (a full fence), then reads the end. One of the two sees the other's
+    // write: either the cut keeps the range, or the write waits in its ring until the cut is over.
+    private long _dataEnd;
+    private volatile bool _dataEndKnown; // the file's own length was looked at
+    private int _writers;
+    private int _cuts;                   // running now
+    private long _extendedEnd;           // as far as the writers made the file longer than its data
+
+    /// <summary>A write that ends at <paramref name="end"/> is about to be issued (any thread).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void NoteWrite(long end)
+    {
+        if (end > Volatile.Read(ref _dataEnd))
+            RaiseDataEnd(end);
+    }
+
+    /// <summary>Whether a write must wait for a cut of the file (its ring is woken after it).</summary>
+    internal bool IsBeingCut => Volatile.Read(ref _cuts) != 0;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RaiseDataEnd(long end)
+    {
+        if (!_dataEndKnown)
+        {
+            // From now on, only the writes that make the file longer come here. The length is looked at before the
+            // writers: without one after it, nothing had extended the file ahead of its data.
+            long length = RandomAccess.GetLength(Handle);
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _writers) == 0)
+            {
+                _dataEndKnown = true;
+                end = Math.Max(end, length);
+            }
+        }
+
+        Raise(ref _dataEnd, end);
+    }
+
+    private static void Raise(ref long value, long to)
+    {
+        long seen = Volatile.Read(ref value);
+        while (to > seen)
+        {
+            long before = Interlocked.CompareExchange(ref value, to, seen);
+            if (before == seen)
+                return;
+            seen = before;
+        }
+    }
+
+    /// <summary>A writer starts: what the file holds now is data. Returns its length.</summary>
+    internal long AddWriter()
+    {
+        long before = RandomAccess.GetLength(Handle);
+        bool first = Interlocked.Increment(ref _writers) == 1; // the others may have extended the file: its length says nothing
+        // The shorter of the two: a writer that ended between them had extended the file, one that started may extend it
+        long length = Math.Min(before, RandomAccess.GetLength(Handle));
+        if (first)
+        {
+            _dataEndKnown = true;
+            long end = Volatile.Read(ref _dataEnd);
+            if (length > end)
+                Raise(ref _dataEnd, length);
+            else if (length < end && NoOperation())
+                Interlocked.CompareExchange(ref _dataEnd, length, end); // cut meanwhile through another handle
+            Raise(ref _extendedEnd, length);
+        }
+
+        return length;
+    }
+
+    /// <summary>A writer makes the file longer than its data, up to <paramref name="end"/>: cut when it completes.</summary>
+    internal void NoteExtended(long end) => Raise(ref _extendedEnd, end);
+
+    /// <summary>A writer ended: the file is cut where its data ends, unless something else made it longer than the writers did.</summary>
+    internal void RemoveWriter(bool cut)
+    {
+        try
+        {
+            if (cut && Volatile.Read(ref _closed) == 0)
+                CutAfterData();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _writers);
+        }
+    }
+
+    private void CutAfterData()
+    {
+        Interlocked.Increment(ref _cuts);
+        try
+        {
+            long end = Volatile.Read(ref _dataEnd);
+            long length = RandomAccess.GetLength(Handle);
+            if (length > end && length <= Volatile.Read(ref _extendedEnd))
+                RandomAccess.SetLength(Handle, end);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _cuts);
+            foreach (RingThread ring in Pool.AllRings)
+                ring.CutEnded(); // the writes that waited for it
+        }
+    }
 
     /// <summary>Opens a file for ring I/O: always overlapped, never bound to the thread pool.</summary>
     /// <param name="path">File path.</param>
@@ -463,8 +579,7 @@ public sealed class RingFile : IDisposable
     /// <summary>Tests: whether the handles were closed (the file disposed and its last operation completed).</summary>
     internal bool HandlesClosed => Volatile.Read(ref _handlesClosed) != 0;
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void CloseIfUnused()
+    private bool NoOperation()
     {
         long sum = Volatile.Read(ref _baseUses);
         if (Volatile.Read(ref _ringUses) is { } uses)
@@ -473,7 +588,13 @@ public sealed class RingFile : IDisposable
                 sum += Volatile.Read(ref uses[i]);
         }
 
-        if (sum == 0)
+        return sum == 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CloseIfUnused()
+    {
+        if (NoOperation())
             CloseHandles();
     }
 
@@ -600,7 +721,13 @@ public sealed class RingFile : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         if (OperatingSystem.IsLinux())
-            return SetWrittenLengthLinux(length);
+        {
+            if (!SetWrittenLengthLinux(length))
+                return false;
+            NoteWrite(length); // zeros asked for: data
+            return true;
+        }
+
         if (!TryEnablePrivilege("SeManageVolumePrivilege"))
             return false;
         if (Length < length)

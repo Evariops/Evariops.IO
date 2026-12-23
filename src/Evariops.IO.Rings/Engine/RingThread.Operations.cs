@@ -193,6 +193,9 @@ internal sealed partial class RingThread
             return Outcome.Started;
         }
 
+        if (op.Kind is OpKind.Write or OpKind.WriteGather && op.File!.IsBeingCut && MustWaitForCut(op.File))
+            return Outcome.NoSlot; // waits here, as for a slot
+
         // A flush issued while another flush of its file runs waits for the next one, which serves them all.
         if (op.Kind == OpKind.Flush && _shareFlushes && !op.FlushLeader && !op.CancellationToken.CanBeCanceled && TryShareFlush(op))
             return Outcome.Started;

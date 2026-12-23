@@ -218,6 +218,38 @@ public sealed class EdgeTests : IAsyncLifetime
             Assert.Equal(1, File.ReadAllBytes(other)[4096]);  // and no other one
     }
 
+    // The writer extended its file through the descriptor alone. Closed meanwhile, its number was another file's: that one
+    // grew by 64 MiB.
+    [LinuxFact]
+    public async Task A_writer_whose_file_was_closed_extends_no_other_file()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.ReadWrite, pool: pool);
+        RingWriter writer = file.CreateWriter(16 * 4096); // at the end of the file: its first write extends it
+        await writer.WriteAsync(new byte[4096]);
+        nint descriptor = file.Handle.DangerousGetHandle();
+        file.Dispose();
+        Assert.True(await Eventually.Until(() => file.HandlesClosed));
+        var others = new List<FileStream>();
+        try
+        {
+            FileStream? same = null;
+            for (int i = 0; i < 64 && same is null; i++)
+            {
+                others.Add(new FileStream(NewBlockFile(1), FileMode.Open, FileAccess.ReadWrite));
+                same = others[^1].SafeFileHandle.DangerousGetHandle() == descriptor ? others[^1] : null;
+            }
+
+            Assert.True(same is not null, $"no file was given the descriptor {descriptor}");
+            await Assert.ThrowsAnyAsync<Exception>(async () => await writer.DisposeAsync());
+            Assert.Equal(4096, RandomAccess.GetLength(same.SafeFileHandle));
+        }
+        finally
+        {
+            others.ForEach(o => o.Dispose());
+        }
+    }
+
     [Fact]
     public async Task An_operation_on_a_disposed_file_is_refused()
     {
