@@ -454,6 +454,18 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         SubmitNext();
     }
 
+    /// <summary>
+    /// The sender takes the next chain; false when there is none, and its part ended. Another may be the sender by then,
+    /// with a chain in <see cref="_toSend"/>: the one that leaves writes nothing there.
+    /// </summary>
+    private bool TakeNext(bool onRing)
+    {
+        if (NextChain(onRing) is not { } chain)
+            return false;
+        _toSend = chain;
+        return true;
+    }
+
     /// <summary>The next chain to send, or null: there is none, and the sender's part ended.</summary>
     private Block? NextChain(bool onRing)
     {
@@ -480,7 +492,8 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
                 if ((!_over && Volatile.Read(ref _completed) == 0) || Interlocked.CompareExchange(ref _waiting, s_sending, null) is not null)
                 {
                     if (onRing)
-                        _ringSends = false;
+                        _ringSends = false; // the ring's thread alone reads it: nobody took it over
+                    RaceWindow.At(RaceWindow.SenderLeft);
                     return null;
                 }
             }
@@ -500,12 +513,8 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
                 _toSend = null;
             }
 
-            if (_toSend is null)
-            {
-                _toSend = NextChain(onRing);
-                if (_toSend is null)
-                    return;
-            }
+            if (_toSend is null && !TakeNext(onRing))
+                return;
 
             int errno = SendChain();
             ResumeWriterIfRoom();
@@ -596,14 +605,9 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     /// <summary>Ring thread: the next chain goes to the kernel with the ring's next submission.</summary>
     private void SubmitNext()
     {
-        if (_toSend is null)
-        {
-            _toSend = NextChain(onRing: true);
-            if (_toSend is null)
-                return;
-        }
-
-        if (!TrySubmit(_toSend))
+        if (_toSend is null && !TakeNext(onRing: true))
+            return;
+        if (!TrySubmit(_toSend!))
             SendAll(onRing: true);
     }
 

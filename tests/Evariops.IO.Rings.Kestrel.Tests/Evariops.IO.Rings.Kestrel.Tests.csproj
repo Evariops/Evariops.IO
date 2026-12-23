@@ -17,6 +17,11 @@
     <Compile Include="..\Evariops.IO.Rings.Tests\NoLocks.cs" Link="NoLocks.cs" />
   </ItemGroup>
 
+  <!-- The race-window hooks of the library (RaceWindow) exist only in a process that sets this switch -->
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Evariops.IO.Rings.RaceWindows" Value="true" />
+  </ItemGroup>
+
   <!-- Elsewhere every test of the rings is skipped (RingsFact), and Kestrel's own sockets are what is left to check -->
   <ItemGroup>
     <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">

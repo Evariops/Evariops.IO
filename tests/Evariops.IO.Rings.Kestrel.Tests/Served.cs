@@ -227,6 +227,16 @@ internal static class Wire
         return all.ToArray();
     }
 
+    /// <summary>The next <paramref name="count"/> bytes, or fewer if the connection ends.</summary>
+    public static async Task<byte[]> Exactly(this Socket client, int count)
+    {
+        var all = new byte[count];
+        int at = 0;
+        for (int n; at < count && (n = await client.ReceiveAsync(all.AsMemory(at)).AsTask().WaitAsync(Served.Guard)) > 0;)
+            at += n;
+        return all[..at];
+    }
+
     public static async Task Until(Func<bool> done, string what)
     {
         long start = Environment.TickCount64;

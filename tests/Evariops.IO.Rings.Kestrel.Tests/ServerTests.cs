@@ -587,9 +587,11 @@ public class ServerTests
             Assert.Equal($"True {server.At.Port}", Encoding.ASCII.GetString((await client.Answer()).Body));
         }
 
-        TimeSpan before = Process.GetCurrentProcess().TotalProcessorTime;
+        // It does not spin: counted in turns of its rings, and not in time of the process, which other tests spend too
+        long Turns() => server.Pool.AllRings.Sum(r => Volatile.Read(ref r.Turns));
+        long before = Turns();
         await Task.Delay(500);
-        Assert.InRange((Process.GetCurrentProcess().TotalProcessorTime - before).TotalMilliseconds, 0, 400); // it does not spin
+        Assert.InRange(Turns() - before, 0, 1000);
         await client.Get();
         await client.Answer();
     }

@@ -299,6 +299,51 @@ public class ConnectionTests
         Same(sent, await got.WaitAsync(Guard));
     }
 
+    // The ring sends the last of what a slow client had to take, and stops being the sender: the writer may send from its
+    // own thread from there on. The ring is held at that very point, until the writer's bytes fill the socket and wait for
+    // room: they must still be there once the ring goes on. (It then wrote down that it had nothing to send, where the
+    // writer had put what it was sending: the rest of the response was lost, or the process with it.)
+    [RingsFact]
+    public async Task What_the_next_sender_holds_is_not_lost_to_the_one_that_leaves()
+    {
+        await using Pair pair = await Pair.Make(o => o.ResumeOnThreadPool = true);
+        byte[] sent = Bytes(16 << 20); // more than the sockets hold
+        RingThread ring = pair.Pool.CodeRings.Single();
+        using var left = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        int inside = 0;
+        ValueTask<FlushResult> first = pair.Output.WriteAsync(sent);
+        Assert.False(first.IsCompleted); // the ring sends the rest
+        RaceWindow.Hook = site =>
+        {
+            Interlocked.Increment(ref inside);
+            if (site == RaceWindow.SenderLeft && RingThread.Current == ring && !left.IsSet)
+            {
+                left.Set();
+                goOn.Wait(Guard);
+            }
+
+            Interlocked.Decrement(ref inside);
+        };
+        try
+        {
+            Same(sent, await pair.Client.Exactly(sent.Length).WaitAsync(Guard));
+            await first.AsTask().WaitAsync(Guard);
+            Assert.True(left.Wait(Guard));
+            ValueTask<FlushResult> second = pair.Output.WriteAsync(sent);
+            Assert.False(second.IsCompleted);
+            goOn.Set();
+            Same(sent, await pair.Client.Exactly(sent.Length).WaitAsync(Guard));
+            await second.AsTask().WaitAsync(Guard);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+            goOn.Set();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref inside) == 0, Guard)); // the events outlive every call
+        }
+    }
+
     // Written from the ring and from the thread pool in turn: a block of which the ring sends the first part takes the next
     // one meanwhile, wherever that is flushed from
     [RingsFact]
