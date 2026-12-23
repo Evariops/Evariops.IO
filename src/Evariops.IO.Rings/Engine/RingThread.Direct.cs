@@ -19,6 +19,9 @@ internal sealed partial class RingThread
         if (op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (linux && op.Kind == OpKind.Flush))
             || Volatile.Read(ref _shared.UnconsumedDirect) != 0 || !InboxEmpty)
             return false;
+        // Several sockets live here (RingThread.Streams): what one of them wrote would wait for the device with the ring
+        if (_streamCount > 1)
+            return false;
         // Back to the loop, which a chain of direct calls never reaches: a pool that stops, an alarm whose time has come
         if (_stopping || (_alarmCount > 0 && AlarmDue))
             return false;

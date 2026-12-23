@@ -110,4 +110,43 @@ public class HeldRingTests
             File.Delete(path);
         }
     }
+
+    // A ring reads and flushes by plain calls for code that is alone there and does one operation after the other: it would
+    // wait for the device anyway. With connections, what the others wrote would wait for the device too
+    [RingsFact]
+    public async Task A_ring_with_connections_never_waits_for_a_device_in_a_call()
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, $"flushed-{Guid.NewGuid():n}.bin");
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        try
+        {
+            using RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, buffered: true, pool: pool);
+            await using Served server = await Start(async context =>
+            {
+                for (int i = 0; i < 50; i++)
+                {
+                    await file.WriteAsync(i * 4096, new byte[4096]);
+                    await file.ReadAsync(i * 4096, new byte[4096]);
+                }
+
+                await context.Response.WriteAsync("ok");
+            }, pool: pool);
+            using Socket one = await server.Connect(), other = await server.Connect();
+            await other.Get();
+            await other.Answer();
+            RingThread ring = pool.CodeRings.Single();
+            long before = ring.DirectOps;
+            for (int i = 0; i < 10; i++)
+            {
+                await one.Get();
+                await one.Answer();
+            }
+
+            Assert.Equal(before, ring.DirectOps);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }
