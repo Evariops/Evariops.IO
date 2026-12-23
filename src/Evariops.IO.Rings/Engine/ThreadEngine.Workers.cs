@@ -192,8 +192,8 @@ internal sealed partial class ThreadEngine
             // A worker between two items (its result just handed over) takes the next one itself. Counting only the
             // waiting workers, the ring started a thread for nothing (and allocated it) whenever its caller issued
             // operations one after the other: each one found the worker on its way back.
-            if (Unclaimed(state) > Free(state) && Volatile.Read(ref s_threads) < MaxThreads)
-                Start();
+            if (Unclaimed(state) > Free(state) && Volatile.Read(ref s_threads) < MaxThreads && !Start())
+                RunHere();
         }
 
         /// <summary>Worker thread: its item is done (before the result is handed over: the ring may queue the next one at once).</summary>
@@ -201,12 +201,18 @@ internal sealed partial class ThreadEngine
 
         public static int Threads => Volatile.Read(ref s_threads);
 
-        private static void Start()
+        private static long s_nextStart; // no thread could be created: not tried again before
+
+        /// <summary>Adds a worker. False when none can be created and none is there: the caller runs what is queued.</summary>
+        private static bool Start()
         {
+            long next = Volatile.Read(ref s_nextStart);
+            if (next != 0 && Stopwatch.GetTimestamp() < next)
+                return Volatile.Read(ref s_threads) > 0; // an exception per operation costs more than the operation
             if (Interlocked.Increment(ref s_threads) > MaxThreads)
             {
                 Interlocked.Decrement(ref s_threads);
-                return;
+                return true;
             }
 
             Interlocked.Add(ref State, OneFree); // free from now on: the items queued next count on it
@@ -214,16 +220,62 @@ internal sealed partial class ThreadEngine
             {
                 RaceWindow.At(RaceWindow.WorkerStarting);
                 new Thread(Loop, 256 * 1024) { IsBackground = true, Name = "Evariops.IO worker" }.UnsafeStart(); // system calls only: a small stack
+                if (next != 0)
+                    Volatile.Write(ref s_nextStart, 0);
+                return true;
             }
             catch (Exception)
             {
                 // No thread (the process is at its limit of threads or of memory: the pids limit of a container). Counted
                 // as free, it would take the items queued next, and once the workers there are had ended, nothing would
-                // start one again. They take the item when they are free, and the next item queued tries again; with no
-                // worker at all, nothing would ever run it: the failure is the ring's.
+                // start one again. They take the item when they are free, and an item queued a second later tries again;
+                // with no worker at all, the ring runs the items itself (RunHere): thrown on its thread, the failure ended
+                // the process for want of a thread.
+                Volatile.Write(ref s_nextStart, Stopwatch.GetTimestamp() + Stopwatch.Frequency);
                 Interlocked.Add(ref State, -OneFree);
-                if (Interlocked.Decrement(ref s_threads) == 0)
-                    throw;
+                return Interlocked.Decrement(ref s_threads) > 0;
+            }
+        }
+
+        /// <summary>Ring thread, no worker in the process: runs what is queued, one call after the other. Slow, and nothing is lost.</summary>
+        private static void RunHere()
+        {
+            Interlocked.Add(ref State, OneFree); // counted as a worker for as long as it claims as one
+            while (TryRunOne())
+            {
+            }
+
+            Interlocked.Add(ref State, -OneFree);
+        }
+
+        /// <summary>Claims an item, if there is one, and runs it.</summary>
+        private static bool TryRunOne()
+        {
+            while (true)
+            {
+                long state = Volatile.Read(ref State);
+                if (Unclaimed(state) <= 0)
+                    return false;
+                // One item fewer, one free thread fewer, in one exchange
+                if (Interlocked.CompareExchange(ref State, state - 1 - OneFree, state) != state)
+                    continue;
+
+                // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
+                // there for us. Should the search still miss it, give the claim back and start over.
+                RaceWindow.At(RaceWindow.WorkerTaking);
+                if (TakeAny() is not { } work)
+                {
+                    Interlocked.Add(ref State, 1 + OneFree);
+                    continue;
+                }
+
+                // Free again once it is handed over (Released). A work the ring cancelled before a worker took it is left:
+                // it completes, cancelled
+                if (Interlocked.CompareExchange(ref work.State, Running, Queued) != Queued)
+                    work.Leave();
+                else
+                    work.Run();
+                return true;
             }
         }
 
@@ -242,31 +294,9 @@ internal sealed partial class ThreadEngine
             long idleSince = 0; // since when it found nothing to claim (0: it just ran something)
             while (true)
             {
-                long state = Volatile.Read(ref State);
-                if (Unclaimed(state) > 0)
+                if (TryRunOne())
                 {
                     idleSince = 0;
-                    // One item fewer, one free thread fewer, in one exchange
-                    if (Interlocked.CompareExchange(ref State, state - 1 - OneFree, state) != state)
-                        continue;
-
-                    // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
-                    // there for us. Should the search still miss it, give the claim back and start over.
-                    RaceWindow.At(RaceWindow.WorkerTaking);
-                    if (TakeAny() is not { } work)
-                    {
-                        Interlocked.Add(ref State, 1 + OneFree);
-                        continue;
-                    }
-
-                    // A work the ring cancelled before a worker took it is left: it completes, cancelled
-                    if (Interlocked.CompareExchange(ref work.State, Running, Queued) != Queued)
-                    {
-                        work.Leave(); // free again once it is handed over (Released)
-                        continue;
-                    }
-
-                    work.Run(); // free again once the call returns (Released)
                     continue;
                 }
 

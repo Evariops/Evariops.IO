@@ -1439,7 +1439,7 @@ public sealed class EdgeTests : IAsyncLifetime
             using var tried = new ManualResetEventSlim();
             RaceWindow.Hook = site =>
             {
-                // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
+                // Not the only worker: with none at all, the ring runs the reads itself (the test after this one)
                 if (site == RaceWindow.WorkerStarting && ThreadEngine.WorkerThreads > 1 && Interlocked.Exchange(ref failed, 1) == 0)
                 {
                     tried.Set();
@@ -1464,6 +1464,53 @@ public sealed class EdgeTests : IAsyncLifetime
             Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers still counted");
             Assert.Equal(4096, await file.ReadAsync(7 * 4096L, memory.Memory[..4096]).AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
             Assert.Equal(7, memory.Memory.Span[0]);
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
+    // With no worker left and no thread to be had (the pids limit of a container), the failure was thrown on the ring's
+    // thread and ended the process. The ring makes the calls itself then, one after the other.
+    [LinuxFact]
+    public async Task Without_a_thread_to_be_had_the_fallback_engine_works_on_its_ring()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+            using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(64 * 4096);
+            int failed = 0;
+            RaceWindow.Hook = site =>
+            {
+                if (site != RaceWindow.WorkerStarting)
+                    return;
+                Interlocked.Increment(ref failed);
+                throw new OutOfMemoryException("Injected: no thread.");
+            };
+            try
+            {
+                for (int round = 0; round < 2; round++)
+                    await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask())).WaitAsync(Eventually.Guard);
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+
+            Assert.True(failed is > 0 and < 64, $"{failed} threads asked for: not one per read");
+            Assert.All(Enumerable.Range(0, 64), i => Assert.Equal(i, memory.Memory.Span[i * 4096]));
+            for (int wait = 0; wait < 100 && ThreadEngine.WorkerThreads == 0; wait++) // a second at most before the next try
+            {
+                await file.ReadAsync(0, memory.Memory[..4096]);
+                await Task.Delay(50);
+            }
+
+            Assert.True(ThreadEngine.WorkerThreads > 0, "no worker came back once threads could be created");
         }
         finally
         {

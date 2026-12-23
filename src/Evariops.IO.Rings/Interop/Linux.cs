@@ -358,8 +358,9 @@ internal static class Linux
 
     // ---- threads ----------------------------------------------------------------------------------
 
-    [DllImport(Libc)]
-    public static extern int gettid();
+    /// <summary>The calling thread's id. The system call itself: the C library has a function for it since glibc 2.30 only (RHEL 8 has 2.28).</summary>
+    public static int gettid() =>
+        (int)syscall(RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 178 : 186, 0, 0, 0, 0, 0, 0);
 
     [DllImport(Libc, SetLastError = true, EntryPoint = "open")]
     private static extern unsafe int OpenUtf8(byte* path, int flags, int mode);

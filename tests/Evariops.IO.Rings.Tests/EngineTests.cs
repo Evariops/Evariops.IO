@@ -512,6 +512,59 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Interop.Native.TOKEN_PRIVILEGES>());
     }
 
+    // ---- The system calls a process may make ---------------------------------------------------------------
+
+    // The C library has a gettid of its own since glibc 2.30 only: on RHEL 8 (2.28), the first ring ended the process.
+    [LinuxFact]
+    public void A_threads_id_is_the_kernels()
+    {
+        string self = new FileInfo("/proc/thread-self").ResolveLinkTarget(returnFinalTarget: false)!.FullName; // <pid>/task/<tid>
+        Assert.Equal(Path.GetFileName(self), Interop.Linux.gettid().ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // A seccomp profile completed by hand with io_uring_setup alone: the probe passed, and each ring failed on its thread,
+    // which ended the process. The filter holds for the thread that installs it, which ends with the test.
+    [LinuxTheory]
+    [InlineData(426)] // io_uring_enter
+    [InlineData(427)] // io_uring_register
+    public void A_seccomp_profile_that_lets_a_ring_be_created_and_not_used_refuses_io_uring(int forbidden)
+    {
+        if (UringEngine.Probe(out _) is not null)
+            return; // no io_uring here at all
+        string? refusal = null;
+        int installed = -1;
+        var thread = new Thread(() =>
+        {
+            installed = Forbid((uint)forbidden);
+            refusal = UringEngine.Probe(out _);
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Equal(0, installed);
+        Assert.Contains("seccomp", refusal, StringComparison.Ordinal);
+        Assert.Null(UringEngine.Probe(out _)); // this thread has no filter
+
+        static unsafe int Forbid(uint call)
+        {
+            // A = the number of the system call; the forbidden one fails with EPERM, the others pass
+            ulong* filter = stackalloc ulong[4];
+            filter[0] = Instruction(0x20, 0, 0, 0);
+            filter[1] = Instruction(0x15, 0, 1, call);
+            filter[2] = Instruction(0x06, 0, 0, 0x0005_0001);
+            filter[3] = Instruction(0x06, 0, 0, 0x7FFF_0000);
+            nint* program = stackalloc nint[2];
+            program[0] = 4;
+            program[1] = (nint)filter;
+            return prctl(38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0) != 0 ? -1 : prctl(22 /* PR_SET_SECCOMP */, 2, (nint)program, 0, 0);
+        }
+
+        static ulong Instruction(ushort code, byte ifTrue, byte ifFalse, uint value) =>
+            code | ((ulong)ifTrue << 16) | ((ulong)ifFalse << 24) | ((ulong)value << 32);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int prctl(int option, nint a, nint b, nint c, nint d);
+
     // ---- Linux scheduler statistics ------------------------------------------------------------------------
 
     // The adaptive rings divide the run delay by the times the thread got a processor (RingPool.Regulate): both come
