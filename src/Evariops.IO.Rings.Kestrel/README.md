@@ -20,8 +20,24 @@ available (another system, a container that refuses it, an old kernel), and for 
 (a Unix socket, a named pipe), Kestrel's own sockets serve as before: the same program runs everywhere. On Linux, the log
 says so when it happens, and why.
 
-[docs/rings/kestrel.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/kestrel.md) says how it works, and how to
-compare it with Kestrel's sockets on your machine.
+## What you get
+
+Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux 6.18, a virtual machine, loopback):
+
+| Response, connections | Requests/s | Median latency | CPU per request |
+|---|---|---|---|
+| 13 bytes, 1 | +44 % | −29 % | −78 % |
+| 13 bytes, 64 | +178 % | −65 % | −54 % |
+| JSON, 256 | +109 % | −50 % | −51 % |
+| 64 KiB, 32 | +227 % | −78 % | −68 % |
+| receive 1 MiB, 16 | +137 % | −55 % | −55 % |
+| 13 bytes over TLS, 64 | +92 % | −47 % | −39 % |
+| 13 bytes, the request ends on the thread pool, 64 | +21 % | −25 % | −16 % |
+| HTTP/2, 16 connections of 16 streams | level | level | +5 % |
+
+A connection that waits costs 2.9 KB, against 6.4 KB.
+[docs/rings/kestrel.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/kestrel.md) has every scenario, the
+sockets tuned for this load, where the rings do not win, how they work, and how to measure them on your machine.
 
 ## Is it for you?
 

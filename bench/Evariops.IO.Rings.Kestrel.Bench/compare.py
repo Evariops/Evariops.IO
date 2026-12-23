@@ -63,13 +63,9 @@ class Server:
         return urllib.request.urlopen(f'http://127.0.0.1:{self.port}{path}', timeout=60).read()
 
     def cpu(self):
-        total = 0
-        for task in os.listdir(f'/proc/{self.process.pid}/task'):
-            try:
-                total += int(open(f'/proc/{self.process.pid}/task/{task}/schedstat').read().split()[0])
-            except OSError:
-                pass  # the thread ended
-        return total / 1e3
+        """The microseconds of processor the process used so far, threads that ended included (the sum of its threads forgets them)."""
+        fields = open(f'/proc/{self.process.pid}/stat').read().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK') * 1e6
 
     def memory(self):
         return next(int(line.split()[1]) * 1024 for line in open(f'/proc/{self.process.pid}/smaps_rollup') if line.startswith('Pss:'))
