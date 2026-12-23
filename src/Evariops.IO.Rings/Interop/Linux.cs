@@ -249,7 +249,7 @@ internal static class Linux
     /// </summary>
     public static int StatusFromErrno(int errno) => errno switch
     {
-        ECANCELED => Native.HRESULT_OPERATION_ABORTED,
+        ECANCELED or EINTR => Native.HRESULT_OPERATION_ABORTED, // EINTR: cancelled in a worker of the kernel, which was waiting
         _ => unchecked((int)0xA0000000u | (errno & 0xFFFF)),
     };
 

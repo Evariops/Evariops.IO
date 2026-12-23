@@ -36,6 +36,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public RingFile? File;
     public long Offset;
     public int Length;
+    public int Written;               // by the calls before this one, when the system wrote a part (RingThread.WriteRest)
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
     public int Slot = -1;             // chunk of a scan window (the memory is then Address)
     public bool Direct;               // completed by a synchronous call on the ring thread (see RingThread.TryDirect)
@@ -109,6 +110,27 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public int Segments => _pages!.Count;
 
     public void UnpinPages() => _pages?.Unpin();
+
+    /// <summary>The first <paramref name="bytes"/> are written: the operation is the rest.</summary>
+    public void Advance(int bytes)
+    {
+        Written += bytes;
+        Offset += bytes;
+        Length -= bytes;
+        if (Kind == OpKind.WriteGather)
+            Address = _pages!.Skip(bytes);
+        else
+            Address += bytes;
+    }
+
+    /// <summary>The operation is the whole write again. Returns the bytes written in all, <paramref name="bytes"/> by the last call.</summary>
+    public int EndRest(int bytes)
+    {
+        int written = Written;
+        Written = 0;
+        Length += written;
+        return written + bytes;
+    }
 
     /// <summary>An operation requested from outside the ring arrives here, on the ring thread.</summary>
     public override void Execute()
@@ -260,6 +282,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         CancellationToken = default;
         Watch = null;
         CancelWanted = false;
+        Written = 0;
         Core.Reset();
     }
 

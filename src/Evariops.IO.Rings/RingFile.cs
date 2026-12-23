@@ -848,7 +848,10 @@ public sealed class RingFile : IDisposable
     }
 #pragma warning restore RS0026
 
-    /// <summary>Writes caller memory (zero copy). Returns the number of bytes written.</summary>
+    /// <summary>
+    /// Writes caller memory (zero copy). Returns the number of bytes written: all of them. What the system leaves out of one
+    /// call (a file system about to be full, 2 GiB) is written by another, and the write fails if it cannot be.
+    /// </summary>
     /// <param name="writeThrough">Force this write through the device cache (FUA), whatever the file options.</param>
     /// <param name="offset">File offset (sector-aligned for unbuffered files).</param>
     /// <param name="source">The bytes to write, from memory that stays valid until the write completes.</param>

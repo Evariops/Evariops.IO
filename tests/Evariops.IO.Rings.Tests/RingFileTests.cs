@@ -355,6 +355,54 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.True(check.Span.IndexOfAnyExcept((byte)0x13) < 0);
     }
 
+    // One call to the kernel writes 2 GiB less 4 KiB at most, or what is left of the file system: the count came back to a
+    // caller that seldom looks at it, and the rest was lost. (/dev/null reads nothing of the memory: no page of it exists.)
+    [LinuxTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_write_the_system_cuts_short_is_carried_to_its_end(bool onRing)
+    {
+        using RingFile file = RingFile.Open("/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, _pool);
+        using RingMemory memory = RingMemory.AllocateUninitialized(int.MaxValue);
+        int written = onRing
+            ? await _pool.Run(async () => await file.WriteAsync(0, memory.Memory))
+            : await file.WriteAsync(0, memory.Memory);
+        Assert.Equal(int.MaxValue, written);
+    }
+
+    [LinuxFact]
+    public void The_rest_of_a_gather_write_starts_where_the_system_stopped()
+    {
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        var list = new PageList();
+        list.Set(new[] { 0, 1, 2, 5, 7, 8 }.Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray()); // 3 runs: 0-2, 5, 7-8
+        Assert.Equal(3, list.Count);
+        (nint Address, long Length)[] before = Runs(list);
+
+        list.Skip(4096);
+        Assert.Equal([(before[0].Address + 4096, 8192L), before[1], before[2]], Runs(list));
+        list.Skip(8192 + 512);
+        Assert.Equal([(before[1].Address + 512, 4096L - 512), before[2]], Runs(list));
+        list.Skip(4096 - 512 + 4096);
+        Assert.Equal([(before[2].Address + 4096, 4096L)], Runs(list));
+        list.Unpin();
+
+        static (nint, long)[] Runs(PageList list) => Enumerable.Range(0, list.Count)
+            .Select(i => (Marshal.ReadIntPtr(list.Address, i * 16), Marshal.ReadInt64(list.Address, i * 16 + 8))).ToArray();
+    }
+
+    // The kernel takes 1,024 runs of memory in one operation, and refused more with an EINVAL that named nothing.
+    [LinuxFact]
+    public async Task Too_many_separate_pages_for_one_operation_are_refused_with_the_reason()
+    {
+        using RingFile file = Open(NewContentFile(8 * 4096));
+        using RingMemory memory = RingMemory.Allocate(2 * 1025 * 4096);
+        Memory<byte>[] pages = Enumerable.Range(0, 1025).Select(i => memory.Memory.Slice(2 * i * 4096, 4096)).ToArray();
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(async () => await file.ReadScatterAsync(0, pages));
+        Assert.Contains("1,025", error.Message, StringComparison.Ordinal);
+        Assert.Equal(8 * 4096, await file.ReadScatterAsync(0, pages.AsMemory(0, 8)));
+    }
+
     [Fact]
     public async Task Scatter_rejects_pages_that_are_not_4K_aligned()
     {

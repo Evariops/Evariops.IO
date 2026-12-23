@@ -68,6 +68,14 @@ internal sealed partial class RingThread
     {
         if (ReferenceEquals(op, _soloProbe))
             SoloProbeDone(status);
+        if (bytes != op.Length && bytes > 0 && status >= 0 && op.Kind is OpKind.Write or OpKind.WriteGather)
+        {
+            WriteRest(op, bytes);
+            return;
+        }
+
+        if (op.Written != 0)
+            bytes = op.EndRest(bytes);
         if (_abandoned && status == HRESULT_OPERATION_ABORTED && !op.CancellationToken.IsCancellationRequested)
             status = IoOp.StatusPoolDisposed; // cancelled by the stop of its pool, not by its token
         if (op.Watch is not null)
@@ -81,6 +89,24 @@ internal sealed partial class RingThread
         if (op.FlushLeader)
             FlushLeaderDone(op, status);
         op.Complete(status, bytes);
+    }
+
+    /// <summary>
+    /// The system wrote a part (a file system about to be full, 2 GiB less 4 KiB at most in one call): the rest is issued,
+    /// and fails with the reason if it cannot be written. Handed to the caller as a count that callers do not look at, it
+    /// was a lost write; every write of .NET writes everything or fails.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void WriteRest(IoOp op, int bytes)
+    {
+        op.Advance(bytes);
+        if (op.Direct)
+        {
+            op.Direct = false;
+            Interlocked.Decrement(ref _shared.UnconsumedDirect);
+        }
+
+        Issue(op);
     }
 
     // Failures that cannot happen unless the library is broken, thrown out of line: the interpolated messages kept

@@ -159,7 +159,13 @@ internal sealed partial class RingThread
         }
 
         if (result < 0)
-            return (Linux.StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            return errno == Linux.EINTR
+                ? DirectLinux(kind, fd, memory, offset, length, writeThrough, flushMode) // a signal, before anything was done
+                : (Linux.StatusFromErrno(errno), 0);
+        }
+
         return (0, (int)result); // 0 bytes at the end of the file: a success, as on the I/O ring (ReadAtEndIsZero)
     }
 }
