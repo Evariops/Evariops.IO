@@ -90,7 +90,7 @@ public class ServerTests
         })).WaitAsync(Guard);
     }
 
-    [RingsFact]
+    [RingsFact] // three times in a row: the first requests compile the code they run, and may be served by the thread pool
     public async Task What_one_piece_of_code_flushes_on_the_ring_leaves_together()
     {
         await using Served server = await Start(async context =>
@@ -104,15 +104,17 @@ public class ServerTests
             }
         });
         using Socket client = await server.Connect();
-        for (int i = 0; i < 3; i++)
+        long start = Stopwatch.GetTimestamp();
+        for (int together = 0; together < 3;)
         {
+            Assert.True(Stopwatch.GetElapsedTime(start) < Guard, "What a request flushes on the ring never leaves together");
             await client.Get();
             var buffer = new byte[4096];
-            int n = await client.ReceiveAsync(buffer).WaitAsync(Guard); // the loopback delivers a send whole
-            if (i > 0)
-                Assert.EndsWith("\r\n\r\nabcdefghijklmnopqrstuvwxyzabcd", Encoding.ASCII.GetString(buffer, 0, n), StringComparison.Ordinal);
-            else if (!Encoding.ASCII.GetString(buffer, 0, n).EndsWith("yzabcd", StringComparison.Ordinal))
-                await Task.Delay(100).ContinueWith(_ => client.Receive(buffer), TaskScheduler.Default); // the first may be served by the thread pool
+            string answer = "";
+            int receives = 0;
+            for (; !answer.EndsWith("\r\n\r\nabcdefghijklmnopqrstuvwxyzabcd", StringComparison.Ordinal); receives++) // the loopback delivers a send whole
+                answer += Encoding.ASCII.GetString(buffer, 0, await client.ReceiveAsync(buffer).WaitAsync(Guard));
+            together = receives == 1 ? together + 1 : 0;
         }
     }
 

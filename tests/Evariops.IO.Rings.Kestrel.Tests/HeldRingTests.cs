@@ -111,6 +111,51 @@ public class HeldRingTests
         }
     }
 
+    // Code of the ring's own (RingPool.Run) that awaits its ring with ConfigureAwait(false) goes on in the ring's context. A
+    // request did too: what it awaited next had to come back to the ring, and a wait for that there never ended
+    [RingsFact]
+    public async Task A_request_that_awaits_a_file_without_a_context_goes_on_without_one()
+    {
+        static async Task<int> Later()
+        {
+            await Task.Delay(1);
+            return 42;
+        }
+
+        string path = Path.Combine(AppContext.BaseDirectory, $"bare-{Guid.NewGuid():n}.bin");
+        await File.WriteAllBytesAsync(path, new byte[4096]);
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        try
+        {
+            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+            int stayed = 0; // in a row
+            string? seen = null;
+            await using Served server = await Start(async context =>
+            {
+                bool began = RingThread.Current is not null;
+                await file.ReadAsync(0, new byte[4096]).ConfigureAwait(false);
+                seen ??= SynchronizationContext.Current?.ToString();
+                stayed = began && RingThread.Current is not null ? stayed + 1 : 0;
+                int answer = seen is null && stayed == 3 ? Later().Result : 42; // once: it holds the ring, which then serves on the thread pool
+                await context.Response.WriteAsync($"{answer}").ConfigureAwait(false);
+            }, pool: pool);
+            using Socket client = await server.Connect();
+            long start = Stopwatch.GetTimestamp();
+            for (int longest = 0; longest < 3; longest = Math.Max(longest, stayed))
+            {
+                Assert.True(Stopwatch.GetElapsedTime(start) < Guard, "The ring never serves three requests in a row");
+                await client.Get();
+                string answer = Encoding.ASCII.GetString((await client.Answer()).Body);
+                Assert.Null(seen);
+                Assert.Equal("42", answer);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // A ring reads and flushes by plain calls for code that is alone there and does one operation after the other: it would
     // wait for the device anyway. With connections, what the others wrote would wait for the device too
     [RingsFact]

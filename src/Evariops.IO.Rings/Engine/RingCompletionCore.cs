@@ -123,12 +123,14 @@ internal struct RingCompletionCore
                 _scheduler = TaskScheduler.Current;
             }
         }
-        else if (owner is { IsCodeRing: true } && owner.IsCurrent)
+        else if (owner is { IsCodeRing: true } && owner.IsCurrent && SynchronizationContext.Current is RingSynchronizationContext)
         {
             // Code of a code ring that awaits an operation of that ring without its context (ConfigureAwait(false)): it needs
             // no context, and the thread that completes the operation is the one it runs on. It stays: handed to the thread
             // pool past the turn's budget, a code ring's flow left its core for another, and came back through a post (an
-            // S3 GET at 256 connections: 4.7 % of the node's CPU on the pool, and its hops).
+            // S3 GET at 256 connections: 4.7 % of the node's CPU on the pool, and its hops). Not the code a stream resumes
+            // (RingThread.RunStreamCode), which runs there without that context: it would go on in it, and what it awaits
+            // next would need the ring, which a wait for that in a request would then hold for ever.
             _pinned = true;
         }
 
