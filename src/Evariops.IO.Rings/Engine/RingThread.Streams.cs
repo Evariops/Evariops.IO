@@ -1,0 +1,238 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using static Evariops.IO.Rings.Interop.Linux;
+
+namespace Evariops.IO.Rings;
+
+/// <summary>What the kernel answers about, in the id of a stream's completion (<see cref="UringEngine.StreamData"/>).</summary>
+internal enum StreamOp
+{
+    Receive,
+    Send,
+    Room,
+    Bytes,
+    Accept,
+}
+
+/// <summary>
+/// A socket that lives on a code ring (Evariops.IO.Rings.Kestrel: a connection, a listener). Everything here is called on
+/// the ring's thread. Its operations end when the peer wants, perhaps never: they take neither a slot of the ring's depth,
+/// which bounds what the device is asked, nor a buffer of its slab.
+/// </summary>
+internal interface IRingStream
+{
+    /// <summary>The kernel's answer, as it gives it: a count, a descriptor, or -errno, and the completion's flags.</summary>
+    void Completed(StreamOp op, int result, uint flags);
+
+    /// <summary>The ring stops: the stream ends its operations, then leaves the ring (<see cref="RingThread.RemoveStream"/>).</summary>
+    void RingStopping();
+}
+
+/// <summary>Something to do once the completions of a batch have all been handled (<see cref="RingThread.Defer"/>).</summary>
+internal interface IRingDeferred
+{
+    void RunDeferred();
+}
+
+// The sockets of a ring: a table of their own beside the operations of its files, as large as the connections need.
+internal sealed partial class RingThread
+{
+    private IRingStream?[] _streams = [];
+    private int[] _freeStreams = []; // a stack of free places
+    private int _freeStreamCount;
+    private int _streamCount;
+    private bool _streamsStopped;    // the ring stops, and told its streams
+
+    private IRingDeferred[] _deferred = new IRingDeferred[64];
+    private int _deferredCount;
+
+    /// <summary>The ring's io_uring; null on another engine, which carries no stream.</summary>
+    internal UringEngine? Uring => _engine as UringEngine;
+
+    /// <summary>Ring thread: the buffers its sockets receive into, made for the first of them; null when the kernel has none to offer.</summary>
+    internal ReceiveBuffers? ReceiveBuffers { get; private set; }
+
+    /// <summary>The sockets that live on this ring (any thread: approximate).</summary>
+    internal int StreamCount => Volatile.Read(ref _streamCount);
+
+    /// <summary>
+    /// Ring thread: takes a stream in, and gives it the id its operations are built with. One that comes once
+    /// <see cref="StreamsStopped"/> is told nothing more: it leaves by itself.
+    /// </summary>
+    internal int AddStream(IRingStream stream)
+    {
+        if (_freeStreamCount == 0)
+            GrowStreams();
+        int id = _freeStreams[--_freeStreamCount];
+        _streams[id] = stream;
+        Volatile.Write(ref _streamCount, _streamCount + 1);
+        var uring = (UringEngine)_engine;
+        uring.CarriesStreams = true;
+        ReceiveBuffers ??= ReceiveBuffers.Create(uring);
+        return id;
+    }
+
+    private void GrowStreams()
+    {
+        int count = _streams.Length, larger = Math.Max(64, count * 2);
+        Array.Resize(ref _streams, larger);
+        _freeStreams = new int[larger]; // every place is taken: the stack is empty
+        for (int i = larger - 1; i >= count; i--)
+            _freeStreams[_freeStreamCount++] = i;
+    }
+
+    /// <summary>Ring thread: the stream left. The kernel holds none of its operations any more: its id may be another's.</summary>
+    internal void RemoveStream(int id)
+    {
+        _streams[id] = null;
+        _freeStreams[_freeStreamCount++] = id;
+        Volatile.Write(ref _streamCount, _streamCount - 1);
+        if (_streamCount == 0)
+            ((UringEngine)_engine).CarriesStreams = false;
+    }
+
+    /// <summary>Ring thread: the ring stops, and has told its streams (<see cref="IRingStream.RingStopping"/>).</summary>
+    internal bool StreamsStopped => _streamsStopped;
+
+    private void StreamCompleted(ulong userData, int result, uint flags)
+    {
+        _completedSinceSleep++;
+        IRingStream? stream = _streams[(int)(uint)userData];
+        if (stream is null)
+            ThrowUnexpectedCompletion((int)(uint)userData, null);
+        stream.Completed((StreamOp)((userData >> UringEngine.StreamOpShift) & 0xF), result, flags);
+    }
+
+    /// <summary>Ring thread, stopping: every stream is told, once. False when they were already.</summary>
+    private bool StopStreams()
+    {
+        if (_streamsStopped)
+            return false;
+        _streamsStopped = true;
+        foreach (IRingStream? stream in _streams)
+            stream?.RingStopping();
+        return true;
+    }
+
+    // ---- What waits for the end of a batch --------------------------------------------------------------
+
+    /// <summary>
+    /// Ring thread: <paramref name="item"/> runs once the completions of the batch being handled all were. What a
+    /// connection flushes several times in one piece of code leaves in one send that way.
+    /// </summary>
+    internal void Defer(IRingDeferred item)
+    {
+        if (_deferredCount == _deferred.Length)
+            Array.Resize(ref _deferred, _deferredCount * 2);
+        _deferred[_deferredCount++] = item;
+    }
+
+    /// <summary>
+    /// Runs what was deferred so far. What these items defer in turn waits for the next batch: one that always defers again
+    /// does not keep the ring from its completions.
+    /// </summary>
+    private void RunDeferred()
+    {
+        int count = _deferredCount;
+        for (int i = 0; i < count; i++)
+        {
+            IRingDeferred item = _deferred[i];
+            _deferred[i] = null!;
+            item.RunDeferred();
+        }
+
+        int left = _deferredCount - count;
+        if (left > 0)
+            Array.Copy(_deferred, count, _deferred, 0, left);
+        _deferredCount = left;
+    }
+
+    // ---- The code of the application that a stream resumes -----------------------------------------------
+    // It runs on the ring, without the ring's context, while its pieces are short. One that held the ring (it blocked, or
+    // computed for long) sends the code of every stream of the ring to the thread pool for a hundred times as long: whatever
+    // the application does, a ring loses a hundredth of its time to it, and otherwise serves as a transport that always
+    // resumes on the pool. The backoff is the ring's and not an async method's (RingThread.NoteOverrun): the method a
+    // stream resumes is its server's loop, the same for every request.
+
+    private long _streamCodeAfter; // no code of a stream runs on this ring before that time (0: it may)
+    private long _qualifiedHold;   // the last hold NoteHold judged to be its code's
+
+    /// <summary>Pieces of a stream's code that held the ring and suspended it for the others (ring thread; read by diagnostics).</summary>
+    internal long StreamHolds;
+
+    /// <summary>Ring thread: whether the code a stream resumes may run here now, rather than on the thread pool.</summary>
+    internal bool TakesStreamCode
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => _streamCodeAfter == 0 || BackoffEnded();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool BackoffEnded()
+    {
+        if (Stopwatch.GetTimestamp() < _streamCodeAfter)
+            return false;
+        _streamCodeAfter = 0;
+        return true;
+    }
+
+    /// <summary>Ring thread, after <see cref="TakesStreamCode"/> said yes: runs the code that waited for a stream.</summary>
+    internal void RunStreamCode(Action<object?> continuation, object? state)
+    {
+        _qualifiedHold = 0;
+        long since = EnterCode(state);
+        SynchronizationContext.SetSynchronizationContext(null);
+        continuation(state);
+        SynchronizationContext.SetSynchronizationContext(_context);
+        LeaveCode(since);
+        if (_qualifiedHold != 0)
+        {
+            StreamHolds++;
+            _streamCodeAfter = _codeStamp + _qualifiedHold * _inlineBackoff;
+        }
+    }
+
+    private static readonly long s_soon = Stopwatch.Frequency / 20_000; // 50 us
+    private const int Crowded = 3 * 16;
+
+    private int _completedSinceSleep;
+
+    private void CountCrowd()
+    {
+        int crowd = _shared.Crowd;
+        crowd += (_completedSinceSleep * 16 - crowd) >> 3;
+        _completedSinceSleep = 0;
+        if (crowd != _shared.Crowd)
+            Volatile.Write(ref _shared.Crowd, crowd);
+    }
+
+    /// <summary>
+    /// Any thread: whether a send is better left to the ring than done by the calling thread. Yes while the ring is awake,
+    /// unless a piece of code holds it: the send leaves with what the ring sends already. Asleep, yes if it had several
+    /// sockets to serve each time it woke: more will come while it wakes. With one connection, waking it costs more than
+    /// the send. A hint: the ring may fall asleep meanwhile.
+    /// </summary>
+    internal bool ShouldSendForOthers
+    {
+        get
+        {
+            if (Volatile.Read(ref _shared.Sleeping) != 0)
+                return Volatile.Read(ref _shared.Crowd) >= Crowded;
+            long since = Volatile.Read(ref _shared.HeldSince);
+            return since == 0 || Stopwatch.GetTimestamp() - since < s_soon;
+        }
+    }
+
+    /// <summary>
+    /// Any thread: hands work to the ring without waking it: it is done with whatever wakes the ring next. False once the
+    /// ring has stopped.
+    /// </summary>
+    internal bool TryPostWithoutWaking(RingWorkItem item)
+    {
+        if (!TryPush(item))
+            return false;
+        if (_stopping)
+            Wake(); // it waits for this, perhaps. Pushed (a full fence) before this is read: if not, the stop's own wake comes after it
+        return true;
+    }
+}

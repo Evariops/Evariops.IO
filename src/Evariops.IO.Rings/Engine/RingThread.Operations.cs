@@ -40,6 +40,12 @@ internal sealed partial class RingThread
                 nuint userData = cqe.UserData;
                 if (userData >= (nuint)inflight.Length)
                 {
+                    if ((ulong)userData >= UringEngine.StreamBase)
+                    {
+                        StreamCompleted(userData, cqe.Status, (uint)cqe.Bytes); // a socket's: its result and its flags
+                        continue;
+                    }
+
                     if (userData - CancelBase < (nuint)inflight.Length)
                         CancelDone((int)(userData - CancelBase));
                     continue;
@@ -54,6 +60,10 @@ internal sealed partial class RingThread
                 op.InflightId = -1;
                 Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
             }
+
+            if (_deferredCount > 0)
+                RunDeferred(); // RingThread.Streams
+            ReceiveBuffers?.Refill();
         }
 
         Completions += reaped;

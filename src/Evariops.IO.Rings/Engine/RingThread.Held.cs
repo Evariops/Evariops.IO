@@ -167,6 +167,7 @@ internal sealed partial class RingThread
             return;
         }
 
+        _qualifiedHold = held; // what a stream's code pays for (RunStreamCode)
         Volatile.Write(ref Holds, Holds + 1);
         Volatile.Write(ref HeldTicks, HeldTicks + held);
         if (held > ReportTicks)
