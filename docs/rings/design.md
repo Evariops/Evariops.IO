@@ -14,7 +14,7 @@ kept up to date: the current figures are in [performance.md](performance.md), fo
 - [Single flows: direct calls](#single-flows-direct-calls)
 - [Scans, writers and logs](#scans-writers-and-logs)
 - [Lifetime, cancellation and failures](#lifetime-cancellation-and-failures)
-- [Windows](#windows) · [Linux](#linux)
+- [Windows](#windows) · [Linux](#linux) · sockets: [kestrel.md](kestrel.md)
 - [Defaults](#defaults) · [Measured and dropped](#measured-and-dropped)
 - [How the code is checked](#how-the-code-is-checked)
 
@@ -71,6 +71,9 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   twice, it throws instead of giving back a buffer that another reader holds now.
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
+- **Streams**: on Linux, a code ring also carries the sockets of [Evariops.IO.Rings.Kestrel](kestrel.md), in a table of
+  their own: their operations end when the peer wants, perhaps never, and take neither a slot of the ring's depth nor a
+  buffer of its slab. While a ring carries any, it handles at most eight batches of completions before the rest of its turn.
 - **The public surface** holds what an application cannot do without: seventeen types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   and diagnostics are internal: the tests and the benchmark reach them, applications get the measured
@@ -221,7 +224,8 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   blocks its caller. Until 10 December the caller made the call on its own thread ("Measured and dropped").
 - Operations issued together stay concurrent: an operation issued while a direct result waits to be read goes
   through the ring. A call longer than 1 ms sends the ring back to the I/O ring for a second, and so does a device
-  found that slow before the first direct call (the fastest of the operations timed through the I/O ring). A direct
+  found that slow before the first direct call (the fastest of the operations timed through the I/O ring). A ring that
+  carries several connections makes none: what the others wrote would wait for the device. A direct
   call cannot be cancelled: operations whose token can be cancelled never run as direct calls. A file without a
   position (a pipe, a FIFO) never does: its reads are not positional.
 

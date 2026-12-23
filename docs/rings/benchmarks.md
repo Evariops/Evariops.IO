@@ -4,7 +4,7 @@ How to measure Evariops.IO.Rings on your own machine.
 
 - [The benchmark](#the-benchmark) · [Case families](#case-families) · [Reading the output](#reading-the-output)
 - [Comparing two builds](#comparing-two-builds) · [Endurance](#endurance)
-- [Pitfalls](#pitfalls)
+- [Kestrel on the rings](#kestrel-on-the-rings) · [Pitfalls](#pitfalls)
 
 ## The benchmark
 
@@ -128,6 +128,11 @@ an operation in flight for more than 10 s (the rings' state is printed), operati
 freed, or a working set that grew by half after its first two minutes (it settles by then: a shorter run says that it
 did not check it). `EVARIOPS_IO_RINGS_SOAK_SKIP=cancel,opens,pools,hung,races` leaves flows out
 to find a culprit (it found the cancellation of one ring's operation aborting another ring's, in ten seconds).
+
+## Kestrel on the rings
+
+`bench/Evariops.IO.Rings.Kestrel.Bench/compare.py` runs the same server on Kestrel's sockets and on the rings, and measures
+them in turn: [kestrel.md](kestrel.md#comparing-it-with-kestrels-sockets).
 
 ## Pitfalls
 

@@ -40,7 +40,9 @@ not consumed do not count: a message larger than the limit is still received who
 The ring resumes Kestrel's code where the bytes arrive, without a thread hop. It does so
 **without the ring's synchronization context**: after an `await` that suspends, the request goes on wherever the awaited
 operation completes, as in any ASP.NET Core application. A `.Result` on such a method blocks a thread; it never waits for
-that very thread.
+that very thread. One wait does not end: for code that reads or writes a file through the same `RingPool`, which only the ring
+that is held could complete. It freezes the connections of that ring for good. Such code must be awaited, as
+[everywhere in the library](guide.md#ordinary-code-resumed-on-the-ring-the-default); with `ResumeOnThreadPool` a request never holds a ring.
 
 A ring times what it runs. A piece of code that held it for more than about 400 µs (computing, or blocked, but not
 preempted: the ring asks the kernel) sends the code of all its connections to the thread pool for a hundred times as long.
@@ -48,6 +50,11 @@ Whatever the application does, the other connections of a ring lose about a hund
 the first requests of a process, whose code is being compiled.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
+
+A ring looks at what other threads gave it (a new connection, a response written on the thread pool) after each batch of 32
+completions, and at the rest of its work after eight. Before that rule, the peers of a busy ring kept its completions coming,
+and a request waited for up to 489 ms with 64 connections that each compute for 100 µs; the longest wait is now under 35 ms, with the
+same throughput.
 
 ### Sending
 
@@ -79,6 +86,7 @@ would look like the end of the answer. A pool disposed under a running server en
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
 | Sending from the ring with a system call per connection rather than with its next submission | Level. The submission is kept: one system call, whatever the number of connections. |
+| Sending what is ready before the end of a batch that takes long | Level for short requests; a tenth of the throughput lost for those that compute for 100 µs, one system call each. |
 | A block of its own for each flush that comes from another thread | HTTP/2 with many streams took 10 % more CPU than Kestrel's sockets: the kernel walked through a list of small pieces. Written on in the same block, 1 %. |
 | Reading files by plain calls on a ring that carries several connections, as a ring does for [a single flow](design.md#single-flows-direct-calls) | Dropped without a measure of speed: what the other connections had written waited for the device. |
 

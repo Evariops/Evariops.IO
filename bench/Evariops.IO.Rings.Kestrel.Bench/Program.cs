@@ -87,8 +87,9 @@ app.Run(async context =>
             }
 
             break;
-        case "/stats": // for compare.py: bytes allocated so far, and collections
-            await response.WriteAsync(string.Create(CultureInfo.InvariantCulture, $"{GC.GetTotalAllocatedBytes()} {GC.CollectionCount(0)}"));
+        case "/stats": // for compare.py: bytes allocated so far, collections, and the microseconds they paused the process
+            await response.WriteAsync(string.Create(CultureInfo.InvariantCulture,
+                $"{GC.GetTotalAllocatedBytes()} {GC.CollectionCount(0)} {(long)GC.GetTotalPauseDuration().TotalMicroseconds}"));
             return;
         case "/collect":
             GC.Collect();

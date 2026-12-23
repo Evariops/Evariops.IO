@@ -35,10 +35,14 @@ costs is then a small part of it. HTTP/3 is not concerned: it does not go throug
 
 By default a request begins on the thread of a ring, which serves other connections too. Code that blocks there
 (`Thread.Sleep`, `.Result`, a synchronous database call) or computes for long holds them, once: the ring then hands its
-requests to the thread pool for a hundred times as long as it was held. Nothing deadlocks: an `await` in a request goes on
-where any `await` of ASP.NET Core does, without a synchronization context.
+requests to the thread pool for a hundred times as long as it was held. An `await` in a request goes on where any `await`
+of ASP.NET Core does, without a synchronization context, so blocking on an async method ends as it does elsewhere.
 
-An application that blocks in most of its requests should say so, and keeps most of the gain:
+**With one exception, which freezes the connections of the ring for good**: blocking (`.Result`, `.Wait()`) on code that reads or
+writes a file through the *same* `RingPool`. Only the ring that is held could complete it. Always await such code, as
+Evariops.IO.Rings asks everywhere, or set the option below, with which this cannot happen.
+
+An application that blocks in most of its requests, or whose code you do not control, should say so:
 
 ```csharp
 builder.WebHost.UseRings(rings => rings.ResumeOnThreadPool = true);

@@ -6,8 +6,11 @@
 
 The servers run side by side and are measured in turn, round after round, the order reversed every other round: what the
 machine does meanwhile falls on all of them. Each figure is the median of the rounds, each percentage the median of the
-ratios to the first server of the same round. The server and the load have processors of their own (--server-cpus,
---client-cpus). Needs wrk, and h2load for HTTP/2; `idle` measures the memory of connections that wait.
+ratios to the first server of the same round. With HTTP/2 both latencies are the mean, all that h2load gives. gc/M counts the
+collections per million requests, pause us/K is how long they stopped the process per thousand requests, MB its memory. The server and the
+load have processors of their own (--server-cpus, --client-cpus). A server started by root cannot raise its priority, as in
+a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. Needs wrk, and
+h2load for HTTP/2; `idle` measures the memory of connections that wait.
 """
 import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
@@ -34,12 +37,19 @@ def microseconds(text):
     return float(m[1]) * UNITS[m[2]]
 
 
+def middle_of(values):
+    """The median of the values there are: wrk prints a p99 of 0.00us when it could not work it out (pipelined requests)."""
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else math.nan
+
+
 class Server:
     def __init__(self, name, port, args):
         self.name, self.port, self.log = name, port, tempfile.TemporaryFile()
         dll = f'{HERE}/bin/Release/{args.framework}/Evariops.IO.Rings.Kestrel.Bench.dll'
         env = dict(os.environ, **(SOCKETS_TUNED if name == 'inline' else {}))
-        self.process = subprocess.Popen(['taskset', '-c', args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
+        plain = ['setpriv', '--inh-caps=-sys_nice', '--bounding-set=-sys_nice'] if os.geteuid() == 0 else []
+        self.process = subprocess.Popen(plain + ['taskset', '-c', args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
         for _ in range(100):
             try:
                 self.get('/plaintext')
@@ -87,14 +97,15 @@ def load(server, scenario, seconds, args, scripts):
 
 
 def measure(server, scenario, seconds, args, scripts):
-    allocated, collections = map(int, server.get('/stats').split())
+    allocated, collections, paused = map(int, server.get('/stats').split())
     cpu = server.cpu()
     requests, elapsed, middle, high, failed = load(server, scenario, seconds, args, scripts)
     cpu = server.cpu() - cpu
-    after, collected = map(int, server.get('/stats').split())
+    after, collected, stopped = map(int, server.get('/stats').split())
     if failed:
         print(f'  {server.name}: {failed} requests failed', file=sys.stderr)
-    return {'req/s': requests / elapsed, 'p50 us': middle, 'p99 us': high, 'cpu us': cpu / requests, 'alloc B': (after - allocated) / requests, 'gen0': collected - collections}
+    return {'req/s': requests / elapsed, 'p50 us': middle or None, 'p99 us': high or None, 'cpu us': cpu / requests, 'alloc B': (after - allocated) / requests,
+            'gc/M': (collected - collections) / requests * 1e6, 'pause us/K': (stopped - paused) / requests * 1e3, 'MB': server.memory() / 1e6}
 
 
 def idle(servers, count):
@@ -152,6 +163,8 @@ def main():
                     continue
                 for server in servers:
                     load(server, scenario, args.warmup, args, scripts)
+                decimals = {'cpu us': 1}
+                compared = ('req/s', 'p50 us', 'p99 us', 'cpu us')
                 results = {server: [] for server in servers}
                 for r in range(args.rounds):
                     for server in servers if r % 2 == 0 else servers[::-1]:
@@ -160,11 +173,11 @@ def main():
                 for server in servers:
                     line = f'  {server.name:10}'
                     for key in results[server][0]:
-                        line += f'  {key} {statistics.median(x[key] for x in results[server]):9.{1 if key == "cpu us" else 0}f}'
-                        if server is not servers[0] and key not in ('alloc B', 'gen0'):
-                            ratio = statistics.median(math.log(max(x[key], 1e-9) / max(y[key], 1e-9)) for x, y in zip(results[server], results[servers[0]]))
+                        line += f'  {key} {middle_of(x[key] for x in results[server]):9.{decimals.get(key, 0)}f}'
+                        if server is not servers[0] and key in compared:
+                            ratio = middle_of(math.log(x[key] / y[key]) for x, y in zip(results[server], results[servers[0]]) if x[key] and y[key])
                             line += f' {(math.exp(ratio) - 1) * 100:+5.0f}%'
-                        elif key not in ('alloc B', 'gen0'):
+                        elif key in compared:
                             line += ' ' * 7
                     print(line, flush=True)
         finally:

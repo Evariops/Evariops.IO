@@ -71,8 +71,8 @@ public class HeldRingTests
         }
     }
 
-    // A file read by the pool that carries the connections completes on the ring that serves the request: blocking on it
-    // there is the one wait that could never end, and the pool refuses it with an exception, as for any code of a ring
+    // A file read by the pool that carries the connections completes on the ring that serves the request, without a hop. The
+    // price: blocking on such a read there never ends, as for any code of a ring (the README says so)
     [RingsFact]
     public async Task Files_of_the_same_pool_are_read_by_the_ring_that_serves_the_request()
     {
