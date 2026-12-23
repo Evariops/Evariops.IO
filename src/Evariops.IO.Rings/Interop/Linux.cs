@@ -286,10 +286,15 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern nint pwritev2(int fd, nint iov, int count, long offset, int flags);
 
-    /// <summary>pwritev2 of one buffer (RWF_DSYNC in <paramref name="flags"/>: the Linux FUA write).</summary>
+    [DllImport(Libc, SetLastError = true)]
+    private static extern nint pwrite(int fd, nint buffer, nuint count, long offset);
+
+    /// <summary>A write of one buffer: pwrite, or pwritev2 with RWF_DSYNC in <paramref name="flags"/> (the Linux FUA write), whose vector the kernel copies in first.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static nint PWriteOne(int fd, nint buffer, nuint length, long offset, int flags)
     {
+        if (flags == 0)
+            return pwrite(fd, buffer, length, offset);
         IoVec vector = new() { iov_base = buffer, iov_len = length };
         unsafe { return pwritev2(fd, (nint)(&vector), 1, offset, flags); }
     }
