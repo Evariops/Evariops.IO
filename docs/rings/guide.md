@@ -41,6 +41,8 @@ object once the file is used a lot: writes through a single one serialize in the
 
 ### Disposal and cancellation
 
+- A file belongs to the pool it was opened on. `RingPool.Shared` can be disposed like any pool: the next use of it makes
+  another one, but the files opened before throw `ObjectDisposedException`. Open them again.
 - `await pool.DisposeAsync()` lets the operations in flight end, for a second at most. After that, those still in
   the kernel are cancelled and those still waiting in a ring fail, both with `ObjectDisposedException`: a device
   that does not answer cannot hold the disposal. An operation issued on a disposed pool or file throws
@@ -93,8 +95,11 @@ object once the file is used a lot: writes through a single one serialize in the
 
 - For commits, prefer `writeThrough: true` to a write followed by a flush. A flush asks the drive to empty its
   volatile cache: write-through writes make many times more commits per second than writes followed by a flush.
+- **A write is whole or fails.** When the system writes a part of it, the library writes the rest; if it cannot (a full
+  disk), `WriteAsync` throws with the reason, and the part already written stays in the file.
 - `RingWriter.CompleteAsync(flushToDisk: true)` makes the output durable; without it, the data reaches the device
-  but not necessarily its stable storage.
+  but not necessarily its stable storage. A writer that failed to write stays failed: each later call throws the same
+  error. `GetSpan(sizeHint)` gives at least `sizeHint` bytes or throws.
 
 ### Durable writes on Linux
 
@@ -326,6 +331,12 @@ reading, and `ResumeMode.ThreadPool` nearly so (some passes far lower: the defec
 its throughput. Your continuations still run, on at most one library thread per processor: the code that starved the
 pool remains your bottleneck.
 
+**A small machine or container.** The default is a ring per processor. With 256 callers on 4 virtual processors, 2 rings
+instead of 4 gave up to a fifth fewer reads for a third to a half less CPU per read: where processors are scarce,
+measure `Rings` at half of them. Where io_uring is refused (Docker's default seccomp profile does), the fallback engine needs
+threads: at the container's limit (`--pids-limit`), a ring that gets none makes its calls itself, one at a time, and
+goes on; .NET's own thread pool may still end the process there.
+
 **Garbage collections.** A collection stops the rings like every thread, but its pause is not held against the code
 it interrupted, nor taken for a held ring (a hold of 25 ms or more is still counted and named, without the pause). The same goes for a compilation on
 the ring's thread and, on Linux, for the time the thread waited for a processor: a CPU quota (a container's `cpu.max`)
@@ -395,7 +406,7 @@ a reason.
 |---|---|---|
 | `Rings` | One per logical processor, up to 32 | The application must leave processors to other work. An idle ring costs a sleeping thread. At most 64. |
 | `Depth` | 64 operations in the kernel per ring | The device's latency is a millisecond or more. On a fast NVMe drive a deeper queue adds nothing and lengthens the tail under overload. |
-| `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
+| `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. With 0 buffers there are no leases: a leased read throws, and reads into your own memory go on. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
 | `Resume` | `ResumeMode.Ring`: short code resumes on the ring | `ResumeMode.ThreadPool` when the code after your awaits is not yours to control (it may block, or wait synchronously for its own I/O), or the latency of each caller must not depend on its neighbours. Every completion then costs a thread hop: 14 % to 18 % fewer reads at 256 callers, about 40 % at 16 callers on a fast device. |
 
