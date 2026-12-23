@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.ExceptionServices;
@@ -16,7 +17,7 @@ namespace Evariops.IO.Rings.Kestrel;
 /// to live on the ring that carries the fewest.
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingListener : IConnectionListener, IRingStream, IValueTaskSource<ConnectionContext?>, IThreadPoolWorkItem
+internal sealed partial class RingListener : IConnectionListener, IRingStream, IValueTaskSource<ConnectionContext?>, IThreadPoolWorkItem, IWatched
 {
     private static readonly TimeSpan s_afterRefusal = TimeSpan.FromMilliseconds(100);
 
@@ -99,9 +100,13 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     {
         _stream = _ring.AddStream(this);
         if (_ring.StreamsStopped)
+        {
             End();
-        else
-            Accept();
+            return;
+        }
+
+        _loads.Pool.AddWatched(this);
+        Accept();
     }
 
     private void Accept()
@@ -128,9 +133,10 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             AcceptLater(-result);
     }
 
+    /// <summary>The thread of a ring: its own, or the one that stands in for it.</summary>
     private void Accepted(int descriptor)
     {
-        RingThread ring = _loads.Add(_ring);
+        RingThread ring = _loads.Add(RingThread.Current ?? _ring);
         var connection = new RingConnection(this, ring, descriptor);
         connection.Begin();
         object? seen = Volatile.Read(ref _box);
@@ -161,6 +167,69 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
         }
     }
 
+    // ---- While its ring is held ------------------------------------------------------------------------------
+    // Code that computes or sleeps for long on that ring kept the whole server from accepting anyone, though the other rings
+    // had nothing to do. The one that watches (RingPool.WatchCodeRings) accepts in its place, every 10 ms while that lasts.
+
+    private static readonly TimeSpan s_standsInEvery = TimeSpan.FromMilliseconds(10);
+    private int _stoodIn;
+
+    /// <summary>The connections that another ring accepted (tests).</summary>
+    internal long AcceptedForIt;
+
+    void IWatched.Watch(long now)
+    {
+        if (_ring.IsStuck(now) && Interlocked.Exchange(ref _stoodIn, 1) == 0)
+            StandIn();
+    }
+
+    private void StandIn()
+    {
+        if (!_ring.IsStuck(Stopwatch.GetTimestamp()) || !TakeWaiting())
+        {
+            Volatile.Write(ref _stoodIn, 0);
+            return;
+        }
+
+        if (RingAlarm.TrySet(s_standsInEvery, static s => ((RingListener)s!).StandIn(), this) is { } next)
+            next.OfTheLibrary = true;
+    }
+
+    /// <summary>
+    /// Accepts the connections that wait; false when the address is bound no more. The socket blocks, and its ring may take
+    /// the last one first: it does not block for that long.
+    /// </summary>
+    private bool TakeWaiting()
+    {
+        bool held = false;
+        try
+        {
+            _socket.SafeHandle.DangerousAddRef(ref held);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+
+        try
+        {
+            int flags = GetFlags(_descriptor);
+            SetFlags(_descriptor, flags | O_NONBLOCK);
+            while (accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
+            {
+                AcceptedForIt++;
+                Accepted(accepted);
+            }
+
+            SetFlags(_descriptor, flags);
+            return true;
+        }
+        finally
+        {
+            _socket.SafeHandle.DangerousRelease();
+        }
+    }
+
     /// <summary>Out of descriptors, or of memory: those it has are served, and it goes on accepting a little later.</summary>
     private void AcceptLater(int errno)
     {
@@ -187,6 +256,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     /// <summary>The kernel holds the address no more: Kestrel's loop is told, and the socket closes.</summary>
     private void Ended()
     {
+        _loads.Pool.RemoveWatched(this);
         _ring.RemoveStream(_stream);
         _socket.Dispose();
         object? seen = Interlocked.Exchange(ref _box, s_closed);
@@ -265,10 +335,10 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
         return connection;
     }
 
-    /// <summary>Ring thread: Kestrel's loop goes on, here when it can (it hands the connection to the thread pool, and comes back).</summary>
+    /// <summary>Kestrel's loop goes on, here when it can (it hands the connection to the thread pool, and comes back): not on a ring that stands in for this one.</summary>
     private void Resume()
     {
-        if (_context is null && ServesOnRing && _ring.TakesStreamCode)
+        if (_context is null && ServesOnRing && _ring.IsCurrent && _ring.TakesStreamCode)
         {
             Action<object?> continuation = _continuation!;
             object? state = _state;

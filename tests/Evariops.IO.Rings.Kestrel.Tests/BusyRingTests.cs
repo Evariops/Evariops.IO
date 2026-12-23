@@ -1,10 +1,11 @@
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.AspNetCore.Http;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
 /// <summary>A ring whose peers answer at once: its completions never end, and the rest of its work must not wait for that.</summary>
-public class BusyRingTests
+public sealed class BusyRingTests : IDisposable
 {
     // The ring handled completions for as long as there were some. A connection just accepted, or a response written on the
     // thread pool, waited up to half a second in its inbox under load; here, where completions never end, for ever
@@ -35,6 +36,68 @@ public class BusyRingTests
             await endless.Stop().WaitAsync(TimeSpan.FromSeconds(10));
         }
     }
+
+    // One ring accepts for the whole server. A request that computed or slept on it kept every new client out, and a new
+    // connection could be given to a ring that such a request held
+    [RingsFact]
+    public async Task New_connections_are_served_while_code_holds_a_ring()
+    {
+        using var release = new ManualResetEventSlim();
+        RingThread? held = null;
+        await using Served server = await Served.Start(context =>
+        {
+            if (context.Request.Path == "/hold" && RingThread.Current is { } ring)
+            {
+                Volatile.Write(ref held, ring);
+                for (long end = Environment.TickCount64 + 20_000; !release.IsSet && Environment.TickCount64 < end;)
+                    Thread.SpinWait(100); // nobody is told of this
+            }
+
+            return context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+        }, pool: new RingPool(new RingPoolOptions { Rings = 2, InlineBackoffFactor = 4 }));
+
+        for (int ring = 0; ring < 2; ring++)
+        {
+            // A connection of that ring, held by it at last: a request may be served on the thread pool at first
+            release.Reset();
+            held = null;
+            Task? holding = null;
+            for (int attempt = 0; held is null; attempt++)
+            {
+                Assert.True(attempt < 200, "No request holds that ring");
+                Socket client = await server.Connect();
+                _kept.Add(client);
+                await client.Get();
+                await client.Answer();
+                if (((RingConnection)server.Connections[^1]).Ring != server.Pool.CodeRings.ElementAt(ring))
+                    continue;
+                await client.Get("/hold");
+                holding = client.Answer();
+                await Wire.Until(() => held is not null || holding.IsCompleted, "The request does not begin");
+            }
+
+            try
+            {
+                for (int i = 0; i < 10; i++)
+                {
+                    using Socket late = await server.Connect();
+                    await late.Get();
+                    await late.Answer().WaitAsync(TimeSpan.FromSeconds(10)); // the ring is held for 20 s
+                    Assert.NotEqual(held, ((RingConnection)server.Connections[^1]).Ring);
+                }
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            await holding!;
+        }
+    }
+
+    private readonly List<Socket> _kept = [];
+
+    public void Dispose() => _kept.ForEach(s => s.Dispose());
 
     private sealed class Item(Action action) : RingWorkItem
     {

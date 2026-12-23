@@ -451,6 +451,9 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern nint sendmsg(int fd, nint message, int flags);
 
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int accept4(int fd, nint address, nint length, int flags);
+
     /// <summary>
     /// The pages of a file to a socket, without a copy. <paramref name="offset"/>: the address of the position, moved on. It
     /// waits for room when the socket blocks: no flag of its own says otherwise.

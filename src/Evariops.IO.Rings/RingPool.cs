@@ -765,8 +765,27 @@ public sealed class RingPool : IAsyncDisposable
             Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
         for (int i = 0; i < _rings.Length; i++)
             WatchServiceRing(i, now, paused);
+        foreach (IWatched watched in Volatile.Read(ref _watched))
+            watched.Watch(now);
         TrimScanWindows(now);
         return true;
+    }
+
+    private IWatched[] _watched = [];
+
+    /// <summary>Any thread: <paramref name="watched"/> is told of each watch, by the ring that watches, until it is removed.</summary>
+    internal void AddWatched(IWatched watched)
+    {
+        IWatched[] seen = Volatile.Read(ref _watched);
+        while (Interlocked.CompareExchange(ref _watched, [.. seen, watched], seen) is var now && now != seen)
+            seen = now;
+    }
+
+    internal void RemoveWatched(IWatched watched)
+    {
+        IWatched[] seen = Volatile.Read(ref _watched);
+        while (Interlocked.CompareExchange(ref _watched, Array.FindAll(seen, w => w != watched), seen) is var now && now != seen)
+            seen = now;
     }
 
     /// <summary>The collector's total pause time so far, in <see cref="Stopwatch"/> ticks.</summary>

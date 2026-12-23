@@ -11,6 +11,13 @@ namespace Evariops.IO.Rings;
 // is counted when it returns; one that holds it for long is reported while it lasts, by the other rings at their
 // regulation (each ring passes there at least once a second, even idle), by a thread that posts to it, and by the
 // disposal of the pool. Nothing is moved, interrupted or issued again.
+/// <summary>What depends on a ring and has something to do when that one is held (<see cref="RingPool.AddWatched"/>).</summary>
+internal interface IWatched
+{
+    /// <summary>On the ring that watches, every 10 ms while one works, and once a second otherwise.</summary>
+    void Watch(long now);
+}
+
 internal sealed partial class RingThread
 {
     // The thresholds of a hold (their values: Tuning), each one its own decision
@@ -192,6 +199,9 @@ internal sealed partial class RingThread
             return since != 0 && Stopwatch.GetTimestamp() - since > s_holdTicks;
         }
     }
+
+    /// <summary>Whether it has held this code ring for so long that others do what can be done elsewhere (any thread: approximate).</summary>
+    internal bool IsStuck(long now) => Volatile.Read(ref _shared.HeldSince) is var since && since != 0 && now - since > BypassTicks;
 
     /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
     internal long HeldSince => Volatile.Read(ref _shared.HeldSince);
