@@ -125,7 +125,8 @@ and closed, a pool created and disposed every few seconds, reads on a device tha
 carries its offset and generation, and every read is checked (unless a writer was changing that block meanwhile). The
 library's race windows are open, with a random yield at each. It fails, printing the seed to replay, on a wrong read,
 an operation in flight for more than 10 s (the rings' state is printed), operations still out at rest, a slab not
-freed, or a working set that grew by half. `EVARIOPS_IO_RINGS_SOAK_SKIP=cancel,opens,pools,hung,races` leaves flows out
+freed, or a working set that grew by half after its first two minutes (it settles by then: a shorter run says that it
+did not check it). `EVARIOPS_IO_RINGS_SOAK_SKIP=cancel,opens,pools,hung,races` leaves flows out
 to find a culprit (it found the cancellation of one ring's operation aborting another ring's, in ten seconds).
 
 ## Pitfalls

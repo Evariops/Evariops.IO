@@ -380,6 +380,7 @@ public sealed class RingCodeTests : IAsyncLifetime
         Task others = Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, done.Task))));
         RingThread? held = null; // the ring whose block marked the method
         int holds = 0, holdsAfter = 0, after = 0;
+        long overrunsWithBlock = 0; // of that ring, the block included
         var clock = Stopwatch.StartNew();
         Task bad = Task.Run(async () =>
         {
@@ -398,6 +399,8 @@ public sealed class RingCodeTests : IAsyncLifetime
                             holdsAfter++;
                         blocked = RingThread.Current!;
                         faultyBefore = pool.Faulty.Count();
+                        if (held is null)
+                            overrunsWithBlock = Volatile.Read(ref blocked.InlineOverruns) + 1;
                         Thread.Sleep(Block); // a block: its method handed over by every ring for 100 times as long
                     }
                 }
@@ -429,11 +432,26 @@ public sealed class RingCodeTests : IAsyncLifetime
             return onIt;
         }
 
-        long shedBefore = Volatile.Read(ref held!.Shed), faultyBefore = Volatile.Read(ref held.FaultyHandOffs);
-        var started = new TaskCompletionSource<Task<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Assert.True(held.TryPost(new StartOn<Task<int>>(Probe, started)));
-        int probeOnRing = await await started.Task;
-        long shed = Volatile.Read(ref held.Shed) - shedBefore, faulty = Volatile.Read(ref held.FaultyHandOffs) - faultyBefore;
+        // On a busy machine the ring may be in the backoff of another overrun than the block, and rightly so: a preemption
+        // of a few milliseconds, charged to the continuation it fell in (once in 40 runs). Its count of overruns tells:
+        // the test asks again once that backoff is over (a second at most). A backoff of the block itself, the defect,
+        // lasts 20 s and is no other overrun.
+        long shed, faulty;
+        int probeOnRing;
+        clock.Restart();
+        while (true)
+        {
+            long shedBefore = Volatile.Read(ref held!.Shed), faultyBefore = Volatile.Read(ref held.FaultyHandOffs);
+            var started = new TaskCompletionSource<Task<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(held.TryPost(new StartOn<Task<int>>(Probe, started)));
+            probeOnRing = await await started.Task;
+            shed = Volatile.Read(ref held.Shed) - shedBefore;
+            faulty = Volatile.Read(ref held.FaultyHandOffs) - faultyBefore;
+            if (shed < 50 || Volatile.Read(ref held.InlineOverruns) <= overrunsWithBlock || clock.Elapsed > TimeSpan.FromSeconds(8))
+                break;
+            await Task.Delay(100);
+        }
+
         done.SetResult();
         await others;
 
@@ -1338,8 +1356,11 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             await Eventually.Until(() => first.Faulty.Count() > 0, TimeSpan.FromSeconds(1));
         }
 
-        for (int i = 0; i < 100 && first.AllRings.Sum(r => r.FaultyHandOffs) == 0; i++)
-            await ReadsThenMayHold(inFirst, take: null); // the method is in the first pool's table: handed over there
+        // The method is in the first pool's table, for 20 s: handed over there. Not by a count of reads: a ring in the
+        // backoff of a preemption hands over whatever it completes, for up to a second, without looking at the table
+        clock.Restart();
+        while (first.AllRings.Sum(r => r.FaultyHandOffs) == 0 && clock.Elapsed < TimeSpan.FromSeconds(8))
+            await ReadsThenMayHold(inFirst, take: null);
 
         long handedOverBefore = second.AllRings.Sum(r => r.FaultyHandOffs);
         await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
