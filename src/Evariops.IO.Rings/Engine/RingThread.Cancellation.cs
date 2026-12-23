@@ -20,6 +20,7 @@ internal sealed partial class RingThread
             {
                 watch = _freeWatches.TryPop(out TokenWatch? free) ? free : new TokenWatch();
                 watch.Token = token;
+                watch.First = null;
                 _watches[token] = watch;
                 // The callback gets the token itself, not the watch (recycled for other tokens). It may run at once.
                 watch.Registration = token.UnsafeRegister(static (s, t) => { var ring = (RingThread)s!; ring.TryPost(new WatchedCancel(ring, t)); }, this); // a stopped ring has nothing left to cancel
@@ -28,7 +29,11 @@ internal sealed partial class RingThread
             _lastWatch = watch;
         }
 
-        watch.Count++;
+        op.WatchPrevious = null;
+        op.WatchNext = watch.First;
+        if (watch.First is { } first)
+            first.WatchPrevious = op;
+        watch.First = op;
         op.Watch = watch; // completion finds it without looking the token up again
     }
 
@@ -36,7 +41,14 @@ internal sealed partial class RingThread
     {
         var watch = (TokenWatch)op.Watch!;
         op.Watch = null;
-        if (--watch.Count == 0)
+        if (op.WatchNext is { } next)
+            next.WatchPrevious = op.WatchPrevious;
+        if (op.WatchPrevious is { } previous)
+            previous.WatchNext = op.WatchNext;
+        else
+            watch.First = op.WatchNext;
+        op.WatchNext = op.WatchPrevious = null;
+        if (watch.First is null)
         {
             _watches.Remove(watch.Token);
             if (_lastWatch == watch)
@@ -44,44 +56,53 @@ internal sealed partial class RingThread
             watch.Registration.Unregister();
             watch.Registration = default;
             watch.Token = default;
-            _freeWatches.Push(watch);
+            if (_freeWatches.Count < KeptWatches) // a peak of tokens leaves none behind
+                _freeWatches.Push(watch);
         }
     }
 
-    /// <summary>Ring thread: a watched token was cancelled.</summary>
+    private const int KeptWatches = 1024;
+
+    /// <summary>
+    /// Ring thread: a watched token was cancelled. Only its own operations are looked at: with a search of all those that
+    /// wait, requests that time out one by one under overload cost the ring a pass over the whole queue each, and it served
+    /// fewer of the others, which timed out in turn.
+    /// </summary>
     private void CancelWatched(CancellationToken token)
     {
-        // Waiting in the ring: taken out first, then ended (ending one may resume code that issues more)
+        if (!_watches.TryGetValue(token, out TokenWatch? watch))
+            return; // they ended meanwhile
+
+        // Waiting in the ring: taken out. In flight: the kernel is asked, at once rather than at the end of a busy turn
         List<IoOp> ended = _cancelledWaits;
-        TakeWaiting(ref _slotWaits, token, ended);
-        TakeWaiting(ref _bufferWaits, token, ended);
+        bool asked = false;
+        for (IoOp? op = watch.First; op is not null; op = op.WatchNext)
+        {
+            switch (op.WaitsIn)
+            {
+                case IoOp.WaitsFor.Slot:
+                    _slotWaits.Remove(op);
+                    ended.Add(op);
+                    break;
+                case IoOp.WaitsFor.Buffer:
+                    _bufferWaits.Remove(op);
+                    ended.Add(op);
+                    break;
+                default:
+                    asked |= Cancel(op);
+                    break;
+            }
+        }
+
+        if (_bufferWaits.Count == 0)
+            _shared.BuffersWanted = 0;
+        if (asked)
+            Submit();
+
+        // Ended last: that may resume code that issues more, and gives the watch back
         foreach (IoOp op in ended)
             Finish(op, Interop.Native.HRESULT_OPERATION_ABORTED, 0);
         ended.Clear();
-
-        // In flight: the kernel is asked, at once rather than at the end of a busy turn
-        bool asked = false;
-        foreach (IoOp? op in _inflight)
-        {
-            if (op is not null && op.Watch is not null && op.CancellationToken.Equals(token))
-                asked |= Cancel(op);
-        }
-
-        if (asked)
-            Submit();
-    }
-
-    private static void TakeWaiting(ref OpQueue queue, CancellationToken token, List<IoOp> taken)
-    {
-        for (int i = queue.Count - 1; i >= 0; i--)
-        {
-            IoOp op = queue[i];
-            if (op.CancellationToken.Equals(token))
-            {
-                queue.RemoveAt(i);
-                taken.Add(op);
-            }
-        }
     }
 
     /// <summary>
@@ -148,7 +169,7 @@ internal sealed partial class RingThread
     {
         public CancellationToken Token;
         public CancellationTokenRegistration Registration;
-        public int Count;
+        public IoOp? First; // the operations that carry the token (IoOp.WatchNext)
     }
 
     private sealed class WatchedCancel(RingThread ring, CancellationToken token) : RingWorkItem

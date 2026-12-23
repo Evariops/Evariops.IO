@@ -39,7 +39,7 @@ public sealed class RingFile : IDisposable
     /// <summary>The value of <see cref="Handle"/> (a descriptor on Linux), as the engines take it.</summary>
     private readonly nint _handle;
     internal readonly long AlignmentMask;
-    private readonly RingPool? _pool;
+    private RingPool? _pool; // the shared one is bound at the first use (Pool)
 
     // Windows: one file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
     // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
@@ -262,13 +262,179 @@ public sealed class RingFile : IDisposable
     public int Alignment { get; }
 
     /// <summary>The pool that runs this file's operations.</summary>
-    internal RingPool Pool => _pool ?? RingPool.Shared;
+    internal RingPool Pool => Volatile.Read(ref _pool) ?? BindShared();
+
+    // Once: a file keeps, per ring of its pool, a handle, a count and a place in that ring's table of files. Asked for at
+    // each use, the shared pool could be another one after RingPool.Shared was disposed: the file then used the places it
+    // had in the rings of the first, and read whatever file held them in the rings of the second.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingPool BindShared()
+    {
+        RingPool shared = RingPool.Shared;
+        return Interlocked.CompareExchange(ref _pool, shared, null) ?? shared;
+    }
 
     /// <summary>The file's length, in bytes.</summary>
     public long Length => RandomAccess.GetLength(Handle);
 
     /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
-    public void SetLength(long length) => RandomAccess.SetLength(Handle, length);
+    public void SetLength(long length)
+    {
+        RandomAccess.SetLength(Handle, length);
+        Interlocked.Exchange(ref _dataEnd, length);
+        _dataEndKnown = true;
+    }
+
+    // Where the data ends, for the writers of this file. A writer that extended the file ahead of its writes (Linux), or
+    // padded its last sector, cuts the file when it completes. It must keep what the other writers and the file's own writes
+    // put beyond its end: cut at its own end, it lost them.
+    //
+    // Why it holds: a write that goes beyond the data raises the end (a full fence), then looks whether a cut runs
+    // (RingThread.TryStart); a cut says that it runs (a full fence), then reads the end. One of the two sees the other's
+    // write: either the cut keeps the range, or the write waits in its ring until the cut is over.
+    private long _dataEnd;
+    private volatile bool _dataEndKnown; // the file's own length was looked at
+    private int _writers;
+    private int _cuts;                   // running now
+    private long _extendedEnd;           // as far as the writers made the file longer than its data
+    private volatile bool _hasNoLength;  // a pipe, a console, NUL, a raw volume: never cut
+
+    /// <summary>A write that ends at <paramref name="end"/> is about to be issued (any thread).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void NoteWrite(long end)
+    {
+        if (end > Volatile.Read(ref _dataEnd))
+            RaiseDataEnd(end);
+    }
+
+    /// <summary>Whether a write must wait for a cut of the file (its ring is woken after it).</summary>
+    internal bool IsBeingCut => Volatile.Read(ref _cuts) != 0;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void RaiseDataEnd(long end)
+    {
+        if (!_dataEndKnown)
+        {
+            // From now on, only the writes that make the file longer come here. The length is looked at before the
+            // writers: without one after it, nothing had extended the file ahead of its data.
+            long length = LengthIfAny();
+            Interlocked.MemoryBarrier();
+            if (Volatile.Read(ref _writers) == 0)
+            {
+                _dataEndKnown = true;
+                end = Math.Max(end, length);
+            }
+        }
+
+        Raise(ref _dataEnd, end);
+    }
+
+    /// <summary>The file's length, or 0 when it has none to give: such a file is written like another, and never cut.</summary>
+    private long LengthIfAny()
+    {
+        try
+        {
+            return Length;
+        }
+        catch (Exception e) when (e is NotSupportedException or IOException)
+        {
+            _hasNoLength = true;
+            return 0;
+        }
+    }
+
+    private static void Raise(ref long value, long to)
+    {
+        long seen = Volatile.Read(ref value);
+        while (to > seen)
+        {
+            long before = Interlocked.CompareExchange(ref value, to, seen);
+            if (before == seen)
+                return;
+            seen = before;
+        }
+    }
+
+    /// <summary>A writer starts: what the file holds now is data. Returns its length.</summary>
+    internal long AddWriter()
+    {
+        long before = LengthIfAny();
+        bool first = Interlocked.Increment(ref _writers) == 1; // the others may have extended the file: its length says nothing
+        // The shorter of the two: a writer that ended between them had extended the file, one that started may extend it
+        long length = Math.Min(before, LengthIfAny());
+        if (first)
+        {
+            _dataEndKnown = true;
+            RaceWindow.At(RaceWindow.WriterStarting);
+            long end = Volatile.Read(ref _dataEnd);
+            if (length > end)
+                Raise(ref _dataEnd, length);
+            else if (length < end && NothingElseWrites() && Interlocked.CompareExchange(ref _dataEnd, length, end) == end)
+            {
+                // Cut meanwhile through another handle, unless a write that ended just now put its data beyond the length
+                // read above: looked at again, the file is then longer, or something still writes
+                if (!NothingElseWrites() || LengthIfAny() != length)
+                    Raise(ref _dataEnd, end);
+            }
+
+            Raise(ref _extendedEnd, length);
+        }
+
+        return length;
+    }
+
+    private bool NothingElseWrites() => Volatile.Read(ref _writers) == 1 && NoOperation();
+
+    /// <summary>
+    /// Whether the file holds data beyond <paramref name="end"/>, where a writer ends. Its length alone does not say it: the
+    /// writers make the file longer than its data.
+    /// </summary>
+    internal bool HoldsDataBeyond(long end)
+    {
+        if (Volatile.Read(ref _dataEnd) > end)
+            return true;
+        long length = LengthIfAny();
+        return length > end && length > Volatile.Read(ref _extendedEnd); // something else made it longer
+    }
+
+    /// <summary>A writer makes the file longer than its data, up to <paramref name="end"/>: cut when it completes.</summary>
+    internal void NoteExtended(long end) => Raise(ref _extendedEnd, end);
+
+    /// <summary>A writer ended: the file is cut where its data ends, unless something else made it longer than the writers did.</summary>
+    internal void RemoveWriter(bool cut)
+    {
+        try
+        {
+            if (cut && !_hasNoLength)
+            {
+                if (Volatile.Read(ref _closed) != 0)
+                    ThrowDisposed(); // the zeros stay after its data
+                CutAfterData();
+            }
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _writers);
+        }
+    }
+
+    private void CutAfterData()
+    {
+        Interlocked.Increment(ref _cuts);
+        try
+        {
+            long end = Volatile.Read(ref _dataEnd);
+            long length = RandomAccess.GetLength(Handle);
+            if (length > end && length <= Volatile.Read(ref _extendedEnd))
+                RandomAccess.SetLength(Handle, end);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _cuts);
+            foreach (RingThread ring in Pool.AllRings)
+                ring.CutEnded(); // the writes that waited for it
+        }
+    }
 
     /// <summary>Opens a file for ring I/O: always overlapped, never bound to the thread pool.</summary>
     /// <param name="path">File path.</param>
@@ -453,8 +619,7 @@ public sealed class RingFile : IDisposable
     /// <summary>Tests: whether the handles were closed (the file disposed and its last operation completed).</summary>
     internal bool HandlesClosed => Volatile.Read(ref _handlesClosed) != 0;
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private void CloseIfUnused()
+    private bool NoOperation()
     {
         long sum = Volatile.Read(ref _baseUses);
         if (Volatile.Read(ref _ringUses) is { } uses)
@@ -463,9 +628,19 @@ public sealed class RingFile : IDisposable
                 sum += Volatile.Read(ref uses[i]);
         }
 
-        if (sum == 0)
+        return sum == 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CloseIfUnused()
+    {
+        if (NoOperation())
             CloseHandles();
     }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowNoLeaseBuffers() =>
+        throw new InvalidOperationException($"The pool has no lease buffer ({nameof(RingPoolOptions)}.{nameof(RingPoolOptions.Buffers)} is 0): read into your own memory.");
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     internal void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingFile), $"The file '{Path}' is disposed.");
@@ -590,7 +765,13 @@ public sealed class RingFile : IDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         if (OperatingSystem.IsLinux())
-            return SetWrittenLengthLinux(length);
+        {
+            if (!SetWrittenLengthLinux(length))
+                return false;
+            NoteWrite(length); // zeros asked for: data
+            return true;
+        }
+
         if (!TryEnablePrivilege("SeManageVolumePrivilege"))
             return false;
         if (Length < length)
@@ -684,6 +865,8 @@ public sealed class RingFile : IDisposable
         RingThread ring = Admit();
         if ((uint)length > (uint)ring.BufferSize)
             ThrowLeaseTooLong(length, ring.BufferSize);
+        if (ring.BufferCount == 0)
+            ThrowNoLeaseBuffers(); // it would wait for ever
         CheckAligned(offset, length);
 
         IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
@@ -711,7 +894,10 @@ public sealed class RingFile : IDisposable
     }
 #pragma warning restore RS0026
 
-    /// <summary>Writes caller memory (zero copy). Returns the number of bytes written.</summary>
+    /// <summary>
+    /// Writes caller memory (zero copy). Returns the number of bytes written: all of them. What the system leaves out of one
+    /// call (a file system about to be full, 2 GiB) is written by another, and the write fails if it cannot be.
+    /// </summary>
     /// <param name="writeThrough">Force this write through the device cache (FUA), whatever the file options.</param>
     /// <param name="offset">File offset (sector-aligned for unbuffered files).</param>
     /// <param name="source">The bytes to write, from memory that stays valid until the write completes.</param>
@@ -845,7 +1031,18 @@ public sealed class RingFile : IDisposable
 
     /// <summary>A scan with a fixed chunk size (at most 8 MiB; 0: adaptive).</summary>
     internal IAsyncEnumerable<IoBlock> ScanAsync(long offset, long length, int chunkSize) =>
-        new BlockSequence(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
+        new BlockSequence(this, default, chunkSize, offset, EndOfScan(offset, length), scan: true);
+
+    // Never beyond the end of the file: a longer range read blocks of zero bytes, for ever with long.MaxValue. A device has
+    // no length, or says 0: the range is the caller's then, as far as an offset can go.
+    private long EndOfScan(long offset, long length)
+    {
+        if (length < 0)
+            return Length;
+        long end = LengthIfAny(), last = offset + Math.Min(length, (long.MaxValue & -(long)ScanWindow.MaxChunk) - offset);
+        return end > 0 ? Math.Min(last, end) : last;
+    }
+
 
     /// <summary>The window of a scan of [<paramref name="start"/>, <paramref name="end"/>), for code that drives it directly.</summary>
     internal BlockEnumerator OpenScan(long start, long end, int chunkSize) =>

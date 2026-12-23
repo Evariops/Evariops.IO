@@ -133,7 +133,22 @@ internal struct RingCompletionCore
         }
 
         _state = state;
-        Action<object?>? previous = Interlocked.CompareExchange(ref _continuation, continuation, null);
+        Action<object?>? previous;
+        if (carrier is IoOp && owner!.IsCurrent)
+        {
+            // An operation completes on its ring's thread, which is this one: nothing races with this registration
+            previous = _continuation;
+            if (previous is null)
+            {
+                _continuation = continuation;
+                return;
+            }
+        }
+        else
+        {
+            previous = Interlocked.CompareExchange(ref _continuation, continuation, null);
+        }
+
         if (previous is not null)
         {
             // Completed in the meantime (cross-thread race): the sentinel is there, the result is published.
@@ -237,7 +252,12 @@ internal struct RingCompletionCore
     // resumption, found by a multi-ring stress run.)
     private void Signal(RingThread? ring, IPoolCarrier carrier)
     {
-        Action<object?>? continuation = Interlocked.Exchange(ref _continuation, s_completed);
+        // With an awaiter there already, nobody else writes the slot any more: a plain store, no exchange.
+        Action<object?>? continuation = Volatile.Read(ref _continuation);
+        if (continuation is not null)
+            Volatile.Write(ref _continuation, s_completed);
+        else
+            continuation = Interlocked.Exchange(ref _continuation, s_completed);
         RaceWindow.AtSignal();
         if (continuation is null)
             return; // no awaiter yet: it may consume the result from now on, the core is no longer ours

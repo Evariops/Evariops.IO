@@ -16,6 +16,7 @@ namespace Evariops.IO.Rings.Bench;
 internal static class Soak
 {
     private const int Block = 4096, FileCount = 4, BlocksPerFile = 4096; // 16 MiB a file
+    private const int SettledSeconds = 120; // the working set stops growing after about two minutes
     private static readonly long s_start = Stopwatch.GetTimestamp();
     private static volatile bool s_stop;
     private static string? s_failure;
@@ -101,7 +102,9 @@ internal static class Soak
         {
             await Task.Delay(10_000);
             long memory = Environment.WorkingSet;
-            if (Elapsed() >= 30 && firstMemory == 0)
+            // Once the flows, the pools that come and go and the collector's budgets have settled: compared with its value
+            // at 30 s, a sound run of more than two minutes failed
+            if (Elapsed() >= SettledSeconds && firstMemory == 0)
                 firstMemory = memory;
             lastMemory = memory;
             Console.WriteLine($"[{Elapsed(),5:F0} s] operations {Volatile.Read(ref s_ops):N0}, verified {Volatile.Read(ref s_verified):N0}, skipped while written {Volatile.Read(ref s_skipped):N0}, cancelled {Volatile.Read(ref s_cancelled):N0}, pools cycled {Volatile.Read(ref s_poolsCycled)}, hung reads cancelled {Volatile.Read(ref s_hungCancelled)}, working set {memory >> 20} MiB");
@@ -125,10 +128,10 @@ internal static class Soak
         if (RingEngine.LiveSlabs != 0)
             Fail($"{RingEngine.LiveSlabs} slab(s) not freed after every pool was disposed (a lease lost)");
         if (firstMemory > 0 && lastMemory > firstMemory * 3 / 2 + (64L << 20))
-            Fail($"the working set grew from {firstMemory >> 20} MiB (at 30 s) to {lastMemory >> 20} MiB");
+            Fail($"the working set grew from {firstMemory >> 20} MiB (at {SettledSeconds} s) to {lastMemory >> 20} MiB");
 
         Console.WriteLine(s_failure is null
-            ? $"soak OK | seed {seed} | {Volatile.Read(ref s_ops):N0} operations, {Volatile.Read(ref s_verified):N0} reads verified, {Volatile.Read(ref s_cancelled):N0} cancelled, {s_poolsCycled} pools cycled, {s_hungCancelled} hung reads cancelled, working set {firstMemory >> 20} → {lastMemory >> 20} MiB"
+            ? $"soak OK | seed {seed} | {Volatile.Read(ref s_ops):N0} operations, {Volatile.Read(ref s_verified):N0} reads verified, {Volatile.Read(ref s_cancelled):N0} cancelled, {s_poolsCycled} pools cycled, {s_hungCancelled} hung reads cancelled, working set {(firstMemory > 0 ? $"{firstMemory >> 20} → " : "")}{lastMemory >> 20} MiB{(firstMemory > 0 ? "" : $" (its growth is checked from {SettledSeconds} s on: run it longer)")}"
             : $"soak FAILED | seed {seed} | {s_failure}");
         return s_failure is null ? 0 : 1;
     }

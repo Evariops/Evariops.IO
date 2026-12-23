@@ -62,8 +62,40 @@ internal sealed class PageList
             }
         }
 
+        if (linux && count > MaxSegments)
+            ThrowTooManySegments(count);
         Count = count;
         Address = RawMemory.AddressOfPinned(segments);
+    }
+
+    /// <summary>
+    /// Drops the first <paramref name="bytes"/>, written already, or fewer: on Windows an entry is a whole page, and the one
+    /// that was written in part is written again. <see cref="Address"/> is then what is left. Returns the bytes dropped.
+    /// </summary>
+    public int Skip(int bytes)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            int pages = bytes / 4096;
+            Count -= pages;
+            Address += pages * sizeof(ulong);
+            return pages * 4096;
+        }
+
+        int dropped = bytes;
+        ulong[] segments = _segments;
+        int first = (int)(Address - RawMemory.AddressOfPinned(segments)) / 16;
+        while ((ulong)bytes >= segments[first * 2 + 1])
+        {
+            bytes -= (int)segments[first * 2 + 1];
+            first++;
+            Count--;
+        }
+
+        segments[first * 2] += (ulong)bytes;
+        segments[first * 2 + 1] -= (ulong)bytes;
+        Address = RawMemory.AddressOfPinned(segments) + first * 16;
+        return dropped;
     }
 
     /// <summary>Releases the pins (the operation completed, or could not be prepared).</summary>
@@ -86,6 +118,12 @@ internal sealed class PageList
 
     /// <summary>Pages of segment list kept between operations (1 MiB of pages).</summary>
     private const int KeptPages = 256;
+
+    /// <summary>Runs of contiguous pages in one operation (UIO_MAXIOV): the kernel refuses more with a bare EINVAL.</summary>
+    private const int MaxSegments = 1024;
+
+    private static void ThrowTooManySegments(int count) =>
+        throw new ArgumentException($"The pages make {count:N0} separate runs of memory: one operation carries at most {MaxSegments:N0} on Linux. Take them from fewer blocks of RingMemory, or issue several operations.", "pages");
 
     private static void ThrowBadPage(int index) =>
         throw new ArgumentException($"Page {index} must be exactly 4096 bytes and 4 KiB-aligned (use RingMemory).");

@@ -230,6 +230,23 @@ public sealed class RingCodeTests : IAsyncLifetime
     /// <summary>ResumeMode.ThreadPool, through its public option: a service ring runs no application code.</summary>
     private static RingPoolOptions Strict(RingPoolOptions options) => options with { Resume = ResumeMode.ThreadPool };
 
+    // A piece of ring code posted by the ring's own code (a yield, a task that completes on the ring): 40 bytes each before.
+    [Fact]
+    public async Task Yields_on_a_ring_allocate_nothing()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        long allocated = await pool.Run(async () =>
+        {
+            for (int i = 0; i < 100; i++)
+                await Task.Yield();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+                await Task.Yield();
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        });
+        Assert.True(allocated < 4096, $"{allocated} bytes allocated by 1,000 yields");
+    }
+
     // The pool knows which service rings are held by one bit each, in a 64-bit word: beyond 64 rings a held ring was
     // neither marked nor avoided. Refused, rather than half protected
     [Fact]
@@ -363,6 +380,7 @@ public sealed class RingCodeTests : IAsyncLifetime
         Task others = Task.WhenAll(Enumerable.Range(0, 4).Select(f => Task.Run(() => Reads(f, done.Task))));
         RingThread? held = null; // the ring whose block marked the method
         int holds = 0, holdsAfter = 0, after = 0;
+        long overrunsWithBlock = 0; // of that ring, the block included
         var clock = Stopwatch.StartNew();
         Task bad = Task.Run(async () =>
         {
@@ -381,6 +399,8 @@ public sealed class RingCodeTests : IAsyncLifetime
                             holdsAfter++;
                         blocked = RingThread.Current!;
                         faultyBefore = pool.Faulty.Count();
+                        if (held is null)
+                            overrunsWithBlock = Volatile.Read(ref blocked.InlineOverruns) + 1;
                         Thread.Sleep(Block); // a block: its method handed over by every ring for 100 times as long
                     }
                 }
@@ -412,11 +432,26 @@ public sealed class RingCodeTests : IAsyncLifetime
             return onIt;
         }
 
-        long shedBefore = Volatile.Read(ref held!.Shed), faultyBefore = Volatile.Read(ref held.FaultyHandOffs);
-        var started = new TaskCompletionSource<Task<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Assert.True(held.TryPost(new StartOn<Task<int>>(Probe, started)));
-        int probeOnRing = await await started.Task;
-        long shed = Volatile.Read(ref held.Shed) - shedBefore, faulty = Volatile.Read(ref held.FaultyHandOffs) - faultyBefore;
+        // On a busy machine the ring may be in the backoff of another overrun than the block, and rightly so: a preemption
+        // of a few milliseconds, charged to the continuation it fell in (once in 40 runs). Its count of overruns tells:
+        // the test asks again once that backoff is over (a second at most). A backoff of the block itself, the defect,
+        // lasts 20 s and is no other overrun.
+        long shed, faulty;
+        int probeOnRing;
+        clock.Restart();
+        while (true)
+        {
+            long shedBefore = Volatile.Read(ref held!.Shed), faultyBefore = Volatile.Read(ref held.FaultyHandOffs);
+            var started = new TaskCompletionSource<Task<int>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(held.TryPost(new StartOn<Task<int>>(Probe, started)));
+            probeOnRing = await await started.Task;
+            shed = Volatile.Read(ref held.Shed) - shedBefore;
+            faulty = Volatile.Read(ref held.FaultyHandOffs) - faultyBefore;
+            if (shed < 50 || Volatile.Read(ref held.InlineOverruns) <= overrunsWithBlock || clock.Elapsed > TimeSpan.FromSeconds(8))
+                break;
+            await Task.Delay(100);
+        }
+
         done.SetResult();
         await others;
 
@@ -923,7 +958,8 @@ public sealed class HeldRingTests : IAsyncLifetime
         Assert.True(statistics.RingCodeHoldReports == warmReports, $"reported ({warmReports} while warming up): {reports}");
         Assert.True(warmUp <= 10, $"{warmUp} holds while two rings warmed up (compiling their first pieces)");
         Assert.True(statistics.RingCodeHolds - warmUp <= 4, $"{statistics.RingCodeHolds - warmUp} holds of 4,000 pieces of warm code that never blocks (a preemption or an interrupt may count a few)");
-        Assert.Equal(0, statistics.HeldCodeRings);
+        // The piece that ended the reads may be there still, its thread preempted by this one (seen on one processor)
+        Assert.True(await Eventually.Until(() => pool.GetStatistics().HeldCodeRings == 0), "a code ring still held");
     }
 
     [Fact]
@@ -1321,8 +1357,11 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             await Eventually.Until(() => first.Faulty.Count() > 0, TimeSpan.FromSeconds(1));
         }
 
-        for (int i = 0; i < 100 && first.AllRings.Sum(r => r.FaultyHandOffs) == 0; i++)
-            await ReadsThenMayHold(inFirst, take: null); // the method is in the first pool's table: handed over there
+        // The method is in the first pool's table, for 20 s: handed over there. Not by a count of reads: a ring in the
+        // backoff of a preemption hands over whatever it completes, for up to a second, without looking at the table
+        clock.Restart();
+        while (first.AllRings.Sum(r => r.FaultyHandOffs) == 0 && clock.Elapsed < TimeSpan.FromSeconds(8))
+            await ReadsThenMayHold(inFirst, take: null);
 
         long handedOverBefore = second.AllRings.Sum(r => r.FaultyHandOffs);
         await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
@@ -1385,6 +1424,75 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         lock (listener.Held)
             reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
         Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported ({flows} flows): {reports}");
+    }
+
+    // Linux: a ring kept from the processor for tens of milliseconds, by a CPU quota or by other threads, is not held by the
+    // code it runs. The kernel counts such a wait once it has ended: a ring that looked meanwhile saw no wait, reported the
+    // other one held and sent its callers elsewhere.
+    [LinuxFact]
+    public async Task A_ring_that_waits_for_a_processor_is_not_reported_while_it_waits()
+    {
+        int cpu = ConsumptionTests.LastProcessor();
+        bool stop = false;
+        using var started = new CountdownEvent(6);
+        var hogs = Enumerable.Range(0, 6).Select(_ => new Thread(() =>
+        {
+            ConsumptionTests.Pin(cpu, out ulong _);
+            started.Signal();
+            while (!Volatile.Read(ref stop))
+            {
+            }
+        }) { IsBackground = true }).ToArray();
+        using var listener = new Listener();
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        await Warm(file);
+        long before = Volatile.Read(ref pool.ServiceRingHoldReports), longest = 0;
+        var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task watcher = Watcher(pool, file, window.Task);
+        try
+        {
+            Array.ForEach(hogs, hog => hog.Start());
+            Assert.True(started.Wait(Eventually.Guard));
+            await (await OnAServiceRing(Loops)).WaitAsync(Eventually.Guard);
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            Array.ForEach(hogs, hog => hog.Join());
+            window.SetResult();
+        }
+
+        await watcher;
+        string reports;
+        lock (listener.Held)
+            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}")) + " | " + string.Join(" ; ", listener.Details);
+        Assert.True(TimeSpan.FromTicks(longest).TotalMilliseconds > 50, $"precondition: the ring waited {TimeSpan.FromTicks(longest).TotalMilliseconds:F0} ms at most");
+        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+
+        async Task Loops(Func<bool> take)
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            if (RingThread.Current is not { IsCodeRing: false } || !take())
+                return;
+            // A small part of a processor that seven threads share: it waits for some hundreds of milliseconds, then runs now and then
+            Interop.Linux.setpriority(Interop.Linux.PRIO_PROCESS, (uint)Interop.Linux.gettid(), 10);
+            ConsumptionTests.Pin(cpu, out ulong previous);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan last = default, most = default;
+            while (last < TimeSpan.FromMilliseconds(600))
+            {
+                TimeSpan now = clock.Elapsed;
+                most = now - last > most ? now - last : most;
+                last = now;
+            }
+
+            ConsumptionTests.Restore(previous);
+            Volatile.Write(ref longest, most.Ticks);
+        }
     }
 
     // A flow alone on its ring: each read is a direct call of the ring, issued by the continuation of the previous one,

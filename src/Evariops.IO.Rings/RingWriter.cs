@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
@@ -18,7 +19,11 @@ namespace Evariops.IO.Rings;
 /// 64 MiB to 1 GiB (fallocate), and sets the final length in <see cref="CompleteAsync"/>. A write that extends a
 /// file cannot be issued without blocking, so the kernel hands every one of them to a worker thread; ahead of the
 /// end of file they are issued inline (docs/rings/design.md). After a
-/// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros.</para>
+/// crash before <see cref="CompleteAsync"/>, the file may end with up to one step of zeros. The final length keeps what
+/// the other writers and writes of the same <see cref="RingFile"/> put beyond this writer's end; what another handle
+/// writes there meanwhile may be cut.</para>
+/// <para>A write that fails makes the writer fail for good: what it held is lost, so every later call reports it, and the
+/// file must not be taken for complete.</para>
 /// </remarks>
 public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarget
 {
@@ -46,7 +51,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private const int WaitBuffer = 1, WaitDrain = 2;
     private readonly long[] _freeBits;   // one bit per free buffer
     private int _inFlight;
-    private WriteError? _error;          // the first failure not reported yet
+    private WriteError? _error;          // the first failure: the writer's for good
     private int _waiting;                // 0, WaitBuffer or WaitDrain: published by the producer, taken back by whoever wakes it
     private RingCompletionCore _core;
     private readonly QueuedContinuation _carrier;
@@ -62,6 +67,9 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private int _filled;
     private long _position;
     private bool _completed;
+    private bool _flushed;
+    private bool _reported;   // its caller has seen the failure: disposing does not throw it again
+    private Exception? _failure; // the completion failed otherwise than by a write (its last sector, its flush)
 
     internal RingWriter(RingFile file, long offset, int parallelism, int bufferCount, int bufferSize)
     {
@@ -87,13 +95,6 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.Rings[(start + i) % pool.RingCount];
 
         _start = offset;
-        if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)
-        {
-            _initialLength = file.Length;
-            _extendedTo = _initialLength;
-            _extendAhead = true;
-        }
-
         _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
         _nativeBytes = (long)bufferCount * bufferSize;
         pool.AddNativeBytes(_nativeBytes);
@@ -103,6 +104,22 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         {
             _managers[i] = new NativeMemoryManager(Buffer(i), bufferSize);
             _freeBits[i >> 6] |= 1L << (i & 63);
+        }
+
+        try
+        {
+            _initialLength = file.AddWriter(); // last: nothing after it can fail
+        }
+        catch
+        {
+            FreeIfIdle(); // the file was closed meanwhile
+            throw;
+        }
+
+        if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)
+        {
+            _extendedTo = _initialLength;
+            _extendAhead = true;
         }
     }
 
@@ -145,7 +162,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             int buffer = _current;
             _current = -1;
             _filled = 0;
-            Issue(buffer, _position, _bufferSize);
+            Issue(buffer, _position, _bufferSize, _bufferSize);
             _position += _bufferSize;
         }
     }
@@ -186,31 +203,59 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
     /// <summary>
     /// Writes what is left (zero-padded to the sector size, the padding is then trimmed), waits for every
-    /// write and, if asked, makes them durable.
+    /// write and, if asked, makes them durable. Called again, it reports the same failure, or flushes if it had not.
     /// </summary>
+    /// <remarks>
+    /// An unbuffered file is written by whole sectors. When the last one holds data beyond this writer's end, that data is
+    /// read back and kept: the file must then be open for reading.
+    /// </remarks>
     public async ValueTask CompleteAsync(bool flushToDisk = false)
     {
-        if (_completed)
-            return;
-        _completed = true;
-
-        (long end, long paddedEnd, long lengthBefore) = WriteTail();
-        try
+        if (!_completed)
         {
-            await DrainAsync();
-            ThrowIfFailed();
-        }
-        finally
-        {
-            // the final length: without the padding of the last sector, without what was extended ahead
-            if (_extended)
-                _file.SetLength(Math.Max(_initialLength, end));
-            else if (paddedEnd != end && paddedEnd > lengthBefore)
-                _file.SetLength(Math.Max(lengthBefore, end));
+            _completed = true;
+            bool padded = false;
+            try
+            {
+                try
+                {
+                    padded = await WriteTailAsync();
+                }
+                finally
+                {
+                    await DrainAsync(); // even when the tail failed: the writes in flight use the buffers
+                }
+            }
+            catch (Exception e)
+            {
+                _failure ??= e;
+            }
+
+            try
+            {
+                _file.RemoveWriter(cut: _extended || padded); // without the padding of the last sector, nor what was extended ahead
+            }
+            catch (Exception e)
+            {
+                _failure ??= e; // the file keeps zeros after its data: every call says so, as for a write that failed
+            }
         }
 
-        if (flushToDisk)
-            await _file.FlushAsync();
+        ThrowIfFailed();
+        if (flushToDisk && !_flushed)
+        {
+            try
+            {
+                await _file.FlushAsync();
+                _flushed = true;
+            }
+            catch (Exception e)
+            {
+                // The system may report a lost write to one flush only: a second one that succeeds would prove nothing
+                _failure = e;
+                ThrowIfFailed();
+            }
+        }
     }
 
     /// <summary>
@@ -219,51 +264,98 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     /// </summary>
     private void ExtendAhead(long end)
     {
-        long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep);
-        long target = (end + step + (1L << 20) - 1) & ~((1L << 20) - 1);
-        if (Interop.Linux.fallocate((int)_file.Handle.DangerousGetHandle(), 0, _extendedTo, target - _extendedTo) != 0)
+        int slot = _rings[_nextRing].Index;
+        if (!_file.TryAddUse(slot))
+            return; // disposed: its descriptor may be another file's by now (the write that follows is refused)
+        try
         {
-            _extendAhead = false; // not supported by this file system: writes extend the file one by one
-            return;
-        }
+            long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep);
+            long target = (end + step + (1L << 20) - 1) & ~((1L << 20) - 1);
+            _file.NoteExtended(target);
+            if (Interop.Linux.fallocate((int)_file.Handle.DangerousGetHandle(), 0, _extendedTo, target - _extendedTo) != 0)
+            {
+                _extendAhead = false; // not supported by this file system, or no room: writes extend the file one by one
+                _extended = true;     // a failure half-way may have made the file longer
+                return;
+            }
 
-        _extendedTo = target;
-        _extended = true;
+            _extendedTo = target;
+            _extended = true;
+        }
+        finally
+        {
+            _file.ReleaseUse(slot);
+        }
     }
 
-    private (long End, long PaddedEnd, long LengthBefore) WriteTail()
+    /// <summary>Issues what is left. True when the last sector was padded beyond the end of the data.</summary>
+    private async ValueTask<bool> WriteTailAsync()
     {
-        long end = Position;
-        long paddedEnd = end;
-        long lengthBefore = 0;
-        if (_current >= 0)
+        int buffer = _current;
+        if (buffer < 0)
+            return false;
+        _current = -1;
+        if (_filled == 0 || Volatile.Read(ref _error) is not null)
         {
-            int buffer = _current;
-            _current = -1;
-            if (_filled > 0)
-            {
-                int ioLength = (_filled + _file.Alignment - 1) & -_file.Alignment;
-                BufferSpan(buffer)[_filled..ioLength].Clear();
-                paddedEnd = _position + ioLength;
-                if (paddedEnd != end)
-                    lengthBefore = _file.Length;
-                Issue(buffer, _position, ioLength);
-            }
-            else
-            {
-                ReturnBuffer(buffer);
-            }
+            ReturnBuffer(buffer);
+            return false;
         }
 
-        return (end, paddedEnd, lengthBefore);
+        int length = (_filled + _file.Alignment - 1) & -_file.Alignment;
+        if (length != _filled)
+        {
+            BufferSpan(buffer)[_filled..length].Clear();
+            if (_file.HoldsDataBeyond(Position))
+                await KeepRestOfSectorAsync(buffer, length);
+            _file.NoteExtended(_position + length);
+        }
+
+        Issue(buffer, _position, length, data: _filled);
+        return length != _filled;
+    }
+
+    // The end of the data falls inside the file: the rest of its last sector, written with it, is what the file holds there.
+    // Written as zeros, it erased up to a sector of data after the writer's end.
+    private async ValueTask KeepRestOfSectorAsync(int buffer, int length)
+    {
+        int sector = length - _file.Alignment;
+        long offset = _position + sector;
+        await DrainAsync(); // this writer may have written there, and a buffer is needed
+        ThrowIfFailed();
+        int spare = TakeFree();
+        try
+        {
+            int read;
+            try
+            {
+                read = await _file.ReadAsync(offset, _managers[spare].Memory[.._file.Alignment]);
+            }
+            catch (IoRingException e)
+            {
+                throw new IOException($"The writer ends at {Position}, inside a sector of '{_file.Path}' that holds data beyond it, and that sector cannot be read back: open the file for reading too, or end the writer on a multiple of {_file.Alignment}.", e);
+            }
+
+            int filled = _filled - sector;
+            if (read > filled)
+                BufferSpan(spare)[filled..read].CopyTo(BufferSpan(buffer)[_filled..]);
+        }
+        finally
+        {
+            ReturnBuffer(spare);
+        }
     }
 
     /// <summary>Completes the writer if <see cref="CompleteAsync"/> was not called, then frees its buffers.</summary>
     public async ValueTask DisposeAsync()
     {
+        bool known = _reported;
         try
         {
             await CompleteAsync();
+        }
+        catch (Exception) when (known)
+        {
+            // its caller has it already: thrown again here, it would hide what an await using is unwinding
         }
         finally
         {
@@ -275,7 +367,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     {
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
-        RawMemory.AlignedFree(_memory);
+        LargeBuffers.Free(_memory, (nuint)_nativeBytes);
         _file.Pool.AddNativeBytes(-_nativeBytes);
     }
 
@@ -296,6 +388,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         else if (_bufferSize - _filled < Math.Max(sizeHint, 1))
         {
             Rotate();
+            if (_bufferSize - _filled < sizeHint) // what is left of an unaligned end stays in front
+                throw new ArgumentOutOfRangeException(nameof(sizeHint), sizeHint, $"Cannot exceed the writer buffer size ({_bufferSize}) less the {_filled} bytes of a sector not complete yet.");
         }
     }
 
@@ -309,7 +403,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         int buffer = _current;
         if (aligned > 0)
         {
-            Issue(buffer, _position, aligned);
+            Issue(buffer, _position, aligned, aligned);
         }
         else
         {
@@ -358,8 +452,10 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
     }
 
-    private void Issue(int buffer, long offset, int length)
+    /// <summary>Issues a write of <paramref name="length"/> bytes, of which <paramref name="data"/> are not padding.</summary>
+    private void Issue(int buffer, long offset, int length, int data)
     {
+        _file.NoteWrite(offset + data);
         if (_extendAhead && offset + length > _extendedTo)
             ExtendAhead(offset + length);
         RingThread ring = _rings[_nextRing];
@@ -375,7 +471,23 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         {
             Interlocked.Decrement(ref _inFlight);
             ReturnBuffer(buffer);
+            ThrowRefused();
+        }
+    }
+
+    // Kept, as the failure of a write: what the buffer held is lost
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowRefused()
+    {
+        try
+        {
             _file.ThrowNotAccepted();
+        }
+        catch (ObjectDisposedException e)
+        {
+            _failure ??= e;
+            _reported = true;
+            throw;
         }
     }
 
@@ -473,11 +585,23 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             && _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
     }
 
-    /// <summary>Reports a failed write once (the next failure, if any, is reported by a later call).</summary>
+    /// <summary>
+    /// Reports the failure of a write, at every call from then on: the buffer it held was given back, nothing can write it
+    /// again. Reported once, the calls that followed succeeded over a hole in the file.
+    /// </summary>
     private void ThrowIfFailed()
     {
-        if (Volatile.Read(ref _error) is not null && Interlocked.Exchange(ref _error, null) is { } error)
+        if (Volatile.Read(ref _error) is { } error)
+        {
+            _reported = true;
             throw new IoRingException(error.Hr, error.Offset);
+        }
+
+        if (_failure is { } failure)
+        {
+            _reported = true;
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        }
     }
 
     // A single-ring writer resumes awaiters of that ring inline; with several rings the completion can

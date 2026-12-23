@@ -131,12 +131,32 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
 
     public short Version => Core.Version;
 
-    public void SetResult(TResult result) => Core.SetResult(result);
+    public void SetResult(TResult result)
+    {
+        KeepStack();
+        Core.SetResult(result);
+    }
 
-    public void SetException(Exception exception) => Core.SetException(exception);
+    public void SetException(Exception exception)
+    {
+        KeepStack();
+        Core.SetException(exception);
+    }
+
+    // The caller goes on in line, from here: a long chain of methods that await each other ends in one stack. Near its end,
+    // the caller is queued instead, as the runtime's own tasks do.
+    private void KeepStack() => Core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+
+    // Read before the method completed, or a second time: the box is not given back, it is (or may be) in use
+    private void ThrowUnlessCompleted(short token)
+    {
+        if (Core.GetStatus(token) == ValueTaskSourceStatus.Pending)
+            throw new InvalidOperationException("The result of a RingTask is read once it has completed: await it.");
+    }
 
     public TResult GetResult(short token)
     {
+        ThrowUnlessCompleted(token);
         try
         {
             return Core.GetResult(token);
@@ -149,6 +169,7 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
 
     void IValueTaskSource.GetResult(short token)
     {
+        ThrowUnlessCompleted(token);
         try
         {
             Core.GetResult(token);
@@ -161,8 +182,51 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
 
     public ValueTaskSourceStatus GetStatus(short token) => Core.GetStatus(token);
 
-    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
-        Core.OnCompleted(continuation, state, token, flags);
+    // A caller that lives on a ring and awaits with its context: the runtime's core posts to that context, whatever thread
+    // completes the method, and a post is an allocation and a turn of the loop. Kept here instead: the caller goes on in
+    // line where the method completes on its own ring, with its context, and is posted to it otherwise.
+    private Action<object?>? _continuation;
+    private object? _state;
+    private RingSynchronizationContext? _home;
+
+    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    {
+        if ((flags & ValueTaskSourceOnCompletedFlags.UseSchedulingContext) == 0
+            || SynchronizationContext.Current is not RingSynchronizationContext home)
+        {
+            Core.OnCompleted(continuation, state, token, flags);
+            return;
+        }
+
+        _ = Core.GetStatus(token); // a caller of before is refused here, before it takes the place of the one that waits
+        if (_continuation is not null)
+            throw new InvalidOperationException("A RingTask is awaited once.");
+        _continuation = continuation;
+        _state = state;
+        _home = home;
+        Core.OnCompleted(static s => ((RingMethodBox<TResult>)s!).ResumeHome(), this, token, flags & ~ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
+    }
+
+    private void ResumeHome()
+    {
+        Action<object?> continuation = _continuation!;
+        object? state = _state;
+        RingSynchronizationContext home = _home!;
+        _continuation = null; // first: the caller reads the result, and the box is another method's
+        _state = null;
+        _home = null;
+        if (home.Ring.IsCurrent && ReferenceEquals(SynchronizationContext.Current, home))
+            continuation(state);
+        else
+            home.Post(new SendOrPostCallback(continuation), state);
+    }
+
+    // Left by a caller that the runtime's core refused: another awaited without the context
+    protected void ForgetCaller()
+    {
+        if (_continuation is not null)
+            (_continuation, _state, _home) = (null, null, null);
+    }
 
     protected abstract void GiveBack();
 }
@@ -227,6 +291,7 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
     // Its result read: cleared (nothing of the flow kept alive by the stock), its version moved on, kept by this thread
     protected override void GiveBack()
     {
+        ForgetCaller();
         StateMachine = default!;
         Context = null;
         Core.Reset();
@@ -322,7 +387,7 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where T
     public TStateMachine StateMachine = default!;
     public ExecutionContext? Context;
     public readonly Action MoveNextAction;
-    private bool _ended;
+    private int _endedOn; // the thread on which the flow ended, until its box went back (0: it has not)
 
     private RingFlowBox() => MoveNextAction = MoveNext;
 
@@ -342,7 +407,7 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where T
     }
 
     // The state machine still runs when it ends (SetResult is its last call): the box goes back after MoveNext returns
-    public override void End() => _ended = true;
+    public override void End() => _endedOn = Environment.CurrentManagedThreadId;
 
     private void MoveNext()
     {
@@ -351,9 +416,11 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where T
             StateMachine.MoveNext();
         else
             ExecutionContext.Run(context, RingBoxes.RunStateMachine, this);
-        if (!_ended)
+        // Ended in this call, not in one that another thread runs already for the same box (the flow resumed there before
+        // this call returned): both would give the box back, and two flows would share it
+        if (_endedOn != Environment.CurrentManagedThreadId)
             return;
-        _ended = false;
+        _endedOn = 0;
         StateMachine = default!;
         Context = null;
         RingFlowBox<TStateMachine>?[] kept = t_kept ??= new RingFlowBox<TStateMachine>?[Kept];

@@ -249,7 +249,7 @@ internal static class Linux
     /// </summary>
     public static int StatusFromErrno(int errno) => errno switch
     {
-        ECANCELED => Native.HRESULT_OPERATION_ABORTED,
+        ECANCELED or EINTR => Native.HRESULT_OPERATION_ABORTED, // EINTR: cancelled in a worker of the kernel, which was waiting
         _ => unchecked((int)0xA0000000u | (errno & 0xFFFF)),
     };
 
@@ -286,10 +286,15 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern nint pwritev2(int fd, nint iov, int count, long offset, int flags);
 
-    /// <summary>pwritev2 of one buffer (RWF_DSYNC in <paramref name="flags"/>: the Linux FUA write).</summary>
+    [DllImport(Libc, SetLastError = true)]
+    private static extern nint pwrite(int fd, nint buffer, nuint count, long offset);
+
+    /// <summary>A write of one buffer: pwrite, or pwritev2 with RWF_DSYNC in <paramref name="flags"/> (the Linux FUA write), whose vector the kernel copies in first.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static nint PWriteOne(int fd, nint buffer, nuint length, long offset, int flags)
     {
+        if (flags == 0)
+            return pwrite(fd, buffer, length, offset);
         IoVec vector = new() { iov_base = buffer, iov_len = length };
         unsafe { return pwritev2(fd, (nint)(&vector), 1, offset, flags); }
     }
@@ -335,6 +340,8 @@ internal static class Linux
     public const int PROT_READ = 1;
     public const int PROT_WRITE = 2;
     public const int MAP_SHARED = 1;
+    public const int MAP_PRIVATE = 2;
+    public const int MAP_ANONYMOUS = 0x20;
     public const int MAP_POPULATE = 0x8000;
 
     /// <summary>The mapped address, or <see cref="MAP_FAILED"/>.</summary>
@@ -358,8 +365,9 @@ internal static class Linux
 
     // ---- threads ----------------------------------------------------------------------------------
 
-    [DllImport(Libc)]
-    public static extern int gettid();
+    /// <summary>The calling thread's id. The system call itself: the C library has a function for it since glibc 2.30 only (RHEL 8 has 2.28).</summary>
+    public static int gettid() =>
+        (int)syscall(RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? 178 : 186, 0, 0, 0, 0, 0, 0);
 
     [DllImport(Libc, SetLastError = true, EntryPoint = "open")]
     private static extern unsafe int OpenUtf8(byte* path, int flags, int mode);
@@ -370,48 +378,62 @@ internal static class Linux
     /// <summary>
     /// The time thread <paramref name="tid"/> of this process has spent runnable but not running, in nanoseconds (the
     /// second field of /proc/self/task/tid/schedstat: waiting for a processor, the cgroup's CPU quota included), or -1.
-    /// Any thread; three system calls, no allocation.
+    /// A wait is counted once it has ended (<see cref="IsRunnable"/>). Any thread; three system calls, no allocation.
     /// </summary>
-    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _);
+    public static long RunDelayNanoseconds(int tid) => RunDelayNanoseconds(tid, out _, out _);
 
     /// <summary>
-    /// <see cref="RunDelayNanoseconds(int)"/>, and in <paramref name="slices"/> the times the thread got a processor (the
-    /// third field: each ends one of those waits), or -1.
+    /// <see cref="RunDelayNanoseconds(int)"/>, with <paramref name="ran"/>, the time the thread has run (the first field, in
+    /// nanoseconds), and <paramref name="slices"/>, the times it got a processor (the third: each ends one of those
+    /// waits). -1 when unknown.
     /// </summary>
-    public static long RunDelayNanoseconds(int tid, out long slices)
+    public static long RunDelayNanoseconds(int tid, out long ran, out long slices)
     {
-        slices = -1;
+        ran = slices = -1;
+        Span<byte> text = stackalloc byte[96];
+        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/schedstat\0"u8, text)];
+        if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long run, out int parsed) || fields.Length <= parsed + 1)
+            return -1;
+        fields = fields[(parsed + 1)..];
+        if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long waited, out parsed))
+            return -1;
+        ran = run;
+        if (fields.Length > parsed + 1 && System.Buffers.Text.Utf8Parser.TryParse(fields[(parsed + 1)..], out long count, out _))
+            slices = count;
+        return waited;
+    }
+
+    /// <summary>
+    /// Whether thread <paramref name="tid"/> of this process runs or waits for a processor now, rather than for something
+    /// else (the state of /proc/self/task/tid/stat). Any thread; three system calls, no allocation.
+    /// </summary>
+    public static bool IsRunnable(int tid)
+    {
+        Span<byte> text = stackalloc byte[64]; // "tid (name) S": a name has 15 characters at most
+        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/stat\0"u8, text)];
+        int name = fields.LastIndexOf((byte)')');
+        return name >= 0 && fields.Length > name + 2 && fields[name + 2] == (byte)'R';
+    }
+
+    /// <summary>Reads the start of /proc/self/task/tid<paramref name="file"/>. Returns the bytes read, 0 on failure.</summary>
+    private static unsafe int ReadOfThread(int tid, ReadOnlySpan<byte> file, Span<byte> text)
+    {
         Span<byte> path = stackalloc byte[48];
         "/proc/self/task/"u8.CopyTo(path);
         int length = 16;
         if (!tid.TryFormat(path[length..], out int digits, provider: System.Globalization.CultureInfo.InvariantCulture))
-            return -1;
-        length += digits;
-        "/schedstat\0"u8.CopyTo(path[length..]);
-        Span<byte> text = stackalloc byte[96];
+            return 0;
+        file.CopyTo(path[(length + digits)..]);
+        int fd;
+        fixed (byte* p = path)
+            fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0)
+            return 0;
         nint read;
-        unsafe
-        {
-            int fd;
-            fixed (byte* p = path)
-                fd = OpenUtf8(p, O_RDONLY | O_CLOEXEC, 0);
-            if (fd < 0)
-                return -1;
-            fixed (byte* t = text)
-                read = ReadInto(fd, t, (nuint)text.Length);
-            close(fd);
-        }
-
-        if (read <= 0)
-            return -1;
-        ReadOnlySpan<byte> fields = text[..(int)read];
-        int space = fields.IndexOf((byte)' ');
-        if (space <= 0 || !System.Buffers.Text.Utf8Parser.TryParse(fields[(space + 1)..], out long waited, out int parsed))
-            return -1;
-        ReadOnlySpan<byte> rest = fields[(space + 1 + parsed)..];
-        if (rest.Length > 1 && rest[0] == (byte)' ' && System.Buffers.Text.Utf8Parser.TryParse(rest[1..], out long count, out _))
-            slices = count;
-        return waited;
+        fixed (byte* t = text)
+            read = ReadInto(fd, t, (nuint)text.Length);
+        close(fd);
+        return Math.Max(0, (int)read);
     }
 
     public const int PRIO_PROCESS = 0;

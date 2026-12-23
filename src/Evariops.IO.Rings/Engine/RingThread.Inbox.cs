@@ -33,11 +33,13 @@ internal sealed partial class RingThread
         RingFile file = op.File!;
         if (!file.TryAddUse(Index))
         {
-            Recycle(op);
+            GiveBackUnstarted(op);
             return false;
         }
 
         op.UseSlot = Index;
+        if (op.Kind is OpKind.Write or OpKind.WriteGather && op.Target is null) // a RingWriter counts its own, padding left out
+            file.NoteWrite(op.Offset + op.Length);
 
         if (onRing)
         {
@@ -50,21 +52,49 @@ internal sealed partial class RingThread
             return true;
         Interlocked.Decrement(ref _shared.PostedOps);
         file.ReleaseUse(Index);
-        Recycle(op);
+        GiveBackUnstarted(op);
         return false;
+    }
+
+    // Nobody else gives back what it pinned. Kept, the caller's array stayed pinned for good, and the next scatter/gather
+    // that took this operation wrote beyond its list of pages.
+    private void GiveBackUnstarted(IoOp op)
+    {
+        op.Pin.Dispose();
+        op.Pin = default;
+        op.UnpinPages();
+        Recycle(op);
+    }
+
+    private int _awaitsCut; // an operation of this ring waits for the end of a cut of its file (RingFile.CutAfterData)
+
+    // Said before the cut is looked at again, both full fences: the thread that ends it sees one of the two, and wakes this ring
+    private bool MustWaitForCut(RingFile file)
+    {
+        Interlocked.Exchange(ref _awaitsCut, 1);
+        return file.IsBeingCut;
+    }
+
+    /// <summary>Any thread, after a cut: the ring looks again at the operations that waited for it.</summary>
+    public void CutEnded()
+    {
+        if (Volatile.Read(ref _awaitsCut) != 0 && Interlocked.Exchange(ref _awaitsCut, 0) != 0)
+            TryPost(new NoOp());
     }
 
     private bool DrainInbox()
     {
         int budget = 1024;
-        bool any = false;
+        bool any = false, taken = false;
         while (budget-- > 0)
         {
             RingWorkItem? item = _inboxBatch;
             if (item is null)
             {
-                if (Volatile.Read(ref _shared.InboxHead) is null)
+                // Once per turn: what these items post waits for the next one, after the completions and the alarms
+                if (taken || Volatile.Read(ref _shared.InboxHead) is null)
                     break;
+                taken = true;
                 item = TakeInbox();
             }
 
@@ -77,6 +107,7 @@ internal sealed partial class RingThread
                 long since = EnterCode(item); // a code ring times the application's code (RingThread.Held)
                 item.Execute();
                 LeaveCode(since);
+                item.Ran();
             }
             else
             {

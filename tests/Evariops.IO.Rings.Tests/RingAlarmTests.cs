@@ -45,7 +45,10 @@ public sealed class RingAlarmTests
         await using var pool = Pool();
         const int Count = 200;
         int[] times = [.. Enumerable.Range(0, Count).OrderBy(_ => Random.Shared.Next())];
-        int[] expected = [.. times.Where(t => t % 3 != 0).Order()];
+        // The order of their deadlines, not of their durations: each counts from the instant it is set, and a ring that
+        // waited for a processor between two of them set the longer one first by more than their millisecond
+        int[] expected = [];
+        int kept = times.Count(t => t % 3 != 0);
         var order = new ConcurrentQueue<int>();
         var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await pool.Run(() =>
@@ -56,7 +59,7 @@ public sealed class RingAlarmTests
                 alarms[i] = RingAlarm.TrySet(TimeSpan.FromMilliseconds(times[i]), s =>
                 {
                     order.Enqueue((int)s!);
-                    if (order.Count == expected.Length)
+                    if (order.Count == kept)
                         all.SetResult();
                 }, times[i])!;
             }
@@ -71,6 +74,7 @@ public sealed class RingAlarmTests
                 }
             }
 
+            expected = [.. Enumerable.Range(0, Count).Where(i => times[i] % 3 != 0).OrderBy(i => alarms[i].Deadline).Select(i => times[i])];
             return ValueTask.CompletedTask;
         });
         await all.Task.WaitAsync(Guard);

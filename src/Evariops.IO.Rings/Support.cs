@@ -81,6 +81,7 @@ internal sealed class ScanWindow
     private int _freeCount;
     private int _freed;
     private readonly RingPool? _owner; // counts the window's memory (RingPool.NativeBytes)
+    internal long KeptSince;           // when it went to the pool's cache (Stopwatch ticks)
 
     public ScanWindow(int count, RingPool? owner = null)
     {
@@ -126,17 +127,24 @@ internal sealed class ScanWindow
             return false;
         }
 
-        slot = _free[--_freeCount];
+        slot = _free[_freeCount - 1];
         if (_capacity[slot] < size)
-        {
-            _owner?.AddNativeBytes(size - _capacity[slot]);
-            RawMemory.AlignedFree(_memory[slot]);
-            _memory[slot] = LargeBuffers.Allocate((nuint)size);
-            _capacity[slot] = size;
-            _managers[slot] = null;
-        }
-
+            Enlarge(slot, size);
+        _freeCount--; // once it has its memory: an allocation that fails leaves the chunk free
         return true;
+    }
+
+    private void Enlarge(int slot, int size)
+    {
+        // Nothing in its place meanwhile: an allocation that fails must leave neither memory freed twice nor a size without it
+        (nint old, int capacity) = (_memory[slot], _capacity[slot]);
+        (_memory[slot], _capacity[slot], _managers[slot]) = (0, 0, null);
+        LargeBuffers.Free(old, (nuint)capacity);
+        _owner?.AddNativeBytes(-capacity);
+        RaceWindow.At(RaceWindow.ChunkAllocating);
+        _memory[slot] = LargeBuffers.Allocate((nuint)size);
+        _capacity[slot] = size;
+        _owner?.AddNativeBytes(size);
     }
 
     public void Return(int slot) => _free[_freeCount++] = slot;
@@ -148,7 +156,7 @@ internal sealed class ScanWindow
         _owner?.AddNativeBytes(-Bytes);
         for (int i = 0; i < _memory.Length; i++)
         {
-            RawMemory.AlignedFree(_memory[i]);
+            LargeBuffers.Free(_memory[i], (nuint)_capacity[i]);
             _memory[i] = 0;
             _capacity[i] = 0;
         }
@@ -159,19 +167,56 @@ internal sealed class ScanWindow
 /// <summary>
 /// Memory for large I/O (scan chunks, writer buffers). On Linux a block of 2 MiB or more is aligned on 2 MiB and
 /// asked to be backed by transparent huge pages (honoured in the usual "madvise" mode): a 4 MiB read then pins
-/// 2 pages and maps 2 segments instead of 1,024. Free with <see cref="RawMemory.AlignedFree"/>.
+/// 2 pages and maps 2 segments instead of 1,024.
 /// </summary>
+/// <remarks>
+/// On Linux it is mapped for itself, and unmapped when freed. The allocator of glibc does that too for large blocks, until
+/// the first of them is freed: it then keeps blocks up to that size, 32 MiB at most, in heaps that seldom shrink. A process
+/// that scanned files in bursts stayed at 205 MiB for 43 MiB of buffers.
+/// </remarks>
 internal static class LargeBuffers
 {
     private const nuint HugePage = 2 << 20;
 
-    public static nint Allocate(nuint size)
+    /// <param name="size">In bytes.</param>
+    /// <param name="huge">From 2 MiB: in huge pages where the system allows it.</param>
+    public static nint Allocate(nuint size, bool huge = true)
     {
-        if (!OperatingSystem.IsLinux() || size < HugePage)
+        if (!OperatingSystem.IsLinux() || size < Mapped)
             return RawMemory.AlignedAlloc(size, 4096);
-        nint memory = RawMemory.AlignedAlloc(size, HugePage);
+        if (size < HugePage || !huge)
+            return Map(size);
+
+        // Room to align it, the rest unmapped at once
+        nuint length = Pages(size);
+        nint room = Map(length + HugePage);
+        nint memory = (nint)(((nuint)room + HugePage - 1) & ~(HugePage - 1));
+        nuint before = (nuint)(memory - room);
+        if (before > 0)
+            Interop.Linux.munmap(room, before);
+        Interop.Linux.munmap(memory + (nint)length, HugePage - before);
         Interop.Linux.madvise(memory, size & ~(HugePage - 1), Interop.Linux.MADV_HUGEPAGE);
         return memory;
+    }
+
+    /// <summary>Frees memory from <see cref="Allocate"/>, given its size; 0 is ignored.</summary>
+    public static void Free(nint memory, nuint size)
+    {
+        if (!OperatingSystem.IsLinux() || size < Mapped)
+            RawMemory.AlignedFree(memory);
+        else if (memory != 0)
+            Interop.Linux.munmap(memory, Pages(size));
+    }
+
+    private const nuint Mapped = 128 << 10; // below, the allocator's own heaps
+
+    private static nuint Pages(nuint size) => (size + 4095) & ~(nuint)4095;
+
+    private static nint Map(nuint size)
+    {
+        nint memory = Interop.Linux.mmap(0, Pages(size), Interop.Linux.PROT_READ | Interop.Linux.PROT_WRITE,
+            Interop.Linux.MAP_PRIVATE | Interop.Linux.MAP_ANONYMOUS, -1, 0);
+        return memory != Interop.Linux.MAP_FAILED ? memory : throw new OutOfMemoryException();
     }
 }
 

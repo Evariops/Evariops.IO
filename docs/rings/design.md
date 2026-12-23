@@ -107,8 +107,10 @@ the cheapest to the rarest case:
   Nor are a compilation on the ring's thread (the first call of a method) and, on Linux, the time the thread waited
   for a processor (its schedstat run delay: preempted on an overloaded host, or stopped by a CPU quota until the next
   period): taken off strictly, a continuation whose remainder is under 400 µs is no overrun. Under a quota of two
-  processors, 16 rings stopped for 40 to 81 ms by the quota marked as faulty a method that only loops. Windows has
-  no such counter for a thread: there a preempted continuation still looks like its code.
+  processors, 16 rings stopped for 40 to 81 ms by the quota marked as faulty a method that only loops. The kernel
+  counts a wait once it has ended: for a ring that still waits, the time it did not run is taken off too. What remains
+  under a quota is a ring that waits for a lock whose owner the quota has stopped. Windows has no such counter for a
+  thread: there a preempted continuation still looks like its code.
 - **A block** (more than 25 ms) puts the continuation's async method in a table every ring reads (`FaultyCode`: the
   type of its state machine box, nothing read from the code): every ring hands that method over for a hundred times
   the block, and keeps running the rest inline. Shorter overruns stay the ring's: under a healthy load, preemptions
@@ -230,7 +232,8 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   requests twice as large each time the consumer waits (up to 4 x 4 MiB). A fast consumer reaches the device's
   ceiling at 56 µs of CPU per MiB; a slow one keeps 256 KiB in flight. A range of at most 1 MiB is read in one
   request: a small file read whole took five requests in sequence before (1 MiB files, 1 caller: 2.1K to 2.6K files
-  per second). Scan windows are cached one per ring, 40 MiB in all.
+  per second). Scan windows are cached: those that have just served, and 40 MiB at most once they have not for a
+  second.
 - **`RingWriter`** writes behind in 1 MiB buffers spread over 2 rings. On Windows, BitLocker encrypts on the
   submitting thread, which makes a single ring the bottleneck of a fast device (1, 2 and 4 rings: 9.6, 11.0 and
   11.7 GB/s).
@@ -299,8 +302,8 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
 
 - **Raw system calls**: io_uring is driven directly, with the rings mapped into the process: no liburing, no
   native dependency. The rings are the only place of the library that dereferences pointers on the I/O path.
-  x64 and arm64 only: the io_uring calls have the same numbers everywhere, but futex and `O_DIRECT` do not. arm64 builds and has
-  not run yet.
+  x64 and arm64 only: the io_uring calls have the same numbers everywhere, but futex and `O_DIRECT` do not. arm64 runs the test
+  suite in CI, and has not been measured.
 - **Setup**: `SINGLE_ISSUER | DEFER_TASKRUN`, plus `NO_SQARRAY` when the kernel has it. Completions are posted only
   when the ring thread asks for them, in batches, on its own processor. The cooperative and interrupt-driven modes
   measured the same in a VM.
@@ -406,6 +409,20 @@ The `def.*` benchmark cases redo the sweeps.
 | A function that the ring calls at each completion and that issues the next read itself (pointer chasing without an await) | The bound, measured before any API with an internal prototype (cases `chase.`): chains of dependent reads against the same chains awaited in ring code, Linux. On the 50 µs device, +1 to +3 % reads and the same CPU per read at 1, 16 and 256 chains; on the device without latency, the same at 1 chain, +5 % at 16, +15 % and 13 % less CPU per read at 256. The threshold set beforehand was 10 % on the 50 µs device: not reached. Resuming an await on the ring is already that short (see above). |
 | Not counting, for ring growth, the continuations handed over during an overrun's backoff (Linux) | 16 flows computing 500 µs after each read: +2 % (noise), the active rings fell from 16 to 1 and the reads still came back through a ring. The loss against .NET there is the thread hops, not the ring count. |
 
+The rows below were measured on 23 December on 4 virtual processors: two builds in one process, a window each in turn, 12
+to 14 processes, the order of the builds changed from one to the next, 95 % intervals. Without that change of order, two
+copies of the same build differed by 6 %, with an interval that left zero out.
+
+| Idea | Result |
+|---|---|
+| One clock read for up to 16 short continuations | 32 flows of ring code: 3.7 % less CPU per read from the page cache (from -6.2 to -1.3), nothing certain on a null device (-2.3 %, from -13.4 to +10.2). For that, an overrun shorter than a tick of the coarse clock (4 ms) is charged to a neighbour, and a turn may pass its inline budget by as much: the bound on what a caller waits for the others was worth more. |
+| Not pinning a `RingMemory`, whose memory is native, in single operations and scatter/gather | Nothing (-0.8 %, from -6.2 to +5.0; 32 pages at once -3.6 %, from -8.8 to +1.9): `Pin` on it is already a few instructions. |
+| Regulating a ring at most once a millisecond | Nothing (-0.7 %, from -5.0 to +3.9). |
+| Resetting only the fields of an operation that its kind used | Nothing (-0.6 %, from -6.0 to +5.2). |
+| The two ends of a `ReadManyAsync` sequence on cache lines of their own | Nothing at 4 flows, 10 % more CPU per block at 16 (from +4.9 to +15.8): 256 bytes more per enumeration. |
+| The fallback engine's count of waiting workers next to its state word, off the line of its static fields | Nothing (+3.4 %, from -8.9 to +17.4). |
+| Keeping a thread's `schedstat` open rather than opening it at each sample | 0.2 instead of 1.1 µs, 100 times a second: a ten-thousandth of a processor, for a descriptor per ring. |
+
 ## Every mechanism, and why it is there
 
 A list to keep the design in view: each one is justified by a measurement, and each one is the smallest answer found.
@@ -459,7 +476,9 @@ To settle before publication: keep it, or ask .NET for a public way to read the 
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
-- **Both engines**: the suite runs on Windows and Linux, and on Linux once more with `EVARIOPS_IO_RINGS_DISABLEIOURING=1`.
+- **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
+  `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with glibc 2.28, one processor, few threads and
+  no io_uring.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.
 - **Performance changes** are measured with an A/B of two builds run in alternation on the same cases

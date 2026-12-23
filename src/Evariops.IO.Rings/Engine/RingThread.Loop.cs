@@ -45,8 +45,7 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void SampleContention()
     {
-        long waited = Linux.RunDelayNanoseconds(_tid, out long slices);
-        Volatile.Write(ref _shared.WaitedAtSample, waited);
+        long waited = SampleWait(out long slices);
         if (!Pool.Options.AdaptiveRings)
             return;
         Volatile.Write(ref _shared.SampledWait, waited);
@@ -111,8 +110,12 @@ internal sealed partial class RingThread
                 {
                     if (_slotWaits.Count + _bufferWaits.Count > 0)
                         StartWaiting();
-                    if (_engine.Unsubmitted >= _submitBatch)
+                    // A ring that always has something else to run never reaches its sleep, which submits: what is built goes
+                    // after a few turns (a flow that yields in a loop, or code posted without end, held every read of its ring)
+                    if (_engine.Unsubmitted >= _submitBatch || (_engine.Unsubmitted > 0 && ++_turnsUnsubmitted >= TurnsBeforeSubmit))
                         Submit();
+                    if (_stopping && !_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
+                        Abandon(); // it may never be idle
                     continue;
                 }
 
@@ -183,7 +186,7 @@ internal sealed partial class RingThread
     private void AttachLinuxThread()
     {
         _tid = Linux.gettid();
-        Volatile.Write(ref _shared.WaitedAtSample, Linux.RunDelayNanoseconds(_tid)); // what a hold is qualified against (RingThread.Held)
+        SampleWait(out _); // what a hold is qualified against (RingThread.Held)
 
         // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
         // 0 needs CAP_SYS_NICE (or RLIMIT_NICE): refused silently otherwise, the thread keeps the default.
@@ -247,8 +250,12 @@ internal sealed partial class RingThread
             Submit();
     }
 
+    private const int TurnsBeforeSubmit = 8;
+    private int _turnsUnsubmitted; // turns that went on with operations built and not submitted
+
     private void Submit()
     {
+        _turnsUnsubmitted = 0;
         Submits++;
         _engine.Submit();
     }

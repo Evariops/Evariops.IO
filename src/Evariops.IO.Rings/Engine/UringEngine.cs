@@ -162,7 +162,7 @@ internal sealed class UringEngine : RingEngine
         if (s_refusal is { } known)
             return known.Length == 0 ? null : known;
 
-        string reason = "";
+        string? reason;
         bool transient = false;
         // The variable follows .NET's naming of a switch (DOTNET_SYSTEM_NET_DISABLEIPV6 for System.Net.DisableIPv6)
         if (Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_DISABLEIOURING") is { } variable
@@ -173,30 +173,42 @@ internal sealed class UringEngine : RingEngine
         }
         else
         {
-            io_uring_params p = default;
-            int fd = io_uring_setup(1, ref p);
-            if (fd >= 0)
-            {
-                close(fd);
-            }
-            else
-            {
-                int errno = Marshal.GetLastPInvokeError();
-                transient = errno is ENOMEM or EMFILE or EAGAIN;
-                reason = errno switch
-                {
-                    ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
-                    EPERM or EACCES => $"io_uring is disabled for this process ({DisabledBy()})",
-                    _ => $"io_uring_setup failed: {ErrorMessage(errno)}",
-                };
-            }
+            reason = Probe(out transient);
         }
 
         // A refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again
-        if (reason.Length == 0 || !transient)
-            s_refusal = reason;
-        return reason.Length == 0 ? null : reason;
+        if (reason is null || !transient)
+            s_refusal = reason ?? "";
+        return reason;
     }
+
+    /// <summary>Asks the kernel: null when the calling thread may create a ring and use it.</summary>
+    internal static string? Probe(out bool transient)
+    {
+        io_uring_params p = default;
+        int fd = io_uring_setup(1, ref p);
+        if (fd < 0)
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            transient = errno is ENOMEM or EMFILE or EAGAIN;
+            return errno switch
+            {
+                ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
+                EPERM or EACCES => $"io_uring is disabled for this process ({DisabledBy()})",
+                _ => $"io_uring_setup failed: {ErrorMessage(errno)}",
+            };
+        }
+
+        close(fd);
+        transient = false;
+        // The two other calls, on no ring: EBADF when they are allowed. A profile that lets only the first one through (three
+        // names to add by hand) built rings that failed on their thread, which ended the process.
+        return Forbidden(io_uring_enter(-1, 0, 0, 0, 0, 0)) || Forbidden(io_uring_register(-1, 0, Span<int>.Empty))
+            ? "a seccomp profile allows io_uring_setup but not io_uring_enter and io_uring_register: allow the three"
+            : null;
+    }
+
+    private static bool Forbidden(int result) => result < 0 && Marshal.GetLastPInvokeError() is EPERM or EACCES or ENOSYS;
 
     /// <summary>Which of the usual suspects disables io_uring: the sysctl, or (when it allows it) a seccomp profile.</summary>
     private static string DisabledBy()

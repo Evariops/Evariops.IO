@@ -55,6 +55,8 @@ internal sealed partial class RingThread
     private long _shedRunSeen;
     private long _shedProgressStamp;
     private bool _poolStalled;
+    private bool _stallLooked; // since the thread pool last started something this ring handed over, it was looked at once
+    private long _stallPaused; // the collector's total pause time at that look (RingPool.PausedTicks)
 
     // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls
     private static readonly int DirectAfter = Tuning.DirectAfter; // consecutive operations issued on an empty ring before going direct (4)
@@ -109,8 +111,11 @@ internal sealed partial class RingThread
         [FieldOffset(128)] public RingWorkItem? InboxHead;
 
         // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
-        // first: a hold is qualified against it (RingThread.Held)
+        // first: a hold is qualified against it (RingThread.Held). With it, the time the thread had run and when that was:
+        // a wait that has not ended yet is what is missing between them.
         [FieldOffset(208)] public long WaitedAtSample;
+        [FieldOffset(232)] public long RanAtSample;
+        [FieldOffset(240)] public long SampledAt;
 
         // Linux, adaptive rings: the same run delay and the times the thread got a processor, as of the 10 ms sample only
         // (a pair from one read: RingPool.Regulate divides one by the other), -1 before the first
@@ -147,8 +152,8 @@ internal sealed partial class RingThread
     private int _orphans;                                  // buffers still lent when the ring stopped (RingThread.Buffers)
 
     // operations waiting for an in-flight slot or a buffer (FIFO; the size is a power of 2)
-    private OpQueue _slotWaits = new(64);
-    private OpQueue _bufferWaits = new(16);
+    private OpQueue _slotWaits = new(64, IoOp.WaitsFor.Slot);
+    private OpQueue _bufferWaits = new(16, IoOp.WaitsFor.Buffer);
     private readonly List<IoOp> _cancelledWaits = [];  // CancelWatched: the waiting operations of a cancelled token
 
     // completions popped in one batch (Reap is never re-entered: continuations it runs do not reap). A buffer of the

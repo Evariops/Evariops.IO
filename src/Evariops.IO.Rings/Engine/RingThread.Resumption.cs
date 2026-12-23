@@ -67,17 +67,34 @@ internal sealed partial class RingThread
             _shedRunSeen = started;
             _shedProgressStamp = now;
             _poolStalled = false;
+            _stallLooked = false;
         }
         else if (now - _shedProgressStamp > _poolStallTicks)
         {
             // The garbage collector stopped every thread meanwhile: the pool's workers did not have that time either
             // (taken for a stall, each collection started a drainer: -40 % with a collection every 200 ms)
-            int collections = GC.CollectionCount(0);
-            if (collections != _collectionsObserved)
+            // At the first look after progress, the pauses since then are not known: a collection meanwhile starts the wait
+            // again, once. From then on the pauses are taken off: started again at each collection, the wait never ended in
+            // a process that collects more often than that, and its starved pool got no drainer.
+            long paused = RingPool.PausedTicks();
+            if (!_stallLooked)
             {
-                _collectionsObserved = collections;
-                _shedProgressStamp = now;
-                return;
+                _stallLooked = true;
+                _stallPaused = paused;
+                int collections = GC.CollectionCount(0);
+                if (collections != _collectionsObserved)
+                {
+                    _collectionsObserved = collections;
+                    _shedProgressStamp = now;
+                    return;
+                }
+            }
+            else if (paused != _stallPaused)
+            {
+                _shedProgressStamp += paused - _stallPaused;
+                _stallPaused = paused;
+                if (now - _shedProgressStamp <= _poolStallTicks)
+                    return;
             }
 
             if (!_poolStalled)
@@ -94,7 +111,7 @@ internal sealed partial class RingThread
             if (now - _shedProgressStamp > CaptureAfter * _poolStallTicks && now - _captureStamp > CaptureAfter * _poolStallTicks)
             {
                 _captureStamp = now;
-                PoolContinuations.Capture(another: PoolContinuations.IsCaptive);
+                PoolContinuations.Capture(another: PoolContinuations.IsCaptive, stalled: true);
             }
         }
     }

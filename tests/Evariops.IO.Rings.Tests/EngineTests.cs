@@ -10,6 +10,16 @@ public sealed class LinuxFactAttribute : FactAttribute
     }
 }
 
+/// <summary>A theory of the Linux backend: skipped elsewhere.</summary>
+public sealed class LinuxTheoryAttribute : TheoryAttribute
+{
+    public LinuxTheoryAttribute()
+    {
+        if (!OperatingSystem.IsLinux())
+            Skip = "Linux only";
+    }
+}
+
 /// <summary>Tests that load the machine or depend on its load: never run next to other test classes.</summary>
 [CollectionDefinition("Alone", DisableParallelization = true)]
 public sealed class AloneCollection;
@@ -502,6 +512,59 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(16, System.Runtime.InteropServices.Marshal.SizeOf<Interop.Native.TOKEN_PRIVILEGES>());
     }
 
+    // ---- The system calls a process may make ---------------------------------------------------------------
+
+    // The C library has a gettid of its own since glibc 2.30 only: on RHEL 8 (2.28), the first ring ended the process.
+    [LinuxFact]
+    public void A_threads_id_is_the_kernels()
+    {
+        string self = new FileInfo("/proc/thread-self").ResolveLinkTarget(returnFinalTarget: false)!.FullName; // <pid>/task/<tid>
+        Assert.Equal(Path.GetFileName(self), Interop.Linux.gettid().ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    // A seccomp profile completed by hand with io_uring_setup alone: the probe passed, and each ring failed on its thread,
+    // which ended the process. The filter holds for the thread that installs it, which ends with the test.
+    [LinuxTheory]
+    [InlineData(426)] // io_uring_enter
+    [InlineData(427)] // io_uring_register
+    public void A_seccomp_profile_that_lets_a_ring_be_created_and_not_used_refuses_io_uring(int forbidden)
+    {
+        if (UringEngine.Probe(out _) is not null)
+            return; // no io_uring here at all
+        string? refusal = null;
+        int installed = -1;
+        var thread = new Thread(() =>
+        {
+            installed = Forbid((uint)forbidden);
+            refusal = UringEngine.Probe(out _);
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Equal(0, installed);
+        Assert.Contains("seccomp", refusal, StringComparison.Ordinal);
+        Assert.Null(UringEngine.Probe(out _)); // this thread has no filter
+
+        static unsafe int Forbid(uint call)
+        {
+            // A = the number of the system call; the forbidden one fails with EPERM, the others pass
+            ulong* filter = stackalloc ulong[4];
+            filter[0] = Instruction(0x20, 0, 0, 0);
+            filter[1] = Instruction(0x15, 0, 1, call);
+            filter[2] = Instruction(0x06, 0, 0, 0x0005_0001);
+            filter[3] = Instruction(0x06, 0, 0, 0x7FFF_0000);
+            nint* program = stackalloc nint[2];
+            program[0] = 4;
+            program[1] = (nint)filter;
+            return prctl(38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0) != 0 ? -1 : prctl(22 /* PR_SET_SECCOMP */, 2, (nint)program, 0, 0);
+        }
+
+        static ulong Instruction(ushort code, byte ifTrue, byte ifFalse, uint value) =>
+            code | ((ulong)ifTrue << 16) | ((ulong)ifFalse << 24) | ((ulong)value << 32);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int prctl(int option, nint a, nint b, nint c, nint d);
+
     // ---- Linux scheduler statistics ------------------------------------------------------------------------
 
     // The adaptive rings divide the run delay by the times the thread got a processor (RingPool.Regulate): both come
@@ -510,14 +573,29 @@ public sealed class EngineTests : IAsyncLifetime
     public void A_threads_run_delay_comes_with_the_times_it_got_a_processor()
     {
         int tid = Interop.Linux.gettid();
-        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long slices);
+        long waited = Interop.Linux.RunDelayNanoseconds(tid, out long ran, out long slices);
         Assert.True(waited >= 0, $"run delay {waited}");
         Assert.True(slices >= 1, $"slices {slices}");
+        Assert.True(ran > 0, $"ran {ran}");
+        Assert.True(Interop.Linux.IsRunnable(tid));
         Assert.True(Interop.Linux.RunDelayNanoseconds(tid) >= waited);
         for (int i = 0; i < 3; i++)
             Thread.Sleep(1);
-        Interop.Linux.RunDelayNanoseconds(tid, out long later);
+        Interop.Linux.RunDelayNanoseconds(tid, out _, out long later);
         Assert.True(later >= slices + 3, $"slices {slices} then {later}");
+
+        int sleeper = 0;
+        using var release = new ManualResetEventSlim();
+        var thread = new Thread(() =>
+        {
+            Volatile.Write(ref sleeper, Interop.Linux.gettid());
+            release.Wait();
+        });
+        thread.Start();
+        bool slept = SpinWait.SpinUntil(() => Volatile.Read(ref sleeper) is var id && id != 0 && !Interop.Linux.IsRunnable(id), TimeSpan.FromSeconds(10));
+        release.Set();
+        thread.Join();
+        Assert.True(slept, "a thread that waits for an event looks runnable");
     }
 
     [WindowsFact]

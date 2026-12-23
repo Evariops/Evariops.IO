@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -218,6 +219,38 @@ public sealed class EdgeTests : IAsyncLifetime
             Assert.Equal(1, File.ReadAllBytes(other)[4096]);  // and no other one
     }
 
+    // The writer extended its file through the descriptor alone. Closed meanwhile, its number was another file's: that one
+    // grew by 64 MiB.
+    [LinuxFact]
+    public async Task A_writer_whose_file_was_closed_extends_no_other_file()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.ReadWrite, pool: pool);
+        RingWriter writer = file.CreateWriter(16 * 4096); // at the end of the file: its first write extends it
+        await writer.WriteAsync(new byte[4096]);
+        nint descriptor = file.Handle.DangerousGetHandle();
+        file.Dispose();
+        Assert.True(await Eventually.Until(() => file.HandlesClosed));
+        var others = new List<FileStream>();
+        try
+        {
+            FileStream? same = null;
+            for (int i = 0; i < 64 && same is null; i++)
+            {
+                others.Add(new FileStream(NewBlockFile(1), FileMode.Open, FileAccess.ReadWrite));
+                same = others[^1].SafeFileHandle.DangerousGetHandle() == descriptor ? others[^1] : null;
+            }
+
+            Assert.True(same is not null, $"no file was given the descriptor {descriptor}");
+            await Assert.ThrowsAnyAsync<Exception>(async () => await writer.DisposeAsync());
+            Assert.Equal(4096, RandomAccess.GetLength(same.SafeFileHandle));
+        }
+        finally
+        {
+            others.ForEach(o => o.Dispose());
+        }
+    }
+
     [Fact]
     public async Task An_operation_on_a_disposed_file_is_refused()
     {
@@ -229,6 +262,40 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, memory.Memory); });
         Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, 4096); });
         file.Dispose(); // twice: nothing
+    }
+
+    // Refused, an operation went back to its pool with what it had pinned: the caller's array stayed pinned for the life of
+    // the process, and the next scatter read that took the operation failed, on a file that had nothing wrong.
+    [Fact]
+    public async Task A_refused_operation_gives_back_what_it_pinned()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile closed = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        RingFile closedToo = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingFile open = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        closed.Dispose();
+        closedToo.Dispose();
+
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        Memory<byte>[] pages = Enumerable.Range(0, 16).Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray();
+        Assert.Throws<ObjectDisposedException>(() => { _ = closed.ReadScatterAsync(0, pages); });
+        Assert.Equal(16 * 4096, await open.ReadScatterAsync(0, pages)); // the same operation, taken again
+        Assert.Equal(15, memory.Memory.Span[^1]);
+
+        List<WeakReference> arrays = Refused(closedToo);
+        Assert.True(await Eventually.Until(() =>
+        {
+            GC.Collect();
+            return arrays.TrueForAll(a => !a.IsAlive);
+        }, TimeSpan.FromSeconds(5)), $"{arrays.Count(a => a.IsAlive)} arrays of refused reads are still pinned");
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static List<WeakReference> Refused(RingFile file) => Enumerable.Range(0, 50).Select(i =>
+        {
+            byte[] array = new byte[4096];
+            Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, array); });
+            return new WeakReference(array);
+        }).ToList();
     }
 
     // ---- R2: a lease disposed twice ----------------------------------------------------------------------
@@ -434,6 +501,61 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // Nothing looked at whether the pool was disposed: the operation was posted to the inbox of a thread that had
     // ended, and its task never completed, with no exception.
+    // Each cancellation went over every operation that waited in the ring: 32,000 reads that timed out one by one, as they
+    // do when a device falls behind, held their ring for 4 seconds. A cancellation takes its own operations out now,
+    // wherever they are in the queue; the others keep their order.
+    [Theory]
+    [InlineData(true)]  // a token each
+    [InlineData(false)] // a token for 32 of them
+    public async Task Cancelled_operations_leave_the_queue_and_the_others_keep_their_order(bool one)
+    {
+        const int Reads = 6000;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 1, BufferSize = 4096 }); // one buffer: one read at a time
+        using RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        int perToken = one ? 1 : 32;
+        var sources = Enumerable.Range(0, (Reads + perToken - 1) / perToken).Select(_ => new CancellationTokenSource()).ToArray();
+        var random = new Random(7);
+        bool[] cancelled = sources.Select(_ => random.Next(3) != 0).ToArray();
+        var served = new List<int>();
+        int refused = 0;
+        RingThread? ring = null;
+        var release = new TaskCompletionSource();
+
+        Task reads = pool.Run(async () =>
+        {
+            IoLease held = await file.ReadAsync(0, 4096); // the buffer: the reads below wait
+            Task all = Task.WhenAll(Enumerable.Range(0, Reads).Select(async i =>
+            {
+                try
+                {
+                    using IoLease lease = await file.ReadAsync(i % 16 * 4096L, 4096, sources[i / perToken].Token);
+                    Assert.Equal(i % 16, lease.Span[0]);
+                    served.Add(i);
+                }
+                catch (OperationCanceledException)
+                {
+                    refused++;
+                }
+            }));
+            Volatile.Write(ref ring, RingThread.Current);
+            await release.Task;
+            held.Dispose();
+            await all;
+        });
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref ring) is { Waiting: Reads }), $"{ring?.Waiting} reads wait");
+        foreach (int i in Enumerable.Range(0, sources.Length).Where(i => cancelled[i]).OrderBy(_ => random.Next()))
+            sources[i].Cancel();
+        int expected = Enumerable.Range(0, Reads).Count(i => cancelled[i / perToken]);
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref refused) == expected), $"{refused} cancelled of {expected}");
+        Assert.Empty(served);
+        Assert.Equal(Reads - expected, ring!.Waiting);
+
+        release.SetResult();
+        await reads.WaitAsync(Eventually.Guard);
+        Assert.Equal(expected, refused);
+        Assert.Equal(Enumerable.Range(0, Reads).Where(i => !cancelled[i / perToken]), served);
+    }
+
     [Fact]
     public async Task Operations_issued_on_a_disposed_pool_are_refused()
     {
@@ -448,10 +570,104 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => { _ = pool.Run(() => new ValueTask<int>(1)); });
     }
 
+    // ---- A ring that always has something else to run -----------------------------------------------------
+
+    // Operations are submitted when the ring has nothing left to run. A flow that yields in a loop always leaves it
+    // something: no read of its ring reached the device before the flow ended.
+    [Fact]
+    public async Task A_flow_that_yields_in_a_loop_does_not_hold_the_reads_of_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool stop = false;
+        Task busy = pool.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+                await Task.Yield();
+        });
+        Task<int> read = pool.Run(async () => await file.ReadAsync(3 * 4096, memory.Memory));
+        try
+        {
+            Assert.Equal(4096, await read.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(3, memory.Memory.Span[0]);
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            await busy;
+        }
+    }
+
+    // A chain of direct calls never goes back to the loop of its ring, which runs the alarms: set for 20 ms, one rang when
+    // the chain ended.
+    [Fact]
+    public async Task An_alarm_rings_at_its_time_beside_a_chain_of_direct_calls()
+    {
+        // A direct call however long the machine takes for it: a runner under load ended the chain by itself
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, DirectSlowMicroseconds = 1_000_000 });
+        using RingFile file = RingFile.Open(NewBlockFile(1), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool rang = false;
+        bool inTime = await pool.Run(async () =>
+        {
+            long start = Stopwatch.GetTimestamp();
+            Assert.NotNull(RingAlarm.TrySet(TimeSpan.FromMilliseconds(20), _ => rang = true));
+            while (!rang && Stopwatch.GetElapsedTime(start) < TimeSpan.FromSeconds(3))
+                await file.ReadAsync(0, memory.Memory);
+            return rang;
+        });
+        Assert.True(inTime, "the alarm waited for the end of the chain");
+    }
+
+    // Code that lives on a ring and reads in a loop kept a stopped pool alive: its reads were served for ever, and the
+    // disposal gave up after 5 seconds with a TimeoutException.
+    [Fact]
+    public async Task Disposing_a_pool_ends_the_code_that_reads_in_a_loop_on_its_ring()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(1), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        bool stop = false;
+        Task loop = pool.Run(async () =>
+        {
+            while (!Volatile.Read(ref stop))
+                await file.ReadAsync(0, memory.Memory);
+        });
+        await Task.Delay(100); // the loop runs
+        try
+        {
+            await pool.DisposeAsync().AsTask().WaitAsync(Eventually.Guard);
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => loop.WaitAsync(Eventually.Guard));
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+        }
+    }
+
     // ---- R8: disposing a pool whose device does not answer ---------------------------------------------
 
     // DisposeAsync waited for every operation in flight, and nothing cancelled them: one read on a device that does not
     // answer held it for ever. It now waits a second, then cancels what is in flight and fails what waits.
+    // A file opened on the shared pool asked for it at each use. Once RingPool.Shared was disposed, that was another pool,
+    // and the file used there the places it had in the tables of the first one's rings: it read the bytes of the file that
+    // held them (1,696 reads of 2,560), or ended the process when it closed.
+    [Fact]
+    public async Task A_file_opened_on_the_shared_pool_does_not_move_to_the_next_one()
+    {
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using RingFile before = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read);
+        Assert.Equal(4096, await before.ReadAsync(4096, memory.Memory));
+        await RingPool.Shared.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await before.ReadAsync(4096, memory.Memory));
+
+        using RingFile after = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read); // a new shared pool
+        Assert.Equal(4096, await after.ReadAsync(2 * 4096, memory.Memory));
+        Assert.Equal(2, memory.Memory.Span[0]);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await before.ReadAsync(4096, memory.Memory));
+    }
+
     [Fact]
     public async Task Disposing_a_pool_ends_a_read_on_a_hung_device()
     {
@@ -1076,6 +1292,203 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(after < 300, $"resumed {after:N0} ms after its registration ({mode})");
     }
 
+    // A drainer runs callers' code. One that blocks waits, if what it waits for is behind it, for good: the drainers were
+    // all lost that way, one per processor, and with them every continuation of the process, long after the thread pool
+    // had recovered. What a drainer took and has not run goes to the next one now, and to the thread pool without one.
+    [Fact]
+    public async Task Code_that_blocks_its_drainer_ends_once_the_thread_pool_recovers()
+    {
+        int flows = Environment.ProcessorCount * 4, ended = 0;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(flows), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(flows * 4096);
+        using (new StarvedThreadPool())
+        {
+            var starter = new Thread(() =>
+            {
+                for (int i = 0; i < flows; i++)
+                    _ = Flow(i);
+            });
+            starter.Start();
+            starter.Join();
+            Thread.Sleep(300 + 150 * Environment.ProcessorCount); // each drainer has started, and is blocked
+        }
+
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref ended) == flows), $"{ended} flows of {flows} ended");
+
+        async Task Flow(int i)
+        {
+            Memory<byte> page = memory.Memory.Slice(i * 4096, 4096);
+            await file.ReadAsync(i * 4096L, page).ConfigureAwait(false);
+#pragma warning disable xUnit1031, EVA1001 // the fault this test is about: a caller that blocks where it resumes
+            file.ReadAsync(0, page).AsTask().Wait();
+#pragma warning restore xUnit1031, EVA1001
+            Interlocked.Increment(ref ended);
+        }
+    }
+
+    // The wait before a drainer starts began again at each collection, for the pause may explain it: in a process that
+    // collects more often than the wait lasts (100 ms), it never ended, and a starved pool got no drainer.
+    [Fact]
+    public async Task A_starved_thread_pool_gets_a_drainer_however_often_the_process_collects()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(32), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var done = new ManualResetEventSlim();
+        bool stop = false;
+        int reads = 0;
+        var collector = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                GC.Collect(0);
+                Thread.Sleep(20);
+            }
+        }) { IsBackground = true };
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                collector.Start();
+                var starter = new Thread(() => _ = Flow());
+                starter.Start();
+                starter.Join();
+                Assert.True(done.Wait(TimeSpan.FromSeconds(10)), $"{reads} reads of 32 in 10 s");
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            collector.Join();
+        }
+
+        async Task Flow()
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                await file.ReadAsync(i * 4096L, memory.Memory).ConfigureAwait(false);
+                reads = i + 1;
+            }
+
+            done.Set();
+        }
+    }
+
+    // A drainer is started by a ring's thread. With no thread to be had (the pids limit of a container, which is also how a
+    // pool starves), the failure left on that thread and ended the process.
+    [Fact]
+    public async Task A_drainer_that_cannot_start_leaves_the_continuations_to_the_thread_pool()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using var tried = new ManualResetEventSlim();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.DrainerStarting)
+                return;
+            tried.Set();
+            throw new OutOfMemoryException("Injected: no thread.");
+        };
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                var starter = new Thread(() => _ = Flow());
+                starter.Start();
+                starter.Join();
+                Assert.True(tried.Wait(Eventually.Guard), "no drainer was asked for");
+            }
+
+            await done.Task.WaitAsync(Eventually.Guard);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        Assert.Equal(3, memory.Memory.Span[0]);
+
+        async Task Flow()
+        {
+            Thread starting = Thread.CurrentThread; // left first: reads that complete before they are awaited need no drainer
+            do
+            {
+                await file.ReadAsync(0, memory.Memory).ConfigureAwait(false);
+            }
+            while (ReferenceEquals(Thread.CurrentThread, starting));
+
+            for (int i = 0; i < 4; i++)
+                await file.ReadAsync(i * 4096L, memory.Memory).ConfigureAwait(false);
+            done.SetResult();
+        }
+    }
+
+    // Two drainers, one blocked by the code it runs. Once the thread pool had recovered the other left, and what came was
+    // still kept for the one that was blocked: each continuation waited 100 ms for a ring to start another.
+    [Fact]
+    public async Task A_blocked_drainer_does_not_slow_the_others_once_the_thread_pool_recovers()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(2 * 4096);
+        using var release = new ManualResetEventSlim();
+        using var blocked = new ManualResetEventSlim();
+        var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool stop = false;
+        Task? served = null;
+        var reader = new Thread(() => served = Reads(int.MaxValue));
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                var starter = new Thread(() => _ = Blocks());
+                starter.Start();
+                starter.Join();
+                Assert.True(blocked.Wait(Eventually.Guard), "no drainer ran the code that blocks");
+                reader.Start(); // not joined yet: it reads on for as long as its reads complete before they are awaited
+                Thread.Sleep(500); // another drainer serves this one
+            }
+
+            await Task.Delay(300); // and leaves, the pool being fine
+            Volatile.Write(ref stop, true);
+            Assert.True(reader.Join(Eventually.Guard), "the reads did not stop");
+            await served!.WaitAsync(Eventually.Guard);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await Task.Run(() => Reads(60)).WaitAsync(Eventually.Guard);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"60 reads took {clock.Elapsed.TotalSeconds:F1} s");
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await free.Task.WaitAsync(Eventually.Guard);
+
+        async Task Blocks()
+        {
+            // A read that completed before it was awaited goes on here: this thread would block, and the test that joins it
+            Thread starting = Thread.CurrentThread;
+            do
+            {
+                await file.ReadAsync(0, memory.Memory[..4096]).ConfigureAwait(false);
+            }
+            while (ReferenceEquals(Thread.CurrentThread, starting));
+
+            blocked.Set();
+            release.Wait();
+            free.SetResult();
+        }
+
+        async Task Reads(int count)
+        {
+            for (int i = 0; i < count && (count != int.MaxValue || !Volatile.Read(ref stop)); i++)
+                await file.ReadAsync(4096, memory.Memory[4096..]).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>
     /// Blocks every worker of the thread pool until disposed (nothing the test awaits meanwhile may need the pool),
     /// then waits until they are free again: a blocker left in the queue would start on a disposed gate.
@@ -1100,6 +1513,181 @@ public sealed class EdgeTests : IAsyncLifetime
             _gate.Dispose();
             _done.Dispose();
         }
+    }
+
+    // ---- Scans and writers: a failure, a coincidence --------------------------------------------------------
+
+    // The allocation failed once the chunk was taken and the file counted: neither was given back. The file never closed.
+    [Fact]
+    public async Task A_scan_without_memory_fails_and_its_file_closes()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(64), pool: pool);
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.ChunkAllocating)
+                throw new OutOfMemoryException("Injected: no memory.");
+        };
+        try
+        {
+            for (int i = 0; i < 8; i++) // more often than a window has chunks
+            {
+                await Assert.ThrowsAsync<OutOfMemoryException>(async () =>
+                {
+                    await foreach (IoBlock block in file.ScanAsync())
+                        Assert.Fail("a block without memory");
+                }).WaitAsync(Eventually.Guard);
+            }
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync())
+            blocks += block.Length / 4096;
+        Assert.Equal(64, blocks);
+        file.Dispose();
+        Assert.True(await Eventually.Until(() => file.Handle.IsClosed), "the failed scan kept the file open");
+    }
+
+    // An enumeration driven by hand that goes on after a failure waited for ever: the block of the refused offset counted
+    // among those to come, and nothing said again that the window could not be filled.
+    [Fact]
+    public async Task An_enumeration_that_failed_fails_again()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), pool: pool);
+        await using IAsyncEnumerator<IoBlock> blocks = file.ReadManyAsync(new long[] { 0, 4097, 8192 }, 4096).GetAsyncEnumerator();
+        int failures = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            try
+            {
+                await blocks.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (ArgumentException)
+            {
+                failures++;
+            }
+        }
+
+        Assert.True(failures >= 5, $"{failures} failures");
+    }
+
+    // A write that completed as a first writer started, between its look at the length and its look at what is in flight:
+    // the writer took the file for cut meanwhile, forgot the write, and cut it off when it completed.
+    [Fact]
+    public async Task A_write_that_ends_as_a_writer_starts_stays_in_the_file()
+    {
+        const long Beyond = 10 << 20;
+        string path = NewBlockFile(1);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using (RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: pool))
+        {
+            using RingMemory memory = RingMemory.Allocate(4096);
+            memory.Memory.Span.Fill(7);
+            Task<int>? write = null;
+            RaceWindow.Hook = site =>
+            {
+                if (site == RaceWindow.WriterStarting && write is null)
+                {
+                    write = Task.Run(async () => await file.WriteAsync(Beyond, memory.Memory));
+                    SpinWait.SpinUntil(() => write.IsCompleted, TimeSpan.FromSeconds(10));
+                }
+            };
+            RingWriter writer;
+            try
+            {
+                writer = file.CreateWriter();
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+
+            Assert.Equal(4096, await write!);
+            await writer.WriteAsync(new byte[2 << 20]);
+            await writer.DisposeAsync();
+        }
+
+        byte[] after = File.ReadAllBytes(path);
+        Assert.Equal(Beyond + 4096, after.Length);
+        Assert.All(after.AsSpan((int)Beyond).ToArray(), b => Assert.Equal(7, b));
+    }
+
+    // ---- Large native memory ----------------------------------------------------------------------------
+
+    // Sixteen scans at once found two windows kept for them, and allocated the others each time. Those that have just
+    // served are all kept, then given back to the system once nobody has used them for a second.
+    [Fact]
+    public async Task Scan_windows_that_have_just_served_are_kept_and_go_back_to_the_system_at_rest()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        long before = pool.NativeBytes;
+        ScanWindow[] windows = Enumerable.Range(0, 8).Select(_ => pool.RentScanWindow(5)).ToArray();
+        foreach (ScanWindow window in windows)
+        {
+            for (int i = 0; i < 4; i++)
+                Assert.True(window.TryTake(4 << 20, out _));
+        }
+
+        Array.ForEach(windows, pool.ReturnScanWindow);
+        Assert.Equal(128 << 20, pool.NativeBytes - before);
+        ScanWindow[] again = Enumerable.Range(0, 8).Select(_ => pool.RentScanWindow(5)).ToArray();
+        Assert.Equal(windows.ToHashSet(), again.ToHashSet());
+        Array.ForEach(again, pool.ReturnScanWindow);
+        Assert.True(await Eventually.Until(() => pool.NativeBytes - before <= 40 << 20), $"{pool.NativeBytes - before} bytes still kept");
+        Assert.True(pool.NativeBytes > before, "none kept");
+    }
+
+    // A ReadManyAsync, which takes windows of 33 chunks, freed those of the scans on its way.
+    [Fact]
+    public async Task A_window_too_small_for_one_stays_for_the_others()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        ScanWindow small = pool.RentScanWindow(5);
+        pool.ReturnScanWindow(small);
+        ScanWindow large = pool.RentScanWindow(33);
+        ScanWindow[] others = Enumerable.Range(0, 100).Select(_ => new ScanWindow(5, pool)).ToArray();
+        Assert.Same(small, pool.RentScanWindow(5));
+        Array.ForEach(others, pool.ReturnScanWindow);
+        pool.ReturnScanWindow(large);
+        Assert.Same(large, pool.RentScanWindow(33)); // though small ones had every place
+        large.Free();
+        small.Free();
+    }
+
+    // The allocator of the C library kept large blocks in its heaps after the first of them was freed: a process that
+    // scanned in bursts stayed at 205 MiB for 43 MiB of buffers. (Once it has freed a block, it takes the smaller ones
+    // from its heap: the first round frees chunks of 4 MiB, as a scan that has reached its largest requests.)
+    [LinuxFact]
+    public unsafe void Large_blocks_freed_leave_the_process()
+    {
+        const int Chunks = 48;
+        var pinned = new List<nint>();
+        long[] left = new long[3];
+        long before = Resident();
+        for (int round = 0; round < left.Length; round++)
+        {
+            int size = round == 0 ? 4 << 20 : 1 << 20;
+            var window = new ScanWindow(Chunks);
+            for (int i = 0; i < Chunks; i++)
+            {
+                Assert.True(window.TryTake(size, out int slot));
+                new Span<byte>((void*)window.Address(slot), size).Fill(1);
+                pinned.Add((nint)NativeMemory.Alloc(1024)); // what the rest of the process allocates meanwhile
+            }
+
+            window.Free();
+            left[round] = Resident() - before;
+        }
+
+        pinned.ForEach(p => NativeMemory.Free((void*)p));
+        Assert.True(left[^1] < 24 << 20, $"{string.Join(", ", left.Select(l => l >> 20))} MiB left after each round");
+
+        static long Resident() => long.Parse(File.ReadAllText("/proc/self/statm").Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture) * Environment.SystemPageSize;
     }
 
     // ---- R25: the workers of the fallback engine ---------------------------------------------------------
@@ -1151,7 +1739,7 @@ public sealed class EdgeTests : IAsyncLifetime
             using var tried = new ManualResetEventSlim();
             RaceWindow.Hook = site =>
             {
-                // Not the only worker: with none at all, the failure is the ring's (nothing would ever run the work)
+                // Not the only worker: with none at all, the ring runs the reads itself (the test after this one)
                 if (site == RaceWindow.WorkerStarting && ThreadEngine.WorkerThreads > 1 && Interlocked.Exchange(ref failed, 1) == 0)
                 {
                     tried.Set();
@@ -1183,6 +1771,100 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // With no worker left and no thread to be had (the pids limit of a container), the failure was thrown on the ring's
+    // thread and ended the process. The ring makes the calls itself then, one after the other.
+    [LinuxFact]
+    public async Task Without_a_thread_to_be_had_the_fallback_engine_works_on_its_ring()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });
+            using RingFile file = RingFile.Open(NewBlockFile(64), FileMode.Open, FileAccess.Read, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(64 * 4096);
+            int failed = 0;
+            RaceWindow.Hook = site =>
+            {
+                if (site != RaceWindow.WorkerStarting)
+                    return;
+                Interlocked.Increment(ref failed);
+                throw new OutOfMemoryException("Injected: no thread.");
+            };
+            try
+            {
+                for (int round = 0; round < 2; round++)
+                    await Task.WhenAll(Enumerable.Range(0, 64).Select(i => file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask())).WaitAsync(Eventually.Guard);
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+
+            Assert.True(failed is > 0 and < 64, $"{failed} threads asked for: not one per read");
+            Assert.All(Enumerable.Range(0, 64), i => Assert.Equal(i, memory.Memory.Span[i * 4096]));
+            for (int wait = 0; wait < 100 && ThreadEngine.WorkerThreads == 0; wait++) // a second at most before the next try
+            {
+                await file.ReadAsync(0, memory.Memory[..4096]);
+                await Task.Delay(50);
+            }
+
+            Assert.True(ThreadEngine.WorkerThreads > 0, "no worker came back once threads could be created");
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
+    // A ring that makes the calls itself counts as a worker meanwhile. An item queued by another ring as it stopped, which
+    // had counted on it, was taken by nobody: its read never completed, unless another came.
+    [LinuxFact]
+    public async Task Without_a_thread_to_be_had_a_ring_leaves_nothing_another_ring_queued()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
+            var options = new RingPoolOptions { Rings = 1, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads };
+            string path = NewBlockFile(2);
+            await using var firstPool = new RingPool(options);
+            await using var secondPool = new RingPool(options);
+            using RingFile first = RingFile.Open(path, pool: firstPool);
+            using RingFile second = RingFile.Open(path, pool: secondPool);
+            using RingMemory memory = RingMemory.Allocate(2 * 4096);
+            Task<int>? late = null;
+            RaceWindow.Hook = site =>
+            {
+                if (site == RaceWindow.WorkerStarting)
+                    throw new OutOfMemoryException("Injected: no thread.");
+                if (site != RaceWindow.RingLeavingWorkers || late is not null)
+                    return;
+                late = second.ReadAsync(4096, memory.Memory[4096..]).AsTask();
+                long submitted = secondPool.GetStatistics().Submissions;
+                for (long end = Stopwatch.GetTimestamp() + Stopwatch.Frequency; submitted == 0 && Stopwatch.GetTimestamp() < end;)
+                    submitted = secondPool.GetStatistics().Submissions; // queued by the other ring, which counted on this one
+                Thread.Sleep(20);
+            };
+            try
+            {
+                await first.ReadAsync(0, memory.Memory[..4096]).AsTask().WaitAsync(Eventually.Guard);
+                Assert.True(await Eventually.Until(() => Volatile.Read(ref late) is not null), "the ring never stopped counting as a worker: nothing measured");
+                Assert.Equal(4096, await late!.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
     private static async Task<bool> WorkersEnd()
     {
         for (int wait = 0; wait < 100 && ThreadEngine.WorkerThreads > 0; wait++)
@@ -1191,6 +1873,33 @@ public sealed class EdgeTests : IAsyncLifetime
     }
 
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
+
+    // The token of an enumeration was looked at between two blocks only: on a device that does not answer, the wait for the
+    // next one went on after the cancellation, for ever.
+    [LinuxTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Cancelling_an_enumeration_ends_the_wait_for_its_next_block(bool scan, bool onRing)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        if (!HungDevice.Works(pool))
+            return;
+        using HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        RingFile file = device.File;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        IAsyncEnumerable<IoBlock> blocks = scan ? file.ScanAsync(0, 1 << 20) : file.ReadManyAsync(new long[] { 0, 4096 }, 4096);
+        async Task LoopAsync()
+        {
+            await foreach (IoBlock _ in blocks.WithCancellation(cancel.Token))
+            {
+            }
+        }
+
+        Task loop = onRing ? pool.Run(async () => await LoopAsync()) : LoopAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loop.WaitAsync(Eventually.Guard));
+    }
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
     // ran anyway, even when no worker had taken it yet. Like io_uring now: what has not started is cancelled.

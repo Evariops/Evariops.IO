@@ -79,7 +79,7 @@ internal abstract class RingEngine : IDisposable
         _bufferSize = bufferSize;
         if (bufferCount > 0)
         {
-            _slab = RawMemory.AlignedAlloc((nuint)bufferCount * (nuint)bufferSize, 4096);
+            _slab = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize, huge: false); // most of its buffers are never used: huge pages would make them all resident
             Interlocked.Increment(ref s_liveSlabs);
         }
     }
@@ -352,7 +352,7 @@ internal abstract class RingEngine : IDisposable
         nint slab = Interlocked.Exchange(ref _slab, 0);
         if (slab != 0)
         {
-            RawMemory.AlignedFree(slab);
+            LargeBuffers.Free(slab, (nuint)_bufferCount * (nuint)_bufferSize);
             Interlocked.Decrement(ref s_liveSlabs);
         }
     }

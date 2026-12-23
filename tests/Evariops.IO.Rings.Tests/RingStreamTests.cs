@@ -106,6 +106,36 @@ public sealed class RingStreamTests : IAsyncLifetime
         Assert.Equal(0, await stream.ReadAsync(buffer));
     }
 
+    // The read after one that failed went on with the chunks that followed it, or said that the stream had ended: a copy that
+    // tried again took a part of the file for the whole.
+    [Fact]
+    public async Task A_read_that_failed_fails_again_and_does_not_end_the_stream()
+    {
+        string path = NewPath();
+        File.WriteAllBytes(path, new byte[65_536]);
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Write, pool: _pool); // no read can succeed
+        await using RingStream stream = file.CreateReadStream();
+        byte[] buffer = new byte[4096];
+        for (int i = 0; i < 3; i++)
+            await Assert.ThrowsAsync<IoRingException>(async () => Assert.Fail($"{await stream.ReadAsync(buffer)} bytes"));
+        Assert.Equal(0, stream.Position);
+    }
+
+    [Fact]
+    public async Task A_file_cut_while_it_is_read_ends_the_stream_where_it_ends()
+    {
+        string path = NewPath();
+        File.WriteAllBytes(path, new byte[4 << 20]);
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, buffered: true, pool: _pool);
+        await using RingStream stream = file.CreateReadStream();
+        byte[] buffer = new byte[4096];
+        long total = await stream.ReadAsync(buffer);
+        file.SetLength((1 << 20) + 100);
+        for (int read; (read = await stream.ReadAsync(buffer)) > 0;)
+            total += read;
+        Assert.InRange(total, (1 << 20) + 100, 4 << 20); // what was read ahead before the cut may be there
+    }
+
     [Fact]
     public async Task Seek_reads_from_any_offset()
     {

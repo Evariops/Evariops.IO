@@ -355,6 +355,111 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.True(check.Span.IndexOfAnyExcept((byte)0x13) < 0);
     }
 
+    // A gather written in part goes on with its rest: whole pages on Windows, where a page written in part is written again,
+    // and any byte on Linux, where an entry is a run of memory.
+    [Fact]
+    public void A_list_of_pages_goes_on_after_those_that_are_written()
+    {
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        var list = new PageList();
+        list.Set(Enumerable.Range(0, 4).Select(i => memory.Memory.Slice(i * 2 * 4096, 4096)).ToArray());
+        nint whole = list.Address;
+        int entry = OperatingSystem.IsLinux() ? 16 : 8;
+        Assert.Equal(2 * 4096, list.Skip(2 * 4096));
+        Assert.Equal((2, whole + 2 * entry), (list.Count, list.Address));
+        Assert.Equal(OperatingSystem.IsLinux() ? 4096 + 512 : 4096, list.Skip(4096 + 512));
+        Assert.Equal((1, whole + 3 * entry), (list.Count, list.Address));
+        list.Unpin();
+    }
+
+    // One call to the kernel writes 2 GiB less 4 KiB at most, or what is left of the file system: the count came back to a
+    // caller that seldom looks at it, and the rest was lost. (/dev/null reads nothing of the memory: no page of it exists.)
+    [LinuxTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_write_the_system_cuts_short_is_carried_to_its_end(bool onRing)
+    {
+        using RingFile file = RingFile.Open("/dev/null", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, _pool);
+        using RingMemory memory = RingMemory.AllocateUninitialized(int.MaxValue);
+        int written = onRing
+            ? await _pool.Run(async () => await file.WriteAsync(0, memory.Memory))
+            : await file.WriteAsync(0, memory.Memory);
+        Assert.Equal(int.MaxValue, written);
+    }
+
+    // A pipe, a console, NUL on Windows: no length to ask for. Asked by the first write, for the writers that extend and cut
+    // files, its refusal failed every write, and kept the file's handle and the caller's memory for good.
+    [LinuxFact]
+    public async Task A_file_that_has_no_length_is_written_like_another()
+    {
+        string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
+        Assert.Equal(0, mkfifo(path, 0x180)); // rw for its owner
+        try
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1, DirectIo = false });
+            bool uring = pool.Backend.StartsWith("io_uring", StringComparison.Ordinal);
+            RingFile file = RingFile.Open(path, access: FileAccess.ReadWrite, buffered: true, pool: pool);
+            using RingMemory memory = RingMemory.Allocate(4096);
+            for (int i = 0; i < 3; i++)
+            {
+                try
+                {
+                    Assert.Equal(4096, await file.WriteAsync(i * 4096L, memory.Memory));
+                    Assert.True(uring);
+                }
+                catch (IoRingException) when (!uring)
+                {
+                    // pwrite has no meaning on a pipe: the system's own answer
+                }
+            }
+
+            RingWriter writer = file.CreateWriter();
+            await writer.DisposeAsync();
+            file.Dispose();
+            Assert.True(file.Handle.IsClosed, "a write kept the file open");
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        [System.Runtime.InteropServices.DllImport("libc")]
+        static extern int mkfifo([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, uint mode);
+    }
+
+    [LinuxFact]
+    public void The_rest_of_a_gather_write_starts_where_the_system_stopped()
+    {
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        var list = new PageList();
+        list.Set(new[] { 0, 1, 2, 5, 7, 8 }.Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray()); // 3 runs: 0-2, 5, 7-8
+        Assert.Equal(3, list.Count);
+        (nint Address, long Length)[] before = Runs(list);
+
+        list.Skip(4096);
+        Assert.Equal([(before[0].Address + 4096, 8192L), before[1], before[2]], Runs(list));
+        list.Skip(8192 + 512);
+        Assert.Equal([(before[1].Address + 512, 4096L - 512), before[2]], Runs(list));
+        list.Skip(4096 - 512 + 4096);
+        Assert.Equal([(before[2].Address + 4096, 4096L)], Runs(list));
+        list.Unpin();
+
+        static (nint, long)[] Runs(PageList list) => Enumerable.Range(0, list.Count)
+            .Select(i => (Marshal.ReadIntPtr(list.Address, i * 16), Marshal.ReadInt64(list.Address, i * 16 + 8))).ToArray();
+    }
+
+    // The kernel takes 1,024 runs of memory in one operation, and refused more with an EINVAL that named nothing.
+    [LinuxFact]
+    public async Task Too_many_separate_pages_for_one_operation_are_refused_with_the_reason()
+    {
+        using RingFile file = Open(NewContentFile(8 * 4096));
+        using RingMemory memory = RingMemory.Allocate(2 * 1025 * 4096);
+        Memory<byte>[] pages = Enumerable.Range(0, 1025).Select(i => memory.Memory.Slice(2 * i * 4096, 4096)).ToArray();
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(async () => await file.ReadScatterAsync(0, pages));
+        Assert.Contains("1,025", error.Message, StringComparison.Ordinal);
+        Assert.Equal(8 * 4096, await file.ReadScatterAsync(0, pages.AsMemory(0, 8)));
+    }
+
     [Fact]
     public async Task Scatter_rejects_pages_that_are_not_4K_aligned()
     {
@@ -610,6 +715,82 @@ public sealed class RingFileTests : IAsyncLifetime
 
         Assert.Equal(200_000, await Run());
         Assert.Equal(200_000, await _pool.Run(Run));
+    }
+
+    // Past the end, a range read blocks of zero bytes: long.MaxValue from the start never ended, and from anywhere else the
+    // sum of the two overflowed and the scan was empty.
+    [Theory]
+    [InlineData(0, long.MaxValue, 300_000)]
+    [InlineData(4096, long.MaxValue, 300_000 - 4096)]
+    [InlineData(4096, 1 << 20, 300_000 - 4096)]
+    [InlineData(1 << 20, long.MaxValue, 0)]
+    public async Task A_scan_whose_range_goes_past_the_end_stops_there(long offset, long length, long expected)
+    {
+        using RingFile file = Open(NewContentFile(300_000));
+        long total = 0;
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync(offset, length))
+        {
+            total += block.Length;
+            Assert.True(++blocks < 100, "the scan does not end");
+        }
+
+        Assert.Equal(expected, total);
+    }
+
+    [Fact]
+    public async Task A_scan_of_an_empty_file_ends()
+    {
+        using RingFile file = Open(NewContentFile(0));
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync(0, long.MaxValue))
+        {
+            Assert.Equal(0, block.Length);
+            Assert.True(++blocks < 100, "the scan does not end");
+        }
+    }
+
+    // The blocks read ahead held every lease buffer of the ring: a leased read in the body of the loop waited for a buffer
+    // that only the next turn of the loop would have given back.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_leased_read_inside_a_loop_over_many_reads_completes(bool onRing)
+    {
+        using RingFile file = Open(NewContentFile(64 * 4096));
+        long[] offsets = Enumerable.Range(0, 64).Select(i => i * 4096L).ToArray();
+        async Task<int> LoopAsync()
+        {
+            int seen = 0;
+            await foreach (IoBlock block in file.ReadManyAsync(offsets, 4096))
+            {
+                using IoLease lease = await file.ReadAsync(block.Offset, 4096);
+                Assert.True(lease.Span.SequenceEqual(block.Span));
+                seen++;
+            }
+
+            return seen;
+        }
+
+        Assert.Equal(64, await (onRing ? _pool.Run(async () => await LoopAsync()) : LoopAsync()).WaitAsync(Eventually.Guard));
+    }
+
+    // Without lease buffers, both waited for one for ever.
+    [Fact]
+    public async Task A_pool_without_lease_buffers_refuses_leased_reads_and_still_reads_many()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 0 });
+        using RingFile file = RingFile.Open(NewContentFile(8 * 4096), FileMode.Open, FileAccess.Read, pool: pool);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => { _ = file.ReadAsync(0, 4096); });
+        Assert.Contains(nameof(RingPoolOptions.Buffers), error.Message, StringComparison.Ordinal);
+        int seen = 0;
+        await foreach (IoBlock block in file.ReadManyAsync(new long[] { 0, 4096, 8192 }, 4096))
+        {
+            Assert.Equal(Expected(block.Offset), block.Span[0]);
+            seen++;
+        }
+
+        Assert.Equal(3, seen);
     }
 
     [Fact]
