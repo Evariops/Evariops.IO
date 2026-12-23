@@ -53,8 +53,6 @@ public class RequestTests
 
     private static RingThread RingOf(Served server) => server.Pool.CodeRings.Single();
 
-    // Most awaits of an application end on another thread: a timer's, a driver's, the thread pool's. The rest of the request
-    // came back to nobody then, and every connection had its ring woken by a thread of the pool
     [RingsFact]
     public async Task A_request_goes_on_on_its_ring_after_what_it_awaits()
     {
@@ -63,14 +61,39 @@ public class RequestTests
             RingThread? ring = RingThread.Current;
             await Task.Yield();
             bool stays = RingThread.Current == ring;
-            await Task.Delay(1);
-            stays &= RingThread.Current == ring;
-            await Task.Run(() => Thread.Yield());
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding | ConfigureAwaitOptions.ContinueOnCapturedContext);
             stays &= RingThread.Current == ring;
             await context.Response.WriteAsync(ring is null ? "pool" : stays ? "ring" : "left");
         });
         using Socket client = await server.Connect();
         await OnRing(client);
+    }
+
+    // Most awaits of an application end on another thread: a timer's, a driver's, the thread pool's. The rest of the request
+    // came back to nobody then, and every connection had its ring woken by a thread of the pool. It comes back to a ring that
+    // has others to serve; a quiet one is not woken for it
+    [RingsFact]
+    public async Task A_request_comes_back_from_other_threads_to_a_ring_that_serves_others()
+    {
+        int back = 0;
+        await using Served server = await Start(async context =>
+        {
+            RingThread? ring = RingThread.Current;
+            await Task.Delay(1);
+            if (ring is not null && RingThread.Current == ring)
+                Interlocked.Increment(ref back);
+            await context.Response.WriteAsync("ok");
+        }, pool: Brief());
+        await Task.WhenAll(Enumerable.Range(0, 32).Select(async _ =>
+        {
+            using Socket client = await server.Connect();
+            long start = Stopwatch.GetTimestamp();
+            while (Volatile.Read(ref back) < 100)
+            {
+                Assert.True(Stopwatch.GetElapsedTime(start) < Guard, $"{back} requests came back to their ring");
+                await Ask(client);
+            }
+        }));
     }
 
     [RingsFact]
@@ -279,7 +302,7 @@ public class RequestTests
             int served = 0;
             for (Task<(string, byte[] Body)> answer = blocked.Answer(); !answer.IsCompleted; served++)
                 await Ask(quick);
-            Assert.InRange(waited, 299, 3000);
+            Assert.InRange(waited, 290, 3000); // the runtime's own waits are up to 4 ms early (its clock has steps of that)
             Assert.True(served > 100, $"{served} requests served meanwhile");
             Assert.Equal(onRing ? 1 : 0, RingOf(server).Blocks);
             return onRing;

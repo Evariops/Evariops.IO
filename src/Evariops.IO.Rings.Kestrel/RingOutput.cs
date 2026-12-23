@@ -311,7 +311,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
                 return;
             }
 
-            if (ring.ShouldSendForOthers)
+            if (ring.ShouldServeOthers)
             {
                 connection.SendOnRing();
                 return;

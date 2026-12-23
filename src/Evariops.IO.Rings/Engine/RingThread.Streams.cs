@@ -200,12 +200,12 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// Any thread: whether a send is better left to the ring than done by the calling thread. Yes while the ring is awake,
-    /// unless a piece of code holds it: the send leaves with what the ring sends already. Asleep, yes if it had several
+    /// Any thread: whether a send, or the rest of a request, is better left to the ring than done elsewhere. Yes while the ring
+    /// is awake, unless a piece of code holds it: the send leaves with what the ring sends already. Asleep, yes if it had several
     /// sockets to serve each time it woke: more will come while it wakes. With one connection, waking it costs more than
-    /// the send. A hint: the ring may fall asleep meanwhile.
+    /// it saves. A hint: the ring may fall asleep meanwhile.
     /// </summary>
-    internal bool ShouldSendForOthers
+    internal bool ShouldServeOthers
     {
         get
         {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.Versioning;
 
 namespace Evariops.IO.Rings.Kestrel;
@@ -25,14 +26,19 @@ internal sealed class RingLoads(RingPool pool)
     public RingThread Add(RingThread accepting)
     {
         int rings = pool.CodeRingCount;
-        int first = (int)((uint)Interlocked.Increment(ref _next) % (uint)rings), best = first;
+        // The first connection goes next to the ring that accepts, which makes a second ring from the start: there is always
+        // one to stand in for the other when code holds it (RingListener.StandIn)
+        int first = (int)((uint)(accepting.Index - pool.RingCount + rings + Interlocked.Increment(ref _next)) % (uint)rings), best = first;
         int fewest = int.MaxValue;
         for (int i = 0; i < rings; i++)
         {
             int at = first + i < rings ? first + i : first + i - rings;
             int count = Volatile.Read(ref _counts[at * Spacing]);
+
+            // It would wait for the code that holds that ring to end, if it does. A ring that works looks held for a moment
+            // too: far better than one that has been for long. The ring that accepts is held by nobody
             if (Volatile.Read(ref _rings[at]) is { } made && made != accepting && made.IsHeld)
-                count += int.MaxValue / 2; // it would wait for that code to end, if it does. The ring that accepts is held by nobody
+                count += made.IsStuck(Stopwatch.GetTimestamp()) ? int.MaxValue / 2 : int.MaxValue / 4;
             if (count < fewest)
                 (fewest, best) = (count, at);
         }

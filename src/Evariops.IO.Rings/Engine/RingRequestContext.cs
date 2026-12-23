@@ -6,7 +6,9 @@ namespace Evariops.IO.Rings;
 /// <summary>
 /// The context of the application's code that a socket's ring runs for it (Evariops.IO.Rings.Kestrel: a request). What the
 /// code awaits brings it back to its ring, with the connection it answers and the caches it filled. It promises nothing
-/// more: a ring that does not take code now (one that code held lately, or that waits in a piece of it) sends it to the thread pool.
+/// more: the code goes on on the thread pool, as without this context, when its ring takes none now (code held it lately, or
+/// waits on it) or sleeps with few connections to serve, for waking it costs more than what the code would gain there (one
+/// connection whose requests call another server: 138 us each, and not 123).
 /// </summary>
 /// <remarks>
 /// The runtime tells this context when its code is about to block (a task's Result, a contended lock, a semaphore): the
@@ -26,7 +28,7 @@ internal sealed class RingRequestContext : SynchronizationContext
     {
         if (Ring.IsCurrent)
             Ring.RunSoon(d, state, request: true);
-        else if (!Ring.MayTakeCode || !Ring.TryPost(new Posted(Ring, d, state)))
+        else if (!Ring.MayTakeCode || !Ring.ShouldServeOthers || !Ring.TryPost(new Posted(Ring, d, state)))
             ThreadPool.UnsafeQueueUserWorkItem(static s => s.d(s.state), (d, state), preferLocal: false);
     }
 
