@@ -55,6 +55,9 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public int InflightId = -1;
     public CancellationToken CancellationToken;
     public object? Watch;             // the ring's watch of its token (RingThread.Watch): one registration per token and ring
+    public IoOp? WatchNext, WatchPrevious; // the operations of that watch, linked
+    public long WaitPlace;            // its place in the queue where it waits in the ring (RingThread.OpQueue)
+    public WaitsFor WaitsIn;
     public bool CancelWanted;         // in flight, to be cancelled when a cancellation in flight completes (RingThread.CancelDone)
 
     // Concurrent flushes of a file share one flush (RingThread.TryShareFlush): the flush in flight is the leader; the
@@ -65,6 +68,9 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     /// <summary>What the operation does when its ring takes it from the inbox: start (it was posted by its caller), or the end of a wait for a shared flush.</summary>
     internal enum Posted : byte { Operation, SharedFlushStart, SharedFlushDone }
+
+    /// <summary>What the operation waits for in its ring.</summary>
+    internal enum WaitsFor : byte { Nothing, Slot, Buffer }
 
     private Posted _posted;
 

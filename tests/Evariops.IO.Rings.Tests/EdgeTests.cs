@@ -501,6 +501,61 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // Nothing looked at whether the pool was disposed: the operation was posted to the inbox of a thread that had
     // ended, and its task never completed, with no exception.
+    // Each cancellation went over every operation that waited in the ring: 32,000 reads that timed out one by one, as they
+    // do when a device falls behind, held their ring for 4 seconds. A cancellation takes its own operations out now,
+    // wherever they are in the queue; the others keep their order.
+    [Theory]
+    [InlineData(true)]  // a token each
+    [InlineData(false)] // a token for 32 of them
+    public async Task Cancelled_operations_leave_the_queue_and_the_others_keep_their_order(bool one)
+    {
+        const int Reads = 6000;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 1, BufferSize = 4096 }); // one buffer: one read at a time
+        using RingFile file = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        int perToken = one ? 1 : 32;
+        var sources = Enumerable.Range(0, (Reads + perToken - 1) / perToken).Select(_ => new CancellationTokenSource()).ToArray();
+        var random = new Random(7);
+        bool[] cancelled = sources.Select(_ => random.Next(3) != 0).ToArray();
+        var served = new List<int>();
+        int refused = 0;
+        RingThread? ring = null;
+        var release = new TaskCompletionSource();
+
+        Task reads = pool.Run(async () =>
+        {
+            IoLease held = await file.ReadAsync(0, 4096); // the buffer: the reads below wait
+            Task all = Task.WhenAll(Enumerable.Range(0, Reads).Select(async i =>
+            {
+                try
+                {
+                    using IoLease lease = await file.ReadAsync(i % 16 * 4096L, 4096, sources[i / perToken].Token);
+                    Assert.Equal(i % 16, lease.Span[0]);
+                    served.Add(i);
+                }
+                catch (OperationCanceledException)
+                {
+                    refused++;
+                }
+            }));
+            Volatile.Write(ref ring, RingThread.Current);
+            await release.Task;
+            held.Dispose();
+            await all;
+        });
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref ring) is { Waiting: Reads }), $"{ring?.Waiting} reads wait");
+        foreach (int i in Enumerable.Range(0, sources.Length).Where(i => cancelled[i]).OrderBy(_ => random.Next()))
+            sources[i].Cancel();
+        int expected = Enumerable.Range(0, Reads).Count(i => cancelled[i / perToken]);
+        Assert.True(await Eventually.Until(() => Volatile.Read(ref refused) == expected), $"{refused} cancelled of {expected}");
+        Assert.Empty(served);
+        Assert.Equal(Reads - expected, ring!.Waiting);
+
+        release.SetResult();
+        await reads.WaitAsync(Eventually.Guard);
+        Assert.Equal(expected, refused);
+        Assert.Equal(Enumerable.Range(0, Reads).Where(i => !cancelled[i / perToken]), served);
+    }
+
     [Fact]
     public async Task Operations_issued_on_a_disposed_pool_are_refused()
     {

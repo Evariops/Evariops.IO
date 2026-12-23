@@ -311,10 +311,15 @@ internal sealed partial class RingThread
 
         while (_slotWaits.Count > 0)
         {
-            Outcome outcome = TryStart(_slotWaits.Peek());
-            if (outcome == Outcome.NoSlot)
-                break;
+            // Out of the queue first: one that ends at once resumes its caller, which may issue it again
             IoOp op = _slotWaits.Dequeue();
+            Outcome outcome = TryStart(op);
+            if (outcome == Outcome.NoSlot)
+            {
+                _slotWaits.PutBack(op);
+                break;
+            }
+
             if (outcome == Outcome.NoBuffer)
                 WaitForBuffer(op);
         }
@@ -325,59 +330,81 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Operations waiting in the ring, first in first out (ring thread; the count is read by other threads, as an
-    /// approximation). A cancellation takes an operation out of the middle.
+    /// approximation). A cancellation takes an operation out of the middle: its place stays empty until it comes to the
+    /// front, or until the queue is full.
     /// </summary>
-    private struct OpQueue(int capacity)
+    private struct OpQueue(int capacity, IoOp.WaitsFor what)
     {
         private const int KeptCapacity = 1024;         // emptied after a burst, a larger queue goes back to its first size
         private IoOp?[] _items = new IoOp?[capacity];  // a power of 2
-        private int _head;
-        public int Count;
-
-        public readonly IoOp this[int index] => _items[(_head + index) & (_items.Length - 1)]!;
-
-        public readonly IoOp Peek() => _items[_head]!;
+        private long _head, _tail;                     // places: they only go up, an operation keeps its own (IoOp.WaitPlace)
+        public int Count;                              // operations, empty places left out
 
         public void Enqueue(IoOp op)
         {
-            if (Count == _items.Length)
-            {
-                var bigger = new IoOp?[_items.Length * 2];
-                for (int i = 0; i < Count; i++)
-                    bigger[i] = this[i];
-                _items = bigger;
-                _head = 0;
-            }
-
-            _items[(_head + Count) & (_items.Length - 1)] = op;
+            if (_tail - _head == _items.Length)
+                MakeRoom();
+            op.WaitPlace = _tail;
+            op.WaitsIn = what;
+            _items[_tail++ & (_items.Length - 1)] = op;
             Count++;
         }
 
+        /// <summary>Takes out the first one (there is one).</summary>
         public IoOp Dequeue()
         {
-            IoOp op = _items[_head]!;
-            _items[_head] = null;
-            _head = (_head + 1) & (_items.Length - 1);
-            if (--Count == 0 && _items.Length > KeptCapacity)
+            int mask = _items.Length - 1;
+            while (true)
             {
+                if (_items[_head++ & mask] is { } op)
+                {
+                    Remove(op);
+                    return op;
+                }
+            }
+        }
+
+        /// <summary>Puts the operation just taken out back in front: nothing was added meanwhile.</summary>
+        public void PutBack(IoOp op)
+        {
+            op.WaitPlace = --_head;
+            op.WaitsIn = what;
+            _items[_head & (_items.Length - 1)] = op;
+            Count++;
+        }
+
+        /// <summary>Takes out an operation that is in the queue, wherever it is.</summary>
+        public void Remove(IoOp op)
+        {
+            _items[op.WaitPlace & (_items.Length - 1)] = null;
+            op.WaitsIn = IoOp.WaitsFor.Nothing;
+            if (--Count != 0)
+                return;
+            _head = _tail; // nothing but empty places
+            if (_items.Length > KeptCapacity)
                 _items = new IoOp?[capacity];
-                _head = 0;
+        }
+
+        // Twice the places, unless half of them are empty ones: closed up then
+        private void MakeRoom()
+        {
+            var items = new IoOp?[Count > _items.Length / 2 ? _items.Length * 2 : _items.Length];
+            int kept = 0;
+            for (long i = _head; i < _tail; i++)
+            {
+                if (_items[i & (_items.Length - 1)] is { } op)
+                {
+                    op.WaitPlace = kept;
+                    items[kept++] = op;
+                }
             }
 
-            return op;
+            _items = items;
+            _head = 0;
+            _tail = kept;
         }
 
         /// <summary>Room for operations (tests).</summary>
         public readonly int Capacity => _items.Length;
-
-        /// <summary>Takes the operation at <paramref name="index"/> out; the ones after it move up.</summary>
-        public void RemoveAt(int index)
-        {
-            int mask = _items.Length - 1;
-            for (int i = index; i < Count - 1; i++)
-                _items[(_head + i) & mask] = _items[(_head + i + 1) & mask];
-            _items[(_head + Count - 1) & mask] = null;
-            Count--;
-        }
     }
 }

@@ -149,8 +149,8 @@ internal sealed partial class RingThread
     private int _orphans;                                  // buffers still lent when the ring stopped (RingThread.Buffers)
 
     // operations waiting for an in-flight slot or a buffer (FIFO; the size is a power of 2)
-    private OpQueue _slotWaits = new(64);
-    private OpQueue _bufferWaits = new(16);
+    private OpQueue _slotWaits = new(64, IoOp.WaitsFor.Slot);
+    private OpQueue _bufferWaits = new(16, IoOp.WaitsFor.Buffer);
     private readonly List<IoOp> _cancelledWaits = [];  // CancelWatched: the waiting operations of a cancelled token
 
     // completions popped in one batch (Reap is never re-entered: continuations it runs do not reap). A buffer of the
