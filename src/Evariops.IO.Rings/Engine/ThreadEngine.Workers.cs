@@ -252,11 +252,19 @@ internal sealed partial class ThreadEngine
         private static void RunHere()
         {
             Interlocked.Add(ref State, OneFree); // counted as a worker for as long as it claims as one
-            while (TryRunOne())
+            while (true)
             {
-            }
+                while (TryRunOne())
+                {
+                }
 
-            Interlocked.Add(ref State, -OneFree);
+                // As a worker retires: not while an item waits. The ring that queued it saw a free worker, this one, and
+                // counts on it: left there, its operation never completed.
+                long state = Volatile.Read(ref State);
+                RaceWindow.At(RaceWindow.RingLeavingWorkers);
+                if (Unclaimed(state) == 0 && Interlocked.CompareExchange(ref State, state - OneFree, state) == state)
+                    return;
+            }
         }
 
         /// <summary>Claims an item, if there is one, and runs it.</summary>
@@ -336,10 +344,15 @@ internal sealed partial class ThreadEngine
         private static bool TryRetire()
         {
             long state = Volatile.Read(ref State);
-            if (Unclaimed(state) != 0 || Interlocked.CompareExchange(ref State, state - OneFree, state) != state)
+            if (Unclaimed(state) != 0)
                 return false;
+            // Out of the threads first: a ring that finds no free worker, and no thread to be had, runs its items itself
+            // unless a thread is there to take them. Counted a moment longer than it claims, this one was taken for that.
             Interlocked.Decrement(ref s_threads);
-            return true;
+            if (Interlocked.CompareExchange(ref State, state - OneFree, state) == state)
+                return true;
+            Interlocked.Increment(ref s_threads);
+            return false;
         }
     }
 }

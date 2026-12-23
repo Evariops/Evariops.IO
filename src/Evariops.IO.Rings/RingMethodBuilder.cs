@@ -198,6 +198,9 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
             return;
         }
 
+        _ = Core.GetStatus(token); // a caller of before is refused here, before it takes the place of the one that waits
+        if (_continuation is not null)
+            throw new InvalidOperationException("A RingTask is awaited once.");
         _continuation = continuation;
         _state = state;
         _home = home;
@@ -216,6 +219,13 @@ internal abstract class RingMethodBox<TResult> : IValueTaskSource<TResult>, IVal
             continuation(state);
         else
             home.Post(new SendOrPostCallback(continuation), state);
+    }
+
+    // Left by a caller that the runtime's core refused: another awaited without the context
+    protected void ForgetCaller()
+    {
+        if (_continuation is not null)
+            (_continuation, _state, _home) = (null, null, null);
     }
 
     protected abstract void GiveBack();
@@ -281,6 +291,7 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
     // Its result read: cleared (nothing of the flow kept alive by the stock), its version moved on, kept by this thread
     protected override void GiveBack()
     {
+        ForgetCaller();
         StateMachine = default!;
         Context = null;
         Core.Reset();

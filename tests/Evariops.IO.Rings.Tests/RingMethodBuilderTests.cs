@@ -36,6 +36,30 @@ public sealed class RingMethodBuilderTests
             _core.OnCompleted(continuation, state, token, flags);
     }
 
+    // Awaited twice, by mistake: the second caller is refused, and the first goes on
+#pragma warning disable EVA1001
+    [Fact]
+    public async Task A_second_await_of_a_RingTask_is_refused_and_leaves_the_first_alone()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        int first = await pool.Run(async () =>
+        {
+            var gate = new Gate();
+            RingTask<int> task = Twice(gate, 1);
+            Task<int> awaited = Await(task);
+            bool second = false;
+            Assert.Throws<InvalidOperationException>(() => task.GetAwaiter().UnsafeOnCompleted(() => second = true));
+            gate.Open(20);
+            int result = await awaited.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(second);
+            return result;
+        });
+        Assert.Equal(40, first);
+
+        static async Task<int> Await(RingTask<int> task) => await task;
+    }
+#pragma warning restore EVA1001
+
     private static async RingTask<int> Twice(Gate? gate, int value)
     {
         int v = gate is null ? value : await gate.Wait().ConfigureAwait(false);

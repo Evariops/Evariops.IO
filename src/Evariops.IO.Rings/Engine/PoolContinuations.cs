@@ -270,8 +270,16 @@ internal static class PoolContinuations
             bool leave = (batch is null && now - dry > s_lingerTicks) || PoolIsFine(now);
             if (leave)
             {
+                bool fine = batch is not null || now - dry <= s_lingerTicks; // it leaves because the pool serves again
                 Volatile.Write(ref s_places[place], 0); // before the count: a drainer counted finds a place
-                if (Interlocked.Decrement(ref s_drainers) == 0 && Volatile.Read(ref s_head) is not null)
+                int left = Interlocked.Decrement(ref s_drainers);
+                if (left > 0 && fine)
+                {
+                    // The others may be blocked by what they run: kept for them, each continuation waited for a ring to
+                    // find it (100 ms). One that is not takes over again at its next round, and leaves in turn.
+                    Stuck();
+                }
+                else if (left == 0 && Volatile.Read(ref s_head) is not null)
                 {
                     // Pushed before the count reached 0: nobody else would take them out of the stack. Not run here: this
                     // thread is no longer counted, and could be blocked by one with the others behind it.

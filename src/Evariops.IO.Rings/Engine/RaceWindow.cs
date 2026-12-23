@@ -20,6 +20,7 @@ internal static class RaceWindow
     public const int DrainerStarting = 18;                      // a drainer is about to start (failures injected)
     public const int WorkerStarting = 15;                       // a worker of the fallback engine is about to start (failures injected)
     public const int RingStarting = 16;                         // the pool is about to start a ring's thread (failures injected)
+    public const int RingLeavingWorkers = 19;                   // a ring that ran its calls itself is about to stop counting as a worker
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;

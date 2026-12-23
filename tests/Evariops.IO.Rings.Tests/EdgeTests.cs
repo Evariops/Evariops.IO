@@ -1419,6 +1419,62 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // Two drainers, one blocked by the code it runs. Once the thread pool had recovered the other left, and what came was
+    // still kept for the one that was blocked: each continuation waited 100 ms for a ring to start another.
+    [Fact]
+    public async Task A_blocked_drainer_does_not_slow_the_others_once_the_thread_pool_recovers()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(2 * 4096);
+        using var release = new ManualResetEventSlim();
+        using var blocked = new ManualResetEventSlim();
+        var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool stop = false;
+        Task? served = null;
+        try
+        {
+            using (new StarvedThreadPool())
+            {
+                var starter = new Thread(() => _ = Blocks());
+                starter.Start();
+                starter.Join();
+                Assert.True(blocked.Wait(Eventually.Guard), "no drainer ran the code that blocks");
+                starter = new Thread(() => served = Reads(int.MaxValue));
+                starter.Start();
+                starter.Join();
+                Thread.Sleep(500); // another drainer serves this one
+            }
+
+            await Task.Delay(300); // and leaves, the pool being fine
+            Volatile.Write(ref stop, true);
+            await served!.WaitAsync(Eventually.Guard);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            await Task.Run(() => Reads(60)).WaitAsync(Eventually.Guard);
+            Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"60 reads took {clock.Elapsed.TotalSeconds:F1} s");
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await free.Task.WaitAsync(Eventually.Guard);
+
+        async Task Blocks()
+        {
+            await file.ReadAsync(0, memory.Memory[..4096]).ConfigureAwait(false);
+            blocked.Set();
+            release.Wait();
+            free.SetResult();
+        }
+
+        async Task Reads(int count)
+        {
+            for (int i = 0; i < count && (count != int.MaxValue || !Volatile.Read(ref stop)); i++)
+                await file.ReadAsync(4096, memory.Memory[4096..]).ConfigureAwait(false);
+        }
+    }
+
     /// <summary>
     /// Blocks every worker of the thread pool until disposed (nothing the test awaits meanwhile may need the pool),
     /// then waits until they are free again: a blocker left in the queue would start on a disposed gate.
@@ -1622,6 +1678,53 @@ public sealed class EdgeTests : IAsyncLifetime
             }
 
             Assert.True(ThreadEngine.WorkerThreads > 0, "no worker came back once threads could be created");
+        }
+        finally
+        {
+            ThreadEngine.WorkerIdleTimeout = before;
+        }
+    }
+
+    // A ring that makes the calls itself counts as a worker meanwhile. An item queued by another ring as it stopped, which
+    // had counted on it, was taken by nobody: its read never completed, unless another came.
+    [LinuxFact]
+    public async Task Without_a_thread_to_be_had_a_ring_leaves_nothing_another_ring_queued()
+    {
+        TimeSpan before = ThreadEngine.WorkerIdleTimeout;
+        ThreadEngine.WorkerIdleTimeout = TimeSpan.FromMilliseconds(100);
+        try
+        {
+            Assert.True(await WorkersEnd(), $"{ThreadEngine.WorkerThreads} workers left by the tests before");
+            var options = new RingPoolOptions { Rings = 1, Buffers = 2, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads };
+            string path = NewBlockFile(2);
+            await using var firstPool = new RingPool(options);
+            await using var secondPool = new RingPool(options);
+            using RingFile first = RingFile.Open(path, pool: firstPool);
+            using RingFile second = RingFile.Open(path, pool: secondPool);
+            using RingMemory memory = RingMemory.Allocate(2 * 4096);
+            Task<int>? late = null;
+            RaceWindow.Hook = site =>
+            {
+                if (site == RaceWindow.WorkerStarting)
+                    throw new OutOfMemoryException("Injected: no thread.");
+                if (site != RaceWindow.RingLeavingWorkers || late is not null)
+                    return;
+                late = second.ReadAsync(4096, memory.Memory[4096..]).AsTask();
+                long submitted = secondPool.GetStatistics().Submissions;
+                for (long end = Stopwatch.GetTimestamp() + Stopwatch.Frequency; submitted == 0 && Stopwatch.GetTimestamp() < end;)
+                    submitted = secondPool.GetStatistics().Submissions; // queued by the other ring, which counted on this one
+                Thread.Sleep(20);
+            };
+            try
+            {
+                await first.ReadAsync(0, memory.Memory[..4096]).AsTask().WaitAsync(Eventually.Guard);
+                Assert.True(await Eventually.Until(() => Volatile.Read(ref late) is not null), "the ring never stopped counting as a worker: nothing measured");
+                Assert.Equal(4096, await late!.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            finally
+            {
+                RaceWindow.Hook = null;
+            }
         }
         finally
         {
