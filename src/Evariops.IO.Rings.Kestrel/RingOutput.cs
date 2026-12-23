@@ -34,9 +34,9 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     // The writer
     private Block? _first, _last;  // the chain being written, not handed over yet
-    private Block? _joined;        // the block its first bytes are in, when that one waits for its sender already (Join)...
+    private Block? _joined;        // the block its first bytes are in, when that one was handed over already (Join)...
     private int _joinedAt;         // ... from there
-    private Block? _tail;          // ring thread: the last block handed over
+    private Block? _tail;          // the last block handed over: the last of the chain that waits, if one does
     private long _written;         // handed over so far
     private long _building;        // written since
     private long _unflushed;       // since the last flush
@@ -110,22 +110,27 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     }
 
     /// <summary>
-    /// Ring thread: the last flush has not begun to leave, and will from this very thread: what comes next is written right
-    /// after it. The responses to a hundred requests received together leave as one run of bytes.
+    /// The last flush still waits for its sender: what comes next is written right after it, in the same block. The
+    /// responses to a hundred requests received together leave as one run of bytes, which the kernel copies in one go.
     /// </summary>
     private bool Join(int sizeHint)
     {
         const int Enough = 256; // for the headers of a response in one piece
-        if (_tail is not { } tail || tail.Left < Math.Max(sizeHint, Enough) || !StillWaits(tail))
+        if (_tail is not { } tail || !HasWaiting || tail.Left < Math.Max(sizeHint, Enough) || !tail.TryHold())
             return false;
-        tail.Share();
-        _joinedAt = tail.Written;
+        if (!HasWaiting)
+        {
+            tail.Return(); // it left meanwhile: the block may be another connection's already
+            return false;
+        }
+
+        _joinedAt = tail.Written; // ours: only this writer puts chains there, and this is the last one's last block
         _joined = _last = tail;
         return true;
     }
 
-    /// <summary>Whether a block handed over last still waits for a sender which is this thread.</summary>
-    private bool StillWaits(Block tail) => ring.IsCurrent && _ringSends && Volatile.Read(ref _waiting)?.Last == tail;
+    /// <summary>The writer: whether what it handed over last waits for its sender.</summary>
+    private bool HasWaiting => Volatile.Read(ref _waiting) is { } waiting && waiting != s_sending;
 
     public override void Advance(int bytes)
     {
@@ -154,20 +159,40 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         for (Block? block = first; block is not null; block = block.Next)
             block.End = block.Written;
         _first = _last = null;
-        if (_joined is { } joined)
+        Block? joined = _joined;
+        _joined = null;
+        bool onRing = ring.IsCurrent;
+
+        // What waits is taken back, to leave with this. On the ring, when the ring is the sender, nobody else looks at it
+        Block? waiting = Volatile.Read(ref _waiting);
+        if (waiting is not null && waiting != s_sending)
         {
-            _joined = null;
-            if (StillWaits(joined))
+            bool stays = onRing && _ringSends;
+            if (stays || Interlocked.CompareExchange(ref _waiting, s_sending, waiting) == waiting)
             {
-                joined.End = joined.Written;
-                joined.Unshare();
-                if (first is null)
+                if (joined is not null)
                 {
-                    Hurry(now);
-                    return;
+                    joined.End = joined.Written; // its last block, longer
+                    joined.Return();
                 }
+
+                if (first is not null)
+                {
+                    waiting.Last!.Next = first;
+                    waiting.Last = _tail = last;
+                }
+
+                if (stays)
+                    Hurry(now);
+                else
+                    Put(waiting, onRing, now);
+                return;
             }
-            else if (joined.Written == _joinedAt)
+        }
+
+        if (joined is not null)
+        {
+            if (joined.Written == _joinedAt)
             {
                 joined.Return(); // left before anything was added
             }
@@ -182,32 +207,15 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             }
         }
 
-        bool onRing = ring.IsCurrent;
-        if (onRing)
-            _tail = last;
-        Block? waiting = Volatile.Read(ref _waiting);
-        if (waiting is not null && waiting != s_sending)
-        {
-            if (onRing && _ringSends)
-            {
-                waiting.Last!.Next = first; // its sender is this thread: nobody else looks at it
-                waiting.Last = last;
-                Hurry(now);
-                return;
-            }
+        first!.Last = _tail = last;
+        Put(first, onRing, now);
+    }
 
-            if (Interlocked.CompareExchange(ref _waiting, s_sending, waiting) == waiting)
-            {
-                waiting.Last!.Next = first;
-                waiting.Last = last;
-                first = waiting;
-                last = waiting.Last;
-            }
-        }
-
-        first!.Last = last;
-        if (Interlocked.Exchange(ref _waiting, first) is null)
-            Send(now); // nobody was sending: this thread does, or its ring
+    /// <summary>The writer: a chain waits for the sender at work; without one, this thread chooses who sends it.</summary>
+    private void Put(Block chain, bool onRing, bool now)
+    {
+        if (Interlocked.Exchange(ref _waiting, chain) is null)
+            Send(now);
         else if (onRing)
             Hurry(now);
         else if (_burst < Bursts)

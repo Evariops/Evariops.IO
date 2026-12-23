@@ -17,7 +17,7 @@ internal sealed class Block
     private readonly byte[] _array;
     private readonly int _offset;
     private readonly Block? _of;  // the block this one is a part of (Part)
-    private int _shared;          // 2, then 1: whoever is last to be done with it gives it back; 0: it has one owner
+    private int _holders;         // the last to be done with it gives it back; 0: it is free
     public readonly int Capacity;
     public readonly nint Address;
 
@@ -56,22 +56,38 @@ internal sealed class Block
 
     public Memory<byte> Filled => MemoryMarshal.CreateFromPinnedArray(_array, _offset, Written);
 
-    /// <summary>The writer goes on in a block that its sender has not begun to send: from here on both give it back.</summary>
-    public void Share() => _shared = 2;
+    /// <summary>
+    /// Any thread: holds the block too, unless it is free: each holder returns it. It may have been given back and be
+    /// another's by now: to know, look afterwards at what is still one's own (<see cref="RingOutput"/>).
+    /// </summary>
+    public bool TryHold()
+    {
+        int holders = Volatile.Read(ref _holders);
+        while (holders > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _holders, holders + 1, holders);
+            if (seen == holders)
+                return true;
+            holders = seen;
+        }
 
-    /// <summary>The writer handed over what it added before the sender began: the block is the sender's alone again.</summary>
-    public void Unshare() => _shared = 0;
+        return false;
+    }
 
     /// <summary>What was written in a shared block from <paramref name="start"/> on, to be sent on its own.</summary>
     public Block Part(int start) => new(this, start);
 
     /// <summary>A block of <paramref name="size"/> bytes at least, empty.</summary>
-    public static Block Rent(int size) =>
-        size <= Small ? FreeBlocks.OfThread.Small.Rent()
-        : size <= Large ? FreeBlocks.OfThread.Large.Rent()
-        : new Block(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size); // asked for in one piece: not kept
+    public static Block Rent(int size)
+    {
+        Block block = size <= Small ? FreeBlocks.OfThread.Small.Rent()
+            : size <= Large ? FreeBlocks.OfThread.Large.Rent()
+            : new Block(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size); // asked for in one piece: not kept
+        Volatile.Write(ref block._holders, 1);
+        return block;
+    }
 
-    /// <summary>Any thread: nobody writes nor sends the block any more.</summary>
+    /// <summary>Any thread: one of its holders neither writes nor sends it any more.</summary>
     public void Return()
     {
         if (_of is not null)
@@ -80,7 +96,7 @@ internal sealed class Block
             return;
         }
 
-        if (_shared != 0 && Interlocked.Decrement(ref _shared) != 0)
+        if (Interlocked.Decrement(ref _holders) != 0)
             return;
         Written = Start = End = 0;
         Last = null;
