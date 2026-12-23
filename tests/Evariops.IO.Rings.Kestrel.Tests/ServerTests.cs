@@ -51,7 +51,7 @@ public class ServerTests
     [RingsFact]
     public async Task Requests_are_served_on_the_thread_pool_when_asked()
     {
-        await using Served server = await Start(context => context.Response.WriteAsync(Where), transport: t => t.Resume = ResumeMode.ThreadPool);
+        await using Served server = await Start(context => context.Response.WriteAsync(Where), transport: t => t.ResumeOnThreadPool = true);
         using Socket client = await server.Connect();
         for (int i = 0; i < 5; i++)
         {
@@ -595,9 +595,9 @@ public class ServerTests
     // Clients of every manner at once, some gone at any moment: who stays gets its own bytes, every connection ends, and the
     // process has as many descriptors as before
     [RingsTheory]
-    [InlineData(ResumeMode.Ring)]
-    [InlineData(ResumeMode.ThreadPool)]
-    public async Task Connections_cut_at_any_moment_leave_nothing_behind(ResumeMode resume)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Connections_cut_at_any_moment_leave_nothing_behind(bool onThreadPool)
     {
         await using Served server = await Start(async context =>
         {
@@ -609,7 +609,7 @@ public class ServerTests
             await context.Response.Body.WriteAsync(bytes.GetBuffer().AsMemory(0, (int)bytes.Length));
             if (bytes.Length % 41 == 0)
                 context.Abort();
-        }, transport: t => t.Resume = resume);
+        }, transport: t => t.ResumeOnThreadPool = onThreadPool);
         long end = Stopwatch.GetTimestamp() + 4 * Stopwatch.Frequency;
         int whole = 0, cut = 0;
         await Task.WhenAll(Enumerable.Range(0, 24).Select(c => Task.Run(async () =>

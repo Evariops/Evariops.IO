@@ -29,11 +29,11 @@ namespace Evariops.IO.Rings.Kestrel
         public RingPool? Pool { get; set; }
 
         /// <summary>
-        /// Where Kestrel goes on when bytes arrive. <see cref="ResumeMode.Ring"/>, the default: on the ring that received them,
+        /// Whether Kestrel goes on on the thread pool when bytes arrive. False, the default: on the ring that received them,
         /// without a thread hop. An application that blocks or computes there for long holds the connections of that ring once,
-        /// then is served on the thread pool for a hundred times as long. <see cref="ResumeMode.ThreadPool"/>: always there.
+        /// then is served on the thread pool for a hundred times as long. True: always on the thread pool.
         /// </summary>
-        public ResumeMode Resume { get; set; }
+        public bool ResumeOnThreadPool { get; set; }
 
         /// <summary>
         /// The bytes received and not read yet by the application past which a connection stops receiving, until half of them

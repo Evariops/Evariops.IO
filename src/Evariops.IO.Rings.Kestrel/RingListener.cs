@@ -54,7 +54,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
         _descriptor = (int)socket.Handle;
         _log = log;
         Memory = memory;
-        ServesOnRing = options.Resume == ResumeMode.Ring;
+        ServesOnRing = !options.ResumeOnThreadPool;
         MaxReadBufferSize = options.MaxReadBufferSize is { } read and > 0 ? read : long.MaxValue / 4;
         MaxWriteBufferSize = options.MaxWriteBufferSize is { } write and > 0 ? write : long.MaxValue / 4;
         EndPoint = socket.LocalEndPoint!;

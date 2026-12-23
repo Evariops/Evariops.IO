@@ -68,7 +68,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     /// <summary>Its id on its ring (ring thread, once it lives there).</summary>
     public int Stream { get; private set; } = -1;
 
-    /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.Resume"/>).</summary>
+    /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
     public bool ServesOnRing { get; }
 
     // ---- What Kestrel sees --------------------------------------------------------------------------------
