@@ -127,6 +127,108 @@ public sealed class RingMethodBuilderTests
         Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 suspensions whose boxes the thread had kept");
     }
 
+    // ---- Callers that live on a ring ---------------------------------------------------------------------
+
+    private static async RingTask<int> OneMore(RingTask<int> inner) => await inner + 1;
+
+    private static async RingTask<int> OneMoreOff(RingTask<int> inner) => await inner.ConfigureAwait(false) + 1;
+
+    // A caller with its ring's context was posted to that context by the runtime's core, even on that very ring: 208 bytes
+    // and a turn of the loop for each method awaited.
+    [Fact]
+    public async Task A_caller_on_the_ring_where_its_method_completes_goes_on_in_line_and_allocates_nothing()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        (long allocated, int inLine) = await pool.Run(() =>
+        {
+            var gate = new Gate();
+            int goneOn = 0;
+            void Round()
+            {
+                RingTask<int> outer = OneMore(OneMore(Twice(gate, 0)));
+                gate.Open(3);
+                if (outer.IsCompleted) // two callers and the method itself, in the call that opened the gate
+                    goneOn++;
+                else
+                    return;
+#pragma warning disable EVA1001 // completed: read once, as an await would
+                if (outer.GetAwaiter().GetResult() != 8)
+                    throw new InvalidOperationException("a wrong result");
+#pragma warning restore EVA1001
+            }
+
+            Round();
+            Round();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+                Round();
+            return ValueTask.FromResult((GC.GetAllocatedBytesForCurrentThread() - before, goneOn));
+        });
+        Assert.Equal(1002, inLine);
+        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 rounds");
+    }
+
+    [Fact]
+    public async Task A_caller_goes_back_to_its_ring_when_its_method_completes_on_another_thread()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        var gate = new Gate();
+        var waits = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<(bool Same, bool OnThread, int Result)> flow = pool.Run(async () =>
+        {
+            SynchronizationContext ring = SynchronizationContext.Current!;
+            Thread thread = Thread.CurrentThread;
+            RingTask<int> method = Twice(gate, 0);
+            waits.SetResult();
+            int result = await method;
+            return (ReferenceEquals(SynchronizationContext.Current, ring), Thread.CurrentThread == thread, result);
+        });
+        await waits.Task;
+        await Task.Delay(20); // the flow awaits its method
+        await Task.Run(() => gate.Open(21)); // Twice goes on there: ConfigureAwait(false)
+        (bool same, bool onThread, int answer) = await flow.WaitAsync(Eventually.Guard);
+        Assert.True(same && onThread, "the caller did not go back to its ring");
+        Assert.Equal(42, answer);
+    }
+
+    // Each method of a chain resumes its caller from its own frame: a chain of 20,000 ran out of stack, which ends the
+    // process. Near the end of the stack a caller is queued, as the runtime's own tasks do.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_long_chain_of_methods_ends_without_running_out_of_stack(bool withContext)
+    {
+        const int Depth = 100_000;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        var gate = new Gate();
+        int result = await pool.Run(async () =>
+        {
+            RingTask<int> chain = Twice(gate, 0);
+            for (int i = 0; i < Depth; i++)
+                chain = withContext ? OneMore(chain) : OneMoreOff(chain);
+            gate.Open(1);
+            return await chain;
+        }).WaitAsync(Eventually.Guard);
+        Assert.Equal(Depth + 2, result);
+    }
+
+    // Read too early, the result threw, and the box went back to the stock while its method still ran: two flows then
+    // shared it.
+    [Fact]
+    public Task A_result_read_before_its_method_completed_is_refused_and_the_method_goes_on() => Task.Run(async () =>
+    {
+        Gate first = new(), second = new();
+        RingTask<int> early = Twice(first, 0);
+#pragma warning disable EVA1001 // the misuse this test is about
+        Assert.Throws<InvalidOperationException>(() => early.GetAwaiter().GetResult());
+#pragma warning restore EVA1001
+        RingTask<int> other = Twice(second, 0);
+        first.Open(1);
+        second.Open(2);
+        Assert.Equal(2, await early);
+        Assert.Equal(4, await other);
+    });
+
     private static int s_flowSum;
 
     [Fact]
