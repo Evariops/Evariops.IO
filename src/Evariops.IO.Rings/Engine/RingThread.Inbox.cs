@@ -33,7 +33,7 @@ internal sealed partial class RingThread
         RingFile file = op.File!;
         if (!file.TryAddUse(Index))
         {
-            Recycle(op);
+            GiveBackUnstarted(op);
             return false;
         }
 
@@ -52,8 +52,18 @@ internal sealed partial class RingThread
             return true;
         Interlocked.Decrement(ref _shared.PostedOps);
         file.ReleaseUse(Index);
-        Recycle(op);
+        GiveBackUnstarted(op);
         return false;
+    }
+
+    // Nobody else gives back what it pinned. Kept, the caller's array stayed pinned for good, and the next scatter/gather
+    // that took this operation wrote beyond its list of pages.
+    private void GiveBackUnstarted(IoOp op)
+    {
+        op.Pin.Dispose();
+        op.Pin = default;
+        op.UnpinPages();
+        Recycle(op);
     }
 
     private int _awaitsCut; // an operation of this ring waits for the end of a cut of its file (RingFile.CutAfterData)

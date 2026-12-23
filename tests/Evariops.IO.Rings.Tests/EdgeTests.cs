@@ -263,6 +263,40 @@ public sealed class EdgeTests : IAsyncLifetime
         file.Dispose(); // twice: nothing
     }
 
+    // Refused, an operation went back to its pool with what it had pinned: the caller's array stayed pinned for the life of
+    // the process, and the next scatter read that took the operation failed, on a file that had nothing wrong.
+    [Fact]
+    public async Task A_refused_operation_gives_back_what_it_pinned()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile closed = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        RingFile closedToo = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
+        using RingFile open = RingFile.Open(NewBlockFile(16), FileMode.Open, FileAccess.Read, pool: pool);
+        closed.Dispose();
+        closedToo.Dispose();
+
+        using RingMemory memory = RingMemory.Allocate(16 * 4096);
+        Memory<byte>[] pages = Enumerable.Range(0, 16).Select(i => memory.Memory.Slice(i * 4096, 4096)).ToArray();
+        Assert.Throws<ObjectDisposedException>(() => { _ = closed.ReadScatterAsync(0, pages); });
+        Assert.Equal(16 * 4096, await open.ReadScatterAsync(0, pages)); // the same operation, taken again
+        Assert.Equal(15, memory.Memory.Span[^1]);
+
+        List<WeakReference> arrays = Refused(closedToo);
+        Assert.True(await Eventually.Until(() =>
+        {
+            GC.Collect();
+            return arrays.TrueForAll(a => !a.IsAlive);
+        }, TimeSpan.FromSeconds(5)), $"{arrays.Count(a => a.IsAlive)} arrays of refused reads are still pinned");
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static List<WeakReference> Refused(RingFile file) => Enumerable.Range(0, 50).Select(i =>
+        {
+            byte[] array = new byte[4096];
+            Assert.Throws<ObjectDisposedException>(() => { _ = file.ReadAsync(0, array); });
+            return new WeakReference(array);
+        }).ToList();
+    }
+
     // ---- R2: a lease disposed twice ----------------------------------------------------------------------
 
     // An IoLease is a struct: a copy disposed after the original freed the buffer, once the ring had lent it to another
