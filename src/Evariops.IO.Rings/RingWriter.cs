@@ -352,7 +352,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     {
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
-        RawMemory.AlignedFree(_memory);
+        LargeBuffers.Free(_memory, (nuint)_nativeBytes);
         _file.Pool.AddNativeBytes(-_nativeBytes);
     }
 

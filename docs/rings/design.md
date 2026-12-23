@@ -230,7 +230,8 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   requests twice as large each time the consumer waits (up to 4 x 4 MiB). A fast consumer reaches the device's
   ceiling at 56 µs of CPU per MiB; a slow one keeps 256 KiB in flight. A range of at most 1 MiB is read in one
   request: a small file read whole took five requests in sequence before (1 MiB files, 1 caller: 2.1K to 2.6K files
-  per second). Scan windows are cached one per ring, 40 MiB in all.
+  per second). Scan windows are cached: those that have
+  just served, and 40 MiB at most once they have not for a second.
 - **`RingWriter`** writes behind in 1 MiB buffers spread over 2 rings. On Windows, BitLocker encrypts on the
   submitting thread, which makes a single ring the bottleneck of a fast device (1, 2 and 4 rings: 9.6, 11.0 and
   11.7 GB/s).

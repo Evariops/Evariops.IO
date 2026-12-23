@@ -522,7 +522,7 @@ public sealed class RingPool : IAsyncDisposable
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
         _codeRings = new RingThread?[Options.Rings];
-        _scanWindows = new ScanWindow?[Math.Max(2, Options.Rings)];
+        _scanWindows = new ScanWindow?[Math.Max(32, Options.Rings)];
         _watchTurns = new long[_rings.Length];
         _watchSince = new long[_rings.Length];
         _watchPaused = new long[_rings.Length];
@@ -765,6 +765,7 @@ public sealed class RingPool : IAsyncDisposable
             Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
         for (int i = 0; i < _rings.Length; i++)
             WatchServiceRing(i, now, paused);
+        TrimScanWindows(now);
         return true;
     }
 
@@ -1092,12 +1093,13 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     // Windows are kept for the next scans: their pages are already faulted in, and allocating and faulting in a window
-    // costs a short scan more than its reads. One slot per ring (a scan rents and returns its window on its ring: each
-    // ring looks at its own slot first), each taken and filled by an atomic exchange. Their chunks stay allocated, so
-    // what is kept is bounded in bytes: two windows of a fast scan (20 MiB each), as when there were two slots, or about
-    // thirty of short scans. With two slots, sixteen scans at once allocated a window each, and a file of 1 MiB cost
-    // twice the CPU of .NET.
+    // costs a short scan more than its reads. Each slot is taken and filled by an atomic exchange; a scan rents and returns
+    // its window on its ring, and each ring looks at its own slot first. All those that have just served are kept, never
+    // more than were in use at once: sixteen fast scans at a time paid 8 % more CPU when the windows beyond the first two
+    // (20 MiB each) went back to the system after each scan. What stays for good is bounded in bytes: a window that has
+    // not served for a second is freed as long as the cache holds more (TrimScanWindows).
     private const long ScanCacheBytes = 40L << 20;
+    private static readonly long s_keptTicks = Stopwatch.Frequency;
     private readonly ScanWindow?[] _scanWindows;
     private long _scanCacheBytes;
 
@@ -1164,28 +1166,57 @@ public sealed class RingPool : IAsyncDisposable
     {
         if (Volatile.Read(ref _disposed) == 0)
         {
-            long bytes = window.Bytes;
-            if (Interlocked.Add(ref _scanCacheBytes, bytes) <= ScanCacheBytes)
-            {
-                ScanWindow?[] slots = _scanWindows;
-                int start = ScanSlotHint;
-                for (int k = 0; k < slots.Length; k++)
-                {
-                    int i = (start + k) % slots.Length;
-                    if (Interlocked.CompareExchange(ref slots[i], window, null) is not null)
-                        continue;
-                    // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed
-                    // is read again; DisposeAsync sets _disposed before it empties them.
-                    if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref slots[i], null, window) == window)
-                        window.Free();
-                    return;
-                }
-            }
-
-            Interlocked.Add(ref _scanCacheBytes, -bytes); // over the budget, or every slot taken
+            window.KeptSince = Stopwatch.GetTimestamp();
+            Keep(window);
+            return;
         }
 
         window.Free();
+    }
+
+    private void Keep(ScanWindow window)
+    {
+        long bytes = window.Bytes;
+        Interlocked.Add(ref _scanCacheBytes, bytes);
+        ScanWindow?[] slots = _scanWindows;
+        int start = ScanSlotHint;
+        for (int k = 0; k < slots.Length; k++)
+        {
+            int i = (start + k) % slots.Length;
+            if (Volatile.Read(ref slots[i]) is not null || Interlocked.CompareExchange(ref slots[i], window, null) is not null)
+                continue;
+            // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed is read
+            // again; DisposeAsync sets _disposed before it empties them.
+            if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref slots[i], null, window) == window)
+                window.Free();
+            return;
+        }
+
+        Interlocked.Add(ref _scanCacheBytes, -bytes); // every slot taken
+        window.Free();
+    }
+
+    /// <summary>
+    /// One ring at a time, at its watch (at least once a second, a pool at rest included): beyond <see cref="ScanCacheBytes"/>,
+    /// the windows that have not served for a second go back to the system.
+    /// </summary>
+    private void TrimScanWindows(long now)
+    {
+        if (Volatile.Read(ref _scanCacheBytes) <= ScanCacheBytes)
+            return;
+        ScanWindow?[] slots = _scanWindows;
+        for (int i = 0; i < slots.Length && Volatile.Read(ref _scanCacheBytes) > ScanCacheBytes; i++)
+        {
+            if (Volatile.Read(ref slots[i]) is not { } seen || now - Volatile.Read(ref seen.KeptSince) < s_keptTicks)
+                continue;
+            if (Interlocked.Exchange(ref slots[i], null) is not { } window)
+                continue; // a scan took it
+            Interlocked.Add(ref _scanCacheBytes, -window.Bytes);
+            if (now - window.KeptSince < s_keptTicks)
+                Keep(window); // another one, that has just served
+            else
+                window.Free();
+        }
     }
 
     /// <summary>

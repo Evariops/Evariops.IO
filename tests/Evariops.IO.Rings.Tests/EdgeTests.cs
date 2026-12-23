@@ -1445,6 +1445,62 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    // ---- Large native memory ----------------------------------------------------------------------------
+
+    // Sixteen scans at once found two windows kept for them, and allocated the others each time. Those that have just
+    // served are all kept, then given back to the system once nobody has used them for a second.
+    [Fact]
+    public async Task Scan_windows_that_have_just_served_are_kept_and_go_back_to_the_system_at_rest()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        long before = pool.NativeBytes;
+        ScanWindow[] windows = Enumerable.Range(0, 8).Select(_ => pool.RentScanWindow(5)).ToArray();
+        foreach (ScanWindow window in windows)
+        {
+            for (int i = 0; i < 4; i++)
+                Assert.True(window.TryTake(4 << 20, out _));
+        }
+
+        Array.ForEach(windows, pool.ReturnScanWindow);
+        Assert.Equal(128 << 20, pool.NativeBytes - before);
+        ScanWindow[] again = Enumerable.Range(0, 8).Select(_ => pool.RentScanWindow(5)).ToArray();
+        Assert.Equal(windows.ToHashSet(), again.ToHashSet());
+        Array.ForEach(again, pool.ReturnScanWindow);
+        Assert.True(await Eventually.Until(() => pool.NativeBytes - before <= 40 << 20), $"{pool.NativeBytes - before} bytes still kept");
+        Assert.True(pool.NativeBytes > before, "none kept");
+    }
+
+    // The allocator of the C library kept large blocks in its heaps after the first of them was freed: a process that
+    // scanned in bursts stayed at 205 MiB for 43 MiB of buffers. (Once it has freed a block, it takes the smaller ones
+    // from its heap: the first round frees chunks of 4 MiB, as a scan that has reached its largest requests.)
+    [LinuxFact]
+    public unsafe void Large_blocks_freed_leave_the_process()
+    {
+        const int Chunks = 48;
+        var pinned = new List<nint>();
+        long[] left = new long[3];
+        long before = Resident();
+        for (int round = 0; round < left.Length; round++)
+        {
+            int size = round == 0 ? 4 << 20 : 1 << 20;
+            var window = new ScanWindow(Chunks);
+            for (int i = 0; i < Chunks; i++)
+            {
+                Assert.True(window.TryTake(size, out int slot));
+                new Span<byte>((void*)window.Address(slot), size).Fill(1);
+                pinned.Add((nint)NativeMemory.Alloc(1024)); // what the rest of the process allocates meanwhile
+            }
+
+            window.Free();
+            left[round] = Resident() - before;
+        }
+
+        pinned.ForEach(p => NativeMemory.Free((void*)p));
+        Assert.True(left[^1] < 24 << 20, $"{string.Join(", ", left.Select(l => l >> 20))} MiB left after each round");
+
+        static long Resident() => long.Parse(File.ReadAllText("/proc/self/statm").Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture) * Environment.SystemPageSize;
+    }
+
     // ---- R25: the workers of the fallback engine ---------------------------------------------------------
 
     // The threads that block in the system calls of the fallback engine never ended: after a peak, up to 512 of them

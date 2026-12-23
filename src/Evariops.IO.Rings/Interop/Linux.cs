@@ -335,6 +335,8 @@ internal static class Linux
     public const int PROT_READ = 1;
     public const int PROT_WRITE = 2;
     public const int MAP_SHARED = 1;
+    public const int MAP_PRIVATE = 2;
+    public const int MAP_ANONYMOUS = 0x20;
     public const int MAP_POPULATE = 0x8000;
 
     /// <summary>The mapped address, or <see cref="MAP_FAILED"/>.</summary>
