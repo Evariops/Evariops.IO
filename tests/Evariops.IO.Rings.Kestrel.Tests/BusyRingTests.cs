@@ -1,0 +1,141 @@
+using System.Net;
+using System.Net.Sockets;
+
+namespace Evariops.IO.Rings.Kestrel.Tests;
+
+/// <summary>A ring whose peers answer at once: its completions never end, and the rest of its work must not wait for that.</summary>
+public class BusyRingTests
+{
+    // The ring handled completions for as long as there were some. A connection just accepted, or a response written on the
+    // thread pool, waited up to half a second in its inbox under load; here, where completions never end, for ever
+    [RingsFact]
+    public async Task A_ring_whose_completions_never_end_still_does_what_is_posted_to_it()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        RingThread ring = pool.CodeRing(0);
+        using var endless = new Endless(ring);
+        ring.Post(new Item(endless.Start));
+        try
+        {
+            await endless.Running.WaitAsync(TimeSpan.FromSeconds(10));
+            for (int i = 0; i < 100; i++)
+            {
+                var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ring.Post(new Item(done.SetResult));
+                await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            // Nothing is posted: its alarms, its regulation and those who watch it need it to turn all the same
+            long turns = Volatile.Read(ref ring.Turns), before = endless.Completions;
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref ring.Turns) > turns + 100, TimeSpan.FromSeconds(10)), "the ring does not turn");
+            Assert.True(endless.Completions > before, "the ring was not busy: this test shows nothing");
+        }
+        finally
+        {
+            await endless.Stop().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    private sealed class Item(Action action) : RingWorkItem
+    {
+        public override void Execute() => action();
+    }
+
+    /// <summary>
+    /// Two sockets the kernel watches for the ring. What one receives is taken, and answered by a byte for the other, which
+    /// is watched already: the next completion is there before the ring looks for it.
+    /// </summary>
+    private sealed class Endless(RingThread ring) : IDisposable
+    {
+        private readonly TaskCompletionSource _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Side[] _sides = [new(), new()];
+        private bool _stopping;
+        private long _completions;
+
+        public Task Running => _running.Task;
+
+        public long Completions => Volatile.Read(ref _completions);
+
+        public void Start()
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                _sides[i].Of = (this, i);
+                _sides[i].Id = ring.AddStream(_sides[i]);
+                Watch(_sides[i]);
+            }
+
+            ring.Uring!.Submit();
+            _sides[0].Peer.Send([1]);
+        }
+
+        public Task Stop()
+        {
+            Volatile.Write(ref _stopping, true);
+            return _stopped.Task;
+        }
+
+        private void Watch(Side side) => Assert.True(ring.Uring!.AwaitBytes((int)side.Watched.Handle, side.Id));
+
+        private void Received(int i)
+        {
+            Side side = _sides[i], other = _sides[1 - i];
+            Volatile.Write(ref _completions, _completions + 1);
+            if (_completions == 1_000)
+                _running.SetResult();
+            side.Watched.Receive(new byte[1]);
+            if (Volatile.Read(ref _stopping))
+            {
+                ring.RemoveStream(side.Id); // the other goes when its own byte comes
+                if (ring.StreamCount > 0)
+                    other.Peer.Send([1]);
+                else
+                    _stopped.SetResult();
+                return;
+            }
+
+            Watch(side);
+            other.Peer.Send([1]);
+        }
+
+        public void Dispose()
+        {
+            foreach (Side side in _sides)
+                side.Dispose();
+        }
+
+        private sealed class Side : IRingStream, IDisposable
+        {
+            public Side()
+            {
+                using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+                listener.Listen();
+                Peer = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                Peer.Connect(listener.LocalEndPoint!);
+                Watched = listener.Accept();
+            }
+
+            public Socket Peer { get; }
+
+            public Socket Watched { get; }
+
+            public int Id { get; set; }
+
+            public (Endless Endless, int Index) Of { get; set; }
+
+            public void Completed(StreamOp op, int result, uint flags) => Of.Endless.Received(Of.Index);
+
+            public void RingStopping()
+            {
+            }
+
+            public void Dispose()
+            {
+                Peer.Dispose();
+                Watched.Dispose();
+            }
+        }
+    }
+}

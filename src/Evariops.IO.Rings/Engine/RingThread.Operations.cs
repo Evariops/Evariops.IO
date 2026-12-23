@@ -19,9 +19,16 @@ internal sealed partial class RingThread
         Issue(op);
     }
 
+    /// <summary>
+    /// The batches of completions a ring that carries sockets handles before it looks at the rest of its work. Peers that
+    /// answer at once keep completions coming for ever: a connection just accepted, or a response written on the thread
+    /// pool, waited up to half a second in the inbox of a busy ring. It goes to its inbox after any batch if something is there.
+    /// </summary>
+    private const int BatchesPerTurn = 8;
+
     private int Reap()
     {
-        int reaped = 0;
+        int reaped = 0, batches = 0;
         IoOp?[] inflight = _inflight;
         Span<RingCompletion> batch = _reaped;
         while (true)
@@ -64,6 +71,8 @@ internal sealed partial class RingThread
             if (_deferredCount > 0)
                 RunDeferred(); // RingThread.Streams
             ReceiveBuffers?.Refill();
+            if (_streamCount > 0 && (Volatile.Read(ref _shared.InboxHead) is not null || ++batches == BatchesPerTurn))
+                break;
         }
 
         Completions += reaped;

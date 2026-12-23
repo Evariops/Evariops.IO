@@ -58,14 +58,14 @@ public class FallbackTests
     [Fact]
     public async Task A_pool_without_io_uring_leaves_kestrel_to_its_sockets_and_says_why()
     {
-        if (!OperatingSystem.IsLinux())
-            return;
+        // On Windows, whose rings carry no socket, the pool is an ordinary one
         await using Served server = await Served.Start(context => context.Response.WriteAsync(OnRings(context)),
             pool: new RingPool(new RingPoolOptions { Rings = 1, LinuxBackend = LinuxBackend.Threads }));
         using Socket client = await server.Connect();
         await client.Get();
         Assert.Equal("sockets", Encoding.ASCII.GetString((await client.Answer()).Body));
-        Assert.Contains("does not run on io_uring", server.Log.ToString(), StringComparison.Ordinal);
+        if (OperatingSystem.IsLinux())
+            Assert.Contains("does not run on io_uring", server.Log.ToString(), StringComparison.Ordinal);
     }
 
     [RingsFact]
