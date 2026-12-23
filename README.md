@@ -9,8 +9,9 @@ I/O libraries for .NET.
 | Library | Package | What it does |
 |:--|:--|:--|
 | [Rings](src/Evariops.IO.Rings/README.md) | Evariops.IO.Rings | Asynchronous disk I/O on the kernel's I/O rings: io_uring on Linux, IoRing on Windows |
+| [Rings, for Kestrel](src/Evariops.IO.Rings.Kestrel/README.md) | Evariops.IO.Rings.Kestrel | ASP.NET Core's connections on the same rings: Kestrel on io_uring, in one line |
 
-Each library has its own README, documentation and releases.
+Each library has its own README, documentation and releases; the packages of one library are released together.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, pull requests and releases; [SECURITY.md](SECURITY.md)
 says how to report a vulnerability.

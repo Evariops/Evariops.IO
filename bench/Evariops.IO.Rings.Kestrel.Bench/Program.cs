@@ -1,0 +1,128 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Evariops.IO.Rings;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+// The server that compare.py measures: <transport> <port>, HTTP/1.1 on that port, HTTP/2 in the clear on the next one and
+// TLS on the one after. Transports: sockets, Kestrel's own with their defaults; inline, the same as tuned as they can be for
+// short requests (with the environment compare.py sets); rings, and rings-pool, which resumes on the thread pool.
+string transport = args[0];
+int port = int.Parse(args[1], CultureInfo.InvariantCulture);
+
+WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+builder.WebHost.UseKestrelCore().UseKestrelHttpsConfiguration();
+switch (transport)
+{
+    case "sockets":
+        builder.WebHost.UseSockets();
+        break;
+    case "inline":
+        builder.WebHost.UseSockets(s =>
+        {
+            s.UnsafePreferInlineScheduling = true;
+            s.IOQueueCount = Environment.ProcessorCount;
+        });
+        break;
+    case "rings" or "rings-pool":
+        builder.WebHost.UseRings(r =>
+        {
+            r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount });
+            r.ResumeOnThreadPool = transport == "rings-pool";
+        });
+        break;
+    default:
+        Console.Error.WriteLine("sockets, inline, rings or rings-pool");
+        return 1;
+}
+
+using X509Certificate2 certificate = Certificate();
+builder.WebHost.ConfigureKestrel(k =>
+{
+    k.Limits.MaxRequestBodySize = null;
+    k.Listen(IPAddress.Loopback, port, l => l.Protocols = HttpProtocols.Http1);
+    k.Listen(IPAddress.Loopback, port + 1, l => l.Protocols = HttpProtocols.Http2);
+    k.Listen(IPAddress.Loopback, port + 2, l => l.UseHttps(certificate));
+});
+
+WebApplication app = builder.Build();
+byte[] hello = "Hello, World!"u8.ToArray();
+byte[] large = new byte[16 << 20];
+new Random(1).NextBytes(large);
+
+app.Run(async context =>
+{
+    HttpResponse response = context.Response;
+    string path = context.Request.Path.Value!;
+    switch (path)
+    {
+        case "/plaintext":
+            break;
+        case "/json":
+            response.ContentType = "application/json";
+            await JsonSerializer.SerializeAsync(response.Body, new Message("Hello, World!"), MessageContext.Default.Message);
+            return;
+        case "/upload":
+            byte[] into = ArrayPool<byte>.Shared.Rent(64 << 10);
+            while (await context.Request.Body.ReadAsync(into) > 0)
+            {
+            }
+
+            ArrayPool<byte>.Shared.Return(into);
+            break;
+        case "/yield": // the rest of the request on the thread pool, as after most awaits of an application
+            await Task.Yield();
+            break;
+        case "/delay":
+            await Task.Delay(1);
+            break;
+        case "/cpu": // 100 us of work
+            for (long end = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 10_000; Stopwatch.GetTimestamp() < end;)
+            {
+            }
+
+            break;
+        case "/stats": // for compare.py: bytes allocated so far, and collections
+            await response.WriteAsync(string.Create(CultureInfo.InvariantCulture, $"{GC.GetTotalAllocatedBytes()} {GC.CollectionCount(0)}"));
+            return;
+        case "/collect":
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            break;
+        default:
+            if (path.StartsWith("/bytes/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(7), CultureInfo.InvariantCulture, out int size) && size <= large.Length)
+            {
+                response.ContentLength = size;
+                await response.Body.WriteAsync(large.AsMemory(0, size));
+                return;
+            }
+
+            response.StatusCode = StatusCodes.Status404NotFound;
+            return;
+    }
+
+    response.ContentType = "text/plain";
+    response.ContentLength = hello.Length;
+    await response.Body.WriteAsync(hello);
+});
+app.Run();
+return 0;
+
+static X509Certificate2 Certificate()
+{
+    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+    using X509Certificate2 made = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
+    return X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pfx), null);
+}
+
+internal sealed record Message(string message);
+
+[JsonSerializable(typeof(Message))]
+internal sealed partial class MessageContext : JsonSerializerContext;

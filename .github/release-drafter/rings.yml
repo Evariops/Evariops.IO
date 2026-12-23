@@ -1,5 +1,5 @@
-# Release Drafter configuration of Rings: every package of the family released together, with one version, today
-# Evariops.IO.Rings (the library and its analyzer, in one package). Its releases are named "Evariops.IO.Rings <version>"
+# Release Drafter configuration of Rings: every package of the family released together, with one version:
+# Evariops.IO.Rings (the library and its analyzer, in one package) and Evariops.IO.Rings.Kestrel. Its releases are named "Evariops.IO.Rings <version>"
 # and tagged rings/v<version>; the rest comes from common.yml.
 
 _extends:

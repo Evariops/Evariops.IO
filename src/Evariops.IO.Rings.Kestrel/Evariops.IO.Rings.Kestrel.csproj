@@ -7,12 +7,28 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>Kestrel on io_uring (Linux): the connections of ASP.NET Core accepted, received and sent by the rings of Evariops.IO.Rings, requests served where their bytes arrive. One line to add; Kestrel's own sockets where io_uring is not available.</Description>
     <PackageTags>io_uring;kestrel;aspnetcore;transport;sockets;linux;performance</PackageTags>
+    <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\Evariops.IO.Rings\Evariops.IO.Rings.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
+    <AdditionalFiles Include="PublicAPI.Shipped.txt" />
+    <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
+    <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <!-- It uses the internals of Evariops.IO.Rings, released with it and with the same version: the package asks for that
+       very version, [1.2.3], where a project reference would ask for that one or any later -->
+  <Target Name="DependOnTheSameRelease" AfterTargets="_GetProjectReferenceVersions">
+    <ItemGroup>
+      <_ProjectReferencesWithVersions Update="@(_ProjectReferencesWithVersions)" ProjectVersion="[%(ProjectVersion)]" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel.Tests" />
