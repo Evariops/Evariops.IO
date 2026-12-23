@@ -660,6 +660,82 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.Equal(200_000, await _pool.Run(Run));
     }
 
+    // Past the end, a range read blocks of zero bytes: long.MaxValue from the start never ended, and from anywhere else the
+    // sum of the two overflowed and the scan was empty.
+    [Theory]
+    [InlineData(0, long.MaxValue, 300_000)]
+    [InlineData(4096, long.MaxValue, 300_000 - 4096)]
+    [InlineData(4096, 1 << 20, 300_000 - 4096)]
+    [InlineData(1 << 20, long.MaxValue, 0)]
+    public async Task A_scan_whose_range_goes_past_the_end_stops_there(long offset, long length, long expected)
+    {
+        using RingFile file = Open(NewContentFile(300_000));
+        long total = 0;
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync(offset, length))
+        {
+            total += block.Length;
+            Assert.True(++blocks < 100, "the scan does not end");
+        }
+
+        Assert.Equal(expected, total);
+    }
+
+    [Fact]
+    public async Task A_scan_of_an_empty_file_ends()
+    {
+        using RingFile file = Open(NewContentFile(0));
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync(0, long.MaxValue))
+        {
+            Assert.Equal(0, block.Length);
+            Assert.True(++blocks < 100, "the scan does not end");
+        }
+    }
+
+    // The blocks read ahead held every lease buffer of the ring: a leased read in the body of the loop waited for a buffer
+    // that only the next turn of the loop would have given back.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_leased_read_inside_a_loop_over_many_reads_completes(bool onRing)
+    {
+        using RingFile file = Open(NewContentFile(64 * 4096));
+        long[] offsets = Enumerable.Range(0, 64).Select(i => i * 4096L).ToArray();
+        async Task<int> LoopAsync()
+        {
+            int seen = 0;
+            await foreach (IoBlock block in file.ReadManyAsync(offsets, 4096))
+            {
+                using IoLease lease = await file.ReadAsync(block.Offset, 4096);
+                Assert.True(lease.Span.SequenceEqual(block.Span));
+                seen++;
+            }
+
+            return seen;
+        }
+
+        Assert.Equal(64, await (onRing ? _pool.Run(async () => await LoopAsync()) : LoopAsync()).WaitAsync(Eventually.Guard));
+    }
+
+    // Without lease buffers, both waited for one for ever.
+    [Fact]
+    public async Task A_pool_without_lease_buffers_refuses_leased_reads_and_still_reads_many()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 0 });
+        using RingFile file = RingFile.Open(NewContentFile(8 * 4096), FileMode.Open, FileAccess.Read, pool: pool);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => { _ = file.ReadAsync(0, 4096); });
+        Assert.Contains(nameof(RingPoolOptions.Buffers), error.Message, StringComparison.Ordinal);
+        int seen = 0;
+        await foreach (IoBlock block in file.ReadManyAsync(new long[] { 0, 4096, 8192 }, 4096))
+        {
+            Assert.Equal(Expected(block.Offset), block.Span[0]);
+            seen++;
+        }
+
+        Assert.Equal(3, seen);
+    }
+
     [Fact]
     public async Task Breaking_out_of_a_scan_returns_every_buffer()
     {

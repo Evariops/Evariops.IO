@@ -186,7 +186,18 @@ public sealed class RingStream : Stream
             }
 
             _block = default;
-            if (!await _blocks.MoveNextAsync())
+            bool more;
+            try
+            {
+                more = await _blocks.MoveNextAsync();
+            }
+            catch
+            {
+                Retire(); // the next read starts again from the position: gone on with, it skipped the chunk that failed, or said the stream had ended
+                throw;
+            }
+
+            if (!more)
             {
                 Retire(); // the file may grow: the next read looks at its length again
                 return false;
@@ -194,6 +205,12 @@ public sealed class RingStream : Stream
 
             IoBlock block = _blocks.Current;
             long skip = _position - block.Offset; // > 0 only for the first block after a seek
+            if (skip < 0)
+            {
+                Retire(); // the chunk before was short: the file was cut meanwhile, its length is looked at again
+                continue;
+            }
+
             if (skip >= block.Length)
                 continue;
             _block = block.Memory;

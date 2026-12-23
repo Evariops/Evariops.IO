@@ -599,6 +599,10 @@ public sealed class RingFile : IDisposable
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowNoLeaseBuffers() =>
+        throw new InvalidOperationException($"The pool has no lease buffer ({nameof(RingPoolOptions)}.{nameof(RingPoolOptions.Buffers)} is 0): read into your own memory.");
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     internal void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingFile), $"The file '{Path}' is disposed.");
 
     /// <summary>A ring did not accept an operation of this file (RingThread.Accept): the file or its pool is disposed.</summary>
@@ -821,6 +825,8 @@ public sealed class RingFile : IDisposable
         RingThread ring = Admit();
         if ((uint)length > (uint)ring.BufferSize)
             ThrowLeaseTooLong(length, ring.BufferSize);
+        if (ring.BufferCount == 0)
+            ThrowNoLeaseBuffers(); // it would wait for ever
         CheckAligned(offset, length);
 
         IoOp op = Prepare(ring, OpKind.Read, offset, length, cancellationToken, out bool onRing);
@@ -985,7 +991,27 @@ public sealed class RingFile : IDisposable
 
     /// <summary>A scan with a fixed chunk size (at most 8 MiB; 0: adaptive).</summary>
     internal IAsyncEnumerable<IoBlock> ScanAsync(long offset, long length, int chunkSize) =>
-        new BlockSequence(this, default, chunkSize, offset, length < 0 ? Length : offset + length, scan: true);
+        new BlockSequence(this, default, chunkSize, offset, EndOfScan(offset, length), scan: true);
+
+    // Never beyond the end of the file: a longer range read blocks of zero bytes, for ever with long.MaxValue. A device has
+    // no length, or says 0: the range is the caller's then, as far as an offset can go.
+    private long EndOfScan(long offset, long length)
+    {
+        if (length < 0)
+            return Length;
+        long end = 0, last = offset + Math.Min(length, (long.MaxValue & -(long)ScanWindow.MaxChunk) - offset);
+        try
+        {
+            end = Length;
+        }
+        catch (Exception e) when (e is NotSupportedException or IOException)
+        {
+            // a pipe, a volume
+        }
+
+        return end > 0 ? Math.Min(last, end) : last;
+    }
+
 
     /// <summary>The window of a scan of [<paramref name="start"/>, <paramref name="end"/>), for code that drives it directly.</summary>
     internal BlockEnumerator OpenScan(long start, long end, int chunkSize) =>

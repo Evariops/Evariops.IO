@@ -1276,6 +1276,33 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // ---- Cancellation, the same on every engine ----------------------------------------------------------
 
+    // The token of an enumeration was looked at between two blocks only: on a device that does not answer, the wait for the
+    // next one went on after the cancellation, for ever.
+    [LinuxTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Cancelling_an_enumeration_ends_the_wait_for_its_next_block(bool scan, bool onRing)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        if (!HungDevice.Works(pool))
+            return;
+        using HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        RingFile file = device.File;
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        IAsyncEnumerable<IoBlock> blocks = scan ? file.ScanAsync(0, 1 << 20) : file.ReadManyAsync(new long[] { 0, 4096 }, 4096);
+        async Task LoopAsync()
+        {
+            await foreach (IoBlock _ in blocks.WithCancellation(cancel.Token))
+            {
+            }
+        }
+
+        Task loop = onRing ? pool.Run(async () => await LoopAsync()) : LoopAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => loop.WaitAsync(Eventually.Guard));
+    }
+
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
     // ran anyway, even when no worker had taken it yet. Like io_uring now: what has not started is cancelled.
     [LinuxFact]

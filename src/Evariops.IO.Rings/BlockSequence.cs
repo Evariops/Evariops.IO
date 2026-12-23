@@ -62,6 +62,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     private readonly long _end;
     private readonly int _window;      // operations in flight at most (and the size of the queue)
     private readonly int _maxBlockLength;
+    private const int ManyWindow = 32; // read-many on a pool without lease buffers
     private int _depth;                // scan: operations in flight right now, from 1 up to _window
     private int _waits;                // scan: times the consumer had to wait for the device
     private readonly CancellationToken _cancellationToken;
@@ -131,7 +132,9 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             _blockLength = length == 0 ? _ring.BufferSize : length;
             if ((uint)_blockLength > (uint)_ring.BufferSize)
                 throw new ArgumentOutOfRangeException(nameof(length), length, $"A block cannot exceed the pool buffer size ({_ring.BufferSize}).");
-            _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount));
+            // In a window of its own, as a scan: the blocks not taken yet held every lease buffer of the ring, and a leased read
+            // in the body of the loop, or of any other flow of that ring, waited for a consumer that waited for it.
+            _window = Math.Max(1, Math.Min(_ring.Depth, _ring.BufferCount > 0 ? _ring.BufferCount : ManyWindow));
             _maxBlockLength = _blockLength;
             _depth = _window;
         }
@@ -605,7 +608,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             if (!_file.TryAddUse(_ring.Index)) // counted until the read completes (RingThread.Accept for the other operations)
                 _file.ThrowDisposed();
             int slot = -1;
-            if (_scan && !(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out slot))
+            if (!(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out slot))
             {
                 _file.ReleaseUse(_ring.Index);
                 break; // every chunk is in flight or still with the consumer: its next MoveNext refills
@@ -616,9 +619,10 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             op.UseSlot = _ring.Index;
             op.Target = this;
             op.Tag = _issued++;
+            op.CancellationToken = _cancellationToken; // cancelled, a read that waits or has not started ends, and the wait with it
+            op.UseChunk(_scanWindow!, slot);
             if (_scan)
             {
-                op.UseChunk(_scanWindow!, slot);
                 long remaining = _end - _nextOffset;
                 op.Offset = _nextOffset;
                 op.Length = remaining >= _blockLength ? _blockLength : (int)((remaining + _file.Alignment - 1) & -(long)_file.Alignment);
@@ -627,10 +631,10 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             }
             else
             {
-                op.WantsBuffer = true;
                 long offset = _offsets.Span[_nextIndex++];
                 if (!_file.IsAligned(offset, _blockLength))
                 {
+                    _scanWindow!.Return(slot);
                     _ring.Recycle(op);
                     _file.ReleaseUse(_ring.Index);
                     _file.ThrowMisaligned(offset, _blockLength);
@@ -677,6 +681,8 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
     void IOpTarget.OnOpCompleted(IoOp op)
     {
+        if (_scan && op.Bytes == 0 && op.Succeeded)
+            _nextOffset = _end; // the file ends before the range: nothing more to ask for
         if (_disposed)
         {
             Retire(op);
