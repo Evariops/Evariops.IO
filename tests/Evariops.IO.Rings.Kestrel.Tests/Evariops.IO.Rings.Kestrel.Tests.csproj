@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Evariops.IO.Rings.Kestrel\Evariops.IO.Rings.Kestrel.csproj" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\NoLocks.cs" Link="NoLocks.cs" />
+  </ItemGroup>
+
+  <!-- Elsewhere every test of the rings is skipped (RingsFact), and Kestrel's own sockets are what is left to check -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>linux</_Parameter1>
+    </AssemblyAttribute>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>

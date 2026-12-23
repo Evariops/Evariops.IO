@@ -1,0 +1,681 @@
+using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
+using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Threading.Tasks.Sources;
+using Evariops.IO.Rings.Interop;
+using static Evariops.IO.Rings.Interop.Linux;
+
+namespace Evariops.IO.Rings.Kestrel;
+
+/// <summary>
+/// What Kestrel writes to a connection, sent by whoever may: the thread that flushes, or the connection's ring. One writer
+/// at a time, one sender at a time, on any threads, and neither waits for the other: a chain of blocks changes hands with
+/// one atomic exchange, and belongs to whoever holds it.
+/// </summary>
+[SupportedOSPlatform("linux")]
+internal sealed class RingOutput(RingConnection connection, RingThread ring, long limit)
+    : PipeWriter, IValueTaskSource<FlushResult>, IThreadPoolWorkItem, IRingDeferred
+{
+    /// <summary>What is written before a flush leaves by pieces of this size, while its bytes are in the processor's cache.</summary>
+    private const int Piece = 64 * 1024;
+
+    /// <summary>What a flush on the ring leaves for the end of the batch, to leave with what the same code flushes next.</summary>
+    private const int DeferredAtMost = 16 * 1024;
+
+    private const int Vectors = 32; // blocks per call
+
+    // Between the writer and the sender: null, nobody sends; this mark, a sender is at work and nothing waits for it;
+    // otherwise a chain that waits for the sender at work. Only the writer puts chains there
+    private static readonly Block s_sending = Block.Mark();
+    private Block? _waiting;
+
+    // The writer
+    private Block? _first, _last;  // the chain being written, not handed over yet
+    private Block? _joined;        // the block its first bytes are in, when that one waits for its sender already (Join)...
+    private int _joinedAt;         // ... from there
+    private Block? _tail;          // ring thread: the last block handed over
+    private long _written;         // handed over so far
+    private long _building;        // written since
+    private long _unflushed;       // since the last flush
+    private int _completed;        // 1: the writer is done, all it wrote is handed over
+
+    // The sender
+    private Block? _toSend;        // the chain it holds, from the block it is at
+    private long _sent;
+    private bool _ringSends;       // ring thread: the ring is the sender...
+    private bool _deferred;        // ... and starts at the end of the batch
+    private volatile bool _over;   // nothing is sent any more
+
+    // The wait of a flush, when the peer is slower than the application
+    private Action<object?>? _continuation;
+    private object? _state;
+    private ExecutionContext? _context;
+    private int _isWaiting;        // the number of the wait, or 0: whoever puts 0 back resumes the writer, once
+    private int _waits;
+    private int _cancelled;        // CancelPendingFlush
+    private CancellationToken _token;
+    private CancellationTokenRegistration _registration;
+    private TokenOfWait? _tokenOfWait;
+    private short _version;
+
+    /// <summary>What a flush's token cancels: that wait, and no later one.</summary>
+    private sealed class TokenOfWait(RingOutput output, int wait)
+    {
+        public bool Cancelled;
+
+        public void Cancel()
+        {
+            Volatile.Write(ref Cancelled, true);
+            if (Interlocked.CompareExchange(ref output._isWaiting, 0, wait) == wait)
+                output.ResumeOnPool();
+        }
+    }
+
+    /// <summary>The bytes the socket took so far (any thread).</summary>
+    public long Sent => Volatile.Read(ref _sent);
+
+    // ---- Writing ----------------------------------------------------------------------------------------
+
+    public override Memory<byte> GetMemory(int sizeHint = 0)
+    {
+        Block? last = _last;
+        return (last is not null && last.Left >= Math.Max(sizeHint, 1) ? last : Extend(sizeHint)).Free;
+    }
+
+    public override Span<byte> GetSpan(int sizeHint = 0)
+    {
+        Block? last = _last;
+        return (last is not null && last.Left >= Math.Max(sizeHint, 1) ? last : Extend(sizeHint)).FreeSpan;
+    }
+
+    private Block Extend(int sizeHint)
+    {
+        ObjectDisposedException.ThrowIf(_completed != 0, this);
+        if (_building >= Piece)
+            HandOver(now: true); // a large response: this piece leaves while the next is written, in memory just used
+        if (_last is null && Join(sizeHint))
+            return _last!;
+
+        // The first block of a response is a small one: most need no other
+        Block block = Block.Rent(Math.Max(sizeHint, _building == 0 && _unflushed < Piece ? Block.Small : Block.Large));
+        if (_first is null)
+            _first = block;
+        else
+            _last!.Next = block;
+        _last = block;
+        return block;
+    }
+
+    /// <summary>
+    /// Ring thread: the last flush has not begun to leave, and will from this very thread: what comes next is written right
+    /// after it. The responses to a hundred requests received together leave as one run of bytes.
+    /// </summary>
+    private bool Join(int sizeHint)
+    {
+        const int Enough = 256; // for the headers of a response in one piece
+        if (_tail is not { } tail || tail.Left < Math.Max(sizeHint, Enough) || !StillWaits(tail))
+            return false;
+        tail.Share();
+        _joinedAt = tail.Written;
+        _joined = _last = tail;
+        return true;
+    }
+
+    /// <summary>Whether a block handed over last still waits for a sender which is this thread.</summary>
+    private bool StillWaits(Block tail) => ring.IsCurrent && _ringSends && Volatile.Read(ref _waiting)?.Last == tail;
+
+    public override void Advance(int bytes)
+    {
+        if (bytes == 0)
+            return;
+        Block? last = _last;
+        if (last is null || (uint)bytes > (uint)last.Left)
+            throw new ArgumentOutOfRangeException(nameof(bytes));
+        last.Written += bytes;
+        _building += bytes;
+        _unflushed += bytes;
+    }
+
+    public override bool CanGetUnflushedBytes => true;
+
+    public override long UnflushedBytes => _unflushed;
+
+    /// <summary>Gives what was written to the sender, or sends it when there is none.</summary>
+    private void HandOver(bool now)
+    {
+        if (_building == 0)
+            return; // memory asked for, nothing written
+        _written += _building;
+        _building = 0;
+        Block? first = _first, last = _last!;
+        for (Block? block = first; block is not null; block = block.Next)
+            block.End = block.Written;
+        _first = _last = null;
+        if (_joined is { } joined)
+        {
+            _joined = null;
+            if (StillWaits(joined))
+            {
+                joined.End = joined.Written;
+                joined.Unshare();
+                if (first is null)
+                {
+                    Hurry(now);
+                    return;
+                }
+            }
+            else if (joined.Written == _joinedAt)
+            {
+                joined.Return(); // left before anything was added
+            }
+            else
+            {
+                Block part = joined.Part(_joinedAt);
+                part.End = part.Written;
+                part.Next = first;
+                first = part;
+                if (last == joined)
+                    last = part;
+            }
+        }
+
+        bool onRing = ring.IsCurrent;
+        if (onRing)
+            _tail = last;
+        Block? waiting = Volatile.Read(ref _waiting);
+        if (waiting is not null && waiting != s_sending)
+        {
+            if (onRing && _ringSends)
+            {
+                waiting.Last!.Next = first; // its sender is this thread: nobody else looks at it
+                waiting.Last = last;
+                Hurry(now);
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref _waiting, s_sending, waiting) == waiting)
+            {
+                waiting.Last!.Next = first;
+                waiting.Last = last;
+                first = waiting;
+                last = waiting.Last;
+            }
+        }
+
+        first!.Last = last;
+        if (Interlocked.Exchange(ref _waiting, first) is null)
+            Send(now); // nobody was sending: this thread does, or its ring
+        else if (onRing)
+            Hurry(now);
+        else if (_burst < Bursts)
+            _burst++; // it leaves with another: what a burst is
+    }
+
+    /// <summary>Ring thread: what it was to send at the end of the batch leaves now, if that is asked.</summary>
+    private void Hurry(bool now)
+    {
+        if (now && _deferred)
+        {
+            _deferred = false;
+            SendAll(onRing: true);
+        }
+    }
+
+    // ---- Which thread sends -----------------------------------------------------------------------------
+    // The ring, when it can, whichever thread flushes: one submission for all the connections it serves, and one send for
+    // the streams of an HTTP/2 connection that answer one after the other. But waking it for one response costs more than
+    // to send that response from here: one connection, whose requests end on the thread pool, takes 41 us per request and
+    // not 81. RingThread.ShouldSend decides.
+
+    private static readonly long s_together = Stopwatch.Frequency / 50_000; // 20 us: flushes that close arrive while a ring wakes
+    private long _lastFlush;
+    private const int Bursts = 8;
+    private int _burst;            // 0 to 8: whether the flushes of other threads come close together lately
+    private PoolSend? _onPool;
+
+    private sealed class PoolSend(RingOutput output) : IThreadPoolWorkItem
+    {
+        public void Execute() => output.SendAll(onRing: false);
+    }
+
+    /// <summary>The writer's thread, whose chain found no sender: chooses one.</summary>
+    private void Send(bool now)
+    {
+        if (ring.IsCurrent)
+        {
+            if (now)
+                SendAll(onRing: true);
+            else
+                SendWithBatch();
+            return;
+        }
+
+        if (!now)
+        {
+            if (IsBurst())
+            {
+                System.Threading.ThreadPool.UnsafeQueueUserWorkItem(_onPool ??= new PoolSend(this), preferLocal: false);
+                return;
+            }
+
+            if (ring.ShouldSendForOthers)
+            {
+                connection.SendOnRing();
+                return;
+            }
+        }
+
+        SendAll(onRing: false);
+    }
+
+    private bool IsBurst()
+    {
+        long now = Stopwatch.GetTimestamp();
+        bool close = now - _lastFlush < s_together;
+        _lastFlush = now;
+        _burst = close ? Math.Min(_burst + 1, Bursts) : Math.Max(_burst - 1, 0);
+        return _burst >= Bursts / 2;
+    }
+
+    /// <summary>Ring thread: the ring sends at the end of the batch.</summary>
+    public void SendWithBatch()
+    {
+        _ringSends = true;
+        _deferred = true;
+        ring.Defer(this);
+    }
+
+    public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<FlushResult>(cancellationToken);
+        long unflushed = _unflushed;
+        _unflushed = 0;
+        if (_over)
+        {
+            Discard();
+            return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
+        }
+
+        HandOver(now: unflushed > DeferredAtMost);
+        if (_written - Volatile.Read(ref _sent) < limit || HasNews)
+            return new ValueTask<FlushResult>(Result());
+        _token = cancellationToken;
+        return new ValueTask<FlushResult>(this, _version);
+    }
+
+    private FlushResult Result() =>
+        new(isCanceled: Volatile.Read(ref _cancelled) != 0 && Interlocked.Exchange(ref _cancelled, 0) != 0, isCompleted: _over);
+
+    private bool HasNews => _over || Volatile.Read(ref _cancelled) != 0;
+
+    /// <summary>Whether the peer took enough for the writer to go on.</summary>
+    private bool HasRoom => _written - Volatile.Read(ref _sent) <= limit / 2;
+
+    public override void CancelPendingFlush()
+    {
+        Interlocked.Exchange(ref _cancelled, 1);
+        ResumeWriter();
+    }
+
+    public override void Complete(Exception? exception = null)
+    {
+        if (_completed != 0)
+            return;
+        _unflushed = 0;
+        if (!_over)
+            HandOver(now: true);
+        Discard(); // memory asked for and never written
+        Interlocked.Exchange(ref _completed, 1); // after the last chain: a sender that reads it finds that chain
+        if (Interlocked.CompareExchange(ref _waiting, s_sending, null) is null)
+            Finish(); // nobody sends, and nothing is left. Otherwise the sender finishes
+    }
+
+    /// <summary>Nobody will send what is being written: its blocks go back.</summary>
+    private void Discard()
+    {
+        Block? block = _first;
+        _joined?.Return();
+        _first = _last = _joined = null;
+        _building = 0;
+        while (block is not null)
+        {
+            Block? next = block.Next;
+            block.Next = null;
+            block.Return();
+            block = next;
+        }
+    }
+
+    // ---- A flush that waits -----------------------------------------------------------------------------
+
+    ValueTaskSourceStatus IValueTaskSource<FlushResult>.GetStatus(short token)
+    {
+        if (token != _version)
+            ThrowMisuse();
+        return HasNews || HasRoom ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
+    }
+
+    void IValueTaskSource<FlushResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    {
+        if (token != _version || _continuation is not null)
+            ThrowMisuse();
+        _state = state;
+        _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
+        _continuation = continuation;
+        if (++_waits == 0)
+            _waits = 1;
+        int wait = _waits;
+        TokenOfWait? watched = null;
+        if (_token.CanBeCanceled)
+        {
+            watched = _tokenOfWait = new TokenOfWait(this, wait);
+            _registration = _token.UnsafeRegister(static s => ((TokenOfWait)s!).Cancel(), watched);
+        }
+
+        Interlocked.Exchange(ref _isWaiting, wait); // a full fence before the sender's count is looked at again: one side sees the other
+        if ((HasNews || HasRoom || (watched is not null && Volatile.Read(ref watched.Cancelled))) && Interlocked.CompareExchange(ref _isWaiting, 0, wait) == wait)
+            ResumeOnPool(); // never from here: the writer is still on the stack
+    }
+
+    private void ResumeOnPool() => System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+
+    FlushResult IValueTaskSource<FlushResult>.GetResult(short token)
+    {
+        if (token != _version)
+            ThrowMisuse();
+        _version++;
+        if (_token.CanBeCanceled)
+            EndToken();
+        return Result();
+    }
+
+    private void EndToken()
+    {
+        CancellationToken asked = _token;
+        bool cancelled = _tokenOfWait is { } wait && Volatile.Read(ref wait.Cancelled);
+        _registration.Unregister(); // not Dispose, which waits for a callback that runs
+        _registration = default;
+        _token = default;
+        _tokenOfWait = null;
+        if (cancelled)
+            throw new OperationCanceledException(asked);
+    }
+
+    /// <summary>Any thread: the writer goes on, if it waits.</summary>
+    private void ResumeWriter()
+    {
+        if (Volatile.Read(ref _isWaiting) == 0 || Interlocked.Exchange(ref _isWaiting, 0) == 0)
+            return;
+        if (_context is null && connection.ServesOnRing && ring.IsCurrent && ring.TakesStreamCode)
+        {
+            Action<object?> continuation = _continuation!;
+            object? state = _state;
+            _continuation = null;
+            _state = null;
+            ring.RunStreamCode(continuation, state);
+            return;
+        }
+
+        ResumeOnPool();
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        Action<object?> continuation = _continuation!;
+        object? state = _state;
+        ExecutionContext? context = _context;
+        _continuation = null;
+        _state = null;
+        _context = null;
+        Resumption.Run(continuation, state, context);
+    }
+
+    // ---- Sending ----------------------------------------------------------------------------------------
+    // The sender is whoever put the first chain in _waiting (it was null), until it puts null back.
+
+    /// <summary>Ring thread, at the end of a batch.</summary>
+    void IRingDeferred.RunDeferred()
+    {
+        if (!_deferred)
+            return; // it left already
+        _deferred = false;
+        SubmitNext();
+    }
+
+    /// <summary>The next chain to send, or null: there is none, and the sender's part ended.</summary>
+    private Block? NextChain(bool onRing)
+    {
+        while (true)
+        {
+            bool last = _over || Volatile.Read(ref _completed) != 0; // read before the chain: nothing is handed over after it
+            Block chain = Interlocked.Exchange(ref _waiting, s_sending)!;
+            if (chain != s_sending)
+            {
+                if (!_over)
+                    return chain;
+                Return(chain);
+            }
+            else if (last)
+            {
+                if (onRing)
+                    _ringSends = false;
+                Finish(); // the mark stays: nobody sends any more
+                return null;
+            }
+            else if (Interlocked.CompareExchange(ref _waiting, null, s_sending) == s_sending)
+            {
+                // Nobody sends from here on. An end that came meanwhile saw a sender at work, and left it the rest
+                if ((!_over && Volatile.Read(ref _completed) == 0) || Interlocked.CompareExchange(ref _waiting, s_sending, null) is not null)
+                {
+                    if (onRing)
+                        _ringSends = false;
+                    return null;
+                }
+            }
+        }
+    }
+
+    /// <summary>The sender, on any thread: sends until nothing is left, or until the socket is full.</summary>
+    private void SendAll(bool onRing)
+    {
+        if (onRing)
+            _ringSends = true;
+        while (true)
+        {
+            if (_over)
+            {
+                Return(_toSend);
+                _toSend = null;
+            }
+
+            if (_toSend is null)
+            {
+                _toSend = NextChain(onRing);
+                if (_toSend is null)
+                    return;
+            }
+
+            int errno = SendChain();
+            ResumeWriterIfRoom();
+            if (errno == 0)
+                continue;
+            if (errno == EAGAIN)
+            {
+                connection.AwaitRoom(onRing); // the peer is slower: the ring goes on from here (OnRoom), and is the sender until then
+                return;
+            }
+
+            Fail(errno); // over: the next turn of the loop ends the sender's part
+        }
+    }
+
+    private void ResumeWriterIfRoom()
+    {
+        if (Volatile.Read(ref _isWaiting) != 0 && HasRoom)
+            ResumeWriter();
+    }
+
+    /// <summary>Sends the chain with calls that do not wait: 0, or the error that stopped it.</summary>
+    private unsafe int SendChain()
+    {
+        IoVec* vectors = stackalloc IoVec[Vectors];
+        while (_toSend is { } block)
+        {
+            nint sent;
+            long asked = block.End - block.Start;
+            if (block.Next is null)
+            {
+                sent = send(connection.Descriptor, block.Address + block.Start, (nuint)asked, MSG_DONTWAIT | MSG_NOSIGNAL);
+            }
+            else
+            {
+                int count = Describe(block, vectors, out asked);
+                MsgHdr message = new() { msg_iov = (nint)vectors, msg_iovlen = (nuint)count };
+                sent = sendmsg(connection.Descriptor, (nint)(&message), MSG_DONTWAIT | MSG_NOSIGNAL);
+            }
+
+            if (sent < 0)
+            {
+                int errno = Marshal.GetLastPInvokeError();
+                if (errno == EINTR)
+                    continue;
+                return errno;
+            }
+
+            Took(sent);
+            if (sent < asked)
+                return EAGAIN; // the socket is full: asked again, it would say so
+        }
+
+        return 0;
+    }
+
+    private static unsafe int Describe(Block first, IoVec* vectors, out long bytes)
+    {
+        int count = 0;
+        bytes = 0;
+        for (Block? block = first; block is not null && count < Vectors; block = block.Next)
+        {
+            int length = block.End - block.Start;
+            vectors[count++] = new IoVec { iov_base = block.Address + block.Start, iov_len = (nuint)length };
+            bytes += length;
+        }
+
+        return count;
+    }
+
+    /// <summary>The socket took <paramref name="bytes"/> more: the blocks that left go back.</summary>
+    private void Took(long bytes)
+    {
+        long left = bytes;
+        while (_toSend is { } block && left >= block.End - block.Start)
+        {
+            left -= block.End - block.Start;
+            _toSend = block.Next;
+            block.Next = null;
+            block.Return();
+        }
+
+        if (left > 0)
+            _toSend!.Start += (int)left;
+        Interlocked.Exchange(ref _sent, _sent + bytes); // a full fence before the writer's wait is looked at (OnCompleted)
+    }
+
+    /// <summary>Ring thread: the next chain goes to the kernel with the ring's next submission.</summary>
+    private void SubmitNext()
+    {
+        if (_toSend is null)
+        {
+            _toSend = NextChain(onRing: true);
+            if (_toSend is null)
+                return;
+        }
+
+        if (!TrySubmit(_toSend))
+            SendAll(onRing: true);
+    }
+
+    private unsafe bool TrySubmit(Block first)
+    {
+        UringEngine uring = ring.Uring!;
+        if (first.Next is null)
+            return connection.Sending(uring.Send(connection.Descriptor, connection.Stream, first.Address + first.Start, first.End - first.Start));
+        nint scratch = uring.Scratch(sizeof(MsgHdr) + Vectors * sizeof(IoVec));
+        if (scratch == 0)
+            return false;
+        var vectors = (IoVec*)(scratch + sizeof(MsgHdr));
+        *(MsgHdr*)scratch = new MsgHdr { msg_iov = (nint)vectors, msg_iovlen = (nuint)Describe(first, vectors, out _) };
+        return connection.Sending(uring.SendMessage(connection.Descriptor, connection.Stream, scratch));
+    }
+
+    /// <summary>Ring thread: the kernel's answer to a send it was handed.</summary>
+    public void OnSent(int result)
+    {
+        if (result < 0)
+        {
+            if (result is not (-EINTR or -EAGAIN or -ECANCELED))
+                Fail(-result);
+            SendAll(onRing: true);
+            return;
+        }
+
+        Took(result);
+        ResumeWriterIfRoom();
+        if (_toSend is null)
+            SubmitNext();
+        else
+            SendAll(onRing: true); // more blocks than one call takes, or a send cut short
+    }
+
+    /// <summary>Ring thread: the socket takes bytes again, or the wait for that was cancelled.</summary>
+    public void OnRoom(int result)
+    {
+        if (result < 0 && result != -ECANCELED)
+            Fail(-result);
+        SendAll(onRing: true);
+    }
+
+    /// <summary>The sender: the socket failed. Nothing is sent any more.</summary>
+    private void Fail(int errno)
+    {
+        connection.SendFailed(errno);
+        _over = true;
+        ResumeWriter(); // it learns it from the flush that waits, or from its next one
+    }
+
+    private static void Return(Block? chain)
+    {
+        while (chain is not null)
+        {
+            Block? next = chain.Next;
+            chain.Next = null;
+            chain.Return();
+            chain = next;
+        }
+    }
+
+    /// <summary>The sender's last act.</summary>
+    private void Finish()
+    {
+        _over = true;
+        connection.SendingOver();
+        ResumeWriter();
+    }
+
+    /// <summary>Ring thread: the connection is cut. A sender at work sees it as it ends; without one, the output ends here.</summary>
+    public void Cut()
+    {
+        _over = true;
+        if (Interlocked.CompareExchange(ref _waiting, s_sending, null) is null)
+            Finish();
+        else
+            ResumeWriter();
+    }
+
+    [DoesNotReturn]
+    private static void ThrowMisuse() => throw new InvalidOperationException("Concurrent flushes are not supported.");
+}

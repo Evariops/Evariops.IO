@@ -1,0 +1,513 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.Extensions.DependencyInjection;
+using static Evariops.IO.Rings.Kestrel.Tests.Served;
+using static Evariops.IO.Rings.Kestrel.Tests.Wire;
+
+namespace Evariops.IO.Rings.Kestrel.Tests;
+
+/// <summary>
+/// A connection as Kestrel and its middleware use it, without HTTP: its reader and its writer keep the contract of a
+/// System.IO.Pipelines pipe, which everything above them was written for.
+/// </summary>
+public class ConnectionTests
+{
+    /// <summary>One accepted connection, and its client.</summary>
+    private sealed class Pair : IAsyncDisposable
+    {
+        public required RingPool Pool;
+        public required IConnectionListener Listener;
+        public required ConnectionContext Server;
+        public required Socket Client;
+
+        public PipeReader Input => Server.Transport.Input;
+
+        public PipeWriter Output => Server.Transport.Output;
+
+        public static async Task<Pair> Make(Action<RingTransportOptions>? configure = null)
+        {
+            var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+            IConnectionListener listener = await Listen(pool, configure);
+            var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            await client.ConnectAsync(listener.EndPoint);
+            ConnectionContext? server = await listener.AcceptAsync().AsTask().WaitAsync(Guard);
+            return new Pair { Pool = pool, Listener = listener, Server = server!, Client = client };
+        }
+
+        public static async Task<IConnectionListener> Listen(RingPool pool, Action<RingTransportOptions>? configure = null)
+        {
+            var builder = new HostBuilderWithRings(pool, configure);
+            var factory = (RingTransportFactory)builder.Services.GetServices<IConnectionListenerFactory>().Last();
+            var any = new IPEndPoint(IPAddress.Loopback, 0);
+            Assert.True(factory.CanBind(any));
+            return await factory.BindAsync(any);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Client.Dispose();
+            await Server.DisposeAsync().AsTask().WaitAsync(Guard);
+            await Listener.DisposeAsync().AsTask().WaitAsync(Guard);
+            await Pool.DisposeAsync().AsTask().WaitAsync(Guard);
+        }
+    }
+
+    private sealed class HostBuilderWithRings
+    {
+        public readonly IServiceProvider Services;
+
+        public HostBuilderWithRings(RingPool pool, Action<RingTransportOptions>? configure)
+        {
+            var host = Microsoft.AspNetCore.Builder.WebApplication.CreateEmptyBuilder(new Microsoft.AspNetCore.Builder.WebApplicationOptions());
+            host.WebHost.UseKestrelCore();
+            host.WebHost.UseRings(o =>
+            {
+                o.Pool = pool;
+                configure?.Invoke(o);
+            });
+            Services = host.Build().Services;
+        }
+    }
+
+    private static string Text(ReadOnlySequence<byte> bytes) => Encoding.ASCII.GetString(bytes.ToArray());
+
+    // ---- The reader ------------------------------------------------------------------------------------------
+
+    [RingsFact]
+    public async Task What_was_examined_and_not_consumed_comes_back_with_what_follows()
+    {
+        await using Pair pair = await Pair.Make();
+        await pair.Client.Write("abc");
+        ReadResult read = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+        Assert.Equal("abc", Text(read.Buffer));
+        pair.Input.AdvanceTo(read.Buffer.GetPosition(1), read.Buffer.End); // wants more than "bc"
+        Assert.False(pair.Input.TryRead(out _));
+        Task<ReadResult> next = pair.Input.ReadAsync().AsTask();
+        await Task.Delay(20);
+        Assert.False(next.IsCompleted);
+        await pair.Client.Write("def");
+        read = await next.WaitAsync(Guard);
+        Assert.Equal("bcdef", Text(read.Buffer));
+
+        // Looked at in part only: the rest is news, a read has it at once
+        pair.Input.AdvanceTo(read.Buffer.Start, read.Buffer.GetPosition(2));
+        Assert.True(pair.Input.TryRead(out read));
+        Assert.Equal("bcdef", Text(read.Buffer));
+        pair.Input.AdvanceTo(read.Buffer.End);
+    }
+
+    // The bytes a waiting reader kept are copied out of the ring's buffers, and what follows is appended there: whatever is
+    // consumed in between, positions and bytes stay right
+    [RingsFact]
+    public async Task A_reader_that_consumes_a_little_at_a_time_loses_nothing()
+    {
+        await using Pair pair = await Pair.Make();
+        byte[] sent = Bytes(400_000);
+        Task sending = Task.Run(async () =>
+        {
+            var random = new Random(3);
+            for (int at = 0; at < sent.Length;)
+            {
+                int n = Math.Min(random.Next(1, 3000), sent.Length - at);
+                await pair.Client.Write(sent.AsMemory(at, n));
+                at += n;
+            }
+
+            pair.Client.Shutdown(SocketShutdown.Send);
+        });
+        var got = new List<byte>();
+        var choice = new Random(4);
+        while (true)
+        {
+            ReadResult read = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+            long length = read.Buffer.Length;
+            long take = read.IsCompleted ? length : choice.NextInt64(0, length + 1);
+            got.AddRange(read.Buffer.Slice(0, take).ToArray());
+            pair.Input.AdvanceTo(read.Buffer.GetPosition(take), choice.Next(3) == 0 ? read.Buffer.GetPosition(take) : read.Buffer.End);
+            if (read.IsCompleted)
+                break;
+        }
+
+        await sending;
+        Same(sent, [.. got]);
+    }
+
+    [RingsFact]
+    public async Task A_read_ends_when_it_is_cancelled_and_the_next_one_reads()
+    {
+        await using Pair pair = await Pair.Make();
+        for (int i = 0; i < 100; i++)
+        {
+            // By CancelPendingRead: a result that says so, no exception
+            Task<ReadResult> waits = pair.Input.ReadAsync().AsTask();
+            pair.Input.CancelPendingRead();
+            ReadResult read = await waits.WaitAsync(Guard);
+            Assert.True(read.IsCanceled && read.Buffer.IsEmpty && !read.IsCompleted);
+            pair.Input.AdvanceTo(read.Buffer.End);
+
+            // By its token: an exception, and nothing left for the next read, even when bytes come at the same time
+            using var token = new CancellationTokenSource();
+            waits = pair.Input.ReadAsync(token.Token).AsTask();
+            Task sending = pair.Client.Write("x");
+            token.Cancel();
+            try
+            {
+                read = await waits.WaitAsync(Guard);
+                Assert.Equal("x", Text(read.Buffer));
+                pair.Input.AdvanceTo(read.Buffer.Start);
+            }
+            catch (OperationCanceledException e)
+            {
+                Assert.Equal(token.Token, e.CancellationToken);
+            }
+
+            await sending;
+            read = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+            Assert.Equal("x", Text(read.Buffer));
+            Assert.False(read.IsCanceled);
+            pair.Input.AdvanceTo(read.Buffer.End);
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pair.Input.ReadAsync(new CancellationToken(canceled: true)));
+    }
+
+    [RingsFact]
+    public async Task The_end_of_the_client_comes_after_its_last_bytes_and_stays()
+    {
+        await using Pair pair = await Pair.Make();
+        await pair.Client.Write("last");
+        pair.Client.Shutdown(SocketShutdown.Send);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        pair.Server.ConnectionClosed.Register(closed.SetResult);
+        await closed.Task.WaitAsync(Guard);
+        for (int i = 0; i < 2; i++)
+        {
+            ReadResult read = await pair.Input.ReadAsync();
+            Assert.True(read.IsCompleted);
+            Assert.Equal("last", Text(read.Buffer));
+            pair.Input.AdvanceTo(read.Buffer.Start);
+        }
+    }
+
+    [RingsFact]
+    public async Task A_reset_of_the_client_fails_the_read_as_kestrel_expects()
+    {
+        await using Pair pair = await Pair.Make();
+        Task<ReadResult> waits = pair.Input.ReadAsync().AsTask();
+        pair.Client.LingerState = new LingerOption(true, 0);
+        pair.Client.Dispose();
+        await Assert.ThrowsAsync<ConnectionResetException>(() => waits.WaitAsync(Guard));
+        await Assert.ThrowsAsync<ConnectionResetException>(async () => await pair.Input.ReadAsync());
+    }
+
+    // Past its limit the connection leaves the bytes to the kernel, so that the client waits; it goes on by itself once the
+    // reader has caught up, whatever the way it does
+    [RingsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reader_behind_stops_the_receives_until_it_has_caught_up(bool completes)
+    {
+        await using Pair pair = await Pair.Make(o => o.MaxReadBufferSize = 100_000);
+        byte[] sent = Bytes(20_000_000);
+        Task sending = Task.Run(async () =>
+        {
+            await pair.Client.Write(sent);
+            pair.Client.Shutdown(SocketShutdown.Send);
+        });
+        var feature = pair.Server.Features.Get<IRingConnectionFeature>()!;
+        await Task.Delay(200);
+        long held = feature.BytesReceived;
+        Assert.InRange(held, 100_000, 2_000_000);
+        await Task.Delay(50);
+        Assert.Equal(held, feature.BytesReceived);
+        if (completes)
+        {
+            await pair.Input.CompleteAsync(); // it will read no more: the client is not held up
+            await sending.WaitAsync(Guard);
+            return;
+        }
+
+        var got = new MemoryStream();
+        await pair.Input.CopyToAsync(got).WaitAsync(Guard);
+        await sending;
+        Same(sent, got.ToArray());
+    }
+
+    // A message larger than the limit (a frame, a header) is asked for by a reader that consumes nothing until it has all of
+    // it: what it looked at does not count, as with a pipe. It would wait for ever otherwise
+    [RingsTheory]
+    [InlineData(1000)]
+    [InlineData(100_000)]
+    public async Task A_reader_that_wants_a_whole_message_larger_than_the_limit_gets_it(int limit)
+    {
+        await using Pair pair = await Pair.Make(o => o.MaxReadBufferSize = limit);
+        byte[] message = Bytes(3_000_000);
+        for (int i = 0; i < 2; i++)
+        {
+            Task sending = Task.Run(() => pair.Client.Write(message));
+            while (true)
+            {
+                ReadResult read = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+                if (read.Buffer.Length < message.Length)
+                {
+                    pair.Input.AdvanceTo(read.Buffer.Start, read.Buffer.End);
+                    continue;
+                }
+
+                Same(message, read.Buffer.ToArray());
+                pair.Input.AdvanceTo(read.Buffer.End);
+                break;
+            }
+
+            await sending;
+        }
+    }
+
+    // ---- The writer ------------------------------------------------------------------------------------------
+
+    [RingsFact]
+    public async Task Whatever_the_pieces_written_the_client_gets_them_in_order()
+    {
+        await using Pair pair = await Pair.Make();
+        byte[] sent = Bytes(3_000_000);
+        Task<byte[]> got = Task.Run(pair.Client.Rest);
+        var random = new Random(5);
+        for (int at = 0; at < sent.Length;)
+        {
+            int n = Math.Min(random.Next(4) switch { 0 => random.Next(1, 10), 1 => random.Next(1, 5000), 2 => random.Next(1, 70_000), _ => random.Next(1, 200_000) }, sent.Length - at);
+            Memory<byte> room = pair.Output.GetMemory(random.Next(2) == 0 ? n : 0);
+            n = Math.Min(n, room.Length);
+            sent.AsMemory(at, n).CopyTo(room);
+            pair.Output.Advance(n);
+            at += n;
+            if (random.Next(3) == 0)
+                await pair.Output.FlushAsync().AsTask().WaitAsync(Guard);
+            if (random.Next(10) == 0)
+                await Task.Yield();
+        }
+
+        await pair.Output.CompleteAsync(); // what was not flushed leaves too
+        Same(sent, await got.WaitAsync(Guard));
+    }
+
+    // Written from the ring and from the thread pool in turn: a block of which the ring sends the first part takes the next
+    // one meanwhile, wherever that is flushed from
+    [RingsFact]
+    public async Task A_writer_that_moves_between_the_ring_and_the_thread_pool_keeps_its_bytes()
+    {
+        await using Pair pair = await Pair.Make();
+        byte[] sent = Bytes(2_000_000);
+        Task<byte[]> got = Task.Run(pair.Client.Rest);
+        var random = new Random(6);
+        RingThread ring = pair.Pool.CodeRings.Single();
+        for (int at = 0; at < sent.Length;)
+        {
+            if (random.Next(2) == 0)
+                await new ToRing(ring);
+            Memory<byte> room = pair.Output.GetMemory(random.Next(1, 600));
+            int n = Math.Min(Math.Min(random.Next(1, 600), room.Length), sent.Length - at);
+            if (random.Next(3) == 0)
+                await Task.Yield(); // the memory is held while the ring sends what precedes it
+            sent.AsMemory(at, n).CopyTo(room);
+            pair.Output.Advance(n);
+            at += n;
+            if (random.Next(4) != 0)
+                await pair.Output.FlushAsync();
+        }
+
+        await pair.Output.CompleteAsync();
+        Same(sent, await got.WaitAsync(Guard));
+    }
+
+    /// <summary>Awaited, goes on on the ring's thread, without its context.</summary>
+    private sealed class ToRing(RingThread ring) : RingWorkItem, System.Runtime.CompilerServices.INotifyCompletion
+    {
+        private Action? _go;
+
+        public ToRing GetAwaiter() => this;
+
+        public bool IsCompleted => false;
+
+        public void GetResult()
+        {
+        }
+
+        public void OnCompleted(Action go)
+        {
+            _go = go;
+            ring.Post(this);
+        }
+
+        public override void Execute() => ring.RunStreamCode(static s => ((Action)s!)(), _go);
+    }
+
+    [RingsFact]
+    public async Task A_flush_waits_for_a_client_that_does_not_read_and_can_be_cancelled()
+    {
+        await using Pair pair = await Pair.Make();
+        async Task<FlushResult> Fill(CancellationToken token = default)
+        {
+            while (true)
+            {
+                pair.Output.Write(new byte[100_000]);
+                ValueTask<FlushResult> flush = pair.Output.FlushAsync(token);
+                if (!flush.IsCompleted)
+                    return await flush;
+                await flush;
+            }
+        }
+
+        // By CancelPendingFlush: a result that says so
+        Task<FlushResult> waits = Fill();
+        await Task.Delay(100);
+        Assert.False(waits.IsCompleted);
+        pair.Output.CancelPendingFlush();
+        FlushResult flushed = await waits.WaitAsync(Guard);
+        Assert.True(flushed.IsCanceled && !flushed.IsCompleted);
+
+        // By its token: an exception
+        using (var token = new CancellationTokenSource())
+        {
+            waits = Fill(token.Token);
+            await Task.Delay(50);
+            Assert.False(waits.IsCompleted);
+            token.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waits.WaitAsync(Guard));
+        }
+
+        // Neither lost a byte, and the client's reads let the writer go on
+        waits = Fill();
+        await Task.Delay(50);
+        Assert.False(waits.IsCompleted);
+        long expected = 0;
+        Task<byte[]> rest = Task.Run(pair.Client.Rest);
+        flushed = await waits.WaitAsync(Guard);
+        Assert.False(flushed.IsCanceled || flushed.IsCompleted);
+        await pair.Output.CompleteAsync();
+        expected = (await rest.WaitAsync(Guard)).Length;
+        Assert.Equal(0, expected % 100_000);
+        Assert.Equal(expected, pair.Server.Features.Get<IRingConnectionFeature>()!.BytesSent);
+    }
+
+    [RingsFact]
+    public async Task The_bytes_not_flushed_are_counted_as_a_pipe_counts_them()
+    {
+        await using Pair pair = await Pair.Make();
+        Assert.True(pair.Output.CanGetUnflushedBytes);
+        pair.Output.Write(new byte[10]);
+        Assert.Equal(10, pair.Output.UnflushedBytes);
+        pair.Output.Write(new byte[500_000]); // part of it leaves already: it is not flushed for all that
+        Assert.Equal(500_010, pair.Output.UnflushedBytes);
+        Task<byte[]> rest = Task.Run(pair.Client.Rest);
+        await pair.Output.FlushAsync().AsTask().WaitAsync(Guard);
+        Assert.Equal(0, pair.Output.UnflushedBytes);
+        await pair.Output.CompleteAsync();
+        Assert.Equal(500_010, (await rest.WaitAsync(Guard)).Length);
+        Assert.Throws<ArgumentOutOfRangeException>(() => pair.Output.Advance(1));
+        Assert.ThrowsAny<InvalidOperationException>(() => pair.Output.GetMemory(1));
+    }
+
+    [RingsFact]
+    public async Task A_client_that_left_ends_the_writer_s_flushes()
+    {
+        await using Pair pair = await Pair.Make();
+        pair.Client.LingerState = new LingerOption(true, 0);
+        pair.Client.Dispose();
+        FlushResult flushed = default;
+        await Until(() =>
+        {
+            pair.Output.Write(new byte[1000]);
+            flushed = pair.Output.FlushAsync().AsTask().GetAwaiter().GetResult();
+            return flushed.IsCompleted;
+        }, "The writer never learns that its client left");
+    }
+
+    // ---- The connection ----------------------------------------------------------------------------------------
+
+    [RingsFact]
+    public async Task An_aborted_connection_ends_its_reader_and_its_writer()
+    {
+        await using Pair pair = await Pair.Make();
+        Task<ReadResult> read = pair.Input.ReadAsync().AsTask();
+        while (pair.Output.FlushAsync() is { IsCompleted: true })
+            pair.Output.Write(new byte[1_000_000]);
+        pair.Server.Abort(new ConnectionAbortedException("enough"));
+        Assert.Equal("enough", (await Assert.ThrowsAsync<ConnectionAbortedException>(() => read.WaitAsync(Guard))).Message);
+        await Until(() => pair.Output.FlushAsync().AsTask() is { IsCompleted: true, Result.IsCompleted: true }, "The writer goes on after the end");
+        await Assert.ThrowsAsync<SocketException>(pair.Client.Rest);
+    }
+
+    [RingsFact]
+    public async Task The_features_of_a_connection_can_be_read_replaced_and_taken_away()
+    {
+        await using Pair pair = await Pair.Make();
+        IFeatureCollection features = pair.Server.Features;
+        Assert.Equal(pair.Server.ConnectionId, features.Get<IConnectionIdFeature>()!.ConnectionId);
+        Assert.Same(pair.Server.Transport, features.Get<IConnectionTransportFeature>()!.Transport);
+        Assert.Same(pair.Server.Items, features.Get<IConnectionItemsFeature>()!.Items);
+        Assert.NotNull(features.Get<IMemoryPoolFeature>()!.MemoryPool);
+        Assert.Equal(pair.Client.LocalEndPoint, features.Get<IConnectionEndPointFeature>()!.RemoteEndPoint);
+        Assert.Equal(pair.Client.LocalEndPoint, features.Get<IConnectionSocketFeature>()!.Socket.RemoteEndPoint);
+        Assert.Null(features.Get<IHttpRequestFeature>());
+
+        int revision = features.Revision;
+        features.Set<string>("mine");
+        Assert.Equal("mine", features.Get<string>());
+        Assert.True(features.Revision > revision);
+        features.Set<IConnectionItemsFeature>(null);
+        Assert.Null(features.Get<IConnectionItemsFeature>());
+        Type[] all = [.. features.Select(f => f.Key)];
+        Assert.Equal(all.Distinct(), all);
+        Assert.Contains(typeof(string), all);
+        Assert.DoesNotContain(typeof(IConnectionItemsFeature), all);
+        Assert.Contains(typeof(IConnectionIdFeature), all);
+        features[typeof(IConnectionItemsFeature)] = pair.Server;
+        Assert.Same(pair.Server, features[typeof(IConnectionItemsFeature)]);
+    }
+
+    [RingsFact]
+    public async Task A_listener_unbound_gives_no_more_connections_and_refuses_those_nobody_took()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        IConnectionListener listener = await Pair.Listen(pool);
+        using var taken = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        await taken.ConnectAsync(listener.EndPoint);
+        ConnectionContext one = (await listener.AcceptAsync().AsTask().WaitAsync(Guard))!;
+        using var left = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        await left.ConnectAsync(listener.EndPoint);
+        await Until(() => pool.CodeRings.Single().StreamCount == 3, "The second connection never comes");
+        await listener.UnbindAsync().AsTask().WaitAsync(Guard);
+        Assert.Null(await listener.AcceptAsync().AsTask().WaitAsync(Guard));
+        await Assert.ThrowsAsync<SocketException>(left.Rest);
+
+        // The one that was taken goes on
+        await taken.Write("still");
+        ReadResult read = await one.Transport.Input.ReadAsync().AsTask().WaitAsync(Guard);
+        Assert.Equal("still", Text(read.Buffer));
+        one.Transport.Input.AdvanceTo(read.Buffer.End);
+        await one.DisposeAsync().AsTask().WaitAsync(Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Guard);
+        await Until(() => pool.CodeRings.Single().StreamCount == 0, "Something stays on the ring");
+    }
+
+    [RingsFact]
+    public async Task An_accept_that_waits_ends_with_the_listener()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        IConnectionListener listener = await Pair.Listen(pool);
+        Task<ConnectionContext?> waits = listener.AcceptAsync().AsTask();
+        await Task.Delay(20);
+        Assert.False(waits.IsCompleted);
+        await listener.UnbindAsync();
+        Assert.Null(await waits.WaitAsync(Guard));
+        await listener.DisposeAsync();
+    }
+}
