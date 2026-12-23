@@ -1148,15 +1148,12 @@ public sealed class RingPool : IAsyncDisposable
         for (int k = 0; k < slots.Length; k++)
         {
             int i = (start + k) % slots.Length;
-            if (Volatile.Read(ref slots[i]) is null)
+            if (Volatile.Read(ref slots[i]) is not { } cached || cached.Count < chunks) // too small: it stays for the others
                 continue;
-            ScanWindow? cached = Interlocked.Exchange(ref slots[i], null);
-            if (cached is null)
+            if (Interlocked.CompareExchange(ref slots[i], null, cached) != cached)
                 continue;
             Interlocked.Add(ref _scanCacheBytes, -cached.Bytes);
-            if (cached.Count >= chunks)
-                return cached;
-            cached.Free();
+            return cached;
         }
 
         return new ScanWindow(chunks, this);
@@ -1185,15 +1182,26 @@ public sealed class RingPool : IAsyncDisposable
             int i = (start + k) % slots.Length;
             if (Volatile.Read(ref slots[i]) is not null || Interlocked.CompareExchange(ref slots[i], window, null) is not null)
                 continue;
-            // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed is read
-            // again; DisposeAsync sets _disposed before it empties them.
-            if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref slots[i], null, window) == window)
-                window.Free();
+            FreeIfDisposed(i);
             return;
         }
 
-        Interlocked.Add(ref _scanCacheBytes, -bytes); // every slot taken
-        window.Free();
+        // Every slot taken: the one that has just served stays, or those of another size would keep it out for good
+        if (Interlocked.Exchange(ref slots[start], window) is { } old)
+        {
+            Interlocked.Add(ref _scanCacheBytes, -old.Bytes);
+            old.Free();
+        }
+
+        FreeIfDisposed(start);
+
+        // Against DisposeAsync emptying the slots meanwhile: the slot is set (a full fence) before _disposed is read
+        // again; DisposeAsync sets _disposed before it empties them.
+        void FreeIfDisposed(int slot)
+        {
+            if (Volatile.Read(ref _disposed) != 0 && Interlocked.CompareExchange(ref slots[slot], null, window) == window)
+                window.Free();
+        }
     }
 
     /// <summary>

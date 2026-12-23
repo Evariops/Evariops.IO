@@ -1503,6 +1503,65 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // ---- Scans and writers: a failure, a coincidence --------------------------------------------------------
 
+    // The allocation failed once the chunk was taken and the file counted: neither was given back. The file never closed.
+    [Fact]
+    public async Task A_scan_without_memory_fails_and_its_file_closes()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        RingFile file = RingFile.Open(NewBlockFile(64), pool: pool);
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.ChunkAllocating)
+                throw new OutOfMemoryException("Injected: no memory.");
+        };
+        try
+        {
+            for (int i = 0; i < 8; i++) // more often than a window has chunks
+            {
+                await Assert.ThrowsAsync<OutOfMemoryException>(async () =>
+                {
+                    await foreach (IoBlock block in file.ScanAsync())
+                        Assert.Fail("a block without memory");
+                }).WaitAsync(Eventually.Guard);
+            }
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        int blocks = 0;
+        await foreach (IoBlock block in file.ScanAsync())
+            blocks += block.Length / 4096;
+        Assert.Equal(64, blocks);
+        file.Dispose();
+        Assert.True(await Eventually.Until(() => file.Handle.IsClosed), "the failed scan kept the file open");
+    }
+
+    // An enumeration driven by hand that goes on after a failure waited for ever: the block of the refused offset counted
+    // among those to come, and nothing said again that the window could not be filled.
+    [Fact]
+    public async Task An_enumeration_that_failed_fails_again()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(8), pool: pool);
+        await using IAsyncEnumerator<IoBlock> blocks = file.ReadManyAsync(new long[] { 0, 4097, 8192 }, 4096).GetAsyncEnumerator();
+        int failures = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            try
+            {
+                await blocks.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            catch (ArgumentException)
+            {
+                failures++;
+            }
+        }
+
+        Assert.True(failures >= 5, $"{failures} failures");
+    }
+
     // A write that completed as a first writer started, between its look at the length and its look at what is in flight:
     // the writer took the file for cut meanwhile, forgot the write, and cut it off when it completed.
     [Fact]
@@ -1567,6 +1626,23 @@ public sealed class EdgeTests : IAsyncLifetime
         Array.ForEach(again, pool.ReturnScanWindow);
         Assert.True(await Eventually.Until(() => pool.NativeBytes - before <= 40 << 20), $"{pool.NativeBytes - before} bytes still kept");
         Assert.True(pool.NativeBytes > before, "none kept");
+    }
+
+    // A ReadManyAsync, which takes windows of 33 chunks, freed those of the scans on its way.
+    [Fact]
+    public async Task A_window_too_small_for_one_stays_for_the_others()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
+        ScanWindow small = pool.RentScanWindow(5);
+        pool.ReturnScanWindow(small);
+        ScanWindow large = pool.RentScanWindow(33);
+        ScanWindow[] others = Enumerable.Range(0, 100).Select(_ => new ScanWindow(5, pool)).ToArray();
+        Assert.Same(small, pool.RentScanWindow(5));
+        Array.ForEach(others, pool.ReturnScanWindow);
+        pool.ReturnScanWindow(large);
+        Assert.Same(large, pool.RentScanWindow(33)); // though small ones had every place
+        large.Free();
+        small.Free();
     }
 
     // The allocator of the C library kept large blocks in its heaps after the first of them was freed: a process that

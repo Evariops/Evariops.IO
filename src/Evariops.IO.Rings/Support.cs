@@ -127,20 +127,24 @@ internal sealed class ScanWindow
             return false;
         }
 
-        slot = _free[--_freeCount];
+        slot = _free[_freeCount - 1];
         if (_capacity[slot] < size)
-        {
-            // Nothing in its place meanwhile: an allocation that fails must leave neither memory freed twice nor a size without it
-            (nint old, int capacity) = (_memory[slot], _capacity[slot]);
-            (_memory[slot], _capacity[slot], _managers[slot]) = (0, 0, null);
-            LargeBuffers.Free(old, (nuint)capacity);
-            _owner?.AddNativeBytes(-capacity);
-            _memory[slot] = LargeBuffers.Allocate((nuint)size);
-            _capacity[slot] = size;
-            _owner?.AddNativeBytes(size);
-        }
-
+            Enlarge(slot, size);
+        _freeCount--; // once it has its memory: an allocation that fails leaves the chunk free
         return true;
+    }
+
+    private void Enlarge(int slot, int size)
+    {
+        // Nothing in its place meanwhile: an allocation that fails must leave neither memory freed twice nor a size without it
+        (nint old, int capacity) = (_memory[slot], _capacity[slot]);
+        (_memory[slot], _capacity[slot], _managers[slot]) = (0, 0, null);
+        LargeBuffers.Free(old, (nuint)capacity);
+        _owner?.AddNativeBytes(-capacity);
+        RaceWindow.At(RaceWindow.ChunkAllocating);
+        _memory[slot] = LargeBuffers.Allocate((nuint)size);
+        _capacity[slot] = size;
+        _owner?.AddNativeBytes(size);
     }
 
     public void Return(int slot) => _free[_freeCount++] = slot;

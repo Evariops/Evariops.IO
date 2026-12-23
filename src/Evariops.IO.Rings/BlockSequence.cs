@@ -364,8 +364,8 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     /// </summary>
     private bool TryConsume(out bool hasBlock)
     {
-        if (Volatile.Read(ref _pumpError) is not null && Interlocked.Exchange(ref _pumpError, null) is { } error)
-            throw error;
+        if (Volatile.Read(ref _pumpError) is { } error)
+            throw error; // and at every call from now on: the window cannot be filled any more
         bool finished = _finished; // first: the ring publishes the last block before it sets _finished
         long head = _readyHead;
         if (head != Volatile.Read(ref _readyTail))
@@ -605,13 +605,15 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     {
         while (_outstanding < _depth && HasMoreRequests)
         {
-            if (!_file.TryAddUse(_ring.Index)) // counted until the read completes (RingThread.Accept for the other operations)
-                _file.ThrowDisposed();
-            int slot = -1;
-            if (!(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out slot))
-            {
-                _file.ReleaseUse(_ring.Index);
+            // What can fail comes first, and what is taken last: a failure leaves nothing taken, and the next call meets it again
+            if (!_scan && !_file.IsAligned(_offsets.Span[_nextIndex], _blockLength))
+                _file.ThrowMisaligned(_offsets.Span[_nextIndex], _blockLength);
+            if (!(_scanWindow ??= _file.Pool.RentScanWindow(_window + 1)).TryTake(_blockLength, out int slot))
                 break; // every chunk is in flight or still with the consumer: its next MoveNext refills
+            if (!_file.TryAddUse(_ring.Index)) // counted until the read completes (RingThread.Accept for the other operations)
+            {
+                _scanWindow.Return(slot);
+                _file.ThrowDisposed();
             }
 
             IoOp op = _ring.RentOp();
@@ -631,16 +633,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             }
             else
             {
-                long offset = _offsets.Span[_nextIndex++];
-                if (!_file.IsAligned(offset, _blockLength))
-                {
-                    _scanWindow!.Return(slot);
-                    _ring.Recycle(op);
-                    _file.ReleaseUse(_ring.Index);
-                    _file.ThrowMisaligned(offset, _blockLength);
-                }
-
-                op.Offset = offset;
+                op.Offset = _offsets.Span[_nextIndex++];
                 op.Length = _blockLength;
             }
 
