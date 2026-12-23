@@ -184,15 +184,15 @@ public sealed class FileTests : IDisposable
         if (Cached(view, 0, Size) != 0)
             return; // a file system that forgets nothing
 
-        using Source source = Source.TryOpen(path, null)!;
+        using Source source = Source.TryOpen(path, null, out _)!;
         source.ReadAhead(0, Count); // nothing was missing yet
         await Task.Delay(50);
         Assert.Equal(0, Cached(view, 0, Size));
         source.StartReadingAhead(65_536, Count);
         await Wire.Until(() => Cached(view, 65_536, Source.Ahead) == Source.Ahead, "Nothing was read ahead");
-        for (int at = 0; at < Count; at += 65_536)
-            source.ReadAhead(65_536 + at, Count - at);
-        await Wire.Until(() => Cached(view, 65_536, Count) == Count, "It does not go on");
+        for (int left = Count; left >= Source.Ahead; left -= 65_536)
+            source.ReadAhead(65_536 + Count - left, left);
+        await Wire.Until(() => Cached(view, 65_536, Count) == Count, "The end is asked for too late, or never"); // a MiB before it is needed
         Assert.Equal(0, Cached(view, 65_536 + Count, Size - Count - 65_536));
     }
 
@@ -447,6 +447,7 @@ public sealed class FileTests : IDisposable
         await using Served server = await StartFiles(async context =>
         {
             await Assert.ThrowsAsync<FileNotFoundException>(() => context.Response.SendFileAsync(path + "x"));
+            await Assert.ThrowsAsync<FileNotFoundException>(() => context.Response.SendFileAsync(_directory)); // it opens, and has a length
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => context.Response.SendFileAsync(path, 100_001, null));
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => context.Response.SendFileAsync(path, 1, 100_000));
             await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => context.Response.SendFileAsync(file, 100_001));

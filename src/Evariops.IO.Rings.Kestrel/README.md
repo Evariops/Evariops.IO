@@ -26,16 +26,17 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 
 | Response, connections | Requests/s | Median latency | CPU per request |
 |---|---|---|---|
-| 13 bytes, 1 | +44 % | −29 % | −78 % |
-| 13 bytes, 64 | +178 % | −65 % | −54 % |
-| JSON, 256 | +109 % | −50 % | −51 % |
-| 64 KiB, 32 | +227 % | −78 % | −68 % |
-| receive 1 MiB, 16 | +137 % | −55 % | −55 % |
-| 13 bytes over TLS, 64 | +92 % | −47 % | −39 % |
-| 13 bytes, the request ends on the thread pool, 64 | +21 % | −25 % | −16 % |
-| HTTP/2, 16 connections of 16 streams | level | level | +5 % |
+| 13 bytes, 1 | +32 % | −24 % | −77 % |
+| 13 bytes, 64 | +182 % | −68 % | −59 % |
+| 13 bytes after an `await` that suspends, 64 | +100 % | −56 % | −44 % |
+| JSON, 256 | +110 % | −50 % | −51 % |
+| 64 KiB, 32 | +231 % | −76 % | −66 % |
+| a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
+| receive 1 MiB, 16 | +281 % | −76 % | −74 % |
+| 13 bytes over TLS, 64 | +74 % | −49 % | −39 % |
+| HTTP/2, 16 connections of 16 streams | level | level | level |
 
-A connection that waits costs 2.9 KB, against 6.4 KB.
+A connection that waits costs 6.9 KB of the process, against 10.7 KB.
 [docs/rings/kestrel.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/kestrel.md) has every scenario, the
 sockets tuned for this load, where the rings do not win, how they work, and how to measure them on your machine.
 
@@ -77,8 +78,8 @@ app.UseStaticFiles();
 ```
 
 Static files, `Results.File` and `SendFileAsync` then leave from the system's cache without a copy, or are read by a ring into the
-very memory that is sent. On Linux, against Kestrel's sockets: 2.5 times the requests per second at 4 KiB, 3.6 times at 64 KiB, 1.6
-times at 1 MiB, and 55 to 77 % less CPU per request.
+very memory that is sent. On Linux, against Kestrel's sockets: 2.7 times the requests per second at 4 KiB, 4 times at 64 KiB, 2.2
+times at 1 MiB, and 55 to 74 % less CPU per request.
 
 For a file that many requests read, keep it open, and spare each of them the opening:
 
@@ -100,12 +101,12 @@ as with any server that sends without copying. Replace files by renaming, as dep
 Three things that this transport does not decide, and that pay with it:
 
 - **Read uploads with `Request.BodyReader`** rather than `Request.Body`: the bytes are read where the kernel wrote them. On bodies of
-  1 MiB, 22 % more requests per second and 40 % less CPU.
+  1 MiB, 16 % more requests per second and 32 % less CPU.
 - **Call `await Response.StartAsync()` before you write with `Response.BodyWriter`.** Until the response has started, Kestrel lends
-  memory of its own by 4 KiB, and copies it. For 64 KiB, 18 % more requests per second and 27 % less CPU.
+  memory of its own by 4 KiB, and copies it. For 64 KiB, at least a third more requests per second, and 37 % less CPU.
 - **Give the garbage collector a larger first generation**, if your requests allocate: the environment variable
-  `DOTNET_GCgen0size=0x4000000` (64 MB, in hexadecimal). On short JSON responses, 5 to 12 % more requests per second and a p99 lower
-  by 70 %, for 60 MB of memory.
+  `DOTNET_GCgen0size=0x4000000` (64 MB, in hexadecimal). On short JSON responses, 2 to 15 % more requests per second and a p99 lower
+  by 20 to 50 %, for 60 MB of memory.
 
 ## Settings
 

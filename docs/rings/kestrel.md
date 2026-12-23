@@ -63,8 +63,8 @@ above, sends the code of all its connections to the thread pool for a hundred ti
 other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
 code is being compiled.
 
-**A ring that code holds keeps no new connection waiting.** Another ring accepts in its place after 25 ms, and new connections go
-to the rings that are free. Those that already live on the held ring wait for the end of that code: a connection does not move.
+**A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
+rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
 
@@ -123,28 +123,32 @@ the mean, all that `h2load` gives.
 
 | Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
 |---|---|---|---|---|---|
-| 13 bytes, 1 connection | 19K · 46 µs · 121 µs · 88 µs | 28K (+44 %) | 33 µs (−29 %) | 68 µs (−41 %) | 18.5 µs (−78 %) |
-| 13 bytes, 16 | 121K · 109 µs · 4.2 ms · 11.6 µs | 386K (+233 %) | 32 µs (−70 %) | 99 µs (−98 %) | 5.0 µs (−58 %) |
-| 13 bytes, 64 | 151K · 337 µs · 7.3 ms · 9.6 µs | 412K (+178 %) | 117 µs (−65 %) | 235 µs (−97 %) | 4.5 µs (−54 %) |
-| 13 bytes, 256 | 168K · 1.3 ms · 6.5 ms · 9.6 µs | 357K (+91 %) | 669 µs (−49 %) | 1.2 ms (−71 %) | 5.5 µs (−41 %) |
-| 13 bytes, 1,024 | 110K · 8.4 ms · 16 ms · 17.4 µs | 294K (+176 %) | 1.6 ms (−78 %) | 4.9 ms (−71 %) | 5.9 µs (−68 %) |
-| 13 bytes, 256, by 16 in a pipeline | 1.27M · 1.7 ms · 5.7 ms · 1.5 µs | 2.07M (+70 %) | 1.0 ms (−42 %) | 3.6 ms (−24 %) | 0.9 µs (−41 %) |
-| JSON, 64 | 158K · 342 µs · 3.6 ms · 11.5 µs | 328K (+102 %) | 155 µs (−54 %) | 1.4 ms (−63 %) | 5.8 µs (−49 %) |
-| JSON, 256 | 164K · 1.4 ms · 4.0 ms · 11.3 µs | 351K (+109 %) | 652 µs (−50 %) | 1.9 ms (−62 %) | 5.3 µs (−51 %) |
-| 4 KiB, 64 | 140K · 394 µs · 3.4 ms · 13.4 µs | 311K (+125 %) | 191 µs (−53 %) | 311 µs (−91 %) | 6.4 µs (−54 %) |
-| 64 KiB, 32 | 41K · 671 µs · 4.6 ms · 40 µs | 138K (+227 %) | 148 µs (−78 %) | 311 µs (−94 %) | 13.3 µs (−68 %) |
-| 1 MiB, 16 | 4.9K · 3.1 ms · 6.7 ms · 392 µs | 5.4K (+15 %) | 2.8 ms (−11 %) | 9.0 ms (+36 %) | 364 µs (−11 %) |
-| 16 MiB, 4 | 210 · 18 ms · 32 ms · 9.1 ms | 372 (+72 %) | 11 ms (−38 %) | 19 ms (−40 %) | 5.3 ms (−40 %) |
-| receive 4 KiB, 64 | 132K · 431 µs · 2.8 ms · 13.7 µs | 329K (+150 %) | 154 µs (−63 %) | 1.1 ms (−62 %) | 5.8 µs (−58 %) |
-| receive 1 MiB, 16 | 3.5K · 3.9 ms · 12 ms · 492 µs | 8.2K (+137 %) | 1.7 ms (−55 %) | 3.1 ms (−70 %) | 222 µs (−55 %) |
-| `Task.Yield`, 1 | 20K · 46 µs · 110 µs · 80 µs | 20K (+5 %) | 42 µs (−11 %) | 125 µs (+12 %) | 71 µs (−12 %) |
-| `Task.Yield`, 64 | 144K · 387 µs · 3.9 ms · 11.6 µs | 172K (+21 %) | 274 µs (−25 %) | 4.1 ms (+6 %) | 10.2 µs (−16 %) |
-| `Task.Delay(1)`, 256 | 62K · 4.0 ms · 6.5 ms · 16.5 µs | 62K (level) | 4.0 ms (−1 %) | 6.3 ms (−3 %) | 11.7 µs (−29 %) |
-| 100 µs of computing, 64 | 17K · 3.8 ms · 7.9 ms · 118 µs | 18K (+10 %) | 3.4 ms (−10 %) | 6.1 ms (−18 %) | 108 µs (−9 %) |
-| a connection per request, 64 | 40K · 1.2 ms · 4.9 ms · 38 µs | 65K (+63 %) | 530 µs (−59 %) | 2.8 ms (−42 %) | 25 µs (−33 %) |
-| TLS, 64 | 112K · 497 µs · 4.5 ms · 14.4 µs | 228K (+92 %) | 237 µs (−47 %) | 2.5 ms (−45 %) | 8.6 µs (−39 %) |
-| HTTP/2, 16 of 16 streams | 357K · 660 µs · 660 µs · 4.3 µs | 359K (+1 %) | 657 µs (+2 %) | 657 µs (+2 %) | 4.5 µs (+5 %) |
-| HTTP/2, 64 of 1 stream | 101K · 586 µs · 586 µs · 15.6 µs | 160K (+52 %) | 382 µs (−32 %) | 382 µs (−32 %) | 12.1 µs (−22 %) |
+| 13 bytes, 1 connection | 22K · 41 µs · 126 µs · 79 µs | 29K (+32 %) | 31 µs (−24 %) | 86 µs (−54 %) | 17.8 µs (−77 %) |
+| 13 bytes, 16 | 117K · 111 µs · 4.2 ms · 11.5 µs | 431K (+280 %) | 28 µs (−74 %) | 314 µs (−93 %) | 4.3 µs (−62 %) |
+| 13 bytes, 64 | 178K · 302 µs · 4.2 ms · 9.3 µs | 507K (+182 %) | 95 µs (−68 %) | 182 µs (−96 %) | 3.8 µs (−59 %) |
+| 13 bytes, 256 | 213K · 1.0 ms · 3.5 ms · 8.7 µs | 488K (+132 %) | 447 µs (−57 %) | 651 µs (−81 %) | 3.9 µs (−57 %) |
+| 13 bytes, 1,024 | 212K · 4.2 ms · 7.9 ms · 8.9 µs | 381K (+76 %) | 1.9 ms (−55 %) | 3.4 ms (−57 %) | 4.9 µs (−45 %) |
+| 13 bytes, 256, by 16 in a pipeline | 1.72M · 1.3 ms · 3.4 ms · 1.1 µs | 2.88M (+67 %) | 860 µs (−36 %) | not known | 0.7 µs (−39 %) |
+| JSON, 64 | 170K · 313 µs · 4.2 ms · 10.0 µs | 369K (+120 %) | 131 µs (−59 %) | 1.2 ms (−70 %) | 5.2 µs (−48 %) |
+| JSON, 256 | 197K · 1.1 ms · 3.8 ms · 9.4 µs | 420K (+110 %) | 558 µs (−50 %) | 980 µs (−74 %) | 4.6 µs (−51 %) |
+| 4 KiB, 64 | 133K · 430 µs · 4.2 ms · 12.2 µs | 382K (+190 %) | 146 µs (−66 %) | 475 µs (−89 %) | 5.0 µs (−59 %) |
+| 64 KiB, 32 | 51K · 547 µs · 4.1 ms · 34 µs | 168K (+231 %) | 135 µs (−76 %) | 273 µs (−94 %) | 11.1 µs (−66 %) |
+| 1 MiB, 16 | 5.4K · 2.7 ms · 7.8 ms · 343 µs | 6.7K (+28 %) | 2.1 ms (−23 %) | 13 ms (+63 %) | 296 µs (−17 %) |
+| 16 MiB, 4 | 260 · 14 ms · 36 ms · 6.9 ms | 412 (+56 %) | 9.0 ms (−34 %) | 23 ms (−34 %) | 4.8 ms (−30 %) |
+| file of 4 KiB, 64 | 75K · 747 µs · 2.3 ms · 25 µs | 201K (+168 %) | 259 µs (−65 %) | 2.3 ms (+22 %) | 9.7 µs (−61 %) |
+| file of 64 KiB, 32 | 34K · 846 µs · 3.1 ms · 54 µs | 136K (+303 %) | 222 µs (−74 %) | 1.5 ms (−55 %) | 14.4 µs (−74 %) |
+| file of 1 MiB, 16 | 2.9K · 5.3 ms · 12 ms · 671 µs | 6.4K (+123 %) | 2.5 ms (−52 %) | 3.6 ms (−70 %) | 308 µs (−55 %) |
+| receive 4 KiB, 64 | 134K · 418 µs · 3.3 ms · 13.8 µs | 338K (+154 %) | 149 µs (−65 %) | 2.4 ms (−25 %) | 5.5 µs (−60 %) |
+| receive 1 MiB, 16 | 3.0K · 4.8 ms · 12 ms · 615 µs | 11K (+281 %) | 1.2 ms (−76 %) | 2.7 ms (−78 %) | 162 µs (−74 %) |
+| receive 1 MiB with `BodyReader`, 16 | 3.8K · 3.7 ms · 11 ms · 468 µs | 13K (+247 %) | 800 µs (−79 %) | 2.3 ms (−79 %) | 111 µs (−77 %) |
+| `Task.Yield`, 1 | 21K · 44 µs · 99 µs · 86 µs | 28K (+29 %) | 33 µs (−25 %) | 65 µs (−37 %) | 19.1 µs (−77 %) |
+| `Task.Yield`, 64 | 147K · 374 µs · 3.9 ms · 11.8 µs | 297K (+100 %) | 161 µs (−56 %) | 2.5 ms (−41 %) | 6.3 µs (−44 %) |
+| `Task.Delay(1)`, 256 | 62K · 4.0 ms · 6.1 ms · 13.8 µs | 62K (−1 %) | 4.0 ms (level) | 6.0 ms (−1 %) | 9.0 µs (−41 %) |
+| 100 µs of computing, 64 | 17K · 3.4 ms · 15 ms · 115 µs | 19K (+10 %) | 3.2 ms (−7 %) | 6.1 ms (−58 %) | 106 µs (−7 %) |
+| a connection per request, 64 | 40K · 1.2 ms · 5.2 ms · 38 µs | 74K (+72 %) | 464 µs (−61 %) | 2.6 ms (−51 %) | 24 µs (−36 %) |
+| TLS, 64 | 118K · 442 µs · 3.7 ms · 14.5 µs | 204K (+74 %) | 227 µs (−49 %) | 3.9 ms (−3 %) | 9.4 µs (−39 %) |
+| HTTP/2, 16 of 16 streams | 375K · 627 µs · 627 µs · 4.9 µs | 389K (+4 %) | 610 µs (−3 %) | 610 µs (−3 %) | 4.7 µs (−1 %) |
+| HTTP/2, 64 of 1 stream | 113K · 522 µs · 522 µs · 14.4 µs | 155K (+38 %) | 395 µs (−24 %) | 395 µs (−24 %) | 12.2 µs (−17 %) |
 
 Two other ways to serve the same load, against the same sockets. *Tuned*: `UnsafePreferInlineScheduling`, completions
 inline and two epoll threads, the most Kestrel's sockets offer for short requests; code that blocks then stops the other
@@ -152,56 +156,65 @@ connections, and it allocates 145 bytes per request. *Always on the pool*: the r
 
 | | Sockets, tuned: req/s | CPU | Rings, always on the pool: req/s | CPU |
 |---|---|---|---|---|
-| 13 bytes, 1 connection | +41 % | −76 % | +6 % | −18 % |
-| 13 bytes, 16 | +98 % | −29 % | +15 % | +21 % |
-| 13 bytes, 64 | +53 % | −12 % | +39 % | −10 % |
-| 13 bytes, 256 | +18 % | +0 % | +54 % | −29 % |
-| 13 bytes, 1,024 | +7 % | −6 % | +102 % | −54 % |
-| 13 bytes, 256, by 16 in a pipeline | −77 % | +337 % | +13 % | −8 % |
-| JSON, 64 | −17 % | +28 % | +15 % | −15 % |
-| JSON, 256 | −26 % | +39 % | +51 % | −36 % |
-| 4 KiB, 64 | +6 % | +0 % | +7 % | −15 % |
-| 64 KiB, 32 | +62 % | −25 % | +108 % | −52 % |
-| 1 MiB, 16 | −3 % | +4 % | +18 % | −12 % |
-| 16 MiB, 4 | +2 % | −2 % | +75 % | −42 % |
-| receive 4 KiB, 64 | −5 % | +16 % | +36 % | −30 % |
-| receive 1 MiB, 16 | −18 % | +36 % | +163 % | −60 % |
-| `Task.Yield`, 1 | +6 % | −4 % | +13 % | −14 % |
-| `Task.Yield`, 64 | −10 % | +11 % | +23 % | −14 % |
-| `Task.Delay(1)`, 256 | −0 % | +7 % | −1 % | −24 % |
-| 100 µs of computing, 64 | −2 % | +3 % | +8 % | −6 % |
-| a connection per request, 64 | −0 % | +9 % | +77 % | −36 % |
-| TLS, 64 | +3 % | +7 % | +44 % | −19 % |
-| HTTP/2, 16 of 16 streams | −45 % | +135 % | −3 % | +7 % |
-| HTTP/2, 64 of 1 stream | −10 % | +33 % | +71 % | −32 % |
+| 13 bytes, 1 connection | +34 % | −76 % | +11 % | −20 % |
+| 13 bytes, 16 | +133 % | −37 % | +34 % | +10 % |
+| 13 bytes, 64 | +66 % | −30 % | +14 % | −7 % |
+| 13 bytes, 256 | +24 % | −16 % | +35 % | −31 % |
+| 13 bytes, 1,024 | +4 % | −6 % | +45 % | −34 % |
+| 13 bytes, 256, by 16 in a pipeline | −74 % | +291 % | +9 % | −7 % |
+| JSON, 64 | +8 % | +4 % | +28 % | −16 % |
+| JSON, 256 | −18 % | +26 % | +42 % | −31 % |
+| 4 KiB, 64 | +50 % | −20 % | +40 % | −21 % |
+| 64 KiB, 32 | +78 % | −33 % | +102 % | −46 % |
+| 1 MiB, 16 | +7 % | −2 % | +25 % | −15 % |
+| 16 MiB, 4 | +18 % | −11 % | +64 % | −34 % |
+| file of 4 KiB, 64 | −23 % | +24 % | +95 % | −51 % |
+| file of 64 KiB, 32 | −33 % | +56 % | +177 % | −64 % |
+| file of 1 MiB, 16 | −42 % | +76 % | +119 % | −54 % |
+| receive 4 KiB, 64 | −7 % | +17 % | +41 % | −30 % |
+| receive 1 MiB, 16 | −14 % | +24 % | +239 % | −71 % |
+| receive 1 MiB with `BodyReader`, 16 | −19 % | +37 % | +233 % | −71 % |
+| `Task.Yield`, 1 | +2 % | −13 % | +14 % | −32 % |
+| `Task.Yield`, 64 | −14 % | +22 % | +27 % | −22 % |
+| `Task.Delay(1)`, 256 | −1 % | −1 % | −1 % | −34 % |
+| 100 µs of computing, 64 | −1 % | +2 % | level | +1 % |
+| a connection per request, 64 | +12 % | level | +91 % | −39 % |
+| TLS, 64 | +21 % | −8 % | +44 % | −21 % |
+| HTTP/2, 16 of 16 streams | −43 % | +94 % | +4 % | +1 % |
+| HTTP/2, 64 of 1 stream | −17 % | +39 % | +69 % | −31 % |
 
-Allocations, collections and memory, sockets first. A connection that waits costs 2.9 KB, against 6.4 KB (5,000 of them, one
-request made on each).
+Allocations, collections and memory, sockets first. A connection that waits costs 6.9 KB, against 10.7 KB (5,000 of them,
+one request made on each, on a server just started; one that served a load before reuses memory, and shows less). Of the 6.9 KB, 5.7
+are there before the first request, and most of them are Kestrel's own.
 
 | | Allocated per request: sockets, rings | Pauses per 1,000 requests | Memory |
 |---|---|---|---|
-| 13 bytes, 1 connection | 1 B, 0 B | 0, 0 µs | 44, 46 MB |
-| 13 bytes, 16 | 1 B, 0 B | 0, 0 µs | 50, 49 MB |
-| 13 bytes, 64 | 3 B, 2 B | 0, 1 µs | 51, 50 MB |
-| 13 bytes, 256 | 9 B, 7 B | 5, 0 µs | 56, 63 MB |
-| 13 bytes, 1,024 | 53 B, 16 B | 36, 5 µs | 78, 80 MB |
-| 13 bytes, 256, by 16 in a pipeline | 1 B, 1 B | 0, 0 µs | 74, 70 MB |
-| JSON, 64 | 82 B, 84 B | 10, 17 µs | 78, 62 MB |
-| JSON, 256 | 89 B, 87 B | 32, 13 µs | 80, 87 MB |
-| 4 KiB, 64 | 3 B, 13 B | 0, 2 µs | 76, 88 MB |
-| 64 KiB, 32 | 1,306 B, 1 B | 356, 0 µs | 66, 89 MB |
-| 1 MiB, 16 | 7,251 B, 472 B | 1276, 0 µs | 84, 95 MB |
-| 16 MiB, 4 | 627,266 B, 187,673 B | 39671, 17330 µs | 154, 128 MB |
-| receive 4 KiB, 64 | 123 B, 134 B | 10, 28 µs | 155, 111 MB |
-| receive 1 MiB, 16 | 767 B, 311 B | 169, 107 µs | 71, 78 MB |
-| `Task.Yield`, 1 | 178 B, 285 B | 17, 71 µs | 87, 77 MB |
-| `Task.Yield`, 64 | 300 B, 318 B | 50, 69 µs | 77, 79 MB |
-| `Task.Delay(1)`, 256 | 504 B, 506 B | 81, 102 µs | 98, 107 MB |
-| 100 µs of computing, 64 | 23 B, 15 B | 0, 0 µs | 99, 97 MB |
-| a connection per request, 64 | 10,786 B, 6,721 B | 868, 742 µs | 83, 97 MB |
-| TLS, 64 | 5 B, 100 B | 0, 13 µs | 111, 110 MB |
-| HTTP/2, 16 of 16 streams | 8 B, 8 B | 0, 0 µs | 116, 122 MB |
-| HTTP/2, 64 of 1 stream | 84 B, 89 B | 12, 12 µs | 128, 132 MB |
+| 13 bytes, 1 connection | 1 B, 0 B | 0, 0 µs | 45, 48 MB |
+| 13 bytes, 16 | 1 B, 0 B | 0, 0 µs | 50, 51 MB |
+| 13 bytes, 64 | 2 B, 1 B | 0, 0 µs | 52, 51 MB |
+| 13 bytes, 256 | 7 B, 6 B | 4, 3 µs | 51, 60 MB |
+| 13 bytes, 1,024 | 27 B, 15 B | 0, 7 µs | 87, 84 MB |
+| 13 bytes, 256, by 16 in a pipeline | 1 B, 1 B | 0, 0 µs | 104, 90 MB |
+| JSON, 64 | 82 B, 82 B | 5, 13 µs | 101, 79 MB |
+| JSON, 256 | 88 B, 88 B | 9, 9 µs | 96, 85 MB |
+| 4 KiB, 64 | 3 B, 13 B | 0, 2 µs | 96, 82 MB |
+| 64 KiB, 32 | 1,354 B, 1 B | 269, 0 µs | 62, 83 MB |
+| 1 MiB, 16 | 7,274 B, 303 B | 1446, 26 µs | 71, 97 MB |
+| 16 MiB, 4 | 636,573 B, 109,826 B | 51541, 4502 µs | 159, 135 MB |
+| file of 4 KiB, 64 | 17,869 B, 182 B | 1446, 58 µs | 146, 124 MB |
+| file of 64 KiB, 32 | 2,658 B, 265 B | 306, 54 µs | 150, 126 MB |
+| file of 1 MiB, 16 | 18,419 B, 276 B | 1701, 121 µs | 158, 128 MB |
+| receive 4 KiB, 64 | 123 B, 129 B | 23, 24 µs | 161, 130 MB |
+| receive 1 MiB, 16 | 856 B, 1,592 B | 0, 233 µs | 162, 146 MB |
+| receive 1 MiB with `BodyReader`, 16 | 688 B, 1,635 B | 0, 147 µs | 172, 149 MB |
+| `Task.Yield`, 1 | 227 B, 216 B | 14, 31 µs | 171, 145 MB |
+| `Task.Yield`, 64 | 347 B, 346 B | 55, 91 µs | 157, 143 MB |
+| `Task.Delay(1)`, 256 | 552 B, 697 B | 78, 92 µs | 188, 151 MB |
+| 100 µs of computing, 64 | 22 B, 15 B | 0, 0 µs | 193, 152 MB |
+| a connection per request, 64 | 10,810 B, 6,760 B | 761, 569 µs | 174, 156 MB |
+| TLS, 64 | 5 B, 100 B | 0, 9 µs | 189, 160 MB |
+| HTTP/2, 16 of 16 streams | 7 B, 7 B | 0, 0 µs | 189, 167 MB |
+| HTTP/2, 64 of 1 stream | 83 B, 89 B | 4, 13 µs | 198, 181 MB |
 
 These figures come from a virtual machine (4 processors of a Xeon at 2.3 GHz, kernel 6.18), the server on two of them and the
 load on the two others, through the loopback: they measure the software, without a network card, its interrupts or its
@@ -210,13 +223,15 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 
 ## Where it does not win
 
-- **HTTP/2 with many streams on few connections**: level, for 5 % more CPU. The work is in Kestrel's streams, on the thread pool.
-- **A request that ends on the thread pool** (after an `await` that suspends): 5 to 21 % more requests, not twice as many, and a
-  p99 6 to 12 % higher. With one connection it allocates 100 bytes more per request.
-- **Large responses of 1 MiB**: 15 % more, with a p99 that was 36 % above in this campaign and 30 % below in the one before.
+- **HTTP/2 with many streams on few connections**: level. The work is in Kestrel's streams, on the thread pool.
+- **Large responses of 1 MiB from memory** gain the least of all sizes, 28 %. Their p99 comes from a few requests and says little: 63 % above in
+  this campaign, level or below in five runs made after it, where the median and the p90 were 10 to 30 % lower each time.
 - **Code that computes** (100 µs per request) gains what the transport cost: 10 %.
-- **Memory while serving**: up to 23 MB more, the buffers the rings lend (16 MiB per ring at most, kept once allocated).
-- **`ResumeOnThreadPool` with few connections**: 16 connections cost 21 % more CPU per request than on the sockets, for 15 % more
+- **A timer, or a server that is waited for**: the wait decides the rate. What is gained is CPU: 41 % less with `Task.Delay(1)`.
+- **Memory while serving**: up to 26 MB more, the buffers the rings lend (16 MiB per ring at most, kept once allocated); less in most rows.
+- **Allocations of a request that waits often** (a body received in many pieces): 1.6 KB for 1 MiB received, against 0.9 KB. Coming
+  back to the ring costs an object per wait.
+- **`ResumeOnThreadPool` with few connections**: 16 connections cost 10 % more CPU per request than on the sockets, for 34 % more
   requests.
 
 ## Measured and dropped
@@ -225,6 +240,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 |---|---|
 | Resuming requests on their ring with the context of the code that lives there (`RingPool.Run`) | A request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. Hence [a context of their own](#where-a-request-runs), under which the ring goes on. |
 | Learning of the end of a wait through an `eventfd` registered on the ring, rather than with a second thread | The kernel (6.18) signals it up to 20 ms late: 50 requests per second served during a wait, not 11,000. |
+| Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
+| Sending a response from the application's own memory, without the copy to the connection's | At most level for 64 KiB: the copy leaves the bytes in the processor's cache, where the kernel finds them. |
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
 | Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |
 | Asking the kernel which pages of a file are cached (`cachestat`) | Refused to who does not own the file, as most services do not own what they serve. |

@@ -176,12 +176,19 @@ namespace Evariops.IO.Rings.Kestrel
             _isOurs = true;
         }
 
-        /// <summary>Null when it cannot be opened: whoever asked says why better.</summary>
+        /// <summary>Null when it cannot be opened, or is no file (a directory opens): whoever asked says why better.</summary>
         [SupportedOSPlatform("linux")]
-        public static Source? TryOpen(string path, RingPool? pool)
+        public static Source? TryOpen(string path, RingPool? pool, out long length)
         {
+            length = -1;
             int descriptor = Linux.open(path, Linux.O_RDONLY | Linux.O_CLOEXEC, 0);
-            return descriptor < 0 ? null : new Source(new SafeFileHandle(descriptor, ownsHandle: true), path, pool);
+            if (descriptor < 0)
+                return null;
+            length = Linux.FileLength(descriptor);
+            if (length >= 0)
+                return new Source(new SafeFileHandle(descriptor, ownsHandle: true), path, pool);
+            Linux.close(descriptor);
+            return null;
         }
 
         /// <summary>What the system is asked to read before it is needed. Twice as much brought no more, and half as much less.</summary>
@@ -211,8 +218,8 @@ namespace Evariops.IO.Rings.Kestrel
             if (_askedTo == 0)
                 return;
             long to = offset + Math.Min(count, Ahead), from = Math.Max(offset, _askedTo);
-            if (to - from < Math.Min(Ahead / 2, count))
-                return; // enough of it is on its way
+            if (to <= from || (to - from < Ahead / 2 && to < offset + count))
+                return; // enough of it is on its way, or all
             _askedTo = to;
             bool held = false;
             Handle.DangerousAddRef(ref held);
@@ -258,19 +265,9 @@ namespace Evariops.IO.Rings.Kestrel
 
         public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default)
         {
-            if (Source.TryOpen(path, pool) is not { } source)
+            if (Source.TryOpen(path, pool, out long length) is not { } source)
                 return body.SendFileAsync(path, offset, count, cancellationToken);
-            long length = -1;
-            try
-            {
-                length = RandomAccess.GetLength(source.Handle);
-            }
-            catch (Exception e) when (e is IOException or NotSupportedException or UnauthorizedAccessException)
-            {
-                // Not a file with a length: the server's way
-            }
-
-            if (length < 0 || offset < 0 || offset > length || count < 0 || count > length - offset)
+            if (offset < 0 || offset > length || count < 0 || count > length - offset)
             {
                 source.Dispose();
                 return body.SendFileAsync(path, offset, count, cancellationToken); // it says what is wrong

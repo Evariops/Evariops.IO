@@ -82,7 +82,9 @@ internal struct IoVec
 internal struct statx_t
 {
     [FieldOffset(0)] public uint stx_mask;
+    [FieldOffset(28)] public ushort stx_mode;
     [FieldOffset(32)] public ulong stx_ino;
+    [FieldOffset(40)] public ulong stx_size;
     [FieldOffset(136)] public uint stx_dev_major;
     [FieldOffset(140)] public uint stx_dev_minor;
     [FieldOffset(152)] public uint stx_dio_mem_align;
@@ -407,7 +409,17 @@ internal static class Linux
 
     public const int AT_EMPTY_PATH = 0x1000;
     public const uint STATX_DIOALIGN = 0x2000;
+    public const uint STATX_TYPE = 0x1;
     public const uint STATX_INO = 0x100;
+    public const uint STATX_SIZE = 0x200;
+
+    /// <summary>The length of an open file, or -1 for what is not one (a directory, a pipe, a device).</summary>
+    public static long FileLength(int fd)
+    {
+        const int S_IFMT = 0xF000, S_IFREG = 0x8000;
+        statx_t stat = default;
+        return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_SIZE, ref stat) == 0 && (stat.stx_mode & S_IFMT) == S_IFREG ? (long)stat.stx_size : -1;
+    }
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
