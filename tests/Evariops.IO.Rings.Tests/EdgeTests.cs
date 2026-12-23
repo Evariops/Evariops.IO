@@ -1413,6 +1413,13 @@ public sealed class EdgeTests : IAsyncLifetime
 
         async Task Flow()
         {
+            Thread starting = Thread.CurrentThread; // left first: reads that complete before they are awaited need no drainer
+            do
+            {
+                await file.ReadAsync(0, memory.Memory).ConfigureAwait(false);
+            }
+            while (ReferenceEquals(Thread.CurrentThread, starting));
+
             for (int i = 0; i < 4; i++)
                 await file.ReadAsync(i * 4096L, memory.Memory).ConfigureAwait(false);
             done.SetResult();
@@ -1432,6 +1439,7 @@ public sealed class EdgeTests : IAsyncLifetime
         var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool stop = false;
         Task? served = null;
+        var reader = new Thread(() => served = Reads(int.MaxValue));
         try
         {
             using (new StarvedThreadPool())
@@ -1440,14 +1448,13 @@ public sealed class EdgeTests : IAsyncLifetime
                 starter.Start();
                 starter.Join();
                 Assert.True(blocked.Wait(Eventually.Guard), "no drainer ran the code that blocks");
-                starter = new Thread(() => served = Reads(int.MaxValue));
-                starter.Start();
-                starter.Join();
+                reader.Start(); // not joined yet: it reads on for as long as its reads complete before they are awaited
                 Thread.Sleep(500); // another drainer serves this one
             }
 
             await Task.Delay(300); // and leaves, the pool being fine
             Volatile.Write(ref stop, true);
+            Assert.True(reader.Join(Eventually.Guard), "the reads did not stop");
             await served!.WaitAsync(Eventually.Guard);
             var clock = System.Diagnostics.Stopwatch.StartNew();
             await Task.Run(() => Reads(60)).WaitAsync(Eventually.Guard);
@@ -1462,7 +1469,14 @@ public sealed class EdgeTests : IAsyncLifetime
 
         async Task Blocks()
         {
-            await file.ReadAsync(0, memory.Memory[..4096]).ConfigureAwait(false);
+            // A read that completed before it was awaited goes on here: this thread would block, and the test that joins it
+            Thread starting = Thread.CurrentThread;
+            do
+            {
+                await file.ReadAsync(0, memory.Memory[..4096]).ConfigureAwait(false);
+            }
+            while (ReferenceEquals(Thread.CurrentThread, starting));
+
             blocked.Set();
             release.Wait();
             free.SetResult();
