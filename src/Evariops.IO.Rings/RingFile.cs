@@ -39,7 +39,7 @@ public sealed class RingFile : IDisposable
     /// <summary>The value of <see cref="Handle"/> (a descriptor on Linux), as the engines take it.</summary>
     private readonly nint _handle;
     internal readonly long AlignmentMask;
-    private readonly RingPool? _pool;
+    private RingPool? _pool; // the shared one is bound at the first use (Pool)
 
     // Windows: one file object per ring (ReOpenFile), opened lazily by the ring itself. Writes issued through a single
     // file object from several threads serialize in the kernel (measured: 235K vs 338K random 4K writes on
@@ -262,7 +262,17 @@ public sealed class RingFile : IDisposable
     public int Alignment { get; }
 
     /// <summary>The pool that runs this file's operations.</summary>
-    internal RingPool Pool => _pool ?? RingPool.Shared;
+    internal RingPool Pool => Volatile.Read(ref _pool) ?? BindShared();
+
+    // Once: a file keeps, per ring of its pool, a handle, a count and a place in that ring's table of files. Asked for at
+    // each use, the shared pool could be another one after RingPool.Shared was disposed: the file then used the places it
+    // had in the rings of the first, and read whatever file held them in the rings of the second.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingPool BindShared()
+    {
+        RingPool shared = RingPool.Shared;
+        return Interlocked.CompareExchange(ref _pool, shared, null) ?? shared;
+    }
 
     /// <summary>The file's length, in bytes.</summary>
     public long Length => RandomAccess.GetLength(Handle);

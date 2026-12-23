@@ -452,6 +452,24 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // DisposeAsync waited for every operation in flight, and nothing cancelled them: one read on a device that does not
     // answer held it for ever. It now waits a second, then cancels what is in flight and fails what waits.
+    // A file opened on the shared pool asked for it at each use. Once RingPool.Shared was disposed, that was another pool,
+    // and the file used there the places it had in the tables of the first one's rings: it read the bytes of the file that
+    // held them (1,696 reads of 2,560), or ended the process when it closed.
+    [Fact]
+    public async Task A_file_opened_on_the_shared_pool_does_not_move_to_the_next_one()
+    {
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using RingFile before = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read);
+        Assert.Equal(4096, await before.ReadAsync(4096, memory.Memory));
+        await RingPool.Shared.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await before.ReadAsync(4096, memory.Memory));
+
+        using RingFile after = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read); // a new shared pool
+        Assert.Equal(4096, await after.ReadAsync(2 * 4096, memory.Memory));
+        Assert.Equal(2, memory.Memory.Span[0]);
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () => await before.ReadAsync(4096, memory.Memory));
+    }
+
     [Fact]
     public async Task Disposing_a_pool_ends_a_read_on_a_hung_device()
     {
