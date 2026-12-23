@@ -182,18 +182,29 @@ internal sealed partial class ThreadEngine
 
         private static int Free(long state) => (int)(state >> 32);
 
-        public static void Enqueue(Submissions queue, Work work)
+        /// <summary>
+        /// A ring's batch: one change of the counts and one wake-up for all of it. One per operation, the workers woken for
+        /// the first ones fought the ring for the counts while it queued the others.
+        /// </summary>
+        public static void Enqueue(Submissions queue, List<Work> batch)
         {
-            queue.Publish(work);
-            long state = Interlocked.Increment(ref State); // one more unclaimed item, once it is published: a claim always finds one
+            foreach (Work work in batch)
+                queue.Publish(work);
+            long state = Interlocked.Add(ref State, batch.Count); // more unclaimed items, once they are published: a claim always finds one
             if (Volatile.Read(ref s_waiters) > 0)
-                FutexWake(s_state, 1);
+                FutexWake(s_state, batch.Count);
 
             // A worker between two items (its result just handed over) takes the next one itself. Counting only the
             // waiting workers, the ring started a thread for nothing (and allocated it) whenever its caller issued
             // operations one after the other: each one found the worker on its way back.
-            if (Unclaimed(state) > Free(state) && Volatile.Read(ref s_threads) < MaxThreads && !Start())
-                RunHere();
+            for (int missing = Unclaimed(state) - Free(state); missing > 0 && Volatile.Read(ref s_threads) < MaxThreads; missing--)
+            {
+                if (!Start())
+                {
+                    RunHere();
+                    return;
+                }
+            }
         }
 
         /// <summary>Worker thread: its item is done (before the result is handed over: the ring may queue the next one at once).</summary>
