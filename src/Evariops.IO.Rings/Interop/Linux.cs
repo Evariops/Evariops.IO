@@ -349,6 +349,7 @@ internal static class Linux
 
     public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 0x10000 : 0x4000; // x64 or arm64 (RingEngine.SupportsLinuxArchitecture)
 
+    public const int POSIX_FADV_WILLNEED = 3;
     public const int POSIX_FADV_DONTNEED = 4;
     public const int FALLOC_FL_KEEP_SIZE = 1;
     public const int FALLOC_FL_WRITE_ZEROES = 0x80; // Linux 6.17 (ext4), 7.3 (XFS): written, zeroed extents

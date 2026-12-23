@@ -42,10 +42,12 @@ namespace Evariops.IO.Rings.Kestrel
             RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context) : null;
             while (count > 0)
             {
-                int length = (int)Math.Min(count, Piece);
-                if (output is not null && OperatingSystem.IsLinux() && length >= WorthSending && SystemCache.Holds(source.Handle, ref source.Identity, offset, length))
+                int length = 0;
+                if (output is not null && OperatingSystem.IsLinux() && count >= WorthSending)
+                    length = SystemCache.HeldFrom(source.Handle, ref source.Identity, offset, (int)Math.Min(count, Piece));
+                if (length >= WorthSending && OperatingSystem.IsLinux())
                 {
-                    if (!output.TryWriteFile(writer, source.Handle, offset, length))
+                    if (!output!.TryWriteFile(writer, source.Handle, offset, length))
                     {
                         output = null;
                         continue;
@@ -53,11 +55,13 @@ namespace Evariops.IO.Rings.Kestrel
                 }
                 else
                 {
-                    length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), isLast: count <= ReadSize, cancellationToken);
+                    length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), count, cancellationToken);
                 }
 
                 offset += length;
                 count -= length;
+                if (OperatingSystem.IsLinux())
+                    source.ReadAhead(offset, count);
                 FlushResult flushed = await writer.FlushAsync(cancellationToken);
                 if (flushed.IsCompleted)
                     return; // the peer is gone
@@ -75,7 +79,7 @@ namespace Evariops.IO.Rings.Kestrel
                 ? (context.Features.Get<IRingConnectionFeature>() as RingConnection)?.Direct
                 : null;
 
-        private static ValueTask<int> Read(PipeWriter writer, Source source, long offset, int length, bool isLast, CancellationToken cancellationToken)
+        private static ValueTask<int> Read(PipeWriter writer, Source source, long offset, int length, long left, CancellationToken cancellationToken)
         {
             // A file that bypasses the cache is read by whole sectors: into a block of its own, which begins on a page
             int alignment = source.Alignment;
@@ -92,9 +96,11 @@ namespace Evariops.IO.Rings.Kestrel
 
                 if (read == 0)
                     return ValueTask.FromException<int>(Shorter(source));
+                if (OperatingSystem.IsLinux())
+                    source.StartReadingAhead(offset + length, left - length);
             }
 
-            return Wait(writer, source, memory, offset, length, isLast, cancellationToken);
+            return Wait(writer, source, memory, offset, length, isLast: length == left, cancellationToken);
         }
 
         private static async ValueTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, bool isLast, CancellationToken cancellationToken)
@@ -176,6 +182,49 @@ namespace Evariops.IO.Rings.Kestrel
         {
             int descriptor = Linux.open(path, Linux.O_RDONLY | Linux.O_CLOEXEC, 0);
             return descriptor < 0 ? null : new Source(new SafeFileHandle(descriptor, ownsHandle: true), path, pool);
+        }
+
+        /// <summary>What the system is asked to read before it is needed. Twice as much brought no more, and half as much less.</summary>
+        internal const int Ahead = 1024 * 1024;
+
+        private const int Request = 128 * 1024;
+
+        /// <summary>Up to where it was asked; 0 as long as everything was cached.</summary>
+        private long _askedTo;
+
+        /// <summary>
+        /// A disk is to be waited for: what the response needs next is asked for meanwhile. The system reads ahead by itself,
+        /// by 128 KiB: a disk that takes a while to answer then sends no faster than that much at a time.
+        /// </summary>
+        [SupportedOSPlatform("linux")]
+        public void StartReadingAhead(long offset, long count)
+        {
+            if (_askedTo < offset)
+                _askedTo = offset;
+            ReadAhead(offset, count);
+        }
+
+        /// <summary>Goes on so once it started: never past what the response sends.</summary>
+        [SupportedOSPlatform("linux")]
+        public void ReadAhead(long offset, long count)
+        {
+            if (_askedTo == 0)
+                return;
+            long to = offset + Math.Min(count, Ahead), from = Math.Max(offset, _askedTo);
+            if (to - from < Math.Min(Ahead / 2, count))
+                return; // enough of it is on its way
+            _askedTo = to;
+            bool held = false;
+            Handle.DangerousAddRef(ref held);
+
+            // Never on a ring's thread: the call reads where the file's bytes are, and may wait for the disk
+            ThreadPool.UnsafeQueueUserWorkItem(static asked =>
+            {
+                // The kernel cuts each request to what the disk takes at once, which may be no more than that
+                for (long at = asked.from; at < asked.to; at += Request)
+                    Linux.posix_fadvise((int)asked.Handle.DangerousGetHandle(), at, Math.Min(Request, asked.to - at), Linux.POSIX_FADV_WILLNEED);
+                asked.Handle.DangerousRelease();
+            }, (Handle, from, to), preferLocal: false);
         }
 
         /// <summary>What reads it when a disk is to be waited for.</summary>

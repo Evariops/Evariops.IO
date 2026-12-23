@@ -49,20 +49,63 @@ costs is then a small part of it. HTTP/3 is not concerned: it does not go throug
 
 ## Your code on a ring
 
-By default a request begins on the thread of a ring, which serves other connections too. Code that blocks there
-(`Thread.Sleep`, `.Result`, a synchronous database call) or computes for long holds them, once: the ring then hands its
-requests to the thread pool for a hundred times as long as it was held. An `await` in a request goes on where any `await`
-of ASP.NET Core does, without a synchronization context, so blocking on an async method ends as it does elsewhere.
+By default a request begins on the thread of a ring, which serves other connections too, and comes back there after each
+`await`. Write it as for any ASP.NET Core application. What the ring does with code that keeps its thread:
 
-**With one exception, which freezes the connections of the ring for good**: blocking (`.Result`, `.Wait()`) on code that reads or
-writes a file through the *same* `RingPool`. Only the ring that is held could complete it. Always await such code, as
-Evariops.IO.Rings asks everywhere, or set the option below, with which this cannot happen.
+- **Code that waits for a lock or a task** (`.Result`, `.Wait()`, a contended `lock`, a `SemaphoreSlim`): the ring goes on serving
+  the others from inside the wait, and what the request waits for runs elsewhere. Blocking on an async method ends, as in any
+  ASP.NET Core application, even when that method reads a file through the same `RingPool`.
+- **Code that computes for long, or blocks without the runtime knowing** (`Thread.Sleep`, a synchronous call to a database):
+  the connections of that ring wait, once, and new ones go to the other rings.
+
+After either, the ring hands its requests to the thread pool for a hundred times as long as its thread was kept.
+
+**One wait does not end**: a loop that only spins or sleeps (`SpinWait`, `Thread.Sleep`) until another piece of the *same request*,
+started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`.
 
 An application that blocks in most of its requests, or whose code you do not control, should say so:
 
 ```csharp
 builder.WebHost.UseRings(rings => rings.ResumeOnThreadPool = true);
 ```
+
+## Files
+
+```csharp
+app.UseRingFiles();     // before UseStaticFiles, and before what changes the responses (compression)
+app.UseStaticFiles();
+```
+
+Static files, `Results.File` and `SendFileAsync` then leave from the system's cache without a copy, or are read by a ring into the
+very memory that is sent. On Linux, against Kestrel's sockets: 2.5 times the requests per second at 4 KiB, 3.6 times at 64 KiB, 1.6
+times at 1 MiB, and 55 to 77 % less CPU per request.
+
+For a file that many requests read, keep it open, and spare each of them the opening:
+
+```csharp
+RingFile video = RingFile.Open("video.mp4", buffered: true);
+
+app.MapGet("/video", context =>
+{
+    context.Response.ContentLength = video.Length;
+    return context.Response.SendFileAsync(video);
+});
+```
+
+A large file is sent as it is when it leaves: one that is modified in place during a response arrives as a mix of both contents,
+as with any server that sends without copying. Replace files by renaming, as deployments do.
+
+## In your application
+
+Three things that this transport does not decide, and that pay with it:
+
+- **Read uploads with `Request.BodyReader`** rather than `Request.Body`: the bytes are read where the kernel wrote them. On bodies of
+  1 MiB, 22 % more requests per second and 40 % less CPU.
+- **Call `await Response.StartAsync()` before you write with `Response.BodyWriter`.** Until the response has started, Kestrel lends
+  memory of its own by 4 KiB, and copies it. For 64 KiB, 18 % more requests per second and 27 % less CPU.
+- **Give the garbage collector a larger first generation**, if your requests allocate: the environment variable
+  `DOTNET_GCgen0size=0x4000000` (64 MB, in hexadecimal). On short JSON responses, 5 to 12 % more requests per second and a p99 lower
+  by 70 %, for 60 MB of memory.
 
 ## Settings
 

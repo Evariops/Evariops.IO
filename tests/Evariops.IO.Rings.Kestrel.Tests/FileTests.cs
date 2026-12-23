@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.IO.MemoryMappedFiles;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -136,12 +137,12 @@ public sealed class FileTests : IDisposable
         using var file = File.OpenHandle(path);
         using var again = File.OpenHandle(path);
         ulong identity = 0, same = 0;
-        Assert.False(SystemCache.Holds(file, ref identity, 0, Size));
+        Assert.Equal(0, SystemCache.HeldFrom(file, ref identity, 0, Size));
         Assert.Equal(-1, SystemCache.Read(file, ref identity, read, 0));
         for (int at = 0; at < Size; at += 65_536)
             SystemCache.WasRead(identity, at, Math.Min(65_536, Size - at), isLast: at + 65_536 >= Size);
-        Assert.True(SystemCache.Holds(file, ref identity, 0, Size));
-        Assert.True(SystemCache.Holds(again, ref same, 400_000, 600_000));
+        Assert.Equal(Size, SystemCache.HeldFrom(file, ref identity, 0, Size));
+        Assert.Equal(600_000, SystemCache.HeldFrom(again, ref same, 400_000, 600_000));
         Assert.Equal(identity, same); // the file, not who opened it
         Assert.Equal(1000, SystemCache.Read(again, ref same, read, 500_000));
         Wire.Same(content[500_000..501_000], read);
@@ -151,7 +152,7 @@ public sealed class FileTests : IDisposable
         string other = Make(content);
         using var known = File.OpenHandle(other); // the disk's says it itself, or is mute as well
         ulong its = 0;
-        SystemCache.Holds(known, ref its, 0, Size);
+        SystemCache.HeldFrom(known, ref its, 0, Size);
         Assert.NotEqual(identity, its);
     }
 
@@ -164,11 +165,47 @@ public sealed class FileTests : IDisposable
             return;
         using var file = File.OpenHandle("/proc/self/status");
         ulong identity = 0;
-        Assert.False(SystemCache.Holds(file, ref identity, 0, 100));
+        Assert.Equal(0, SystemCache.HeldFrom(file, ref identity, 0, 100));
         Assert.Equal(SystemCache.Unknown, identity);
         SystemCache.WasRead(identity, 0, 100, isLast: true);
-        Assert.False(SystemCache.Holds(file, ref identity, 0, 100));
+        Assert.Equal(0, SystemCache.HeldFrom(file, ref identity, 0, 100));
         Assert.Equal(-1, SystemCache.Read(file, ref identity, new byte[100], 0));
+    }
+
+    // The system reads ahead by 128 KiB: a disk that answers late then sent no faster than that much at a time
+    [RingsFact]
+    public async Task What_a_response_needs_next_is_asked_of_the_disk_before_and_no_more()
+    {
+        const int Size = 8 << 20, Count = 3 << 20;
+        string path = Make(Wire.Bytes(Size));
+        Forget(path);
+        using var mapped = MemoryMappedFile.CreateFromFile(path, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
+        using MemoryMappedViewAccessor view = mapped.CreateViewAccessor(0, Size, MemoryMappedFileAccess.Read);
+        if (Cached(view, 0, Size) != 0)
+            return; // a file system that forgets nothing
+
+        using Source source = Source.TryOpen(path, null)!;
+        source.ReadAhead(0, Count); // nothing was missing yet
+        await Task.Delay(50);
+        Assert.Equal(0, Cached(view, 0, Size));
+        source.StartReadingAhead(65_536, Count);
+        await Wire.Until(() => Cached(view, 65_536, Source.Ahead) == Source.Ahead, "Nothing was read ahead");
+        for (int at = 0; at < Count; at += 65_536)
+            source.ReadAhead(65_536 + at, Count - at);
+        await Wire.Until(() => Cached(view, 65_536, Count) == Count, "It does not go on");
+        Assert.Equal(0, Cached(view, 65_536 + Count, Size - Count - 65_536));
+    }
+
+    [DllImport("libc")]
+    private static extern unsafe int mincore(nint address, nuint length, byte* pages);
+
+    /// <summary>The bytes of a part of the file that are in memory. Any read would have the system bring more of them.</summary>
+    private static unsafe int Cached(MemoryMappedViewAccessor view, int offset, int length)
+    {
+        var pages = new byte[length / Environment.SystemPageSize];
+        fixed (byte* first = pages)
+            Assert.Equal(0, mincore(view.SafeMemoryMappedViewHandle.DangerousGetHandle() + offset, (nuint)length, first));
+        return pages.Count(page => (page & 1) != 0) * Environment.SystemPageSize;
     }
 
     // A response goes on after a file, and the next ones after it, in order, on a connection that asks for all of them at once

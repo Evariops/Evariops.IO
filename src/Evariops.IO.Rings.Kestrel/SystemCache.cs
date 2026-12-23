@@ -36,34 +36,40 @@ internal static class SystemCache
     /// <summary>What it says of one whose file system does not, and may wait for more than a disk of this machine.</summary>
     public const ulong Unknown = 2;
 
-    /// <summary>Whether a piece of the file would be read, or sent, without waiting for a disk.</summary>
-    public static unsafe bool Holds(SafeFileHandle file, ref ulong identity, long offset, int length)
+    /// <summary>How much of a piece of the file would be read, or sent, from its start on without waiting for a disk.</summary>
+    public static int HeldFrom(SafeFileHandle file, ref ulong identity, long offset, int length)
     {
-        long last = offset + length - 1;
         if (identity == 0)
             Identify(file, ref identity);
         if (identity == Unknown)
-            return false;
+            return 0;
+        long end = offset + length;
         if (identity != Tells)
         {
             uint now = Now;
-            for (long window = offset / Window; window <= last / Window; window++)
+            for (long window = offset / Window; window * Window < end; window++)
             {
                 if (!Uses(identity, window, now))
-                    return false;
+                    return (int)Math.Max(0, window * Window - offset);
             }
 
-            return true;
+            return length;
         }
 
+        // The first byte of each window; then the last one of what is held so far, which another read of the disk may bring
+        long held = offset;
+        while (held < end && HasByte(file, held))
+            held += Window;
+        held = Math.Min(held, end);
+        while (held > offset && !HasByte(file, held - 1))
+            held = Math.Max(offset, held - Window);
+        return (int)(held - offset);
+    }
+
+    private static unsafe bool HasByte(SafeFileHandle file, long offset)
+    {
         byte seen;
-        for (long at = offset; at < last; at += Window)
-        {
-            if (TryRead(file, (nint)(&seen), 1, at) != 1)
-                return false;
-        }
-
-        return TryRead(file, (nint)(&seen), 1, last) == 1;
+        return TryRead(file, (nint)(&seen), 1, offset) == 1;
     }
 
     /// <summary>Reads what is cached from there on: the bytes read, 0 at the end of the file, or -1 when a disk is to be waited for.</summary>
@@ -74,7 +80,7 @@ internal static class SystemCache
         fixed (byte* address = memory)
         {
             return identity == Tells ? TryRead(file, (nint)address, memory.Length, offset)
-                : Holds(file, ref identity, offset, memory.Length) ? (int)RandomAccess.Read(file, memory, offset)
+                : HeldFrom(file, ref identity, offset, memory.Length) == memory.Length ? (int)RandomAccess.Read(file, memory, offset)
                 : -1;
         }
     }

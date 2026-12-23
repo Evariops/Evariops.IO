@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [the end of a connection](#the-end-of-a-connection)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -38,17 +38,33 @@ not consumed do not count: a message larger than the limit is still received who
 
 ### Where a request runs
 
-The ring resumes Kestrel's code where the bytes arrive, without a thread hop. It does so
-**without the ring's synchronization context**: after an `await` that suspends, the request goes on wherever the awaited
-operation completes, as in any ASP.NET Core application. A `.Result` on such a method blocks a thread; it never waits for
-that very thread. One wait does not end: for code that reads or writes a file through the same `RingPool`, which only the ring
-that is held could complete. It freezes the connections of that ring for good. Such code must be awaited, as
-[everywhere in the library](guide.md#ordinary-code-resumed-on-the-ring-the-default); with `ResumeOnThreadPool` a request never holds a ring.
+The ring resumes Kestrel's code where the bytes arrive, without a thread hop. The application's code runs there with a
+`SynchronizationContext` of the library, which does two things.
 
-A ring times what it runs. A piece of code that held it for more than about 400 µs (computing, or blocked, but not
-preempted: the ring asks the kernel) sends the code of all its connections to the thread pool for a hundred times as long.
-Whatever the application does, the other connections of a ring lose about a hundredth of its time to it. This also covers
-the first requests of a process, whose code is being compiled.
+**After an `await`, the request comes back to its ring**, with the connection it answers and the caches it filled. It promises no
+more: the request goes on on the thread pool when the ring takes no code (a piece held it lately, or waits on it), or sleeps with
+few connections to serve: waking it then costs more than the request gains there (138 µs per request and not 123, with one
+connection whose requests call another server).
+
+**When the code is about to block, the runtime tells the context** (a task's `Result`, a contended lock, a semaphore). The ring
+does not wait with the code: from inside the wait it goes on accepting, receiving, sending and completing, and hands all code
+to the thread pool, the one that is waited for included. While a request blocks, its ring serves the others at 11,000 requests per
+second; without this it served none, for good if the request waited for something of its own ring.
+
+- A wait of less than a millisecond, as most contended locks are, is simply done.
+- A longer one is done by another thread, started for the first of them, and the ring sleeps as ever until it has work.
+- A handle that the application waits for itself (`WaitHandle.WaitOne`) may be a mutex, which belongs to the thread that got it: the
+  ring's thread does that wait, and looks at its connections in between, every 1 to 16 ms.
+- Code that lives on the ring (`RingPool.Run`) never runs inside another's: it waits until the piece that blocks returns.
+
+What a ring cannot know of (`Thread.Sleep`, a system call of a driver, a computation) holds it. It times what it runs. A piece of code
+that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel), or that blocked as
+above, sends the code of all its connections to the thread pool for a hundred times as long. Whatever the application does, the
+other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
+code is being compiled.
+
+**A ring that code holds keeps no new connection waiting.** Another ring accepts in its place after 25 ms, and new connections go
+to the rings that are free. Those that already live on the held ring wait for the end of that code: a connection does not move.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
 
@@ -72,6 +88,27 @@ from there. Who sends depends on who flushes:
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When
 the socket is full the ring waits for room, and the writer's `FlushAsync` waits past `MaxWriteBufferSize`.
+
+### Files
+
+With `UseRingFiles`, or `SendFileAsync` on a `RingFile`, who reads depends on where the bytes are:
+
+| The piece | What happens |
+|---|---|
+| 48 KiB or more, in the system's cache | It leaves from there (`sendfile`): nobody reads it, nobody copies it. Up to 1 MiB at once, in order with what was written before it. |
+| smaller, in the cache | Read at once into the block that is sent. The kernel's calls to send pages cost more than the copy: 7 % more CPU at 32 KiB, 21 % less at 64 KiB. |
+| not in the cache | A ring reads it into the block that is sent, 64 KiB at a time, and serves the others meanwhile. |
+| after one that was not | Asked of the system beforehand, up to 1 MiB of what the response still needs: it is then in the cache in its turn. A client alone gets a large file from the disk 31 % faster; from 8 clients on it changes nothing. |
+| of a file opened without `buffered: true` | Read by a ring, straight from the device, 64 KiB at a time. |
+
+Kestrel's sockets read a file through a stream, into a buffer that is then copied to the response's, with a thread hop for each read.
+
+Whether a piece is cached is asked with a read of one byte that refuses to wait, every 128 KiB. The file system of a container's image
+(overlayfs) and tmpfs have no such read: there, what was read in the last ten seconds is taken as cached. Those of a server or a program (NFS,
+FUSE) have none either, and nothing is supposed of them: a ring reads their files each time.
+
+Over TLS, over HTTP/2, without a `Content-Length` or behind a compression, the bytes have to be seen: they are read into the
+response, by the same rules.
 
 ### The end of a connection
 
@@ -186,7 +223,11 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 
 | Idea | Result |
 |---|---|
-| Resuming requests with the ring's synchronization context, so that they come back to the ring after every `await` | Faster when an `await` only yields. But a request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. |
+| Resuming requests on their ring with the context of the code that lives there (`RingPool.Run`) | A request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. Hence [a context of their own](#where-a-request-runs), under which the ring goes on. |
+| Learning of the end of a wait through an `eventfd` registered on the ring, rather than with a second thread | The kernel (6.18) signals it up to 20 ms late: 50 requests per second served during a wait, not 11,000. |
+| Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
+| Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |
+| Asking the kernel which pages of a file are cached (`cachestat`) | Refused to who does not own the file, as most services do not own what they serve. |
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
 | Sending from the ring with a system call per connection rather than with its next submission | Level. The submission is kept: one system call, whatever the number of connections. |
