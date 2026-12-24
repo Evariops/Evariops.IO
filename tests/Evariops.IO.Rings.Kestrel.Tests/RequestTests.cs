@@ -57,6 +57,34 @@ public class RequestTests
 
     private static RingThread RingOf(Served server) => server.Pool.CodeRings.Single();
 
+    // On one processor, requests of one connection that block followed each other on the only thread of the pool, each there
+    // before the other had ended: the other connections waited until the pool made a thread, 0.6 s
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Requests_that_block_on_the_thread_pool_let_what_was_queued_before_go_first(bool warm)
+    {
+        var late = new List<bool>();
+        await using Served server = await Start(context =>
+        {
+            Assert.Null(RingThread.Current);
+            late.Add(PoolTurn.IsOver(context.Features)); // what the one before took of the thread would count against this one
+            Thread.Sleep(30);
+            return context.Response.WriteAsync("ok");
+        }, transport: t => t.ResumeOnThreadPool = true);
+        using Socket client = await server.Connect();
+        if (warm) // the connection waits for its requests, as most do; a new one is served where it was accepted
+        {
+            await client.Get();
+            await client.Answer();
+            await Task.Delay(50);
+        }
+
+        await client.Write(string.Concat(Enumerable.Repeat("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 3)) + "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+        Assert.Equal(4, Encoding.ASCII.GetString(await client.Rest()).Split("HTTP/1.1 200").Length - 1);
+        Assert.All(late, Assert.False);
+    }
+
     [RingsFact]
     public async Task A_request_goes_on_on_its_ring_after_what_it_awaits()
     {

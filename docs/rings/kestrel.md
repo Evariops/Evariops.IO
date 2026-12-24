@@ -63,6 +63,11 @@ above, sends the code of all its connections to the thread pool for a hundred ti
 other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
 code is being compiled.
 
+**On the thread pool a connection has its turn.** The ring receives while a thread of the pool answers: the next request of a
+near client is there before the thread has gone back, and is served next. Requests that block followed each other so on
+the only thread of a small container. A connection that has kept its thread for 10 ms queues behind the others before its next
+request: with one connection whose requests sleep for 100 ms, on one processor, the others wait for 100 ms at most and not 600.
+
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
 rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
 
@@ -83,7 +88,7 @@ from there. Who sends depends on who flushes:
 | the ring | the ring, at the end of its batch of completions | Everything one piece of code flushes leaves in one send, and the sends of all connections in one system call. |
 | another thread, now and then | that thread, at once | Waking the ring for one response costs more than sending it: 41 µs per request and not 81, with one connection. |
 | another thread, while the ring is awake, or serves a crowd | the ring | One wake-up, or none, for many responses. |
-| other threads, in bursts (the streams of an HTTP/2 connection) | the thread pool, once those that write had their turn | One send for many streams. |
+| other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When

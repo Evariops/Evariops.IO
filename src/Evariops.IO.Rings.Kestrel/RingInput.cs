@@ -153,7 +153,9 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         _continuation = null;
         _state = null;
         _context = null;
+        PoolTurn.Begin();
         Resumption.Run(continuation, state, context);
+        PoolTurn.End();
     }
 
     // ---- The reader's side ----------------------------------------------------------------------------

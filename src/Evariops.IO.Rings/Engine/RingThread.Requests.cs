@@ -63,7 +63,14 @@ internal sealed partial class RingThread
         return due;
     }
 
-    private static void RunOnPool(DueCode due) => ThreadPool.UnsafeQueueUserWorkItem(static d => d.Run(), due, preferLocal: false);
+    private static void RunOnPool(DueCode due) => ThreadPool.UnsafeQueueUserWorkItem(
+        static d =>
+        {
+            PoolTurn.Begin();
+            d.Run();
+            PoolTurn.End();
+        },
+        due, preferLocal: false);
 
     /// <summary>
     /// Runs what was due so far; false when nothing was. What it makes due in turn waits for the next time: code that
