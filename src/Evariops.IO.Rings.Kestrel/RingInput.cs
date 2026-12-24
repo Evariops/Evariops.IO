@@ -32,18 +32,22 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
     private static readonly Wait s_waiting = new(null);
     private static readonly InputSegment s_closed = new(); // the reader is done: nothing is added any more
+    private const int MostKept = 16;                       // segments that wait to be given to the ring: those of 1 MiB
 
     // What the reader has not taken, the last received on top; or one of the marks
     private InputSegment? _stack;
 
     // The ring's thread
     private long _received;
+    private InputSegment? _spare;       // the segments the reader gave back, to fill again
 
     // The reader (while it waits: whoever took its mark)
     private InputSegment? _head, _tail; // what it took and has not consumed
     private int _headIndex;
     private long _examined;             // up to there, it looked: it wants more (read by the ring's thread)
-    private InputSegment? _spare;       // the last segment read, for the next receive: the reader gives, the ring takes
+    private InputSegment? _read;        // segments that were read, chained by Below, for the next receives
+    private int _readCount;
+    private InputSegment? _given;       // such a chain, from the reader to the ring: one only fills it, the other only empties it
 
     private int _paused;                // 1: the ring stopped receiving until the reader has caught up
     private volatile bool _ended;       // no more comes
@@ -71,10 +75,17 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     /// <summary>Ring thread: a segment to fill.</summary>
     public InputSegment Segment()
     {
-        InputSegment? spare = Volatile.Read(ref _spare);
+        InputSegment? spare = _spare;
         if (spare is null)
-            return new InputSegment();
-        _spare = null; // one that the reader gives in between is lost to the collector, never used twice
+        {
+            spare = Volatile.Read(ref _given);
+            if (spare is null)
+                return new InputSegment();
+            Volatile.Write(ref _given, null);
+        }
+
+        _spare = spare.Below;
+        spare.Below = null;
         return spare;
     }
 
@@ -376,13 +387,33 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             _head = head.Following;
             _headIndex = 0;
             head.Release(ring);
-            Volatile.Write(ref _spare, head);
+            KeepForLater(head);
             if (head == to)
                 break;
         }
 
         if (_head is null)
             _tail = null;
+    }
+
+    /// <summary>
+    /// A body comes in more pieces than one: as many segments go back and forth, and no more are made. A connection that
+    /// received many small pieces at once does not keep them all.
+    /// </summary>
+    private void KeepForLater(InputSegment segment)
+    {
+        if (_readCount < MostKept)
+        {
+            segment.Below = _read;
+            _read = segment;
+            _readCount++;
+        }
+
+        if (Volatile.Read(ref _given) is not null)
+            return;
+        Volatile.Write(ref _given, _read);
+        _read = null;
+        _readCount = 0;
     }
 
     /// <summary>The ring stopped receiving: it goes on once half of what it allows was read.</summary>

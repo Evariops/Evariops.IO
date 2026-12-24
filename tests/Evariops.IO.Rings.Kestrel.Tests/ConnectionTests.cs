@@ -218,6 +218,34 @@ public class ConnectionTests
         Assert.True(allocated < onRing * 20L, $"{allocated} bytes for {onRing} reads");
     }
 
+    // A body comes in some twenty pieces, each in a segment of its own. Only one was kept for the pieces that follow: the others
+    // were most of what a request with a body of 1 MiB allocated
+    [RingsFact]
+    public async Task The_segments_of_a_body_serve_the_next_ones()
+    {
+        await using Pair pair = await Pair.Make();
+        const int Rounds = 40, Pieces = 12;
+        var segments = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var got = Stopwatch.StartNew();
+        for (int round = 0; round < Rounds; round++)
+        {
+            for (int piece = 1; piece <= Pieces; piece++)
+            {
+                await pair.Client.Write($"{(char)('a' + piece)}{round:00}");
+                while (((RingConnection)pair.Server).BytesReceived < (round * Pieces + piece) * 3)
+                    Assert.True(got.Elapsed < Guard);
+            }
+
+            ReadResult read = await pair.Input.ReadAsync();
+            Assert.Equal(string.Concat(Enumerable.Range(1, Pieces).Select(p => $"{(char)('a' + p)}{round:00}")), Text(read.Buffer));
+            for (var segment = (ReadOnlySequenceSegment<byte>?)read.Buffer.Start.GetObject(); segment is not null; segment = segment.Next)
+                segments.Add(segment);
+            pair.Input.AdvanceTo(read.Buffer.End);
+        }
+
+        Assert.InRange(segments.Count, Pieces, 4 * Pieces);
+    }
+
     // The mark that a read's token would take out serves the next read: the token of the first must not end the second
     [RingsFact]
     public async Task A_token_cancels_no_read_after_its_own()
