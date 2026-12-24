@@ -370,11 +370,14 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             _unbound.TrySetResult(); // the ring stopped: it told this listener, which ended
     }
 
-    /// <summary>Stops accepting; ends once the address is free.</summary>
+    /// <summary>
+    /// Stops accepting; ends once the address is free, or <paramref name="cancellationToken"/> says not to wait for that. It never
+    /// throws: Kestrel, which gives it no time after a start that failed, would neither say why it failed nor close the rest.
+    /// </summary>
     public async ValueTask UnbindAsync(CancellationToken cancellationToken = default)
     {
         AskEnd();
-        await _unbound.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _unbound.Task.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
     public async ValueTask DisposeAsync()

@@ -557,6 +557,32 @@ public class ServerTests
         Assert.IsType<AddressInUseException>(e.InnerException);
     }
 
+    // Kestrel stops what it had started when an address is refused, and gives that no time: a token cancelled already. The
+    // listener that threw for it hid why the server did not start ("A task was canceled"), and Kestrel closed nothing more
+    [RingsFact]
+    public async Task A_server_whose_second_address_is_in_use_says_so()
+    {
+        using var other = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        other.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        other.Listen();
+        WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
+        builder.WebHost.UseKestrelCore().UseRings().ConfigureKestrel(k =>
+        {
+            k.Listen(IPAddress.Loopback, 0);
+            k.Listen((IPEndPoint)other.LocalEndPoint!);
+        });
+        WebApplication app = builder.Build();
+        try
+        {
+            IOException e = await Assert.ThrowsAsync<IOException>(() => app.StartAsync().WaitAsync(Guard));
+            Assert.IsType<AddressInUseException>(e.InnerException);
+        }
+        finally
+        {
+            await app.DisposeAsync().AsTask().WaitAsync(Guard); // what threw, and the program said nothing else
+        }
+    }
+
     [RingsTheory]
     [InlineData("127.0.0.1")]
     [InlineData("0.0.0.0")]
