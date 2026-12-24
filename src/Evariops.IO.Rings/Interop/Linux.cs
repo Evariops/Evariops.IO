@@ -132,6 +132,13 @@ internal struct io_uring_buf
     public ushort tail;
 }
 
+[StructLayout(LayoutKind.Sequential)]
+internal struct PollFd
+{
+    public int fd;
+    public short events, revents;
+}
+
 /// <summary>struct msghdr, 56 bytes.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct MsgHdr
@@ -504,6 +511,13 @@ internal static class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int shutdown(int fd, int how);
+
+    public const short POLLNVAL = 0x20;
+    public const short POLLRDHUP = 0x2000;
+
+    /// <summary>How many of the descriptors have something to say, in <see cref="PollFd.revents"/>. Waits for none with a <paramref name="timeout"/> of 0.</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern unsafe int poll(PollFd* descriptors, nuint count, int timeout);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int setsockopt(int fd, int level, int name, nint value, int length);

@@ -44,6 +44,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private bool _awaitsBytes;    // the kernel watches for bytes: what holds the receive is that
     private bool _noMore;         // nothing more is to be received
     private bool _cut;
+    private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
     private Exception? _reason;   // why the connection was cut, for Kestrel's reads
     private int _directions = 2;  // not over yet: the last to be closes the socket
@@ -290,7 +291,15 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         if (_receiving)
         {
             if (!follows)
+            {
                 _ring.Uring!.Cancel(Stream, StreamOp.Receive); // what comes until it is cancelled is taken all the same
+            }
+            else if ((flags & IORING_CQE_F_SOCK_NONEMPTY) == 0 && _doubted != _ring.Look)
+            {
+                _doubted = _ring.Look;
+                _ring.MayHaveHungUp(Stream, Descriptor); // what came behind the last bytes may never be told
+            }
+
             return;
         }
 
@@ -327,6 +336,12 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
                 ReceivingFailed(-result);
                 break;
         }
+    }
+
+    void IRingStream.HungUp()
+    {
+        if (_receiving && !_awaitsBytes)
+            _ring.Uring!.Cancel(Stream, StreamOp.Receive); // it receives anew (Received), and is told the end at once
     }
 
     private void ReceivingFailed(int errno)

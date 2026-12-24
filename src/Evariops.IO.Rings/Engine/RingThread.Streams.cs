@@ -27,6 +27,11 @@ internal interface IRingStream
 
     /// <summary>The ring stops: the stream ends its operations, then leaves the ring (<see cref="RingThread.RemoveStream"/>).</summary>
     void RingStopping();
+
+    /// <summary>Its socket hung up, and may have done so without a completion (<see cref="RingThread.MayHaveHungUp"/>). Told for nothing at times.</summary>
+    void HungUp()
+    {
+    }
 }
 
 /// <summary>Something to do once the completions of a batch have all been handled (<see cref="RingThread.Defer"/>).</summary>
@@ -53,6 +58,9 @@ internal sealed partial class RingThread
     /// <summary>Ring thread: the buffers its sockets receive into, made for the first of them; null when the kernel has none to offer.</summary>
     internal ReceiveBuffers? ReceiveBuffers { get; private set; }
 
+    /// <summary>The size of each, 0 for the usual one. A test sets it, before the ring's first socket: few bytes then come in many pieces.</summary>
+    internal int ReceiveBufferSize { get; set; }
+
     /// <summary>The sockets that live on this ring (any thread: approximate).</summary>
     internal int StreamCount => Volatile.Read(ref _streamCount);
 
@@ -69,7 +77,7 @@ internal sealed partial class RingThread
         Volatile.Write(ref _streamCount, _streamCount + 1);
         var uring = (UringEngine)_engine;
         uring.CarriesStreams = true;
-        ReceiveBuffers ??= ReceiveBuffers.Create(uring);
+        ReceiveBuffers ??= ReceiveBuffers.Create(uring, ReceiveBufferSize);
         return id;
     }
 

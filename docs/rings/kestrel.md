@@ -32,6 +32,14 @@ when it has bytes to put there, among those the ring lends to all its connection
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into memory of its own rather than wait.
 
+**The kernel may keep the end of a connection to itself.** A receive that stays armed takes the last bytes, and goes back to
+waiting without a look at the reset that came behind them: up to Linux 6.18 and its updates of spring 2026
+([CVE-2026-23473](https://nvd.nist.gov/vuln/detail/CVE-2026-23473)) whenever both are there as it looks, and since then when
+more than 33 pieces wait as the receive is armed (seen on 6.18.44 and 7.0: a client that leaves in the middle of a large
+upload). The reader would wait for ever, and the connection never be closed. A ring therefore asks the kernel, once a second
+at most and in one call for all of them, which of the connections that said "bytes, and nothing left" hung up since; those
+receive anew, and are told the end. A receive pays one comparison for this.
+
 Past `MaxReadBufferSize` bytes that the application has not looked at, the receive is cancelled, and the client waits, as
 the kernel's own buffer fills. It starts again once half of them were looked at. As with a `Pipe`, bytes looked at and
 not consumed do not count: a message larger than the limit is still received whole.

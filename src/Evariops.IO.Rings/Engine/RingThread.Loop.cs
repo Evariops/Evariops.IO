@@ -29,6 +29,8 @@ internal sealed partial class RingThread
             worked = true;
         }
 
+        if (_doubts.Count + _lookedAt.Count > 0)
+            LookForHangUps(now); // RingThread.HangUps
         CheckThread(); // only on a runtime whose flag of thread changes the ring cannot read (RingThread.Resumption)
 
         worked |= !_codeRing && Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
@@ -335,6 +337,12 @@ internal sealed partial class RingThread
                 nanoseconds = toAlarm;
                 safety = false;
             }
+        }
+
+        if (_lookedAt.Count > 0)
+        {
+            nanoseconds = Math.Min(nanoseconds, 1); // submits, and goes on with the sockets in doubt (RingThread.HangUps)
+            safety = false;
         }
 
         if (nanoseconds > 0)
