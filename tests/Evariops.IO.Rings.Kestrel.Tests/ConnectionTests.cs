@@ -636,6 +636,76 @@ public class ConnectionTests
         }
     }
 
+    // The connection is cut while its writer is about to hand over what it wrote: nobody sends any more, and what the writer
+    // handed over then was nobody's. A file stayed open
+    [RingsFact]
+    public async Task What_is_handed_over_as_the_connection_is_cut_goes_back()
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        string path = Path.Combine(AppContext.BaseDirectory, $"cut-{Guid.NewGuid():n}");
+        File.WriteAllBytes(path, new byte[100_000]);
+        Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path);
+        int writer = Environment.CurrentManagedThreadId;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.ChainHandedOver || Environment.CurrentManagedThreadId != writer)
+                return;
+            RaceWindow.Hook = null;
+            connection.Abort();
+            Assert.True(((IRingConnectionFeature)connection).Ended.Wait(Guard));
+        };
+        try
+        {
+            Assert.True(connection.Direct.TryWriteFile(pair.Output, file, 0, 100_000));
+            Assert.True((await pair.Output.FlushAsync().AsTask().WaitAsync(Guard)).IsCompleted);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        file.Dispose();
+        Assert.DoesNotContain(path, Directory.GetFiles("/proc/self/fd").Select(f => new FileInfo(f).LinkTarget));
+        File.Delete(path);
+    }
+
+    /// <summary>What the server does with what is written once it cut the connection: it counts it, and takes it no further.</summary>
+    private sealed class Counts(PipeWriter output) : PipeWriter
+    {
+        public long Counted;
+
+        public override void Advance(int bytes) => Counted += bytes;
+
+        public override Memory<byte> GetMemory(int sizeHint = 0) => output.GetMemory(sizeHint);
+
+        public override Span<byte> GetSpan(int sizeHint = 0) => output.GetSpan(sizeHint);
+
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) => output.FlushAsync(cancellationToken);
+
+        public override void CancelPendingFlush() => output.CancelPendingFlush();
+
+        public override void Complete(Exception? exception = null) => output.Complete(exception);
+    }
+
+    // The connection ends between the memory asked for and "this is written". The piece passed for refused, and was written again
+    // as bytes: "too many bytes written", for a client that had left
+    [RingsFact]
+    public async Task A_piece_that_the_server_counted_is_not_refused()
+    {
+        await using Pair pair = await Pair.Make();
+        string path = Path.Combine(AppContext.BaseDirectory, $"counted-{Guid.NewGuid():n}");
+        File.WriteAllBytes(path, new byte[100_000]);
+        using (Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path))
+        {
+            var server = new Counts(pair.Output);
+            Assert.True(((RingConnection)pair.Server).Direct.TryWriteFile(server, file, 0, 100_000));
+            Assert.Equal(100_000, server.Counted);
+        }
+
+        File.Delete(path);
+    }
+
     // Written from the ring and from the thread pool in turn: a block of which the ring sends the first part takes the next
     // one meanwhile, wherever that is flushed from
     [RingsFact]

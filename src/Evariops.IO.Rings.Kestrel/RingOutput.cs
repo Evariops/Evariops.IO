@@ -48,7 +48,8 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     private long _sent;
     private bool _ringSends;       // ring thread: the ring is the sender...
     private bool _deferred;        // ... and starts at the end of the batch
-    private volatile bool _over;   // nothing is sent any more
+    private volatile bool _over;   // nothing is sent any more...
+    private volatile bool _finished; // ... and nobody is there to give back what the writer hands over
 
     // The wait of a flush, when the peer is slower than the application
     private Action<object?>? _continuation;
@@ -138,9 +139,10 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         _offered = piece;
         try
         {
-            if (FileMemory.Is(writer.GetMemory(ForFile)))
-                writer.Advance(length);
-            return piece.Written > 0;
+            if (!FileMemory.Is(writer.GetMemory(ForFile)))
+                return false;
+            writer.Advance(length); // the server counts it, even if the connection ended meanwhile and it goes no further: not to be written again
+            return true;
         }
         finally
         {
@@ -256,8 +258,11 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     /// <summary>The writer: a chain waits for the sender at work; without one, this thread chooses who sends it.</summary>
     private void Put(Block chain, bool onRing, bool now)
     {
+        RaceWindow.At(RaceWindow.ChainHandedOver);
         if (Interlocked.Exchange(ref _waiting, chain) is null)
             Send(now);
+        else if (_finished)
+            DropWaiting(); // the connection was cut meanwhile: the mark there was the last sender's, which looked before this chain came
         else if (onRing)
             Hurry(now);
         else if (_burst < Bursts)
@@ -811,12 +816,24 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         }
     }
 
-    /// <summary>The sender's last act.</summary>
+    /// <summary>
+    /// The sender's last act: nobody sends any more. The writer may hand a chain over at this very moment: it writes the chain
+    /// then looks at the flag, and this does the contrary, with full fences. One of the two finds the chain, and gives it back.
+    /// </summary>
     private void Finish()
     {
         _over = true;
+        _finished = true;
+        DropWaiting();
         connection.SendingOver();
         ResumeWriter();
+    }
+
+    private void DropWaiting()
+    {
+        Block? chain = Interlocked.Exchange(ref _waiting, s_sending);
+        if (chain != s_sending)
+            Return(chain);
     }
 
     /// <summary>Ring thread: the connection is cut. A sender at work sees it as it ends; without one, the output ends here.</summary>
