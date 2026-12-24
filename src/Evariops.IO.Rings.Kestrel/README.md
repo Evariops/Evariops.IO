@@ -34,7 +34,7 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
 | receive 1 MiB, 16 | +281 % | −76 % | −74 % |
 | receive 1 MiB and keep it in a file, 16 | +472 % | −83 % | −77 % |
-| 13 bytes over TLS, 64 | +74 % | −49 % | −39 % |
+| 13 bytes over TLS, 64 | +85 % | −48 % | −39 % |
 | HTTP/2, 16 connections of 16 streams | level | level | level |
 
 A connection that waits costs 6.9 KB of the process, against 10.7 KB.
