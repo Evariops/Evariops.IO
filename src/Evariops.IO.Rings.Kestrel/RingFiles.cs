@@ -19,7 +19,7 @@ namespace Evariops.IO.Rings.Kestrel
     /// </summary>
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows10.0.26100")]
-    internal static class RingFiles
+    internal static partial class RingFiles
     {
         /// <summary>From there on the kernel's calls to send pages cost less than to copy them (32 KiB: 7 % more; 64 KiB: 21 % less).</summary>
         private const int WorthSending = 48 * 1024;

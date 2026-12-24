@@ -104,11 +104,19 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         Address = window.Address(slot);
     }
 
-    /// <summary>Scatter/gather: pins the pages and points <see cref="Address"/> at their segment list (<see cref="PageList.Set"/>).</summary>
+    /// <summary>Scatter/gather: pins the pages and points <see cref="Address"/> at their segment list (<see cref="PageList"/>).</summary>
     public void SetPages(ReadOnlySpan<Memory<byte>> pages)
     {
         PageList list = _pages ??= new PageList();
         list.Set(pages);
+        Address = list.Address;
+    }
+
+    /// <summary>A gather of pieces of any length (Linux): as many as it carries, which are its <see cref="Length"/>.</summary>
+    public void SetPieces(in System.Buffers.ReadOnlySequence<byte> pieces)
+    {
+        PageList list = _pages ??= new PageList();
+        Length = list.Set(pieces);
         Address = list.Address;
     }
 

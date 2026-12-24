@@ -1008,6 +1008,41 @@ public sealed class RingFile : IDisposable
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 
+    /// <summary>
+    /// Writes the first pieces of <paramref name="source"/>, of any length, in one operation: all of them, unless they are more
+    /// than one carries (1,024 on Linux; one elsewhere). Returns the bytes written. Buffered files only.
+    /// </summary>
+    internal ValueTask<int> WritePiecesAsync(long offset, in ReadOnlySequence<byte> source, CancellationToken cancellationToken)
+    {
+        if (source.IsSingleSegment || !OperatingSystem.IsLinux())
+            return WriteAsync(offset, FirstPiece(source), cancellationToken: cancellationToken);
+        RingThread ring = Admit();
+        IoOp op = Prepare(ring, OpKind.WriteGather, offset, 0, cancellationToken, out bool onRing);
+        try
+        {
+            op.SetPieces(source);
+        }
+        catch
+        {
+            op.UnpinPages();
+            ring.Recycle(op);
+            throw;
+        }
+
+        return new ValueTask<int>(op, Start(ring, op, onRing));
+    }
+
+    private static ReadOnlyMemory<byte> FirstPiece(in ReadOnlySequence<byte> source)
+    {
+        foreach (ReadOnlyMemory<byte> piece in source)
+        {
+            if (!piece.IsEmpty)
+                return piece;
+        }
+
+        return default;
+    }
+
     // =============================================================================================
     // Streams of operations
     // =============================================================================================

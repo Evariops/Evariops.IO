@@ -69,6 +69,54 @@ internal sealed class PageList
     }
 
     /// <summary>
+    /// Linux: pins the pieces of a sequence, of any length and place, and lists them, one iovec per run that is contiguous.
+    /// Returns the bytes listed: not all of them when they make more runs than one operation carries.
+    /// </summary>
+    public int Set(in ReadOnlySequence<byte> pieces)
+    {
+        int count = 0, bytes = 0;
+        foreach (ReadOnlyMemory<byte> piece in pieces)
+        {
+            if (piece.IsEmpty)
+                continue;
+            if (piece.Length > int.MaxValue - bytes)
+                break;
+            if (_pinned == _pins.Length)
+                GrowPieces();
+            MemoryHandle pin = piece.Pin();
+            _pins[_pinned++] = pin;
+            ulong address = (ulong)RawMemory.Address(ref pin);
+            if (count > 0 && _segments[count * 2 - 2] + _segments[count * 2 - 1] == address)
+            {
+                _segments[count * 2 - 1] += (ulong)piece.Length;
+            }
+            else
+            {
+                if (count == MaxSegments)
+                    break;
+                _segments[count * 2] = address;
+                _segments[count * 2 + 1] = (ulong)piece.Length;
+                count++;
+            }
+
+            bytes += piece.Length;
+        }
+
+        Count = count;
+        Address = RawMemory.AddressOfPinned(_segments);
+        return bytes;
+    }
+
+    private void GrowPieces()
+    {
+        int capacity = Math.Max(16, _pins.Length * 2);
+        ulong[] segments = GC.AllocateUninitializedArray<ulong>(capacity * 2, pinned: true);
+        _segments.CopyTo(segments);
+        _segments = segments;
+        Array.Resize(ref _pins, capacity);
+    }
+
+    /// <summary>
     /// Drops the first <paramref name="bytes"/>, written already, or fewer: on Windows an entry is a whole page, and the one
     /// that was written in part is written again. <see cref="Address"/> is then what is left. Returns the bytes dropped.
     /// </summary>
