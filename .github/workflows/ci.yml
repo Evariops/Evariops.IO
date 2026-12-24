@@ -254,10 +254,13 @@ jobs:
       - name: Build
         run: dotnet build Evariops.IO.slnx -c Release
 
+      # One framework after the other, as on Linux: `dotnet test` runs them at once by default, and the tests that need the
+      # machine for themselves then share its processors with another suite. Windows does not tell how long a thread waited
+      # for one: a ring kept from it looks held by its code.
       - name: Test (net10.0 and net11.0)
         env:
           EVARIOPS_IO_RINGS_TEST_ENGINE: IoRing # the suite fails if the pools run on anything else
-        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
+        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build -p:TestTfmsInParallel=false --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - name: Test that Kestrel keeps its sockets here
         run: dotnet test tests/Evariops.IO.Rings.Kestrel.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
