@@ -6,7 +6,15 @@ using static Evariops.IO.Rings.Kestrel.Tests.Served;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
+/// <summary>
+/// Tests that measure what others wait for on the thread pool, which the whole process shares: beside a class that hands it
+/// hundreds of pieces of work, they would measure that class.
+/// </summary>
+[CollectionDefinition("Alone", DisableParallelization = true)]
+public sealed class AloneCollection;
+
 /// <summary>An application that blocks: its own requests wait for it, and those of the others hardly do.</summary>
+[Collection("Alone")]
 public class HeldRingTests
 {
     // Without the thread pool's part, each of the fifteen requests that block would hold the other connection of the ring for
