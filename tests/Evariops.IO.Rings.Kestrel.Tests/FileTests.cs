@@ -4,10 +4,12 @@ using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Claims;
 using System.Text;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
@@ -47,9 +49,11 @@ public sealed class FileTests : IDisposable
         Assert.Equal(0, posix_fadvise((int)file.DangerousGetHandle(), 0, 0, 4 /* POSIX_FADV_DONTNEED */));
     }
 
-    private static Task<Served> StartFiles(RequestDelegate serve, Action<ListenOptions>? listen = null, RingPool? pool = null, Action<WebApplicationBuilder>? services = null, Action<WebApplication>? pipeline = null, Action<RingTransportOptions>? transport = null) =>
+    private static Task<Served> StartFiles(RequestDelegate serve, Action<ListenOptions>? listen = null, RingPool? pool = null, Action<WebApplicationBuilder>? services = null, Action<WebApplication>? pipeline = null, Action<RingTransportOptions>? transport = null,
+        Action<WebApplication>? before = null) =>
         Start(serve, listen, pool: pool, services: services, transport: transport, pipeline: app =>
         {
+            before?.Invoke(app);
             app.UseRingFiles();
             pipeline?.Invoke(app);
         });
@@ -302,6 +306,40 @@ public sealed class FileTests : IDisposable
                 Wire.Same(expected, (await answer).Body);
             }
         }));
+    }
+
+    // HttpContext.Request serves one thread at a time, and an application may read the body of its request while a file leaves, as
+    // above. The files looked at the request's method there: one response in some thousands failed for one of the two
+    [RingsFact]
+    public async Task The_request_is_left_to_the_application_while_files_are_sent()
+    {
+        byte[] content = Wire.Bytes(150_000);
+        string path = Make(content);
+        await using Served server = await StartFiles(async context =>
+        {
+            context.Response.ContentLength = content.Length;
+            await context.Response.SendFileAsync(path);
+        }, before: app => app.Use(next => context => next(new WithoutRequest(context))));
+        for (int i = 0; i < 2; i++)
+            Wire.Same(content, (await Ask(server, "/")).Body);
+        Assert.True(FromFiles(server) > 0, "Nothing left from the cache: part of the code was not run");
+    }
+
+    /// <summary>The context of a request that another thread is using.</summary>
+    private sealed class WithoutRequest(HttpContext of) : HttpContext
+    {
+        public override HttpRequest Request => throw new InvalidOperationException("The request is the application's");
+        public override IFeatureCollection Features => of.Features;
+        public override HttpResponse Response => of.Response;
+        public override ConnectionInfo Connection => of.Connection;
+        public override WebSocketManager WebSockets => of.WebSockets;
+        public override ClaimsPrincipal User { get => of.User; set => of.User = value; }
+        public override IDictionary<object, object?> Items { get => of.Items; set => of.Items = value; }
+        public override IServiceProvider RequestServices { get => of.RequestServices; set => of.RequestServices = value; }
+        public override CancellationToken RequestAborted { get => of.RequestAborted; set => of.RequestAborted = value; }
+        public override string TraceIdentifier { get => of.TraceIdentifier; set => of.TraceIdentifier = value; }
+        public override ISession Session { get => of.Session; set => of.Session = value; }
+        public override void Abort() => of.Abort();
     }
 
     // Between the response and the socket there may be anything: its bytes are then read, as ever
