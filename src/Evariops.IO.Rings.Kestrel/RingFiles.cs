@@ -75,7 +75,7 @@ namespace Evariops.IO.Rings.Kestrel
         /// The connection's output, when the response's bytes go to it as they are written: HTTP/1.1, in clear, with a
         /// length (without one, the server writes the chunks' in between). What else may be in between, it finds by itself.
         /// </summary>
-        private static RingOutput? DirectOutput(HttpContext context, IHttpRequestFeature request) =>
+        internal static RingOutput? DirectOutput(HttpContext context, IHttpRequestFeature request) =>
             OperatingSystem.IsLinux() && context.Response.ContentLength is not null
             && (HttpProtocol.IsHttp11(request.Protocol) || HttpProtocol.IsHttp10(request.Protocol))
             && context.Features.Get<ITlsConnectionFeature>() is null
@@ -251,46 +251,20 @@ namespace Evariops.IO.Rings.Kestrel
             Handle.Dispose();
         }
     }
-
-    /// <summary>The body of a response, whose files are sent by <see cref="RingFiles"/>; the rest is the server's.</summary>
-    [SupportedOSPlatform("linux")]
-    internal sealed class RingBody(HttpContext context, IHttpResponseBodyFeature body, RingPool? pool) : IHttpResponseBodyFeature
-    {
-        public Stream Stream => body.Stream;
-
-        public PipeWriter Writer => body.Writer;
-
-        public void DisableBuffering() => body.DisableBuffering();
-
-        public Task StartAsync(CancellationToken cancellationToken = default) => body.StartAsync(cancellationToken);
-
-        public Task CompleteAsync() => body.CompleteAsync();
-
-        public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default)
-        {
-            if (Source.TryOpen(path, pool, out long length) is not { } source)
-                return body.SendFileAsync(path, offset, count, cancellationToken);
-            if (offset < 0 || offset > length || count < 0 || count > length - offset)
-            {
-                source.Dispose();
-                return body.SendFileAsync(path, offset, count, cancellationToken); // it says what is wrong
-            }
-
-            return RingFiles.Send(context, body, source, offset, count ?? length - offset, cancellationToken);
-        }
-    }
 }
 
 namespace Microsoft.AspNetCore.Builder
 {
-    /// <summary>Files sent by the rings.</summary>
+    /// <summary>Files, and large pieces of memory, sent by the rings.</summary>
     public static class RingFilesApplicationBuilderExtensions
     {
         /// <summary>
         /// The files that what follows sends (<c>UseStaticFiles</c>, <c>Results.File</c>, <c>SendFileAsync</c>) leave from the
         /// system's cache when they are there and large, without a copy, and are read into the memory that is sent otherwise,
-        /// by a ring when a disk is to be waited for. Put it before <c>UseStaticFiles</c>, and before what changes the
-        /// responses (compression). It does nothing but on Linux.
+        /// by a ring when a disk is to be waited for. A piece of memory of 48 KiB or more written to the response's stream
+        /// (<c>Results.Bytes</c>, <c>Body.WriteAsync</c>) leaves without a copy too; as for any stream, leave it alone until
+        /// the write ends. Put it before <c>UseStaticFiles</c>, and before what changes the responses (compression). It does
+        /// nothing but on Linux.
         /// </summary>
         /// <param name="app">The application.</param>
         public static IApplicationBuilder UseRingFiles(this IApplicationBuilder app)

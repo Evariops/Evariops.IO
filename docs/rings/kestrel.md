@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [bodies kept in files](#bodies-kept-in-files) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [bodies kept in files](#bodies-kept-in-files) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -129,6 +129,21 @@ FUSE) have none either, and nothing is supposed of them: a ring reads their file
 Over TLS, over HTTP/2, without a `Content-Length` or behind a compression, the bytes have to be seen: they are read into the
 response, by the same rules.
 
+### Large pieces of memory
+
+With `UseRingFiles` too, a piece of 48 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
+from where it is: nothing copies it into the connection's blocks.
+
+- **The memory is the application's again when the write ends**, as with any stream. The write therefore ends once the kernel took its
+  last byte, where a smaller one ends when 32 KiB are left to send.
+- **A write that is given up** (its token, a client that left) ends once nobody can read that memory any more. The connection is cut
+  for that, as Kestrel does: a peer that takes nothing would keep the memory for as long as it wants.
+- **Smaller pieces are copied**: at 32 KiB that costs 2 % less CPU than to hold the memory and to wait for the socket, at 64 KiB 9 % more.
+- **So is what goes through something else first**: TLS, HTTP/2, a response without a `Content-Length`, a body that the application
+  put in place of the server's, `Response.BodyWriter`.
+
+`RingHttpHandler` sends the large contents of its calls in the same way, unless over TLS.
+
 ### Bodies kept in files
 
 `ReceiveFileAsync` writes the body of a request into a `RingFile` from the buffers the kernel received it in: nothing copies it
@@ -191,9 +206,9 @@ the mean, all that `h2load` gives.
 | JSON, 64 | 170K · 313 µs · 4.2 ms · 10.0 µs | 369K (+120 %) | 131 µs (−59 %) | 1.2 ms (−70 %) | 5.2 µs (−48 %) |
 | JSON, 256 | 197K · 1.1 ms · 3.8 ms · 9.4 µs | 420K (+110 %) | 558 µs (−50 %) | 980 µs (−74 %) | 4.6 µs (−51 %) |
 | 4 KiB, 64 | 133K · 430 µs · 4.2 ms · 12.2 µs | 382K (+190 %) | 146 µs (−66 %) | 475 µs (−89 %) | 5.0 µs (−59 %) |
-| 64 KiB, 32 | 51K · 547 µs · 4.1 ms · 34 µs | 168K (+231 %) | 135 µs (−76 %) | 273 µs (−94 %) | 11.1 µs (−66 %) |
-| 1 MiB, 16 | 5.4K · 2.7 ms · 7.8 ms · 343 µs | 6.7K (+28 %) | 2.1 ms (−23 %) | 13 ms (+63 %) | 296 µs (−17 %) |
-| 16 MiB, 4 | 260 · 14 ms · 36 ms · 6.9 ms | 412 (+56 %) | 9.0 ms (−34 %) | 23 ms (−34 %) | 4.8 ms (−30 %) |
+| 64 KiB, 32 | 44K · 640 µs · 2.6 ms · 41 µs | 122K (+187 %) | 158 µs (−75 %) | 2.3 ms (−17 %) | 14.0 µs (−67 %) |
+| 1 MiB, 16 | 4.8K · 3.1 ms · 6.6 ms · 407 µs | 8.8K (+83 %) | 1.5 ms (−52 %) | 5.9 ms (−19 %) | 208 µs (−49 %) |
+| 16 MiB, 4 | 156 · 23 ms · 41 ms · 12 ms | 479 (+216 %) | 7.6 ms (−68 %) | 18 ms (−58 %) | 3.5 ms (−72 %) |
 | file of 4 KiB, 64 | 75K · 747 µs · 2.3 ms · 25 µs | 201K (+168 %) | 259 µs (−65 %) | 2.3 ms (+22 %) | 9.7 µs (−61 %) |
 | file of 64 KiB, 32 | 34K · 846 µs · 3.1 ms · 54 µs | 136K (+303 %) | 222 µs (−74 %) | 1.5 ms (−55 %) | 14.4 µs (−74 %) |
 | file of 1 MiB, 16 | 2.9K · 5.3 ms · 12 ms · 671 µs | 6.4K (+123 %) | 2.5 ms (−52 %) | 3.6 ms (−70 %) | 308 µs (−55 %) |
@@ -221,12 +236,16 @@ either, seven rounds, after TLS stopped allocating for each read:
 |---|---|---|---|---|---|
 | 13 bytes, 64 | 184K · 292 µs · 3.9 ms · 9.4 µs | 404K (+119 %) | 114 µs (−62 %) | 335 µs (−89 %) | 4.6 µs (−50 %) |
 | TLS, 64 | 113K · 477 µs · 4.0 ms · 14.5 µs | 219K (+85 %) | 244 µs (−48 %) | 593 µs (−83 %) | 8.9 µs (−39 %) |
-| 64 KiB, 32 | 44K · 636 µs · 5.0 ms · 35 µs | 133K (+205 %) | 201 µs (−70 %) | 339 µs (−93 %) | 14.3 µs (−61 %) |
-| 1 MiB, 16 | 5.7K · 2.6 ms · 6.1 ms · 333 µs | 9.8K (+72 %) | 1.6 ms (−40 %) | 3.2 ms (−47 %) | 202 µs (−39 %) |
-| 16 MiB, 4 | 244 · 15 ms · 32 ms · 7.6 ms | 516 (+114 %) | 6.9 ms (−52 %) | 16 ms (−50 %) | 3.7 ms (−51 %) |
+| 64 KiB, 32 | 43K · 660 µs · 4.6 ms · 40 µs | 130K (+210 %) | 149 µs (−76 %) | 1.5 ms (−63 %) | 13.2 µs (−67 %) |
+| 1 MiB, 16 | 5.2K · 2.9 ms · 7.3 ms · 366 µs | 10.2K (+98 %) | 1.2 ms (−59 %) | 2.2 ms (−68 %) | 175 µs (−58 %) |
+| 16 MiB, 4 | 158 · 24 ms · 47 ms · 11.9 ms | 565 (+261 %) | 6.2 ms (−73 %) | 18 ms (−55 %) | 2.4 ms (−80 %) |
 | file of 64 KiB, 32 | 27K · 1.0 ms · 5.6 ms · 62 µs | 126K (+371 %) | 232 µs (−77 %) | 980 µs (−81 %) | 15.6 µs (−75 %) |
 | file of 1 MiB, 16 | 2.7K · 5.4 ms · 15 ms · 698 µs | 12.8K (+377 %) | 757 µs (−85 %) | 1.7 ms (−88 %) | 110 µs (−84 %) |
 | receive 1 MiB, 16 | 3.3K · 4.5 ms · 11 ms · 578 µs | 9.1K (+186 %) | 1.6 ms (−64 %) | 2.9 ms (−75 %) | 218 µs (−62 %) |
+
+In both tables, the rows of 64 KiB, 1 MiB and 16 MiB were measured another day than the others, with `UseRingFiles` once it
+[sent large memory from where it is](#large-pieces-of-memory). The sockets sent 16 MiB more slowly on that day, 156 to 158 times
+per second and not 244 to 260: against their better days, the rings gain 84 % with BBR and 131 % without.
 
 To keep a body in a file is `CopyToAsync` to a `FileStream` on the sockets, and `ReceiveFileAsync` on the rings. Each request makes its
 file, writes it and deletes it, in the system's cache (ext4): a disk that has to follow sets the pace of both.
@@ -279,15 +298,15 @@ are there before the first request, and most of them are Kestrel's own.
 | JSON, 64 | 82 B, 82 B | 5, 13 µs | 101, 79 MB |
 | JSON, 256 | 88 B, 88 B | 9, 9 µs | 96, 85 MB |
 | 4 KiB, 64 | 3 B, 13 B | 0, 2 µs | 96, 82 MB |
-| 64 KiB, 32 | 1,354 B, 1 B | 269, 0 µs | 62, 83 MB |
-| 1 MiB, 16 | 7,274 B, 303 B | 1446, 26 µs | 71, 97 MB |
-| 16 MiB, 4 | 636,573 B, 109,826 B | 51541, 4502 µs | 159, 135 MB |
+| 64 KiB, 32 | 1,375 B, 178 B | 426, 68 µs | 62, 60 MB |
+| 1 MiB, 16 | 7,406 B, 192 B | 1411, 80 µs | 81, 61 MB |
+| 16 MiB, 4 | 640,712 B, 967 B | 57488, 0 µs | 150, 61 MB |
 | file of 4 KiB, 64 | 17,869 B, 182 B | 1446, 58 µs | 146, 124 MB |
 | file of 64 KiB, 32 | 2,658 B, 265 B | 306, 54 µs | 150, 126 MB |
 | file of 1 MiB, 16 | 18,419 B, 276 B | 1701, 121 µs | 158, 128 MB |
 | receive 4 KiB, 64 | 123 B, 129 B | 23, 24 µs | 161, 130 MB |
-| receive 1 MiB, 16 | 856 B, 1,592 B | 0, 233 µs | 162, 146 MB |
-| receive 1 MiB with `BodyReader`, 16 | 688 B, 1,635 B | 0, 147 µs | 172, 149 MB |
+| receive 1 MiB, 16 | 977 B, 440 B | 0, 106 µs | 150, 80 MB |
+| receive 1 MiB with `BodyReader`, 16 | 889 B, 596 B | 0, 80 µs | 149, 81 MB |
 | `Task.Yield`, 1 | 227 B, 216 B | 14, 31 µs | 171, 145 MB |
 | `Task.Yield`, 64 | 347 B, 346 B | 55, 91 µs | 157, 143 MB |
 | `Task.Delay(1)`, 256 | 552 B, 697 B | 78, 92 µs | 188, 151 MB |
@@ -306,6 +325,8 @@ server stays on Kestrel's sockets. The other server runs beside the load.
 | 13 bytes, 16 | 42K · 328 µs · 4.2 ms · 33 µs | +42 % | −12 % | 81K (+88 %) | 156 µs (−51 %) | 3.4 ms (−19 %) | 21.5 µs (−35 %) |
 | 13 bytes, 64 | 57K · 970 µs · 5.1 ms · 29 µs | +36 % | −26 % | 104K (+91 %) | 472 µs (−51 %) | 4.0 ms (−15 %) | 17.7 µs (−43 %) |
 | 64 KiB, 32 | 23K · 1.3 ms · 5.0 ms · 72 µs | +1 % | level | 30K (+27 %) | 960 µs (−24 %) | 3.7 ms (−27 %) | 62 µs (−15 %) |
+| 1 MiB sent to it, 16 | 9.5K · 1.5 ms · 3.9 ms · 181 µs | | | 6.9K (−27 %) | 2.1 ms (+37 %) | 6.2 ms (+63 %) | 239 µs (+32 %) |
+| the same without BBR | 10.2K · 1.4 ms · 3.5 ms · 177 µs | | | 11.6K (+12 %) | 1.3 ms (−14 %) | 3.4 ms (−5 %) | 157 µs (−10 %) |
 | asked over HTTP/2, 16 of 4 streams | 65K · 958 µs · 958 µs · 25 µs | +41 % | −26 % | 88K (+49 %) | 702 µs (−33 %) | 702 µs (−33 %) | 19.7 µs (−27 %) |
 | asked over HTTP/2, 64 of 1 stream | 52K · 1.2 ms · 1.2 ms · 32 µs | +19 % | −16 % | 73K (+44 %) | 842 µs (−31 %) | 842 µs (−31 %) | 25 µs (−24 %) |
 | YARP 2.3, 13 bytes, 1 | 9.7K · 94 µs · 534 µs · 139 µs | | | 10.9K (+13 %) | 85 µs (−10 %) | 584 µs (+10 %) | 54 µs (−61 %) |
@@ -334,7 +355,7 @@ of the last.
 | 60,000 | 318 → 266 µs | 909 → 560 µs | 2.1 → 0.7 ms | 14 → 7.9 µs |
 
 **On one processor**, as in a small container, the server warm, requests per second: 13 bytes, 64 connections +115 %; JSON +131 %; 64 KiB
-+76 %; 1 MiB +11 %; a file of 4 KiB +200 %; receiving 4 KiB +179 %; `Task.Yield` +88 %; TLS +78 %; a connection per request +36 %; 100 µs of
++76 %; 1 MiB +62 %; a file of 4 KiB +200 %; receiving 4 KiB +179 %; `Task.Yield` +88 %; TLS +78 %; a connection per request +36 %; 100 µs of
 computing +10 %.
 
 Except where Reno is named, all this was measured with BBR. These figures come from a virtual machine (4 processors of a Xeon at 2.3 GHz, kernel 6.18), the server on two of them and the
@@ -345,13 +366,18 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 ## Where it does not win
 
 - **HTTP/2 with many streams on few connections**: level. The work is in Kestrel's streams, on the thread pool.
-- **Large responses of 1 MiB from memory** gain the least of all sizes: 28 % with BBR, 72 % without. What is left is copies of memory, which
-  both do.
+- **Large responses from memory that is copied** (over TLS or HTTP/2, without a `Content-Length` or without `UseRingFiles`) gain the
+  least of all sizes: 28 % at 1 MiB with BBR, 72 % without.
+- **1 MiB sent to another server on the same machine, with BBR**: 27 % fewer requests than on the sockets. BBR takes the rings' connections
+  for slower ones (87 to 130 Gbit/s, and not 175 to 262), and spaces their packets with a timer, a fifth of the CPU there. 12 to 17 %
+  more requests without BBR. Before large pieces were sent from where they are, it was 48 % fewer.
 - **Code that computes** (100 µs per request) gains what the transport cost: 10 %.
 - **A timer, or a server that is waited for**: the wait decides the rate. What is gained is CPU: 41 % less with `Task.Delay(1)`.
 - **Memory while serving**: up to 26 MB more, the buffers the rings lend (16 MiB per ring at most, kept once allocated); less in most rows.
-- **Allocations of a request that waits often** (a body received in many pieces): 1.6 KB for 1 MiB received, against 0.9 KB. Coming
-  back to the ring costs an object per wait.
+- **Allocations of a request that waits** (`Task.Delay(1)`): 0.7 KB, against 0.55. Coming back to the ring costs an object per wait.
+- **The first answer of a process** comes about 70 ms later (.NET 10: 407 ms after the start, against 335), for the library is compiled
+  as it first runs; 30 ms later with its two assemblies compiled beforehand, as `PublishReadyToRun` does for an application. The rings
+  are ahead from the first second on.
 - **Calls to other servers from a server on Kestrel's sockets**, with one connection or answers of 64 KiB: level.
 - **A message to everyone in a small room**: with 20 connections, from 17 % fewer to 6 % more, for about half the CPU. Kestrel's sockets
   write and send on two processors at once; here the round is over before a ring could be woken to help.
@@ -369,7 +395,9 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Resuming requests on their ring with the context of the code that lives there (`RingPool.Run`) | A request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. Hence [a context of their own](#where-a-request-runs), under which the ring goes on. |
 | Learning of the end of a wait through an `eventfd` registered on the ring, rather than with a second thread | The kernel (6.18) signals it up to 20 ms late: 50 requests per second served during a wait, not 11,000. |
 | Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
-| Sending a response from the application's own memory, without the copy to the connection's | At most level for 64 KiB: the copy leaves the bytes in the processor's cache, where the kernel finds them. |
+| Sending large pieces of memory [from where they are](#large-pieces-of-memory) in every application, without `UseRingFiles` | Whoever answers shortly pays for the look at each response: 1 to 3 % fewer requests of 13 bytes and of JSON. |
+| Lending a ring's connections 8 receive buffers at most, so that they stay in the processor's cache | 12 to 16 % fewer bodies of 1 MiB received, 14 to 17 % more CPU: the kernel ran out all the time. The number that follows the need settles at 32. |
+| Receive buffers in pages of 2 MiB | 2 to 6 % fewer bodies of 1 MiB received, and 10 to 14 MB more. |
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
 | Moving a body from the socket to its file with `splice`, without the copy to the ring's buffers | 10 to 25 % less CPU on ext4, 10 % more on tmpfs, in the kernel alone. The server would have to be told of bytes it never saw. |
 | Reserving a file's space before its body comes (`fallocate`) | Level. |

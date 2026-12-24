@@ -20,6 +20,7 @@ internal sealed class Block
     private readonly Block? _of;  // the block this one is a part of (Part)
     private readonly SafeFileHandle? _file; // a piece of a file, sent from the system's cache (OfFile)...
     private readonly long _position;        // ... from there on
+    public readonly LentMemory? Lent;       // memory of the application, sent from where it is (OfMemory)
     private int _holders;         // the last to be done with it gives it back; 0: it is free
     public readonly nint Address;
     public int Capacity { get; private set; }
@@ -57,6 +58,15 @@ internal sealed class Block
         _holders = 1;
     }
 
+    private Block(LentMemory lent, nint address, int length)
+    {
+        _array = [];
+        Lent = lent;
+        Address = address;
+        Capacity = length;
+        _holders = 1;
+    }
+
     /// <summary>
     /// A piece of a file, that takes the place of the memory it would be read into: written by whoever asked for that memory,
     /// who never looks at it (<see cref="FileMemory"/>), and sent by the kernel from its cache. The file stays open until then.
@@ -68,7 +78,16 @@ internal sealed class Block
         return new Block(file, position, length);
     }
 
+    /// <summary>
+    /// Memory of the application, pinned until <paramref name="lent"/> is given back, that takes the place of what it would be
+    /// copied into, in the same way.
+    /// </summary>
+    public static Block OfMemory(LentMemory lent, nint address, int length) => new(lent, address, length);
+
     public bool IsFile => _file is not null;
+
+    /// <summary>Whether its bytes are there already: whoever asked for memory to write them gets none (<see cref="FileMemory"/>).</summary>
+    public bool IsWritten => _file is not null || Lent is not null;
 
     /// <summary>The descriptor of the file, open as long as the block is held.</summary>
     public int Descriptor => (int)_file!.DangerousGetHandle();
@@ -135,6 +154,12 @@ internal sealed class Block
         if (_file is not null)
         {
             _file.DangerousRelease();
+            return;
+        }
+
+        if (Lent is not null)
+        {
+            Lent.GiveBack();
             return;
         }
 

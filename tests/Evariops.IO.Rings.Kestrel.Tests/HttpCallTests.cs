@@ -457,6 +457,7 @@ public class HttpCallTests
     {
         public required RingPool Pool;
         public required RingThread Ring;
+        public required RingConnection Connection;
         public required RingStream Stream;
         public required Socket Peer;
 
@@ -468,7 +469,7 @@ public class HttpCallTests
             listener.Listen();
             var at = (IPEndPoint)listener.LocalEndPoint!;
             RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint(at.Address.ToString(), at.Port), servesOnRing: true, default).WaitAsync(Guard);
-            return new Made { Pool = pool, Ring = ring, Stream = new RingStream(connection), Peer = await listener.AcceptAsync() };
+            return new Made { Pool = pool, Ring = ring, Connection = connection, Stream = new RingStream(connection), Peer = await listener.AcceptAsync() };
         }
 
         public async ValueTask DisposeAsync()
@@ -579,6 +580,33 @@ public class HttpCallTests
         await deaf.Stream.DisposeAsync();
         await Until(() => deaf.Ring.StreamCount == 0, "The connection stays on the ring");
         Assert.InRange(Stopwatch.GetElapsedTime(start).TotalSeconds, 0, 20);
+    }
+
+    // A large piece leaves from the caller's memory, which HttpClient fills again as soon as the write ended
+    [RingsFact]
+    public async Task A_large_piece_leaves_from_the_callers_memory()
+    {
+        await using Made made = await Made.Make();
+        const int Size = 1_000_000;
+        Task writing = Task.Run(async () =>
+        {
+            byte[] buffer = new byte[Size];
+            for (int i = 1; i <= 20; i++)
+            {
+                buffer.AsSpan().Fill((byte)i);
+                await made.Stream.WriteAsync(buffer);
+                await made.Stream.WriteAsync(buffer.AsMemory(0, 1000));
+            }
+        });
+        for (int i = 1; i <= 20; i++)
+        {
+            byte[] got = await made.Peer.Exactly(Size + 1000).WaitAsync(Guard);
+            Assert.Equal(Size + 1000, got.Length);
+            Assert.Equal(-1, got.AsSpan().IndexOfAnyExcept((byte)i));
+        }
+
+        await writing.WaitAsync(Guard);
+        Assert.Equal(20L * Size, made.Connection.Direct.FromMemory);
     }
 
     // HttpClient takes an OperationCanceledException for the caller's own wish: a pool that is disposed is a failure

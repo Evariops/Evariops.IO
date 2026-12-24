@@ -636,16 +636,110 @@ public class ConnectionTests
         }
     }
 
-    // The connection is cut while its writer is about to hand over what it wrote: nobody sends any more, and what the writer
-    // handed over then was nobody's. A file stayed open
+    // The ring finds room for what a flush waits with, and that flush is given up at this very moment. The next one waits for
+    // more: the kernel must take all of the application's memory first. The ring must not end that wait for the first one's room
     [RingsFact]
-    public async Task What_is_handed_over_as_the_connection_is_cut_goes_back()
+    public async Task Room_found_for_one_flush_does_not_end_the_next()
+    {
+        await using Pair pair = await Pair.Make(o => o.ResumeOnThreadPool = true);
+        var connection = (RingConnection)pair.Server;
+        byte[] sent = Bytes(16 << 20), memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // each more than the sockets hold
+        RingThread ring = pair.Pool.CodeRings.Single();
+        using var found = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        using var token = new CancellationTokenSource();
+        int inside = 0;
+        Task first = pair.Output.WriteAsync(sent, token.Token).AsTask();
+        RaceWindow.Hook = site =>
+        {
+            Interlocked.Increment(ref inside);
+            if (site == RaceWindow.RoomFound && RingThread.Current == ring && !found.IsSet)
+            {
+                found.Set();
+                goOn.Wait(Guard);
+            }
+
+            Interlocked.Decrement(ref inside);
+        };
+        try
+        {
+            Same(sent, await pair.Client.Exactly(sent.Length).WaitAsync(Guard));
+            Assert.True(found.Wait(Guard));
+            token.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Guard));
+            var lent = new LentMemory();
+            Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+            Task second = pair.Output.FlushAsync().AsTask();
+            goOn.Set();
+            await Until(() => connection.BytesSent > sent.Length, "The second is not sent");
+            Assert.False(second.IsCompleted);
+            Same(memory, await pair.Client.Exactly(memory.Length).WaitAsync(Guard));
+            await second.WaitAsync(Guard);
+            Assert.True(lent.IsBack);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+            goOn.Set();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref inside) == 0, Guard)); // the events outlive every call
+        }
+    }
+
+    // The application gives up a write of its own memory, to a peer that takes nothing: that memory is with the ring, which will
+    // send more of it as soon as it can. The write is not over before the ring let go of it, and has the connection cut for
+    // that. What no flush handed over is taken back at once, and never sent
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Memory_comes_back_once_the_ring_let_go_of_it(bool isHandedOver)
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        byte[] memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // more than the sockets hold
+        var lent = new LentMemory();
+        using var token = new CancellationTokenSource();
+        using var goOn = new ManualResetEventSlim();
+        Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+        if (!isHandedOver)
+            token.Cancel();
+        ValueTask<FlushResult> flush = pair.Output.FlushAsync(token.Token);
+        Assert.Equal(!isHandedOver, flush.IsCompleted);
+        Assert.True(connection.Ring.TryPost(new OnRing(() => goOn.Wait(Guard))));
+        try
+        {
+            token.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush.AsTask().WaitAsync(Guard));
+            Assert.False(lent.IsBack);
+            Task back = connection.Direct.TakeBack(lent, isFlushed: false);
+            Assert.Equal(!isHandedOver, back.IsCompleted);
+            if (!isHandedOver)
+                pair.Output.Complete(); // the server's part: what it wrote and did not flush leaves, before the ring cut anything
+            goOn.Set();
+            await back.WaitAsync(Guard);
+        }
+        finally
+        {
+            goOn.Set();
+        }
+
+        await ((IRingConnectionFeature)connection).Ended.WaitAsync(Guard);
+        Assert.Equal(!isHandedOver, connection.BytesSent == 0);
+    }
+
+    // The connection is cut while its writer is about to hand over what it wrote: nobody sends any more, and what the writer
+    // handed over then was nobody's. A file stayed open, and the application would never have had its memory back
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_is_handed_over_as_the_connection_is_cut_goes_back(bool isMemory)
     {
         await using Pair pair = await Pair.Make();
         var connection = (RingConnection)pair.Server;
         string path = Path.Combine(AppContext.BaseDirectory, $"cut-{Guid.NewGuid():n}");
         File.WriteAllBytes(path, new byte[100_000]);
         Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path);
+        byte[] memory = GC.AllocateArray<byte>(100_000, pinned: true);
+        var lent = new LentMemory();
         int writer = Environment.CurrentManagedThreadId;
         RaceWindow.Hook = site =>
         {
@@ -657,12 +751,19 @@ public class ConnectionTests
         };
         try
         {
-            Assert.True(connection.Direct.TryWriteFile(pair.Output, file, 0, 100_000));
+            Assert.True(isMemory ? connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length)
+                : connection.Direct.TryWriteFile(pair.Output, file, 0, 100_000));
             Assert.True((await pair.Output.FlushAsync().AsTask().WaitAsync(Guard)).IsCompleted);
         }
         finally
         {
             RaceWindow.Hook = null;
+        }
+
+        if (isMemory)
+        {
+            await connection.Direct.TakeBack(lent, isFlushed: true).WaitAsync(Guard);
+            return;
         }
 
         file.Dispose();

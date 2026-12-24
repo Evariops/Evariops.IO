@@ -35,7 +35,7 @@ SCENARIOS = {
     'ws64': ('/ws/echo', 64, 2, 'ws echo'), 'room20': ('/ws/room', 20, 1, 'ws room'), 'room50': ('/ws/room', 50, 1, 'ws room'),
     'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
     'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
-    'call64k': ('/call/bytes/65536', 32, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
+    'call64k': ('/call/bytes/65536', 32, 2, ''), 'callup1m': ('/send/1048576', 16, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
 PIPELINE = 'init=function(args) local r={} for i=1,16 do r[i]=wrk.format(nil) end all=table.concat(r) end\nrequest=function() return all end\n'
 UNITS = {'us': 1, 'ms': 1e3, 's': 1e6, 'm': 6e7}
