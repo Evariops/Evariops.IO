@@ -97,10 +97,15 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         set => _id = value;
     }
 
-    /// <summary>Any thread: cuts the connection. Its peer sees a reset, not the end of a response that would be short.</summary>
-    public override void Abort(ConnectionAbortedException abortReason)
+    /// <summary>
+    /// Any thread: cuts the connection. Its peer sees a reset, not the end of a response that would be short. Without a reason,
+    /// it still gets what the kernel took, then the end: Kestrel gives none, whatever the signature says, once the peer has
+    /// finished sending. It may well be reading its response, which a reset would cut.
+    /// </summary>
+    public override void Abort(ConnectionAbortedException? abortReason)
     {
-        Volatile.Write(ref _reason, abortReason);
+        if (abortReason is not null) // Kestrel's answer to a connection cut for a reason has none either: that one stays
+            Volatile.Write(ref _reason, abortReason);
         Ask(Asked.Cut);
     }
 
@@ -394,14 +399,15 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     // ---- The end ------------------------------------------------------------------------------------------
 
-    /// <summary>Ring thread: ends both directions now, with a reset.</summary>
+    /// <summary>Ring thread: ends both directions now, with a reset if there is a reason (<see cref="Abort(ConnectionAbortedException)"/>).</summary>
     private void Cut()
     {
         if (_cut || !TryHold())
             return; // closed already, or about to be: its descriptor may be another's
         _cut = true;
         UringEngine uring = _ring.Uring!;
-        ResetAtClose();
+        if (Volatile.Read(ref _reason) is not null)
+            ResetAtClose();
         if (_receiving)
             uring.Cancel(Stream, _awaitsBytes ? StreamOp.Bytes : StreamOp.Receive);
         if (_sending)

@@ -294,6 +294,32 @@ public class ServerTests
         await server.Connections.Single().Ended.WaitAsync(Guard);
     }
 
+    // It has left for the application, but it may well be reading its answer (nc -N, a proxy that passes the end of its client
+    // on). What the kernel took reaches it, as with Kestrel's sockets: the connection closed with a reset, which dropped it
+    [RingsFact]
+    public async Task A_client_that_stops_sending_gets_the_answer_the_socket_took()
+    {
+        const int size = 300_000; // more than the client's kernel takes at once, less than the server's
+        var body = new byte[size];
+        new Random(7).NextBytes(body);
+        await using Served server = await Start(async context =>
+        {
+            var left = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            context.RequestAborted.Register(left.SetResult);
+            context.Response.ContentLength = size;
+            await context.Response.Body.WriteAsync(body);
+            await left.Task; // a request that is over would end in order by itself
+        });
+        using var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveBufferSize = 30_000 };
+        await client.ConnectAsync(IPAddress.Loopback, server.At.Port);
+        await client.Get();
+        await Until(() => server.Connections.Length == 1 && server.Connections[0].BytesSent > size, "The answer is not sent");
+        client.Shutdown(SocketShutdown.Send);
+        await server.Connections.Single().Ended.WaitAsync(Guard); // the server closed its socket, the client has read nothing
+        Assert.Equal(body, (await client.Answer()).Body);
+        Assert.Empty(await client.Rest()); // and the end is no reset
+    }
+
     // The peer of an answer cut short must see a reset: the end of the stream would look like the end of the answer
     [RingsTheory]
     [InlineData(true)]
@@ -395,14 +421,17 @@ public class ServerTests
     [RingsFact]
     public async Task A_pool_disposed_under_the_server_ends_its_connections()
     {
-        Served server = await Start(context => context.Response.WriteAsync("ok"));
-        using Socket client = await server.Connect();
-        await client.Get();
-        await client.Answer();
-        await server.Pool.DisposeAsync().AsTask().WaitAsync(Guard);
-        await server.Connections.Single().Ended.WaitAsync(Guard);
-        await Assert.ThrowsAsync<SocketException>(async () => Assert.Empty(await client.Rest()));
-        await server.DisposeAsync();
+        for (int round = 0; round < 30; round++) // Kestrel's own abort, which says no reason, comes at the same time: it once took the reset away
+        {
+            Served server = await Start(context => context.Response.WriteAsync("ok"));
+            using Socket client = await server.Connect();
+            await client.Get();
+            await client.Answer();
+            await server.Pool.DisposeAsync().AsTask().WaitAsync(Guard);
+            await server.Connections.Single().Ended.WaitAsync(Guard);
+            await Assert.ThrowsAsync<SocketException>(async () => Assert.Empty(await client.Rest()));
+            await server.DisposeAsync();
+        }
     }
 
     // Those the kernel accepted while the pool stops find their ring closing, or closed: each ends once, whatever it met
