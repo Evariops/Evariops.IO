@@ -12,8 +12,11 @@ namespace Evariops.IO.Rings.Kestrel.Tests;
 /// </summary>
 public class RequestTests
 {
-    /// <summary>A server on one ring. /block runs what is given, at most once on the ring: code that blocked goes to the thread pool for a while.</summary>
-    private static async Task<(Served Server, Socket Quick)> StartWarm(Func<HttpContext, Task> block, Action<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>? kestrel = null, RingPool? pool = null)
+    /// <summary>
+    /// A server on one ring, and two connections whose requests it serves there. /block runs what is given, at most once on the
+    /// ring: code that blocked goes to the thread pool for a while.
+    /// </summary>
+    private static async Task<(Served Server, Socket Quick, Socket Blocked)> StartWarm(Func<HttpContext, Task> block, Action<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>? kestrel = null, RingPool? pool = null)
     {
         Served server = await Start(context =>
         {
@@ -26,9 +29,10 @@ public class RequestTests
             k.AllowSynchronousIO = true;
             kestrel?.Invoke(k);
         });
-        Socket quick = await server.Connect();
+        Socket quick = await server.Connect(), blocked = await server.Connect();
+        await OnRing(blocked); // Kestrel begins a connection on the thread pool, and serves there a first request that has come by then
         await OnRing(quick);
-        return (server, quick);
+        return (server, quick, blocked);
     }
 
     /// <summary>A pool of one ring, that takes requests again soon after a piece of code held it: what a test waits for as it starts.</summary>
@@ -113,7 +117,7 @@ public class RequestTests
         await OnRing(other);
     }
 
-    // Asked until it began on the ring: a connection's first request may find it held by the compilation of what serves it
+    // Asked until it began on the ring, which the compilation of what serves it may hold
     private static async Task Retry(Func<Task<bool>> attempt)
     {
         for (int i = 0; !await attempt(); i++)
@@ -175,7 +179,7 @@ public class RequestTests
             return read + await Reads() - 100_000;
         }
 
-        (Served server, Socket quick) = await StartWarm(async context =>
+        (Served server, Socket quick, Socket blocked) = await StartWarm(async context =>
         {
             onRing = RingThread.Current is not null;
             int answer = 1;
@@ -223,7 +227,7 @@ public class RequestTests
         }, pool: pool);
         await using (server)
         using (quick)
-        using (Socket blocked = await server.Connect())
+        using (blocked)
         {
             using var holds = new ManualResetEventSlim();
             using var letGo = new ManualResetEventSlim();
@@ -286,7 +290,7 @@ public class RequestTests
         using var never = new SemaphoreSlim(0);
         double waited = 0;
         bool onRing = false;
-        (Served server, Socket quick) = await StartWarm(context =>
+        (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
             onRing = RingThread.Current is not null;
             long start = Stopwatch.GetTimestamp();
@@ -296,7 +300,7 @@ public class RequestTests
         });
         await using (server)
         using (quick)
-        using (Socket blocked = await server.Connect())
+        using (blocked)
         {
             await blocked.Get("/block");
             int served = 0;
@@ -317,7 +321,7 @@ public class RequestTests
         using var released = new SemaphoreSlim(0);
         bool inside = false;
         bool? onRing = null;
-        (Served server, Socket quick) = await StartWarm(context =>
+        (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
             onRing = RingThread.Current is not null;
             Volatile.Write(ref inside, true);
@@ -327,7 +331,7 @@ public class RequestTests
         });
         await using (server)
         using (quick)
-        using (Socket blocked = await server.Connect())
+        using (blocked)
         {
             await blocked.Get("/block");
             await Wire.Until(() => onRing == false || RingOf(server).IsBlocked, "The request never blocked");
@@ -362,7 +366,7 @@ public class RequestTests
     public Task Requests_that_block_go_to_the_thread_pool_after_the_first() => Retry(async () =>
     {
         int onRing = 0;
-        (Served server, Socket quick) = await StartWarm(context =>
+        (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
             if (RingThread.Current is not null)
                 onRing++;
@@ -371,7 +375,7 @@ public class RequestTests
         }, pool: new RingPool(new RingPoolOptions { Rings = 1 }));
         await using (server)
         using (quick)
-        using (Socket blocked = await server.Connect())
+        using (blocked)
         {
             for (int i = 0; i < 20; i++)
                 await Ask(blocked, "/block");
@@ -387,7 +391,7 @@ public class RequestTests
     {
         using var released = new SemaphoreSlim(0);
         bool? onRing = null;
-        (Served server, Socket quick) = await StartWarm(context =>
+        (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
             onRing = RingThread.Current is not null;
             released.Wait();
@@ -395,7 +399,7 @@ public class RequestTests
         });
         await using (server)
         using (quick)
-        using (Socket blocked = await server.Connect())
+        using (blocked)
         {
             await blocked.Get("/block");
             await Wire.Until(() => onRing == false || RingOf(server).IsBlocked, "The request never blocked");
