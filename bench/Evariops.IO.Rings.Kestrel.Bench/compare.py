@@ -61,6 +61,7 @@ class Server:
         self.process = subprocess.Popen(plain + ['taskset', '-c', cpus or args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
         for _ in range(100):
             try:
+                socket.create_connection(('127.0.0.1', port + 2), timeout=60).close()  # the last to open: that of TLS
                 self.get('/plaintext')
                 return
             except OSError:
@@ -156,6 +157,10 @@ def main():
     parser.add_argument('--client-cpus', default='2,3')
     parser.add_argument('--port', type=int, default=21000)
     args = parser.parse_args()
+    with open('/proc/sys/net/ipv4/tcp_congestion_control') as f:
+        congestion = f.read().strip()
+    # BBR paces what it sends with a timer for each piece, even through the loopback: large responses measure that timer
+    print('TCP congestion control: ' + congestion + (', whose pacing hides most of what large responses gain' if congestion == 'bbr' else ''))
     with tempfile.TemporaryDirectory() as folder:
         scripts = {'pipeline': PIPELINE}
         scripts |= {f'post {n}': f'wrk.method="POST"\nwrk.body=string.rep("x",{n})\n' for n in (4096, 1 << 16, 1 << 20, 1 << 24)}
