@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
 using Evariops.IO.Rings.Interop;
+using Microsoft.Win32.SafeHandles;
 using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Kestrel;
@@ -74,6 +75,9 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         }
     }
 
+    /// <summary>The bytes that left without being read (the sender; tests).</summary>
+    internal long FromFiles;
+
     /// <summary>The bytes the socket took so far (any thread).</summary>
     public long Sent => Volatile.Read(ref _sent);
 
@@ -82,7 +86,13 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     public override Memory<byte> GetMemory(int sizeHint = 0)
     {
         Block? last = _last;
-        return (last is not null && last.Left >= Math.Max(sizeHint, 1) ? last : Extend(sizeHint)).Free;
+        return last is not null && last.Left >= Math.Max(sizeHint, 1) ? last.Free : MoreMemory(sizeHint);
+    }
+
+    private Memory<byte> MoreMemory(int sizeHint)
+    {
+        Block block = Extend(sizeHint);
+        return block.IsFile ? FileMemory.OfLength(block.Left) : block.Free;
     }
 
     public override Span<byte> GetSpan(int sizeHint = 0)
@@ -100,13 +110,45 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             return _last!;
 
         // The first block of a response is a small one: most need no other
-        Block block = Block.Rent(Math.Max(sizeHint, _building == 0 && _unflushed < Piece ? Block.Small : Block.Large));
+        Block block = sizeHint == ForFile && _offered is { } offered ? offered
+            : Block.Rent(Math.Max(sizeHint, _building == 0 && _unflushed < Piece ? Block.Small : Block.Large));
         if (_first is null)
             _first = block;
         else
             _last!.Next = block;
         _last = block;
         return block;
+    }
+
+    // ---- Files -------------------------------------------------------------------------------------------
+
+    /// <summary>The memory asked for by who has a piece of a file to write: a size that nobody else asks for, and that no block has.</summary>
+    private const int ForFile = Block.Large + 1;
+    private Block? _offered;
+
+    /// <summary>
+    /// The connection's writer, through <paramref name="writer"/>, the server's own for the response: a piece of a file is
+    /// written as if it had been read into memory, and leaves from the system's cache. The server counts its bytes and never
+    /// looks at them. False when something else stands between the response and the socket (chunks, TLS, another protocol):
+    /// nothing is written, and the bytes must be read.
+    /// </summary>
+    public bool TryWriteFile(PipeWriter writer, SafeFileHandle file, long position, int length)
+    {
+        Block piece = Block.OfFile(file, position, length);
+        _offered = piece;
+        try
+        {
+            if (FileMemory.Is(writer.GetMemory(ForFile)))
+                writer.Advance(length);
+            return piece.Written > 0;
+        }
+        finally
+        {
+            _offered = null;
+            piece.Seal();
+            if (_last != piece)
+                piece.Return(); // nobody took it
+        }
     }
 
     /// <summary>
@@ -269,7 +311,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
                 return;
             }
 
-            if (ring.ShouldSendForOthers)
+            if (ring.ShouldServeOthers)
             {
                 connection.SendOnRing();
                 return;
@@ -544,15 +586,19 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         {
             nint sent;
             long asked = block.End - block.Start;
-            if (block.Next is null)
+            if (block.IsFile)
+            {
+                sent = SendFile(block, asked);
+            }
+            else if (block.Next is null)
             {
                 sent = send(connection.Descriptor, block.Address + block.Start, (nuint)asked, MSG_DONTWAIT | MSG_NOSIGNAL);
             }
             else
             {
-                int count = Describe(block, vectors, out asked);
+                int count = Describe(block, vectors, out asked, out bool isWhole);
                 MsgHdr message = new() { msg_iov = (nint)vectors, msg_iovlen = (nuint)count };
-                sent = sendmsg(connection.Descriptor, (nint)(&message), MSG_DONTWAIT | MSG_NOSIGNAL);
+                sent = sendmsg(connection.Descriptor, (nint)(&message), MSG_DONTWAIT | MSG_NOSIGNAL | (isWhole ? 0 : MSG_MORE));
             }
 
             if (sent < 0)
@@ -571,12 +617,47 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         return 0;
     }
 
-    private static unsafe int Describe(Block first, IoVec* vectors, out long bytes)
+    /// <summary>
+    /// The pages of the file go to the socket as they are. This call has no flag for not waiting, and the socket blocks (a
+    /// receive of the ring would not wait otherwise): it does not, for that long. A receive that meets this is told so, and waits for bytes
+    /// its other way (RingConnection.OnReceived).
+    /// </summary>
+    private unsafe nint SendFile(Block block, long asked)
+    {
+        if (asked == 0)
+            return 0;
+        int flags = GetFlags(connection.Descriptor);
+        bool blocks = (flags & O_NONBLOCK) == 0;
+        if (blocks)
+            SetFlags(connection.Descriptor, flags | O_NONBLOCK);
+        long position = block.Position, since = Stopwatch.GetTimestamp();
+        nint sent = sendfile(connection.Descriptor, block.Descriptor, (nint)(&position), (nuint)asked);
+        if (ring.IsCurrent)
+            ring.ExcludeSending(since); // a hundred microseconds and more for 1 MiB
+        if (sent > 0)
+            FromFiles += sent;
+        if (blocks)
+            SetFlags(connection.Descriptor, flags);
+        if (sent != 0)
+            return sent;
+        Marshal.SetLastPInvokeError(ENODATA); // the file is shorter than it was
+        return -1;
+    }
+
+    /// <summary>The blocks of the chain that one call sends; <paramref name="isWhole"/> is false when a piece of a file follows them.</summary>
+    private static unsafe int Describe(Block first, IoVec* vectors, out long bytes, out bool isWhole)
     {
         int count = 0;
         bytes = 0;
+        isWhole = true;
         for (Block? block = first; block is not null && count < Vectors; block = block.Next)
         {
+            if (block.IsFile)
+            {
+                isWhole = false;
+                break;
+            }
+
             int length = block.End - block.Start;
             vectors[count++] = new IoVec { iov_base = block.Address + block.Start, iov_len = (nuint)length };
             bytes += length;
@@ -614,13 +695,18 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     private unsafe bool TrySubmit(Block first)
     {
         UringEngine uring = ring.Uring!;
+        if (first.IsFile)
+            return false;
         if (first.Next is null)
             return connection.Sending(uring.Send(connection.Descriptor, connection.Stream, first.Address + first.Start, first.End - first.Start));
         nint scratch = uring.Scratch(sizeof(MsgHdr) + Vectors * sizeof(IoVec));
         if (scratch == 0)
             return false;
         var vectors = (IoVec*)(scratch + sizeof(MsgHdr));
-        *(MsgHdr*)scratch = new MsgHdr { msg_iov = (nint)vectors, msg_iovlen = (nuint)Describe(first, vectors, out _) };
+        int count = Describe(first, vectors, out _, out bool isWhole);
+        if (!isWhole)
+            return false; // a piece of a file leaves by a call of its own: they go together
+        *(MsgHdr*)scratch = new MsgHdr { msg_iov = (nint)vectors, msg_iovlen = (nuint)count };
         return connection.Sending(uring.SendMessage(connection.Descriptor, connection.Stream, scratch));
     }
 

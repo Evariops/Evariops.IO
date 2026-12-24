@@ -11,6 +11,9 @@ internal abstract class RingWorkItem
     /// <summary>Whether the item runs the application's code (a body of RingPool.Run, a posted callback): a code ring times it.</summary>
     internal virtual bool IsApplicationCode => false;
 
+    /// <summary>Whether running it can run code of the application, timed there or not: it waits while a piece of code blocks (RingThread.ServeWhileBlocked).</summary>
+    internal virtual bool RunsCode => IsApplicationCode;
+
     /// <summary>The code it runs, for a report (RingEvents).</summary>
     internal virtual string Describe() => GetType().Name;
 

@@ -74,6 +74,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **Streams**: on Linux, a code ring also carries the sockets of [Evariops.IO.Rings.Kestrel](kestrel.md), in a table of
   their own: their operations end when the peer wants, perhaps never, and take neither a slot of the ring's depth nor a
   buffer of its slab. While a ring carries any, it handles at most eight batches of completions before the rest of its turn.
+  The requests of these sockets run under a context of their own: they come back to their ring after an `await`, and one
+  that blocks leaves the ring at work ([kestrel.md](kestrel.md#where-a-request-runs)).
 - **The public surface** holds what an application cannot do without: seventeen types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   and diagnostics are internal: the tests and the benchmark reach them, applications get the measured

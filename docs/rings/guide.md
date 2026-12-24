@@ -248,6 +248,9 @@ The limits, which the library reports rather than hides (events below):
   returns a `RingTask` or a `RingFlow` keeps the library's builder ([Ring code](#ring-code)). Keep compiler async for
   code that runs on the rings until a runtime names its continuations.
 
+The requests of ASP.NET Core served by [Evariops.IO.Rings.Kestrel](kestrel.md#where-a-request-runs) are not in this case: the
+ring goes on serving from inside their synchronous waits, for an operation of the same pool too.
+
 ### Ordinary code, resumed on the thread pool
 
 When the code after your awaits is not yours to control, `Resume = ResumeMode.ThreadPool` resumes it on the thread

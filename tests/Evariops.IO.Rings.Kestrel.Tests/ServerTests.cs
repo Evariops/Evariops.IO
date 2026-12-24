@@ -26,29 +26,6 @@ public class ServerTests
     private static string Where => RingThread.Current is null ? Thread.CurrentThread.IsThreadPoolThread ? "pool" : "elsewhere" : "ring";
 
     [RingsFact]
-    public async Task Requests_are_served_on_a_ring_without_its_synchronization_context()
-    {
-        await using Served server = await Start(async context =>
-        {
-            string before = $"{Where} {SynchronizationContext.Current is null}";
-            await Task.Delay(1); // completed by the thread pool, which goes on with the request
-            await context.Response.WriteAsync($"{before} {Where}");
-        });
-        using Socket client = await server.Connect();
-        // The first requests run code never run before, which may hold the ring for longer than it lets pass: the thread pool
-        // serves for a while after that. Then every request is the ring's
-        int onRing = 0;
-        await Until(() =>
-        {
-            client.Get().GetAwaiter().GetResult();
-            string body = Encoding.ASCII.GetString(client.Answer().GetAwaiter().GetResult().Body);
-            Assert.Contains(body, (string[])["ring True pool", "pool True pool"]);
-            onRing = body[0] == 'r' ? onRing + 1 : 0;
-            return onRing == 10;
-        }, "The ring never serves ten requests in a row");
-    }
-
-    [RingsFact]
     public async Task Requests_are_served_on_the_thread_pool_when_asked()
     {
         await using Served server = await Start(context => context.Response.WriteAsync(Where), transport: t => t.ResumeOnThreadPool = true);
@@ -491,7 +468,7 @@ public class ServerTests
         Assert.Equal(0, leaks);
     }
 
-    private static X509Certificate2 Certificate()
+    internal static X509Certificate2 Certificate()
     {
         using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);

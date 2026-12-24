@@ -67,6 +67,9 @@ public sealed class RingFile : IDisposable
     private nint[]? _directHandles;
     private SafeFileHandle?[]? _directSafeHandles;
 
+    /// <summary>Evariops.IO.Rings.Kestrel's: which file it is, for what it knows of the system's cache; 0 until it is asked.</summary>
+    internal ulong CacheIdentity;
+
     // Flushes shared between the rings, one group per flush mode (RingThread.TryShareFlush)
     private FlushGroup?[]? _flushGroups;
 

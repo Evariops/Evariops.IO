@@ -82,6 +82,11 @@ internal struct IoVec
 internal struct statx_t
 {
     [FieldOffset(0)] public uint stx_mask;
+    [FieldOffset(28)] public ushort stx_mode;
+    [FieldOffset(32)] public ulong stx_ino;
+    [FieldOffset(40)] public ulong stx_size;
+    [FieldOffset(136)] public uint stx_dev_major;
+    [FieldOffset(140)] public uint stx_dev_minor;
     [FieldOffset(152)] public uint stx_dio_mem_align;
     [FieldOffset(156)] public uint stx_dio_offset_align;
 }
@@ -210,6 +215,7 @@ internal static class Linux
     public const uint IORING_FSYNC_DATASYNC = 1;
     public const uint SYNC_FILE_RANGE_WRITE = 2;
     public const uint RWF_DSYNC = 2;
+    public const int RWF_NOWAIT = 8;
 
     public const uint IORING_REGISTER_BUFFERS = 0;
     public const uint IORING_REGISTER_FILES = 2;
@@ -277,6 +283,24 @@ internal static class Linux
         unsafe { WriteIgnoringErrno(fd, (nint)(&one), sizeof(ulong)); }
     }
 
+    [DllImport(Libc, SetLastError = true)]
+    private static extern nint read(int fd, nint buffer, nuint count);
+
+    /// <summary>Waits in the kernel until an eventfd's counter is not 0, and puts it back to 0; false when it can no longer be read.</summary>
+    public static bool AwaitEventFd(int fd)
+    {
+        ulong count;
+        while (true)
+        {
+            nint got;
+            unsafe { got = read(fd, (nint)(&count), sizeof(ulong)); }
+            if (got == sizeof(ulong))
+                return true;
+            if (got >= 0 || Marshal.GetLastPInvokeError() != EINTR)
+                return false;
+        }
+    }
+
     // ---- errno ----------------------------------------------------------------------------------
 
     public const int EPERM = 1;
@@ -291,7 +315,9 @@ internal static class Linux
     public const int EMFILE = 24;
     public const int EPIPE = 32;
     public const int ENOSYS = 38;
+    public const int ENODATA = 61;
     public const int ETIME = 62;
+    public const int EOPNOTSUPP = 95;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
     public const int ENOBUFS = 105;
@@ -320,10 +346,12 @@ internal static class Linux
     public const int O_TRUNC = 0x200;
     public const int O_DSYNC = 0x1000;
     public const int O_CLOEXEC = 0x80000;
+    public const int O_NONBLOCK = 0x800;
     public const int O_NOATIME = 0x40000; // the same on x64 and arm64
 
     public static int O_DIRECT => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 0x10000 : 0x4000; // x64 or arm64 (RingEngine.SupportsLinuxArchitecture)
 
+    public const int POSIX_FADV_WILLNEED = 3;
     public const int POSIX_FADV_DONTNEED = 4;
     public const int FALLOC_FL_KEEP_SIZE = 1;
     public const int FALLOC_FL_WRITE_ZEROES = 0x80; // Linux 6.17 (ext4), 7.3 (XFS): written, zeroed extents
@@ -381,9 +409,58 @@ internal static class Linux
 
     public const int AT_EMPTY_PATH = 0x1000;
     public const uint STATX_DIOALIGN = 0x2000;
+    public const uint STATX_TYPE = 0x1;
+    public const uint STATX_INO = 0x100;
+    public const uint STATX_SIZE = 0x200;
+
+    /// <summary>The length of an open file, or -1 for what is not one (a directory, a pipe, a device).</summary>
+    public static long FileLength(int fd)
+    {
+        const int S_IFMT = 0xF000, S_IFREG = 0x8000;
+        statx_t stat = default;
+        return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_SIZE, ref stat) == 0 && (stat.stx_mode & S_IFMT) == S_IFREG ? (long)stat.stx_size : -1;
+    }
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
+
+    public const long OVERLAYFS_SUPER_MAGIC = 0x794c7630;
+    public const long TMPFS_MAGIC = 0x01021994;
+
+    [DllImport(Libc)]
+    private static extern unsafe int fstatfs(int fd, long* buffer);
+
+    /// <summary>The kind of file system the file is on (the *_MAGIC above), or -1.</summary>
+    public static unsafe long FileSystemOf(int fd)
+    {
+        long* buffer = stackalloc long[32]; // struct statfs: 120 bytes, of which the first word tells
+        return fstatfs(fd, buffer) == 0 ? buffer[0] : -1;
+    }
+
+    private const int F_GETFL = 3;
+    private const int F_SETFL = 4;
+
+    [DllImport(Libc)]
+    private static extern int fcntl(int fd, int command, nint argument);
+
+    /// <summary>The flags of the open file (O_NONBLOCK), or -1.</summary>
+    public static int GetFlags(int fd) => fcntl(fd, F_GETFL, 0);
+
+    /// <summary>Changes them; the last error is left alone.</summary>
+    public static void SetFlags(int fd, int flags) => _ = fcntl(fd, F_SETFL, flags);
+
+    [DllImport(Libc, SetLastError = true)]
+    private static extern unsafe nint preadv2(int fd, IoVec* vectors, int count, long offset, int flags);
+
+    /// <summary>
+    /// Reads what the system's cache holds from there on, and waits for no disk: the bytes read (0 at the end of the file),
+    /// or -1 when nothing of it is there, or when the file system cannot say.
+    /// </summary>
+    public static unsafe nint ReadCached(int fd, nint address, nint length, long offset)
+    {
+        IoVec vector = new() { iov_base = address, iov_len = (nuint)length };
+        return preadv2(fd, &vector, 1, offset, RWF_NOWAIT);
+    }
 
     // ---- sockets --------------------------------------------------------------------------------
 
@@ -394,6 +471,7 @@ internal static class Linux
     public const int TCP_NODELAY = 1;
     public const int MSG_DONTWAIT = 0x40;
     public const int MSG_WAITALL = 0x100;
+    public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
     public const int SHUT_RDWR = 2;
 
@@ -403,6 +481,16 @@ internal static class Linux
     /// <summary><paramref name="message"/>: the address of a <see cref="MsgHdr"/>.</summary>
     [DllImport(Libc, SetLastError = true)]
     public static extern nint sendmsg(int fd, nint message, int flags);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int accept4(int fd, nint address, nint length, int flags);
+
+    /// <summary>
+    /// The pages of a file to a socket, without a copy. <paramref name="offset"/>: the address of the position, moved on. It
+    /// waits for room when the socket blocks: no flag of its own says otherwise.
+    /// </summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern nint sendfile(int socket, int file, nint offset, nuint count);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int shutdown(int fd, int how);

@@ -123,15 +123,16 @@ internal struct RingCompletionCore
                 _scheduler = TaskScheduler.Current;
             }
         }
-        else if (owner is { IsCodeRing: true } && owner.IsCurrent && SynchronizationContext.Current is RingSynchronizationContext)
+        else if (owner is { IsCodeRing: true } && owner.IsCurrent && SynchronizationContext.Current is { } current)
         {
             // Code of a code ring that awaits an operation of that ring without its context (ConfigureAwait(false)): it needs
             // no context, and the thread that completes the operation is the one it runs on. It stays: handed to the thread
             // pool past the turn's budget, a code ring's flow left its core for another, and came back through a post (an
-            // S3 GET at 256 connections: 4.7 % of the node's CPU on the pool, and its hops). Not the code a stream resumes
-            // (RingThread.RunStreamCode), which runs there without that context: it would go on in it, and what it awaits
-            // next would need the ring, which a wait for that in a request would then hold for ever.
-            _pinned = true;
+            // S3 GET at 256 connections: 4.7 % of the node's CPU on the pool, and its hops).
+            if (current is RingSynchronizationContext)
+                _pinned = true;
+            else if (current is RingRequestContext)
+                _scheduler = current; // a request goes on with its context all the same: without it, nobody would be told that it blocks
         }
 
         _state = state;
@@ -276,6 +277,8 @@ internal struct RingCompletionCore
         // An awaiter that lives on a ring and is completed on that very ring (a log record, a writer over several
         // rings: whoever completes it was not known when it was awaited) runs here, as posting it there would.
         bool ownRing = _scheduler is RingSynchronizationContext context && context.Ring == ring;
+        if (ring.HostsRequests && SignalRequest(ring, carrier, continuation, state, ownRing))
+            return;
         if (_scheduler is not null && !ownRing)
         {
             Dispatch(continuation, state, runAsynchronously, carrier);
@@ -312,6 +315,47 @@ internal struct RingCompletionCore
         }
     }
 
+    /// <summary>
+    /// On a ring that serves sockets (<see cref="RingThread.HostsRequests"/>), an awaiter that is not of the ring's own code
+    /// is a request's: it goes on there once the batch is handled, with the context of the requests. While a piece of code
+    /// below blocks, the ring's own code waits for its turn. False when neither is the case.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool SignalRequest(RingThread ring, IPoolCarrier carrier, Action<object?> continuation, object? state, bool ownRing)
+    {
+        if (_pinned || ownRing)
+        {
+            if (!ring.IsBlocked)
+                return false;
+            SignalAside(ring, continuation, state);
+            return true;
+        }
+
+        if (_scheduler is not null && !(_scheduler is RingRequestContext requests && requests.Ring == ring))
+            return false;
+        if (!ring.TakesStreamCode)
+        {
+            _scheduler = null; // the request goes on with the thread pool, as all of them for now
+            Hand(carrier, continuation, state);
+        }
+        else if (_executionContext is null)
+        {
+            ring.RunSoon(continuation, state, request: true);
+        }
+        else
+        {
+            ring.RunSoon(s_invoke, new Invocation(continuation, state, _executionContext), request: true);
+        }
+
+        return true;
+    }
+
+    /// <summary>Ring thread, blocked: the ring's own code goes on once the piece that blocks returns.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SignalAside(RingThread ring, Action<object?> continuation, object? state) => ring.SetAside(new Invocation(continuation, state, _executionContext));
+
+    private static readonly Action<object?> s_invoke = static s => ((Invocation)s!).Invoke();
+
     private static readonly bool s_checkDispatches = IoOp.TraceResets;
 
     private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IPoolCarrier carrier)
@@ -322,7 +366,7 @@ internal struct RingCompletionCore
         {
             // Another ring's context: the library's own post (one CAS into that ring's inbox). Any other context or
             // scheduler is the application's code, and a ring runs none: its Post goes through the thread pool (RunQueued).
-            if (scheduler is RingSynchronizationContext || RingThread.Current is null)
+            if (scheduler is RingSynchronizationContext or RingRequestContext || RingThread.Current is null)
                 Schedule(scheduler, continuation, state);
             else
                 Hand(carrier, continuation, state);
@@ -337,6 +381,12 @@ internal struct RingCompletionCore
 
         // Inline: the awaiter lives on the ring that completes it (a scan, a log, a writer completing code of its ring)
         RingThread? current = RingThread.Current;
+        if (current is { IsBlocked: true })
+        {
+            SignalAside(current, continuation, state);
+            return;
+        }
+
         long since = current?.EnterCode(state) ?? 0;
         if (_executionContext is null)
             continuation(state);
@@ -399,9 +449,19 @@ internal struct RingCompletionCore
 
         ref IPoolCarrier? IPoolCarrier.NextCaptive => ref _nextCaptive;
 
+        internal override bool RunsCode => pinned; // a request's goes on at once, where it can (RunSoon)
+
+        private static readonly Action<object?> s_invokeLate = static s => ((LateContinuation)s!).Invoke();
+
         /// <summary>On the ring: inline as the ring's mode allows, handed over otherwise.</summary>
         public override void Execute()
         {
+            if (!pinned && !handOff && ring.HostsRequests)
+            {
+                ring.RunSoon(s_invokeLate, this, request: true); // as SignalRequest
+                return;
+            }
+
             ExternalContinuations mode = pinned ? ExternalContinuations.Inline : ring.ExternalMode;
             if (!handOff && mode == ExternalContinuations.Inline)
             {

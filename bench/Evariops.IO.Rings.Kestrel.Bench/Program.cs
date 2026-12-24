@@ -54,6 +54,10 @@ WebApplication app = builder.Build();
 byte[] hello = "Hello, World!"u8.ToArray();
 byte[] large = new byte[16 << 20];
 new Random(1).NextBytes(large);
+string file = Path.Combine(AppContext.BaseDirectory, $"sent-{port}.bin");
+File.WriteAllBytes(file, large.AsSpan(0, 1 << 20));
+if (transport.StartsWith("rings", StringComparison.Ordinal))
+    app.UseWhen(context => context.Request.Path.Value!.StartsWith("/file/", StringComparison.Ordinal), files => files.UseRingFiles());
 
 app.Run(async context =>
 {
@@ -74,6 +78,15 @@ app.Run(async context =>
             }
 
             ArrayPool<byte>.Shared.Return(into);
+            break;
+        case "/drain": // the same body, where the kernel wrote it
+            for (bool all = false; !all;)
+            {
+                System.IO.Pipelines.ReadResult read = await context.Request.BodyReader.ReadAsync();
+                all = read.IsCompleted;
+                context.Request.BodyReader.AdvanceTo(read.Buffer.End);
+            }
+
             break;
         case "/yield": // the rest of the request on the thread pool, as after most awaits of an application
             await Task.Yield();
@@ -101,6 +114,13 @@ app.Run(async context =>
             {
                 response.ContentLength = size;
                 await response.Body.WriteAsync(large.AsMemory(0, size));
+                return;
+            }
+
+            if (path.StartsWith("/file/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(6), CultureInfo.InvariantCulture, out int length) && length <= 1 << 20)
+            {
+                response.ContentLength = length;
+                await response.SendFileAsync(file, 0, length);
                 return;
             }
 

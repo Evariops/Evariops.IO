@@ -11,6 +11,13 @@ namespace Evariops.IO.Rings;
 // is counted when it returns; one that holds it for long is reported while it lasts, by the other rings at their
 // regulation (each ring passes there at least once a second, even idle), by a thread that posts to it, and by the
 // disposal of the pool. Nothing is moved, interrupted or issued again.
+/// <summary>What depends on a ring and has something to do when that one is held (<see cref="RingPool.AddWatched"/>).</summary>
+internal interface IWatched
+{
+    /// <summary>On the ring that watches, every 10 ms while one works, and once a second otherwise.</summary>
+    void Watch(long now);
+}
+
 internal sealed partial class RingThread
 {
     // The thresholds of a hold (their values: Tuning), each one its own decision
@@ -148,10 +155,17 @@ internal sealed partial class RingThread
     /// </summary>
     private void ExcludeFromCode(long now)
     {
-        if (_codeDepth == 0)
+        if (_codeDepth == 0 || _blocked) // blocked, the piece is not timed (RingThread.ServeWhileBlocked)
             return;
         _pieceStart = now;
         Volatile.Write(ref _shared.HeldSince, now);
+    }
+
+    /// <summary>Ring thread: from <paramref name="since"/> on, the kernel worked for the ring (it sent a large piece of a file), not for the code that asked for it.</summary>
+    internal void ExcludeSending(long since)
+    {
+        if (_codeDepth != 0 && !_blocked)
+            _pieceStart += Stopwatch.GetTimestamp() - since;
     }
 
     /// <summary>A piece of ring code held this ring longer than the threshold: counted, and reported if it was long.</summary>
@@ -185,6 +199,9 @@ internal sealed partial class RingThread
             return since != 0 && Stopwatch.GetTimestamp() - since > s_holdTicks;
         }
     }
+
+    /// <summary>Whether it has held this code ring for so long that others do what can be done elsewhere (any thread: approximate).</summary>
+    internal bool IsStuck(long now) => Volatile.Read(ref _shared.HeldSince) is var since && since != 0 && now - since > BypassTicks;
 
     /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
     internal long HeldSince => Volatile.Read(ref _shared.HeldSince);

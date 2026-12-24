@@ -21,6 +21,9 @@ public sealed class RingAlarm : IDisposable
     private object? _state;
     private int _status;
 
+    /// <summary>Its action is the library's own: it runs even while a piece of the application's code blocks on the ring.</summary>
+    internal bool OfTheLibrary;
+
     /// <summary>Its time, in <see cref="Stopwatch"/> ticks.</summary>
     internal readonly long Deadline;
 
@@ -86,5 +89,12 @@ public sealed class RingAlarm : IDisposable
         action(state);
         ring.LeaveCode(since);
         return true;
+    }
+
+    /// <summary>As <see cref="Fire"/>, for the library's own, from inside a piece of the application's code: that one is timed.</summary>
+    internal void FireBare()
+    {
+        if (Interlocked.CompareExchange(ref _status, Fired, Armed) == Armed)
+            _action!(_state);
     }
 }
