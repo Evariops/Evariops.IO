@@ -278,7 +278,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     // The ring, when it can, whichever thread flushes: one submission for all the connections it serves, and one send for
     // the streams of an HTTP/2 connection that answer one after the other. But waking it for one response costs more than
     // to send that response from here: one connection, whose requests end on the thread pool, takes 41 us per request and
-    // not 81. RingThread.ShouldSend decides.
+    // not 81. RingThread.ShouldServeOthers decides, and Round for a message to many.
 
     private static readonly long s_together = Stopwatch.Frequency / 50_000; // 20 us: flushes that close arrive while a ring wakes
     private long _lastFlush, _receivedThen;
