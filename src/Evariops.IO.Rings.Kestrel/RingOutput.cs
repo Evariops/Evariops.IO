@@ -144,10 +144,11 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     /// <summary>
     /// The length from which on a copy of the application's memory costs more than to hold it and to wait for the socket.
-    /// Processor time per response, against a copy: 32 KiB, 2 % more; 48 KiB, 3 % less; 64 KiB, 9 %; 128 KiB, 15 %; 1 MiB, 14
-    /// to 24 %; 16 MiB, 47 %.
+    /// Against a copy, at the same number of requests per second: at 128 KiB, 15 % less processor time, median and p99 lower by
+    /// 14 and 12 %; at 256 KiB, 22, 13 and 14 %. At 64 KiB, 4 % less processor time, and a p99 up to twice as long once the
+    /// client is the slower of the two: not worth it.
     /// </summary>
-    public const int WorthLending = 48 * 1024;
+    public const int WorthLending = 128 * 1024;
 
     /// <summary>
     /// The writer: sends <paramref name="memory"/> from where it is, and ends once nobody reads it any more, whatever became

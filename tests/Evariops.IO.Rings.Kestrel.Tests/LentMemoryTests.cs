@@ -14,7 +14,7 @@ namespace Evariops.IO.Rings.Kestrel.Tests;
 /// <summary>Large pieces of the application's memory as responses: sent from where they are, and its own again once the write ends.</summary>
 public sealed class LentMemoryTests
 {
-    private const int Lent = 48 * 1024; // from there on
+    private const int Lent = 128 * 1024; // from there on
 
     private static Task<Served> StartLending(RequestDelegate serve, Action<ListenOptions>? listen = null, Action<WebApplication>? before = null, Action<WebApplication>? after = null) =>
         Start(serve, listen, pipeline: app =>
@@ -41,7 +41,7 @@ public sealed class LentMemoryTests
     [InlineData(new[] { Lent }, Lent)]
     [InlineData(new[] { 20 << 20 }, 20 << 20)]
     [InlineData(new[] { 10, Lent, 3_000, 1 << 20, 1 << 20, 5 }, Lent + (2 << 20))]
-    [InlineData(new[] { 40_000, 40_000, 100_000, 40_000 }, 100_000)]
+    [InlineData(new[] { 100_000, 100_000, 150_000, 100_000 }, 150_000)]
     public async Task A_large_piece_of_memory_leaves_from_where_it_is(int[] pieces, int lent)
     {
         byte[] content = Bytes(pieces.Sum());
@@ -191,7 +191,7 @@ public sealed class LentMemoryTests
     [InlineData("client")]
     public async Task A_connection_that_ends_at_any_moment_ends_the_write(string how)
     {
-        const int Piece = 100_000, Pieces = 10, Clients = 8, Each = 100;
+        const int Piece = 150_000, Pieces = 10, Clients = 8, Each = 100;
         var thrown = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
         int begun = 0, ended = 0;
         await using Served server = await StartLending(async context =>
@@ -324,23 +324,23 @@ public sealed class LentMemoryTests
     // More than was announced: the server refuses it in its own words, at once, while the application can still answer something
     // else. Past the first piece, nothing of what is too much leaves, and its memory is not held
     [RingsTheory]
-    [InlineData(100_000)]
-    [InlineData(60_000, 60_000)]
+    [InlineData(250_000)]
+    [InlineData(150_000, 150_000)]
     public async Task More_than_the_length_announced_is_refused(params int[] pieces)
     {
         Exception? thrown = null;
         bool hasStarted = true;
         await using Served server = await StartLending(async context =>
         {
-            context.Response.ContentLength = 80_000;
+            context.Response.ContentLength = 200_000;
             foreach (int piece in pieces)
                 thrown = await Record.ExceptionAsync(() => context.Response.Body.WriteAsync(new byte[piece]).AsTask()).WaitAsync(Guard);
             hasStarted = context.Response.HasStarted;
-            await context.Response.Body.WriteAsync(new byte[pieces.Length == 1 ? 80_000 : 20_000]);
+            await context.Response.Body.WriteAsync(new byte[pieces.Length == 1 ? 200_000 : 50_000]);
         });
         (_, byte[] body) = await Ask(server);
         Assert.Contains("Content-Length mismatch", Assert.IsType<InvalidOperationException>(thrown).Message, StringComparison.Ordinal);
         Assert.Equal(pieces.Length > 1, hasStarted);
-        Same(new byte[80_000], body);
+        Same(new byte[200_000], body);
     }
 }

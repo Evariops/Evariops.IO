@@ -131,14 +131,15 @@ response, by the same rules.
 
 ### Large pieces of memory
 
-With `UseRingFiles` too, a piece of 48 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
+With `UseRingFiles` too, a piece of 128 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
 from where it is: nothing copies it into the connection's blocks.
 
 - **The memory is the application's again when the write ends**, as with any stream. The write therefore ends once the kernel took its
   last byte, where a smaller one ends when 32 KiB are left to send.
 - **A write that is given up** (its token, a client that left) ends once nobody can read that memory any more. The connection is cut
   for that, as Kestrel does: a peer that takes nothing would keep the memory for as long as it wants.
-- **Smaller pieces are copied**: at 32 KiB that costs 2 % less CPU than to hold the memory and to wait for the socket, at 64 KiB 9 % more.
+- **Smaller pieces are copied.** Sent from where it is, a piece of 128 KiB takes 15 % less CPU than its copy, and its p99 is 12 % lower at
+  the same load. At 64 KiB there are 4 % of CPU to win, and the p99 was up to twice as long with a client as busy as it can be.
 - **So is what goes through something else first**: TLS, HTTP/2, a response without a `Content-Length`, a body that the application
   put in place of the server's, `Response.BodyWriter`.
 
@@ -206,7 +207,7 @@ the mean, all that `h2load` gives.
 | JSON, 64 | 170K · 313 µs · 4.2 ms · 10.0 µs | 369K (+120 %) | 131 µs (−59 %) | 1.2 ms (−70 %) | 5.2 µs (−48 %) |
 | JSON, 256 | 197K · 1.1 ms · 3.8 ms · 9.4 µs | 420K (+110 %) | 558 µs (−50 %) | 980 µs (−74 %) | 4.6 µs (−51 %) |
 | 4 KiB, 64 | 133K · 430 µs · 4.2 ms · 12.2 µs | 382K (+190 %) | 146 µs (−66 %) | 475 µs (−89 %) | 5.0 µs (−59 %) |
-| 64 KiB, 32 | 44K · 640 µs · 2.6 ms · 41 µs | 122K (+187 %) | 158 µs (−75 %) | 2.3 ms (−17 %) | 14.0 µs (−67 %) |
+| 64 KiB, 32 | 51K · 547 µs · 4.1 ms · 34 µs | 168K (+231 %) | 135 µs (−76 %) | 273 µs (−94 %) | 11.1 µs (−66 %) |
 | 1 MiB, 16 | 4.8K · 3.1 ms · 6.6 ms · 407 µs | 8.8K (+83 %) | 1.5 ms (−52 %) | 5.9 ms (−19 %) | 208 µs (−49 %) |
 | 16 MiB, 4 | 156 · 23 ms · 41 ms · 12 ms | 479 (+216 %) | 7.6 ms (−68 %) | 18 ms (−58 %) | 3.5 ms (−72 %) |
 | file of 4 KiB, 64 | 75K · 747 µs · 2.3 ms · 25 µs | 201K (+168 %) | 259 µs (−65 %) | 2.3 ms (+22 %) | 9.7 µs (−61 %) |
@@ -236,14 +237,14 @@ either, seven rounds, after TLS stopped allocating for each read:
 |---|---|---|---|---|---|
 | 13 bytes, 64 | 184K · 292 µs · 3.9 ms · 9.4 µs | 404K (+119 %) | 114 µs (−62 %) | 335 µs (−89 %) | 4.6 µs (−50 %) |
 | TLS, 64 | 113K · 477 µs · 4.0 ms · 14.5 µs | 219K (+85 %) | 244 µs (−48 %) | 593 µs (−83 %) | 8.9 µs (−39 %) |
-| 64 KiB, 32 | 43K · 660 µs · 4.6 ms · 40 µs | 130K (+210 %) | 149 µs (−76 %) | 1.5 ms (−63 %) | 13.2 µs (−67 %) |
+| 64 KiB, 32 | 44K · 636 µs · 5.0 ms · 35 µs | 133K (+205 %) | 201 µs (−70 %) | 339 µs (−93 %) | 14.3 µs (−61 %) |
 | 1 MiB, 16 | 5.2K · 2.9 ms · 7.3 ms · 366 µs | 10.2K (+98 %) | 1.2 ms (−59 %) | 2.2 ms (−68 %) | 175 µs (−58 %) |
 | 16 MiB, 4 | 158 · 24 ms · 47 ms · 11.9 ms | 565 (+261 %) | 6.2 ms (−73 %) | 18 ms (−55 %) | 2.4 ms (−80 %) |
 | file of 64 KiB, 32 | 27K · 1.0 ms · 5.6 ms · 62 µs | 126K (+371 %) | 232 µs (−77 %) | 980 µs (−81 %) | 15.6 µs (−75 %) |
 | file of 1 MiB, 16 | 2.7K · 5.4 ms · 15 ms · 698 µs | 12.8K (+377 %) | 757 µs (−85 %) | 1.7 ms (−88 %) | 110 µs (−84 %) |
 | receive 1 MiB, 16 | 3.3K · 4.5 ms · 11 ms · 578 µs | 9.1K (+186 %) | 1.6 ms (−64 %) | 2.9 ms (−75 %) | 218 µs (−62 %) |
 
-In both tables, the rows of 64 KiB, 1 MiB and 16 MiB were measured another day than the others, with `UseRingFiles` once it
+In both tables, the rows of 1 MiB and 16 MiB were measured another day than the others, with `UseRingFiles` once it
 [sent large memory from where it is](#large-pieces-of-memory). The sockets sent 16 MiB more slowly on that day, 156 to 158 times
 per second and not 244 to 260: against their better days, the rings gain 84 % with BBR and 131 % without.
 
@@ -298,7 +299,7 @@ are there before the first request, and most of them are Kestrel's own.
 | JSON, 64 | 82 B, 82 B | 5, 13 µs | 101, 79 MB |
 | JSON, 256 | 88 B, 88 B | 9, 9 µs | 96, 85 MB |
 | 4 KiB, 64 | 3 B, 13 B | 0, 2 µs | 96, 82 MB |
-| 64 KiB, 32 | 1,375 B, 178 B | 426, 68 µs | 62, 60 MB |
+| 64 KiB, 32 | 1,354 B, 1 B | 269, 0 µs | 62, 83 MB |
 | 1 MiB, 16 | 7,406 B, 192 B | 1411, 80 µs | 81, 61 MB |
 | 16 MiB, 4 | 640,712 B, 967 B | 57488, 0 µs | 150, 61 MB |
 | file of 4 KiB, 64 | 17,869 B, 182 B | 1446, 58 µs | 146, 124 MB |

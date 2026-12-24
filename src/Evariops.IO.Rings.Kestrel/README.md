@@ -30,7 +30,7 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | 13 bytes, 64 | +182 % | −68 % | −59 % |
 | 13 bytes after an `await` that suspends, 64 | +100 % | −56 % | −44 % |
 | JSON, 256 | +110 % | −50 % | −51 % |
-| 64 KiB, 32 | +187 % | −75 % | −67 % |
+| 64 KiB, 32 | +231 % | −76 % | −66 % |
 | a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
 | receive 1 MiB, 16 | +281 % | −76 % | −74 % |
 | receive 1 MiB and keep it in a file, 16 | +472 % | −83 % | −77 % |
@@ -95,7 +95,7 @@ app.MapGet("/video", context =>
 });
 ```
 
-**Large responses from memory leave without a copy too**: a piece of 48 KiB or more written to `Response.Body`, as `Results.Bytes` does,
+**Large responses from memory leave without a copy too**: a piece of 128 KiB or more written to `Response.Body`, as `Results.Bytes` does,
 in clear over HTTP/1.1 and with a `Content-Length`. The write ends once the kernel took it all, and the memory is yours again then.
 
 A large file is sent as it is when it leaves: one that is modified in place during a response arrives as a mix of both contents,

@@ -261,7 +261,7 @@ namespace Microsoft.AspNetCore.Builder
         /// <summary>
         /// The files that what follows sends (<c>UseStaticFiles</c>, <c>Results.File</c>, <c>SendFileAsync</c>) leave from the
         /// system's cache when they are there and large, without a copy, and are read into the memory that is sent otherwise,
-        /// by a ring when a disk is to be waited for. A piece of memory of 48 KiB or more written to the response's stream
+        /// by a ring when a disk is to be waited for. A piece of memory of 128 KiB or more written to the response's stream
         /// (<c>Results.Bytes</c>, <c>Body.WriteAsync</c>) leaves without a copy too; as for any stream, leave it alone until
         /// the write ends. Put it before <c>UseStaticFiles</c>, and before what changes the responses (compression). It does
         /// nothing but on Linux.
