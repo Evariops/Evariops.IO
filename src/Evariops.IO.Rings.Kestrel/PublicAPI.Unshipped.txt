@@ -1,0 +1,21 @@
+#nullable enable
+Evariops.IO.Rings.Kestrel.IRingConnectionFeature
+Evariops.IO.Rings.Kestrel.IRingConnectionFeature.BytesReceived.get -> long
+Evariops.IO.Rings.Kestrel.IRingConnectionFeature.BytesSent.get -> long
+Evariops.IO.Rings.Kestrel.IRingConnectionFeature.Ended.get -> System.Threading.Tasks.Task!
+Evariops.IO.Rings.Kestrel.RingTransportOptions
+Evariops.IO.Rings.Kestrel.RingTransportOptions.Backlog.get -> int
+Evariops.IO.Rings.Kestrel.RingTransportOptions.Backlog.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.MaxReadBufferSize.get -> long?
+Evariops.IO.Rings.Kestrel.RingTransportOptions.MaxReadBufferSize.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.MaxWriteBufferSize.get -> long?
+Evariops.IO.Rings.Kestrel.RingTransportOptions.MaxWriteBufferSize.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.NoDelay.get -> bool
+Evariops.IO.Rings.Kestrel.RingTransportOptions.NoDelay.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.Pool.get -> Evariops.IO.Rings.RingPool?
+Evariops.IO.Rings.Kestrel.RingTransportOptions.Pool.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.ResumeOnThreadPool.get -> bool
+Evariops.IO.Rings.Kestrel.RingTransportOptions.ResumeOnThreadPool.set -> void
+Evariops.IO.Rings.Kestrel.RingTransportOptions.RingTransportOptions() -> void
+Microsoft.AspNetCore.Hosting.RingWebHostBuilderExtensions
+static Microsoft.AspNetCore.Hosting.RingWebHostBuilderExtensions.UseRings(this Microsoft.AspNetCore.Hosting.IWebHostBuilder! builder, System.Action<Evariops.IO.Rings.Kestrel.RingTransportOptions!>? configure = null) -> Microsoft.AspNetCore.Hosting.IWebHostBuilder!

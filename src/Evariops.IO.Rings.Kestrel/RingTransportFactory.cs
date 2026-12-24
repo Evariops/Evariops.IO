@@ -1,0 +1,70 @@
+using System.Net;
+using System.Net.Sockets;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace Evariops.IO.Rings.Kestrel;
+
+/// <summary>What Kestrel asks for its listeners. It takes the IP addresses of a machine that has io_uring, and leaves the rest to the sockets.</summary>
+internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions> options, IMemoryPoolFactory<byte> memory, ILoggerFactory logs)
+    : IConnectionListenerFactory, IConnectionListenerFactorySelector
+{
+    private readonly ILogger _log = logs.CreateLogger("Evariops.IO.Rings.Kestrel");
+    private RingLoads? _loads;
+    private int _saidWhy;
+
+    public bool CanBind(EndPoint endpoint)
+    {
+        if (endpoint is not IPEndPoint || !OperatingSystem.IsLinux())
+            return false;
+        RingPool pool = options.Value.Pool ?? RingPool.Shared;
+        if (pool.TryCarryStreams())
+            return true;
+        if (Interlocked.Exchange(ref _saidWhy, 1) == 0)
+            NotOnRings(_log, pool.Backend);
+        return false;
+    }
+
+    [LoggerMessage(2, LogLevel.Warning, "Kestrel serves with its own sockets: the pool of rings does not run on io_uring ({Backend}).")]
+    private static partial void NotOnRings(ILogger log, string backend);
+
+    [LoggerMessage(3, LogLevel.Debug, "Kestrel listens on {EndPoint} with {Rings} rings.")]
+    private static partial void Listens(ILogger log, EndPoint endPoint, int rings);
+
+    public ValueTask<IConnectionListener> BindAsync(EndPoint endpoint, CancellationToken cancellationToken = default)
+    {
+        if (endpoint is not IPEndPoint address)
+            throw new NotSupportedException($"The rings listen on an IP address, not on {endpoint}.");
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Kestrel's connections need io_uring, which is Linux's.");
+        RingTransportOptions settings = options.Value;
+        RingPool pool = settings.Pool ?? RingPool.Shared;
+        if (!pool.TryCarryStreams())
+            throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.Backend}.");
+        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool), null) ?? _loads!;
+
+        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            if (address.Address.Equals(IPAddress.IPv6Any))
+                socket.DualMode = true; // as Kestrel's sockets: "any" is any
+            socket.NoDelay = settings.NoDelay; // the connections it accepts are born with it
+            socket.Bind(address);
+            socket.Listen(settings.Backlog);
+            var listener = new RingListener(loads, socket, settings, memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);
+            Listens(_log, listener.EndPoint, pool.CodeRingCount);
+            return new(listener);
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
+        {
+            socket.Dispose();
+            throw new AddressInUseException(e.Message, e);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+}

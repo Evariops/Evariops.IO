@@ -107,6 +107,39 @@ internal struct io_uring_rsrc_update
     public ulong data;
 }
 
+/// <summary>struct io_uring_buf_reg (IORING_REGISTER_PBUF_RING), 40 bytes.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_buf_reg
+{
+    public ulong ring_addr;
+    public uint ring_entries;
+    public ushort bgid, flags;
+    public ulong resv0, resv1, resv2;
+}
+
+/// <summary>struct io_uring_buf, one buffer lent to the kernel, 16 bytes; the tail of their ring is the last field of its first entry.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_buf
+{
+    public ulong addr;
+    public uint len;
+    public ushort bid;
+    public ushort tail;
+}
+
+/// <summary>struct msghdr, 56 bytes.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct MsgHdr
+{
+    public nint msg_name;
+    public uint msg_namelen;
+    public nint msg_iov;
+    public nuint msg_iovlen;
+    public nint msg_control;
+    public nuint msg_controllen;
+    public int msg_flags;
+}
+
 [StructLayout(LayoutKind.Sequential)]
 internal struct RLimit
 {
@@ -144,7 +177,11 @@ internal static class Linux
 
     public const uint IORING_SQ_TASKRUN = 1u << 2;
 
+    public const uint IORING_CQE_F_BUFFER = 1u << 0;
     public const uint IORING_CQE_F_MORE = 1u << 1;
+    public const uint IORING_CQE_F_SOCK_NONEMPTY = 1u << 2;
+    public const uint IORING_CQE_F_BUF_MORE = 1u << 4; // Linux 6.12: the kernel goes on filling the buffer (IOU_PBUF_RING_INC)
+    public const int IORING_CQE_BUFFER_SHIFT = 16;
 
     public const byte IORING_OP_READV = 1;
     public const byte IORING_OP_WRITEV = 2;
@@ -153,12 +190,22 @@ internal static class Linux
     public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
     public const byte IORING_OP_SYNC_FILE_RANGE = 8;
+    public const byte IORING_OP_SENDMSG = 9;
+    public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_READ = 22;
     public const byte IORING_OP_WRITE = 23;
+    public const byte IORING_OP_SEND = 26;
+    public const byte IORING_OP_RECV = 27;
+
+    // In the entry's ioprio
+    public const ushort IORING_RECVSEND_POLL_FIRST = 1 << 0;
+    public const ushort IORING_RECV_MULTISHOT = 1 << 1;
+    public const ushort IORING_ACCEPT_MULTISHOT = 1 << 0;
 
     public const uint IORING_POLL_ADD_MULTI = 1;
     public const uint POLLIN = 1;
+    public const uint POLLOUT = 4;
 
     public const uint IORING_FSYNC_DATASYNC = 1;
     public const uint SYNC_FILE_RANGE_WRITE = 2;
@@ -170,9 +217,12 @@ internal static class Linux
     public const uint IORING_REGISTER_FILES_UPDATE2 = 14;
     public const uint IORING_REGISTER_BUFFERS_UPDATE = 16;
     public const byte IOSQE_FIXED_FILE = 1 << 0;
+    public const byte IOSQE_BUFFER_SELECT = 1 << 5;
     public const uint IORING_REGISTER_IOWQ_MAX_WORKERS = 19;
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
+    public const uint IORING_REGISTER_PBUF_RING = 22;
+    public const ushort IOU_PBUF_RING_INC = 2; // Linux 6.12: a buffer is filled by several receives, one after the other
 
     public static int io_uring_setup(uint entries, ref io_uring_params p)
     {
@@ -237,9 +287,14 @@ internal static class Linux
     public const int EACCES = 13;
     public const int EBUSY = 16;
     public const int EINVAL = 22;
+    public const int ENFILE = 23;
     public const int EMFILE = 24;
+    public const int EPIPE = 32;
     public const int ENOSYS = 38;
     public const int ETIME = 62;
+    public const int ECONNABORTED = 103;
+    public const int ECONNRESET = 104;
+    public const int ENOBUFS = 105;
     public const int EALREADY = 114;
     public const int ECANCELED = 125;
 
@@ -329,6 +384,40 @@ internal static class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
+
+    // ---- sockets --------------------------------------------------------------------------------
+
+    public const int SOCK_CLOEXEC = 0x80000;
+    public const int SOL_SOCKET = 1;
+    public const int SO_LINGER = 13;
+    public const int IPPROTO_TCP = 6;
+    public const int TCP_NODELAY = 1;
+    public const int MSG_DONTWAIT = 0x40;
+    public const int MSG_WAITALL = 0x100;
+    public const int MSG_NOSIGNAL = 0x4000;
+    public const int SHUT_RDWR = 2;
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern nint send(int fd, nint buffer, nuint length, int flags);
+
+    /// <summary><paramref name="message"/>: the address of a <see cref="MsgHdr"/>.</summary>
+    [DllImport(Libc, SetLastError = true)]
+    public static extern nint sendmsg(int fd, nint message, int flags);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int shutdown(int fd, int how);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int setsockopt(int fd, int level, int name, nint value, int length);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getsockname(int fd, nint address, nint length);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getpeername(int fd, nint address, nint length);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int dup(int fd);
 
     // ---- eventfd, mmap ----------------------------------------------------------------------------
 

@@ -408,6 +408,14 @@ public sealed class EngineTests : IAsyncLifetime
 
             await Task.WhenAll(committers);
 
+            // Where a flush costs the disk nothing, the committers above can go by without ever meeting. These cannot: asked
+            // for in one piece of code, they are there before the ring can see the end of the one that leads
+            var together = new ValueTask[4];
+            for (int f = 0; f < together.Length; f++)
+                together[f] = file.FlushAsync(FlushMode.Data);
+            foreach (ValueTask flush in together)
+                await flush;
+
             async Task Commit(long region)
             {
                 using RingMemory memory = RingMemory.Allocate(4096);

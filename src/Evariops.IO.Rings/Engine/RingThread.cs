@@ -105,6 +105,7 @@ internal sealed partial class RingThread
         [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, or in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
+        [FieldOffset(116)] public int Crowd;           // completions of sockets per wake-up lately, in 16ths (RingThread.Streams)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
@@ -254,7 +255,8 @@ internal sealed partial class RingThread
     /// <param name="options">The pool's options.</param>
     /// <param name="threadsReason">Linux: why the ring must run on worker threads (see RingEngine.Create), or null.</param>
     /// <param name="codeRing">A code ring (it hosts code started with RingPool.Run), or a service ring.</param>
-    public RingThread(RingPool pool, int index, RingPoolOptions options, string? threadsReason = null, bool codeRing = false)
+    /// <param name="streams">Whether sockets will live on it (RingThread.Streams).</param>
+    public RingThread(RingPool pool, int index, RingPoolOptions options, string? threadsReason = null, bool codeRing = false, bool streams = false)
     {
         _codeRing = codeRing;
         _view.Pool = pool;
@@ -288,7 +290,7 @@ internal sealed partial class RingThread
         _maxRegistered = RegisteredOps(_depth);
         _ops = new IoOp[_opsCap];
 
-        _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason);
+        _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason, streams);
         _engine.SubmitWhenFetching = codeRing && options.SubmitWhileReaping; // a code ring's own code is all that waits behind it
         _view.Slab = (nint)_engine.Buffer(0);
         _view.BufferSize = _engine.BufferSize;

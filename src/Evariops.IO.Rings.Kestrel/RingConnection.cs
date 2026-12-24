@@ -1,0 +1,454 @@
+using System.Buffers;
+using System.Collections;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
+using Evariops.IO.Rings.Interop;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Connections.Features;
+using Microsoft.AspNetCore.Http.Features;
+using static Evariops.IO.Rings.Interop.Linux;
+
+namespace Evariops.IO.Rings.Kestrel;
+
+/// <summary>
+/// One of Kestrel's connections, on a code ring for life. The ring receives into its buffers for as long as the reader
+/// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
+/// flushes when it is another (<see cref="RingOutput"/>).
+/// </summary>
+[SupportedOSPlatform("linux")]
+internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, IRingStream
+{
+    private static long s_lastId = DateTime.UtcNow.Ticks;
+
+    /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
+    public RingConnection? Below;
+
+    private readonly RingThread _ring;
+    private readonly RingInput _input;
+    private readonly RingOutput _output;
+    private readonly Asks _asks;
+    private readonly RingListener _listener;
+    private readonly CancellationTokenSource _closed = new();
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    // The ring's thread
+    private bool _receiving;      // the kernel holds the receive
+    private Block? _receivesInto; // the block of a receive without the ring's buffers
+    private bool _sending;        // the kernel holds a send
+    private bool _awaitsRoom;     // the kernel watches for room in the socket
+    private bool _awaitsBytes;    // the kernel watches for bytes: what holds the receive is that
+    private bool _noMore;         // nothing more is to be received
+    private bool _cut;
+
+    private Exception? _reason;   // why the connection was cut, for Kestrel's reads
+    private int _directions = 2;  // not over yet: the last to be closes the socket
+    private int _receivingOver;   // of the two halves of that direction's end (EndReceiving)
+    private string? _id;
+
+    public RingConnection(RingListener listener, RingThread ring, int descriptor)
+    {
+        _listener = listener;
+        _ring = ring;
+        Descriptor = descriptor;
+        ServesOnRing = listener.ServesOnRing;
+        _input = new RingInput(this, ring, listener.MaxReadBufferSize);
+        _output = new RingOutput(this, ring, listener.MaxWriteBufferSize);
+        _asks = new Asks(this);
+        Transport = this;
+        ConnectionClosed = _closed.Token;
+    }
+
+    public int Descriptor { get; }
+
+    /// <summary>Its id on its ring (ring thread, once it lives there).</summary>
+    public int Stream { get; private set; } = -1;
+
+    /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
+    public bool ServesOnRing { get; }
+
+    // ---- What Kestrel sees --------------------------------------------------------------------------------
+
+    public PipeReader Input => _input;
+
+    /// <summary>The bytes received so far (any thread).</summary>
+    public long BytesReceived => _input.Received;
+
+    public PipeWriter Output => _output;
+
+    public override IDuplexPipe Transport { get; set; }
+
+    public override CancellationToken ConnectionClosed { get; set; }
+
+    [AllowNull]
+    public override string ConnectionId
+    {
+        get => _id ??= Interlocked.Increment(ref s_lastId).ToString("X16", CultureInfo.InvariantCulture);
+        set => _id = value;
+    }
+
+    /// <summary>Any thread: cuts the connection. Its peer sees a reset, not the end of a response that would be short.</summary>
+    public override void Abort(ConnectionAbortedException abortReason)
+    {
+        Volatile.Write(ref _reason, abortReason);
+        Ask(Asked.Cut);
+    }
+
+    public override void Abort() => Abort(new ConnectionAbortedException("The connection was aborted by the application."));
+
+    /// <summary>Kestrel is done with the connection: what it wrote is sent, then the socket closes.</summary>
+    public override async ValueTask DisposeAsync()
+    {
+        _input.Complete();
+        _output.Complete();
+        await _ended.Task.ConfigureAwait(false);
+        _closed.Dispose();
+    }
+
+    // ---- What other threads ask of the ring ---------------------------------------------------------------
+
+    [Flags]
+    private enum Asked
+    {
+        Start = 1,
+        Receive = 2,
+        Room = 4,
+        Cut = 8,
+        Leave = 16,
+        Send = 32,
+    }
+
+    /// <summary>One item for whatever is asked: posted by the first who asks, it does all that was asked when it runs.</summary>
+    private sealed class Asks(RingConnection connection) : RingWorkItem
+    {
+        public int What;
+
+        public override void Execute()
+        {
+            var asked = (Asked)Interlocked.Exchange(ref What, 0);
+            if ((asked & Asked.Start) != 0)
+                connection.Start();
+            if ((asked & Asked.Cut) != 0)
+                connection.Cut();
+            if ((asked & Asked.Send) != 0)
+                connection._output.SendWithBatch();
+            if ((asked & Asked.Room) != 0)
+                connection.AwaitRoom(onRing: true);
+            if ((asked & Asked.Receive) != 0)
+                connection.Receive();
+            if ((asked & Asked.Leave) != 0)
+                connection.Leave();
+        }
+    }
+
+    private void Ask(Asked what, bool wake = true)
+    {
+        if (Interlocked.Or(ref _asks.What, (int)what) != 0)
+            return;
+        if (!(wake ? _ring.TryPost(_asks) : _ring.TryPostWithoutWaking(_asks)) && what == Asked.Start)
+            Abandoned();
+    }
+
+    /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it, whose alone it is still.</summary>
+    private void Abandoned()
+    {
+        _reason = new ConnectionAbortedException("The pool of rings was disposed.");
+        _cut = true;
+        EndReceiving(null);
+        _output.Cut();
+    }
+
+    /// <summary>Any thread: nobody will serve the connection. Its peer sees a reset.</summary>
+    public void Refuse()
+    {
+        Abort(new ConnectionAbortedException("The server stopped listening."));
+        _ = DisposeAsync();
+    }
+
+    /// <summary>Any thread, once: the connection goes to live on its ring, and receives from then on.</summary>
+    public void Begin() => Ask(Asked.Start);
+
+    // ---- Receiving (the ring's thread) --------------------------------------------------------------------
+
+    private void Start()
+    {
+        Stream = _ring.AddStream(this);
+        if (_ring.StreamsStopped)
+            ((IRingStream)this).RingStopping();
+        else
+            Receive();
+    }
+
+    /// <summary>Any thread: the reader has caught up.</summary>
+    public void ReceiveAgain()
+    {
+        if (_ring.IsCurrent)
+            Receive();
+        else
+            Ask(Asked.Receive);
+    }
+
+    private void Receive()
+    {
+        if (_receiving || _noMore)
+            return;
+        if (_ring.ReceiveBuffers is null)
+        {
+            ReceiveIntoOwnBlock();
+            return;
+        }
+
+        _receiving = _ring.Uring!.ReceiveAlways(Descriptor, Stream);
+        if (!_receiving)
+            ReceivingFailed(ENOMEM);
+    }
+
+    private void ReceiveIntoOwnBlock()
+    {
+        _receivesInto = Block.Rent(Block.Large);
+        _receiving = _ring.Uring!.Receive(Descriptor, Stream, _receivesInto.Address, _receivesInto.Capacity);
+        if (!_receiving)
+            ReceivingFailed(ENOMEM);
+    }
+
+    void IRingStream.Completed(StreamOp op, int result, uint flags)
+    {
+        switch (op)
+        {
+            case StreamOp.Receive:
+                Received(result, flags);
+                break;
+            case StreamOp.Send:
+                _sending = false;
+                _output.OnSent(result);
+                break;
+            case StreamOp.Room:
+                _awaitsRoom = false;
+                _output.OnRoom(result);
+                break;
+            case StreamOp.Bytes:
+                _awaitsBytes = false;
+                Received(result < 0 ? result : -EINTR, 0); // received again, there is something now
+                break;
+        }
+    }
+
+    private void Received(int result, uint flags)
+    {
+        bool follows = true; // the reader does
+        if (result > 0)
+        {
+            InputSegment segment = _input.Segment();
+            if ((flags & IORING_CQE_F_BUFFER) != 0)
+            {
+                ReceiveBuffers buffers = _ring.ReceiveBuffers!;
+                segment.Set(buffers.Take(flags, result, out int buffer), _input.Received, buffers, buffer);
+            }
+            else
+            {
+                segment.Set(_receivesInto!, result, _input.Received);
+                _receivesInto = null;
+            }
+
+            if ((flags & IORING_CQE_F_MORE) == 0)
+                _receiving = false;
+            follows = _input.Add(segment); // Kestrel goes on from here: it serves the request
+        }
+        else if ((flags & IORING_CQE_F_MORE) == 0)
+        {
+            _receiving = false;
+        }
+
+        if (_receiving)
+        {
+            if (!follows)
+                _ring.Uring!.Cancel(Stream, StreamOp.Receive); // what comes until it is cancelled is taken all the same
+            return;
+        }
+
+        if (_receivesInto is { } unused)
+        {
+            _receivesInto = null;
+            unused.Return();
+        }
+
+        if (_noMore)
+        {
+            ReceivingOver(); // cut while the kernel held the receive
+            return;
+        }
+
+        switch (-result)
+        {
+            case 0:
+                EndReceiving(null);
+                break;
+            case ENOBUFS when !_ring.ReceiveBuffers!.RanOut():
+                ReceiveIntoOwnBlock(); // every buffer is being read: this one goes on with memory of its own
+                break;
+            case EAGAIN: // the application made the socket non-blocking (IConnectionSocketFeature): the kernel does not wait by itself
+                _receiving = _awaitsBytes = _ring.Uring!.AwaitBytes(Descriptor, Stream);
+                if (!_receiving)
+                    ReceivingFailed(ENOMEM);
+                break;
+            case < 0 or ENOBUFS or EINTR or ECANCELED: // for the kernel's own reasons, or because the reader was behind
+                if (follows && !_input.IsPaused)
+                    Receive();
+                break;
+            default:
+                ReceivingFailed(-result);
+                break;
+        }
+    }
+
+    private void ReceivingFailed(int errno)
+    {
+        var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
+        EndReceiving(errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure);
+    }
+
+    /// <summary>
+    /// Nothing more is received: Kestrel's reader learns it, then whoever watches the connection. The direction is over once
+    /// the application's callbacks have run and the kernel holds no receive.
+    /// </summary>
+    private void EndReceiving(Exception? error)
+    {
+        if (_noMore)
+            return;
+        _noMore = true;
+        bool held = _receiving;
+        _input.End(Volatile.Read(ref _reason) ?? error);
+        System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static c => c.TellClosed(), this, preferLocal: false); // the application's code: not on the ring
+        if (!held)
+            ReceivingOver();
+    }
+
+    private void TellClosed()
+    {
+        try
+        {
+            _closed.Cancel();
+        }
+        catch (AggregateException)
+        {
+            // a callback of the application threw: its own affair, the connection still ends
+        }
+
+        ReceivingOver();
+    }
+
+    private void ReceivingOver()
+    {
+        if (Interlocked.Increment(ref _receivingOver) == 2)
+            DirectionOver();
+    }
+
+    // ---- Sending ------------------------------------------------------------------------------------------
+
+    /// <summary>Ring thread: a send was handed to the ring, or refused.</summary>
+    public bool Sending(bool taken) => _sending = taken;
+
+    /// <summary>The sender, on another thread than the ring's: the ring sends from here on.</summary>
+    public void SendOnRing() => Ask(Asked.Send);
+
+    /// <summary>The sender, on any thread: the socket is full. The ring waits until it takes bytes again, and sends from then on.</summary>
+    public void AwaitRoom(bool onRing)
+    {
+        if (!onRing)
+        {
+            Ask(Asked.Room);
+            return;
+        }
+
+        _awaitsRoom = !_cut && _ring.Uring!.AwaitRoom(Descriptor, Stream);
+        if (!_awaitsRoom)
+            _output.OnRoom(_cut ? -ECANCELED : -ENOMEM);
+    }
+
+    /// <summary>The sender: the socket refused the bytes.</summary>
+    public void SendFailed(int errno)
+    {
+        var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
+        Interlocked.CompareExchange(ref _reason, errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure, null);
+    }
+
+    /// <summary>The sender's last act, on any thread: nothing more leaves. The peer reads to the end, and a receive that waits for it ends too.</summary>
+    public void SendingOver()
+    {
+        if (Volatile.Read(ref _reason) is ConnectionAbortedException)
+            ResetAtClose(); // what the peer got is not the whole of it: it must see that
+        else
+            _ = shutdown(Descriptor, SHUT_RDWR); // refused once the peer reset it: over already
+        DirectionOver();
+    }
+
+    // ---- The end ------------------------------------------------------------------------------------------
+
+    /// <summary>Ring thread: ends both directions now, with a reset.</summary>
+    private void Cut()
+    {
+        if (_cut || !TryHold())
+            return; // closed already, or about to be: its descriptor may be another's
+        _cut = true;
+        UringEngine uring = _ring.Uring!;
+        ResetAtClose();
+        if (_receiving)
+            uring.Cancel(Stream, _awaitsBytes ? StreamOp.Bytes : StreamOp.Receive);
+        if (_sending)
+            uring.Cancel(Stream, StreamOp.Send);
+        if (_awaitsRoom)
+            uring.Cancel(Stream, StreamOp.Room);
+        EndReceiving(null);
+        _output.Cut();
+        DirectionOver();
+    }
+
+    /// <summary>Counts one more use of the descriptor, unless it was closed: <see cref="DirectionOver"/> ends it.</summary>
+    private bool TryHold()
+    {
+        int count = Volatile.Read(ref _directions);
+        while (count > 0)
+        {
+            int seen = Interlocked.CompareExchange(ref _directions, count + 1, count);
+            if (seen == count)
+                return true;
+            count = seen;
+        }
+
+        return false;
+    }
+
+    /// <summary>The close of the descriptor resets the connection, and drops what its peer has not received.</summary>
+    private unsafe void ResetAtClose()
+    {
+        int* linger = stackalloc int[2] { 1, 0 }; // struct linger: on, for no time
+        _ = setsockopt(Descriptor, SOL_SOCKET, SO_LINGER, (nint)linger, 2 * sizeof(int));
+    }
+
+    void IRingStream.RingStopping()
+    {
+        Interlocked.CompareExchange(ref _reason, new ConnectionAbortedException("The pool of rings was disposed."), null);
+        Cut();
+    }
+
+    /// <summary>Any thread: one of the two directions is over. The last closes the socket, which nothing names any more.</summary>
+    private void DirectionOver()
+    {
+        if (Interlocked.Decrement(ref _directions) != 0)
+            return;
+        CloseSocket();
+        _ = close(Descriptor);
+        _listener.Left(_ring);
+        if (_ring.IsCurrent)
+            Leave();
+        else
+            Ask(Asked.Leave, wake: false);
+        _ended.TrySetResult();
+    }
+
+    private void Leave() => _ring.RemoveStream(Stream);
+}

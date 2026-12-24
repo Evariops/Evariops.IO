@@ -151,6 +151,16 @@ internal sealed partial class RingThread
     /// </summary>
     public bool TryPost(RingWorkItem item)
     {
+        if (!TryPush(item))
+            return false;
+        Wake();
+        if (_codeRing)
+            ReportIfHeld(); // what is posted waits behind the code that holds the ring: said while it lasts
+        return true;
+    }
+
+    private bool TryPush(RingWorkItem item)
+    {
         Debug.Assert(item.NextInInbox is null && Volatile.Read(ref _shared.InboxHead) != item, "A work item was posted twice.");
         RingWorkItem? head = Volatile.Read(ref _shared.InboxHead);
         while (true)
@@ -160,14 +170,9 @@ internal sealed partial class RingThread
             item.NextInInbox = head;
             RingWorkItem? seen = Interlocked.CompareExchange(ref _shared.InboxHead, item, head);
             if (seen == head)
-                break;
+                return true;
             head = seen;
         }
-
-        Wake();
-        if (_codeRing)
-            ReportIfHeld(); // what is posted waits behind the code that holds the ring: said while it lasts
-        return true;
     }
 
     /// <summary>Ring thread, about to leave its loop: closes the inbox, unless something was posted meanwhile.</summary>

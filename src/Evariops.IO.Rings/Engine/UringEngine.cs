@@ -20,9 +20,9 @@ namespace Evariops.IO.Rings;
 /// them is masked by the ring's size.
 /// </para>
 /// </remarks>
-internal sealed class UringEngine : RingEngine
+internal sealed partial class UringEngine : RingEngine
 {
-    private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id
+    private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id, below the streams' (StreamBase)
     private const ulong EngineCancelUserData = 0xFFFF_FFFC; // cancels the wake-up request when the ring closes
 
     private int _fd = -1;
@@ -60,17 +60,22 @@ internal sealed class UringEngine : RingEngine
 
     private const uint IORING_SQ_CQ_OVERFLOW = 1u << 1;
 
-    public UringEngine(int submissionQueueSize, RingPoolOptions options)
+    /// <param name="submissionQueueSize">Operations the ring keeps in the kernel at once.</param>
+    /// <param name="options">The pool's options.</param>
+    /// <param name="streams">Whether sockets will live on the ring: its queues hold a burst of their operations.</param>
+    public UringEngine(int submissionQueueSize, RingPoolOptions options, bool streams = false)
         : base(options.Buffers, options.BufferSize)
     {
         uint entries = (uint)submissionQueueSize + 2; // + the wake-up request and its cancellation
+        if (streams)
+            entries = Math.Max(entries, StreamSubmissions);
         io_uring_params p = default;
         int errno = 0;
         foreach (uint flags in SetupCandidates)
         {
             p = default;
             p.flags = flags | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
-            p.cq_entries = entries * 2;
+            p.cq_entries = Math.Max(entries * 2, streams ? StreamCompletions : 0);
             _fd = io_uring_setup(entries, ref p);
             if (_fd >= 0)
             {
@@ -716,8 +721,8 @@ internal sealed class UringEngine : RingEngine
             if (!_taskrunFlag || (Volatile.Read(ref *_sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0)
                 return 0;
             // A code ring also submits there a batch that pays for its call, once the device holds no more of its
-            // operations than wait to be submitted
-            bool submit = SubmitWhenFetching && SubmitsWhenFetching(_unsubmitted, _inFlight);
+            // operations than wait to be submitted. With sockets, always: what they send has a peer that waits for it
+            bool submit = CarriesStreams ? _unsubmitted > 0 : SubmitWhenFetching && SubmitsWhenFetching(_unsubmitted, _inFlight);
             if (submit)
                 FetchSubmits++;
             Submitted(Enter(submit ? (uint)_unsubmitted : 0, 0, IORING_ENTER_GETEVENTS));
@@ -736,6 +741,12 @@ internal sealed class UringEngine : RingEngine
             {
                 if (userData == WakeUserData)
                     OnWakeCompletion(res, flags);
+                continue;
+            }
+
+            if (userData >= StreamBase)
+            {
+                completions[n++] = new RingCompletion((nuint)userData, res, (int)flags); // a stream's: as the kernel gives it
                 continue;
             }
 
@@ -829,6 +840,7 @@ internal sealed class UringEngine : RingEngine
         {
             RawMemory.AlignedFree(_wakeValue);
             _wakeValue = 0;
+            FreeStreams();
         }
     }
 }

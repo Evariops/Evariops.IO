@@ -1,0 +1,116 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Evariops.IO.Rings.Interop;
+using static Evariops.IO.Rings.Interop.Linux;
+
+namespace Evariops.IO.Rings;
+
+// The operations of sockets (RingThread.Streams). Nothing bounds how many a ring has: a submission queue they fill is
+// handed to the kernel on the way, and each is told apart by its id, which names its stream and what it asked.
+internal sealed partial class UringEngine
+{
+    /// <summary>The ids of the streams' operations start here, above every other.</summary>
+    internal const ulong StreamBase = 1UL << 40;
+    internal const int StreamOpShift = 32;
+
+    // A ring that carries sockets: a burst of their completions fits in its queue (past it the kernel keeps them on a list,
+    // and ends the receives that stay armed)
+    private const uint StreamSubmissions = 256;
+    private const uint StreamCompletions = 4096;
+
+    /// <summary>Whether sockets live on this ring now: what is built is then submitted at each call to the kernel.</summary>
+    public bool CarriesStreams;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong StreamData(int stream, StreamOp op) => StreamBase | ((ulong)op << StreamOpShift) | (uint)stream;
+
+    /// <summary>Receives until the stream ends or no buffer is left, one completion each time, into the buffers of the ring (<see cref="ReceiveBuffers"/>).</summary>
+    public bool ReceiveAlways(int fd, int stream) =>
+        PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT);
+
+    /// <summary>Receives once, into memory of the stream's own.</summary>
+    public bool Receive(int fd, int stream, nint address, int length) =>
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive), IORING_RECVSEND_POLL_FIRST);
+
+    /// <summary>Sends the whole of a buffer: one completion, once all of it left or the stream failed.</summary>
+    public bool Send(int fd, int stream, nint address, int length) =>
+        PrepStream(IORING_OP_SEND, fd, (ulong)address, (uint)length, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
+
+    /// <summary>Sends the whole of several buffers: <paramref name="message"/> comes from <see cref="Scratch"/>.</summary>
+    public bool SendMessage(int fd, int stream, nint message) =>
+        PrepStream(IORING_OP_SENDMSG, fd, (ulong)message, 1, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
+
+    /// <summary>One completion, once the socket takes bytes again.</summary>
+    public bool AwaitRoom(int fd, int stream) => PrepStream(IORING_OP_POLL_ADD, fd, 0, 0, POLLOUT, StreamData(stream, StreamOp.Room));
+
+    /// <summary>One completion, once the socket has bytes, or its end.</summary>
+    public bool AwaitBytes(int fd, int stream) => PrepStream(IORING_OP_POLL_ADD, fd, 0, 0, POLLIN, StreamData(stream, StreamOp.Bytes));
+
+    /// <summary>One completion per connection accepted, until it fails.</summary>
+    public bool AcceptAlways(int fd, int stream) =>
+        PrepStream(IORING_OP_ACCEPT, fd, 0, 0, SOCK_CLOEXEC, StreamData(stream, StreamOp.Accept), IORING_ACCEPT_MULTISHOT);
+
+    /// <summary>Asks the kernel to end an operation, whose completion then comes; nothing if it holds it no more.</summary>
+    public bool Cancel(int stream, StreamOp op) => PrepStream(IORING_OP_ASYNC_CANCEL, -1, StreamData(stream, op), 0, 0, EngineCancelUserData);
+
+    /// <summary>Fills one entry; false when the kernel takes nothing more (it is out of memory).</summary>
+    private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0)
+    {
+        if (_sqLocalTail - Volatile.Read(ref *_sqHead) >= _sqEntries)
+        {
+            Submit();
+            if (_sqLocalTail - Volatile.Read(ref *_sqHead) >= _sqEntries)
+                return false;
+        }
+
+        uint slot = _sqLocalTail & _sqMask;
+        Prep(opcode, fd, address, length, 0, opFlags, userData, 0, sqeFlags); // the buffers' group is 0, the only one
+        _sqes[slot].ioprio = modifiers;
+        _unsubmitted++;
+        return true;
+    }
+
+    // ---- What an entry points to, until it is submitted ---------------------------------------------------
+
+    private const int ScratchSize = 64 * 1024;
+    private nint _scratch;
+    private int _scratchUsed;
+
+    /// <summary>
+    /// Memory for the header and the vectors of a message: the kernel copies them as it takes the entry
+    /// (IORING_FEAT_SUBMIT_STABLE), so all of it is free again once nothing waits to be submitted. 0: none is left, the
+    /// kernel takes no entry.
+    /// </summary>
+    public nint Scratch(int bytes)
+    {
+        if (_scratch == 0)
+            _scratch = RawMemory.AlignedAlloc(ScratchSize, 64);
+        if (_scratchUsed + bytes > ScratchSize)
+            Submit();
+        if (_unsubmitted == 0)
+            _scratchUsed = 0;
+        if (_scratchUsed + bytes > ScratchSize)
+            return 0;
+        nint at = _scratch + _scratchUsed;
+        _scratchUsed += (bytes + 15) & ~15;
+        return at;
+    }
+
+    // ---- The buffers receives take ------------------------------------------------------------------------
+
+    /// <summary>
+    /// Lends the ring of buffers at <paramref name="address"/> to the kernel (the ring's receives choose from it).
+    /// <paramref name="incremental"/>: a buffer is filled by several receives (Linux 6.12). False when the kernel refuses.
+    /// </summary>
+    public bool RegisterReceiveBuffers(nint address, int entries, bool incremental)
+    {
+        io_uring_buf_reg registration = new() { ring_addr = (ulong)address, ring_entries = (uint)entries, flags = incremental ? IOU_PBUF_RING_INC : (ushort)0 };
+        return io_uring_register(_fd, IORING_REGISTER_PBUF_RING, new Span<io_uring_buf_reg>(ref registration)) == 0;
+    }
+
+    private void FreeStreams()
+    {
+        RawMemory.AlignedFree(_scratch);
+        _scratch = 0;
+    }
+}

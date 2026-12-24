@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Compares Kestrel on the rings with Kestrel on its own sockets (epoll), scenario by scenario, on one Linux machine.
+
+    dotnet build bench/Evariops.IO.Rings.Kestrel.Bench -c Release -f net11.0
+    bench/Evariops.IO.Rings.Kestrel.Bench/compare.py [--servers sockets,inline,rings] [--rounds 3] [scenario...]
+
+The servers run side by side and are measured in turn, round after round, the order reversed every other round: what the
+machine does meanwhile falls on all of them. Each figure is the median of the rounds, each percentage the median of the
+ratios to the first server of the same round. With HTTP/2 both latencies are the mean, all that h2load gives. gc/M counts the
+collections per million requests, pause us/K is how long they stopped the process per thousand requests, MB its memory. The server and the
+load have processors of their own (--server-cpus, --client-cpus). A server started by root cannot raise its priority, as in
+a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. Needs wrk, and
+h2load for HTTP/2; `idle` measures the memory of connections that wait.
+"""
+import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOCKETS_TUNED = {'DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS': '1', 'DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT': '2'}
+
+# name: (path, connections, threads of the client, what else)
+SCENARIOS = {
+    'plain1': ('/plaintext', 1, 1, ''), 'plain16': ('/plaintext', 16, 2, ''), 'plain64': ('/plaintext', 64, 2, ''),
+    'plain256': ('/plaintext', 256, 2, ''), 'plain1k': ('/plaintext', 1024, 2, ''), 'pipe256': ('/plaintext', 256, 2, 'pipeline'),
+    'json64': ('/json', 64, 2, ''), 'json256': ('/json', 256, 2, ''),
+    'b4k': ('/bytes/4096', 64, 2, ''), 'b64k': ('/bytes/65536', 32, 2, ''), 'b1m': ('/bytes/1048576', 16, 2, ''), 'b16m': ('/bytes/16777216', 4, 2, ''),
+    'up4k': ('/upload', 64, 2, 'post 4096'), 'up1m': ('/upload', 16, 2, 'post 1048576'),
+    'yield1': ('/yield', 1, 1, ''), 'yield64': ('/yield', 64, 2, ''), 'delay256': ('/delay', 256, 2, ''), 'cpu64': ('/cpu', 64, 2, ''),
+    'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
+    'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
+}
+PIPELINE = 'init=function(args) local r={} for i=1,16 do r[i]=wrk.format(nil) end all=table.concat(r) end\nrequest=function() return all end\n'
+UNITS = {'us': 1, 'ms': 1e3, 's': 1e6, 'm': 6e7}
+
+
+def microseconds(text):
+    m = re.match(r'([\d.]+)(us|ms|s|m)', text)
+    return float(m[1]) * UNITS[m[2]]
+
+
+def middle_of(values):
+    """The median of the values there are: wrk prints a p99 of 0.00us when it could not work it out (pipelined requests)."""
+    known = [v for v in values if v is not None]
+    return statistics.median(known) if known else math.nan
+
+
+class Server:
+    def __init__(self, name, port, args):
+        self.name, self.port, self.log = name, port, tempfile.TemporaryFile()
+        dll = f'{HERE}/bin/Release/{args.framework}/Evariops.IO.Rings.Kestrel.Bench.dll'
+        env = dict(os.environ, **(SOCKETS_TUNED if name == 'inline' else {}))
+        plain = ['setpriv', '--inh-caps=-sys_nice', '--bounding-set=-sys_nice'] if os.geteuid() == 0 else []
+        self.process = subprocess.Popen(plain + ['taskset', '-c', args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
+        for _ in range(100):
+            try:
+                self.get('/plaintext')
+                return
+            except OSError:
+                time.sleep(0.1)
+        self.log.seek(0)
+        sys.exit(f'{name} does not start:\n' + self.log.read().decode())
+
+    def get(self, path):
+        return urllib.request.urlopen(f'http://127.0.0.1:{self.port}{path}', timeout=60).read()
+
+    def cpu(self):
+        """The microseconds of processor the process used so far, threads that ended included (the sum of its threads forgets them)."""
+        fields = open(f'/proc/{self.process.pid}/stat').read().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK') * 1e6
+
+    def memory(self):
+        return next(int(line.split()[1]) * 1024 for line in open(f'/proc/{self.process.pid}/smaps_rollup') if line.startswith('Pss:'))
+
+
+def load(server, scenario, seconds, args, scripts):
+    path, connections, threads, extra = SCENARIOS[scenario]
+    client = ['taskset', '-c', args.client_cpus]
+    if extra == 'h2':
+        out = subprocess.run(client + ['h2load', '-D', str(seconds), '-c', str(connections), '-m', str(threads), '-t', '2', f'http://127.0.0.1:{server.port + 1}{path}'],
+                             capture_output=True, text=True).stdout
+        requests, elapsed = int(re.search(r'(\d+) succeeded', out)[1]), microseconds(re.search(r'finished in ([\d.]+\w+)', out)[1]) / 1e6
+        middle = high = microseconds(re.search(r'time for request:\s+\S+\s+\S+\s+(\S+)', out)[1])  # its mean: h2load gives no percentile
+        failed = int(re.search(r'(\d+) failed', out)[1])
+    else:
+        options = ['-s', scripts[extra]] if extra in scripts else ['-H', 'Connection: close'] if extra == 'close' else []
+        base = f'https://127.0.0.1:{server.port + 2}' if extra == 'tls' else f'http://127.0.0.1:{server.port}'
+        out = subprocess.run(client + ['wrk', '--latency', '-d', f'{seconds}s', '-c', str(connections), '-t', str(threads)] + options + [base + path],
+                             capture_output=True, text=True).stdout
+        requests, elapsed = int(re.search(r'(\d+) requests in', out)[1]), microseconds(re.search(r'requests in ([\d.]+\w+)', out)[1]) / 1e6
+        middle, high = (microseconds(re.search(p + r'%\s+(\S+)', out[out.index('Latency Distribution'):])[1]) for p in ('50', '99'))
+        errors = re.search(r'Non-2xx or 3xx responses: (\d+)', out)
+        failed = int(errors[1]) if errors else 0
+    return requests, elapsed, middle, high, failed
+
+
+def measure(server, scenario, seconds, args, scripts):
+    allocated, collections, paused = map(int, server.get('/stats').split())
+    cpu = server.cpu()
+    requests, elapsed, middle, high, failed = load(server, scenario, seconds, args, scripts)
+    cpu = server.cpu() - cpu
+    after, collected, stopped = map(int, server.get('/stats').split())
+    if failed:
+        print(f'  {server.name}: {failed} requests failed', file=sys.stderr)
+    return {'req/s': requests / elapsed, 'p50 us': middle or None, 'p99 us': high or None, 'cpu us': cpu / requests, 'alloc B': (after - allocated) / requests,
+            'gc/M': (collected - collections) / requests * 1e6, 'pause us/K': (stopped - paused) / requests * 1e3, 'MB': server.memory() / 1e6}
+
+
+def idle(servers, count):
+    limit = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+    resource.setrlimit(resource.RLIMIT_NOFILE, (limit, limit))
+    print(f'idle: {count} connections that made one request')
+    for server in servers:
+        def connect(n):
+            sockets = []
+            for i in range(n):
+                s = socket.create_connection(('127.0.0.1', server.port))
+                s.sendall(b'GET /plaintext HTTP/1.1\r\nHost: a\r\n\r\n')
+                s.recv(4096)
+                sockets.append(s)
+            return sockets
+        for s in connect(500):
+            s.close()
+        time.sleep(1)
+        server.get('/collect')
+        before = server.memory()
+        sockets = connect(count)
+        server.get('/collect')
+        time.sleep(1)
+        print(f'  {server.name:10} {(server.memory() - before) / count:8.0f} bytes each', flush=True)
+        for s in sockets:
+            s.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool: the first is what the others are compared to')
+    parser.add_argument('--framework', default='net11.0')
+    parser.add_argument('--rounds', type=int, default=3)
+    parser.add_argument('--seconds', type=int, default=2)
+    parser.add_argument('--warmup', type=int, default=4, help='seconds; less than 4 measures the compiler with HTTP/2')
+    parser.add_argument('--server-cpus', default='0,1')
+    parser.add_argument('--client-cpus', default='2,3')
+    parser.add_argument('--port', type=int, default=21000)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        scripts = {'pipeline': PIPELINE}
+        scripts |= {f'post {n}': f'wrk.method="POST"\nwrk.body=string.rep("x",{n})\n' for n in (4096, 1 << 20)}
+        for i, (name, text) in enumerate(scripts.items()):
+            with open(f'{folder}/{i}.lua', 'w') as f:
+                f.write(text)
+            scripts[name] = f.name
+        servers = []
+        try:
+            for i, name in enumerate(args.servers.split(',')):
+                servers.append(Server(name, args.port + 10 * i, args))
+            for scenario in args.scenarios or SCENARIOS:
+                if scenario == 'idle':
+                    idle(servers, 5000)
+                    continue
+                for server in servers:
+                    load(server, scenario, args.warmup, args, scripts)
+                decimals = {'cpu us': 1}
+                compared = ('req/s', 'p50 us', 'p99 us', 'cpu us')
+                results = {server: [] for server in servers}
+                for r in range(args.rounds):
+                    for server in servers if r % 2 == 0 else servers[::-1]:
+                        results[server].append(measure(server, scenario, args.seconds, args, scripts))
+                print(scenario)
+                for server in servers:
+                    line = f'  {server.name:10}'
+                    for key in results[server][0]:
+                        line += f'  {key} {middle_of(x[key] for x in results[server]):9.{decimals.get(key, 0)}f}'
+                        if server is not servers[0] and key in compared:
+                            ratio = middle_of(math.log(x[key] / y[key]) for x, y in zip(results[server], results[servers[0]]) if x[key] and y[key])
+                            line += f' {(math.exp(ratio) - 1) * 100:+5.0f}%'
+                        elif key in compared:
+                            line += ' ' * 7
+                    print(line, flush=True)
+        finally:
+            for server in servers:
+                server.process.kill()
+
+
+if __name__ == '__main__':
+    main()

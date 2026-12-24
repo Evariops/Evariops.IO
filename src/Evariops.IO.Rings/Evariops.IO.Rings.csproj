@@ -37,6 +37,8 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Evariops.IO.Rings.Bench" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Tests" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel.Tests" />
   </ItemGroup>
 
 </Project>

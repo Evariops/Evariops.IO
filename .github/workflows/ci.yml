@@ -85,7 +85,7 @@ jobs:
             library="${GITHUB_REF_NAME%%/v*}"
             version="${GITHUB_REF_NAME#*/v}"
             case "$library" in
-              rings) projects="src/Evariops.IO.Rings" ;;
+              rings) projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Kestrel" ;;
               *)
                 echo "::error::$GITHUB_REF_NAME names no library: a release tag is <library>/v<version>"
                 exit 1
@@ -97,7 +97,7 @@ jobs:
             fi
             echo "VERSION_PROPERTY=-p:Version=$version" >> "$GITHUB_ENV"
           else
-            projects="src/Evariops.IO.Rings"
+            projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Kestrel"
           fi
           echo "PACK_PROJECTS=$projects" >> "$GITHUB_ENV"
 
@@ -108,6 +108,7 @@ jobs:
         run: |
           dotnet build Evariops.IO.slnx -c Release ${VERSION_PROPERTY:+"$VERSION_PROPERTY"}
           dotnet build tests/Evariops.IO.Rings.Tests -c Release -f net11.0 -p:RuntimeAsync=true
+          dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release -f net11.0 -p:RuntimeAsync=true
 
       # tools/linux/test.sh: io_uring and the worker-thread engine, each run accounting for every test (a test host that
       # dies reports "Passed!" for what ran before it).
@@ -168,6 +169,16 @@ jobs:
           }
           check src/Evariops.IO.Rings Evariops.IO.Rings \
             'analyzers/dotnet/cs/Evariops\.IO\.Rings\.Analyzers\.dll'
+          check src/Evariops.IO.Rings.Kestrel Evariops.IO.Rings.Kestrel
+
+          # Evariops.IO.Rings.Kestrel uses the internals of the Evariops.IO.Rings released with it: no other version will do
+          package=$(echo artifacts/package/Evariops.IO.Rings.Kestrel.[0-9]*.nupkg)
+          version=${package#artifacts/package/Evariops.IO.Rings.Kestrel.}
+          nuspec=$(unzip -p "$package" Evariops.IO.Rings.Kestrel.nuspec)
+          if [[ "$nuspec" != *"id=\"Evariops.IO.Rings\" version=\"[${version%.nupkg}]\""* ]]; then
+            echo "::error::$package does not depend on Evariops.IO.Rings [${version%.nupkg}]"
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -214,7 +225,9 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Build
-        run: dotnet build tests/Evariops.IO.Rings.Tests -c Release
+        run: |
+          dotnet build tests/Evariops.IO.Rings.Tests -c Release
+          dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release
 
       - name: Test (net10.0 and net11.0, worker threads)
         run: |
@@ -245,6 +258,9 @@ jobs:
         env:
           EVARIOPS_IO_RINGS_TEST_ENGINE: IoRing # the suite fails if the pools run on anything else
         run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
+
+      - name: Test that Kestrel keeps its sockets here
+        run: dotnet test tests/Evariops.IO.Rings.Kestrel.Tests -c Release --no-build --blame-hang-timeout 2m --logger trx --results-directory TestResults
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()

@@ -893,7 +893,7 @@ public sealed class RingPool : IAsyncDisposable
     {
         if (Volatile.Read(ref _disposed) != 0)
             ThrowDisposed();
-        var ring = new RingThread(this, _rings.Length + index, Options, _threadsReason, codeRing: true);
+        var ring = new RingThread(this, _rings.Length + index, Options, _threadsReason, codeRing: true, streams: Volatile.Read(ref _carriesStreams));
         try
         {
             ring.Start();
@@ -920,6 +920,23 @@ public sealed class RingPool : IAsyncDisposable
         }
 
         return ring;
+    }
+
+    /// <summary>The code rings the pool can have (<see cref="CodeRing"/>).</summary>
+    internal int CodeRingCount => _codeRings.Length;
+
+    private bool _carriesStreams;
+
+    /// <summary>
+    /// Any thread: sockets are about to live on the pool's code rings, which are made for them from now on (a ring made
+    /// before carries them too, its queues are only shorter). False when the pool does not run on io_uring.
+    /// </summary>
+    internal bool TryCarryStreams()
+    {
+        if (!OperatingSystem.IsLinux() || _threadsReason is not null)
+            return false;
+        Volatile.Write(ref _carriesStreams, true);
+        return true;
     }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]

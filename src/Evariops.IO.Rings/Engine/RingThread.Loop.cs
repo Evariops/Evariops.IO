@@ -105,6 +105,11 @@ internal sealed partial class RingThread
                     progress |= FireAlarms(); // RingThread.Alarms
                 if (_slotWaits.Count + _bufferWaits.Count > 0)
                     StartWaiting();
+                if (_deferredCount > 0)
+                {
+                    RunDeferred(); // RingThread.Streams
+                    progress = true;
+                }
 
                 if (Reap() > 0 || progress)
                 {
@@ -134,7 +139,9 @@ internal sealed partial class RingThread
 
                 if (_stopping)
                 {
-                    if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && TryCloseInbox())
+                    if (_streamCount > 0 && StopStreams())
+                        continue;
+                    if (_engine.InFlight == 0 && _streamCount == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && TryCloseInbox())
                         break;
                     if (!_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
                     {
@@ -164,6 +171,8 @@ internal sealed partial class RingThread
         {
             DropAlarms(); // a ring that stopped runs none
             _engine.Dispose();
+            if (_engine.SlabReleasable)
+                ReceiveBuffers?.Free(); // otherwise the kernel may still read it
             if (_engine.SlabReleasable && OrphanLentBuffers())
                 _engine.FreeSlab(); // otherwise the last lease given back frees it
             if (_threadHandle != 0)
@@ -299,6 +308,8 @@ internal sealed partial class RingThread
     private void WaitForWork(long now)
     {
         Sleeps++;
+        if (_streamCount > 0)
+            CountCrowd(); // RingThread.Streams
 
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
         // reads the inbox behind a full fence. One of the two sees the other.

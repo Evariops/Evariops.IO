@@ -2,11 +2,14 @@
   <Folder Name="/src/">
     <Project Path="src/Evariops.IO.Rings/Evariops.IO.Rings.csproj" />
     <Project Path="src/Evariops.IO.Rings.Analyzers/Evariops.IO.Rings.Analyzers.csproj" />
+    <Project Path="src/Evariops.IO.Rings.Kestrel/Evariops.IO.Rings.Kestrel.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Evariops.IO.Rings.Tests/Evariops.IO.Rings.Tests.csproj" />
+    <Project Path="tests/Evariops.IO.Rings.Kestrel.Tests/Evariops.IO.Rings.Kestrel.Tests.csproj" />
   </Folder>
   <Folder Name="/bench/">
     <Project Path="bench/Evariops.IO.Rings.Bench/Evariops.IO.Rings.Bench.csproj" />
+    <Project Path="bench/Evariops.IO.Rings.Kestrel.Bench/Evariops.IO.Rings.Kestrel.Bench.csproj" />
   </Folder>
 </Solution>

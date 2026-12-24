@@ -127,7 +127,8 @@ internal abstract class RingEngine : IDisposable
     /// <param name="submissionQueueSize">Operations the ring keeps in the kernel at once.</param>
     /// <param name="options">The pool's options.</param>
     /// <param name="threadsReason">Linux: why this ring must run on worker threads (the other rings of its pool do), or null.</param>
-    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options, string? threadsReason = null)
+    /// <param name="streams">Whether sockets will live on the ring (io_uring only).</param>
+    public static RingEngine Create(int submissionQueueSize, RingPoolOptions options, string? threadsReason = null, bool streams = false)
     {
         if (!OperatingSystem.IsLinux())
             return new IoRingEngine(submissionQueueSize, options);
@@ -140,7 +141,7 @@ internal abstract class RingEngine : IDisposable
         try
         {
             RaceWindow.At(RaceWindow.UringCreating);
-            return new UringEngine(submissionQueueSize, options);
+            return new UringEngine(submissionQueueSize, options, streams);
         }
         catch (UringUnavailableException e)
         {

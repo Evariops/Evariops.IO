@@ -23,6 +23,7 @@ internal static class RaceWindow
     public const int WriterStarting = 20;                       // a first writer has read its file's length, and is about to compare it with the data
     public const int ChunkAllocating = 21;                      // a scan is about to allocate a chunk (failures injected)
     public const int RingLeavingWorkers = 19;                   // a ring that ran its calls itself is about to stop counting as a worker
+    public const int SenderLeft = 22;                           // a connection's sender found nothing more to send, and another may take its place (RingOutput)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
