@@ -96,6 +96,29 @@ app.MapGet("/video", context =>
 A large file is sent as it is when it leaves: one that is modified in place during a response arrives as a mix of both contents,
 as with any server that sends without copying. Replace files by renaming, as deployments do.
 
+## Calls to other servers
+
+A request that calls another server gains as much on that side, if the call lives on its ring too:
+
+```csharp
+builder.Services.AddHttpClient("catalog", http => http.BaseAddress = new Uri("http://catalog/"))
+    .ConfigurePrimaryHttpMessageHandler(() => new RingHttpHandler());
+```
+
+`RingHttpHandler` is `HttpClient`'s own handler, with the same HTTP/1.1, HTTP/2 and TLS, over connections that the rings carry. For its
+settings, `new RingHttpHandler(handler => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))`. Without IHttpClientFactory,
+`new HttpClient(new RingHttpHandler())`, one for the life of the application; for YARP, `new HttpMessageInvoker(new RingHttpHandler(…))`
+from an `IForwarderHttpClientFactory`.
+
+Against Kestrel's sockets and `HttpClient`'s, for a gateway that asks another server for each answer: 23 % more requests per second and 67 %
+less CPU with one connection, 74 to 87 % more and 36 to 39 % less with 16 to 64. YARP on the rings serves twice as many
+requests with 64 connections, for half the CPU of each.
+
+- **Await the call in the code of the request.** From the thread pool, or after `ConfigureAwait(false)`, a call goes through ordinary
+  connections, as it does where io_uring is not available: it works the same, and gains nothing.
+- **Limits count per ring.** `MaxConnectionsPerServer` and the idle connections are those of each ring, plus those of the ordinary
+  connections. With `MaxConnectionsPerServer = 10` and 8 rings, the other server can see 90.
+
 ## In your application
 
 Three things that this transport does not decide, and that pay with it:

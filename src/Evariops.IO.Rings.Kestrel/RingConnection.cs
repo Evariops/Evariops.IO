@@ -16,7 +16,7 @@ using static Evariops.IO.Rings.Interop.Linux;
 namespace Evariops.IO.Rings.Kestrel;
 
 /// <summary>
-/// One of Kestrel's connections, on a code ring for life. The ring receives into its buffers for as long as the reader
+/// One of Kestrel's connections, or one that a request makes (<see cref="RingDial"/>), on a code ring for life. The ring receives into its buffers for as long as the reader
 /// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
 /// flushes when it is another (<see cref="RingOutput"/>).
 /// </summary>
@@ -32,7 +32,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private readonly RingInput _input;
     private readonly RingOutput _output;
     private readonly Asks _asks;
-    private readonly RingListener _listener;
+    private readonly RingListener? _listener; // null: this process made the connection
     private readonly CancellationTokenSource _closed = new();
     private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -51,13 +51,15 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private string? _id;
 
     public RingConnection(RingListener listener, RingThread ring, int descriptor)
+        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing) => _listener = listener;
+
+    public RingConnection(RingThread ring, int descriptor, long maxReadBufferSize, long maxWriteBufferSize, bool servesOnRing)
     {
-        _listener = listener;
         _ring = ring;
         Descriptor = descriptor;
-        ServesOnRing = listener.ServesOnRing;
-        _input = new RingInput(this, ring, listener.MaxReadBufferSize);
-        _output = new RingOutput(this, ring, listener.MaxWriteBufferSize);
+        ServesOnRing = servesOnRing;
+        _input = new RingInput(this, ring, maxReadBufferSize);
+        _output = new RingOutput(this, ring, maxWriteBufferSize);
         _asks = new Asks(this);
         Transport = this;
         ConnectionClosed = _closed.Token;
@@ -65,8 +67,10 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     public int Descriptor { get; }
 
-    /// <summary>Its id on its ring (ring thread, once it lives there).</summary>
-    public int Stream { get; private set; } = -1;
+    private int _stream = -1;
+
+    /// <summary>Its id on its ring (ring thread). Whoever needs it first takes the connection in: code of that ring may write to it before its start comes.</summary>
+    public int Stream => _stream >= 0 ? _stream : _stream = _ring.AddStream(this);
 
     /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
     public bool ServesOnRing { get; }
@@ -82,6 +86,9 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     /// <summary>Where it lives.</summary>
     internal RingThread Ring => _ring;
+
+    /// <summary>Why it was cut, or failed; null, it was not.</summary>
+    internal Exception? Reason => Volatile.Read(ref _reason);
 
     /// <summary>What its writer writes to, for who has a piece of a file to write there.</summary>
     public RingOutput Direct => _output;
@@ -181,13 +188,19 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     }
 
     /// <summary>Any thread, once: the connection goes to live on its ring, and receives from then on.</summary>
-    public void Begin() => Ask(Asked.Start);
+    public void Begin()
+    {
+        if (_ring.IsCurrent)
+            Start();
+        else
+            Ask(Asked.Start);
+    }
 
     // ---- Receiving (the ring's thread) --------------------------------------------------------------------
 
     private void Start()
     {
-        Stream = _ring.AddStream(this);
+        _ = Stream;
         if (_ring.StreamsStopped)
             ((IRingStream)this).RingStopping();
         else
@@ -454,7 +467,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             return;
         CloseSocket();
         _ = close(Descriptor);
-        _listener.Left(_ring);
+        _listener?.Left(_ring);
         if (_ring.IsCurrent)
             Leave();
         else
@@ -462,5 +475,5 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         _ended.TrySetResult();
     }
 
-    private void Leave() => _ring.RemoveStream(Stream);
+    private void Leave() => _ring.RemoveStream(_stream);
 }

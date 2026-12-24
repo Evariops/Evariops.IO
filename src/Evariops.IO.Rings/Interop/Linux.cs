@@ -198,6 +198,7 @@ internal static class Linux
     public const byte IORING_OP_SENDMSG = 9;
     public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
+    public const byte IORING_OP_CONNECT = 16;
     public const byte IORING_OP_READ = 22;
     public const byte IORING_OP_WRITE = 23;
     public const byte IORING_OP_SEND = 26;
@@ -318,9 +319,14 @@ internal static class Linux
     public const int ENODATA = 61;
     public const int ETIME = 62;
     public const int EOPNOTSUPP = 95;
+    public const int EADDRNOTAVAIL = 99;
+    public const int ENETUNREACH = 101;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
     public const int ENOBUFS = 105;
+    public const int ETIMEDOUT = 110;
+    public const int ECONNREFUSED = 111;
+    public const int EHOSTUNREACH = 113;
     public const int EALREADY = 114;
     public const int ECANCELED = 125;
 
@@ -464,6 +470,7 @@ internal static class Linux
 
     // ---- sockets --------------------------------------------------------------------------------
 
+    public const int SOCK_STREAM = 1;
     public const int SOCK_CLOEXEC = 0x80000;
     public const int SOL_SOCKET = 1;
     public const int SO_LINGER = 13;
@@ -474,6 +481,9 @@ internal static class Linux
     public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
     public const int SHUT_RDWR = 2;
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int socket(int family, int type, int protocol);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern nint send(int fd, nint buffer, nuint length, int flags);

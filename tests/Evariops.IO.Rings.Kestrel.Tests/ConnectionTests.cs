@@ -234,6 +234,41 @@ public class ConnectionTests
             Same(sent, await pair.Client.Rest());
     }
 
+    // Whoever accepts a connection may hand it to code that already runs on its ring, and that code write to it before the
+    // ring takes the connection in. Its first send had no id then, and the kernel's answer to it ended the process
+    [RingsFact]
+    public async Task A_connection_written_to_before_its_ring_takes_it_in_sends_that_first()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        Assert.True(pool.TryCarryStreams());
+        RingThread ring = pool.NextCodeRing();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.LocalEndpoint);
+        Socket accepted = await listener.AcceptSocketAsync();
+        var connection = new RingConnection(ring, Interop.Linux.dup((int)accepted.Handle), 1 << 20, 1 << 16, servesOnRing: true);
+        accepted.Dispose();
+        using var runs = new ManualResetEventSlim();
+        using var posted = new ManualResetEventSlim();
+        ring.Post(new OnRing(() =>
+        {
+            runs.Set();
+            posted.Wait(Guard);
+            connection.Output.Write("first"u8);
+            _ = connection.Output.FlushAsync().AsTask();
+        }));
+        Assert.True(runs.Wait(Guard));
+        connection.Begin(); // waits behind the code above
+        posted.Set();
+        Assert.Equal("first", Encoding.ASCII.GetString(await client.Exactly(5)));
+        await client.Write("then");
+        ReadResult read = await connection.Input.ReadAsync().AsTask().WaitAsync(Guard);
+        Assert.Equal("then", Text(read.Buffer));
+        connection.Input.AdvanceTo(read.Buffer.End);
+        await connection.DisposeAsync().AsTask().WaitAsync(Guard);
+    }
+
     private sealed class OnRing(Action what) : RingWorkItem
     {
         public override void Execute() => what();

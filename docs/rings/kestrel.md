@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -109,6 +109,24 @@ FUSE) have none either, and nothing is supposed of them: a ring reads their file
 
 Over TLS, over HTTP/2, without a `Content-Length` or behind a compression, the bytes have to be seen: they are read into the
 response, by the same rules.
+
+### Calls to other servers
+
+A gateway waits for another server in every request. Over `HttpClient`'s own sockets the answer arrives through epoll, on the
+thread pool, and the request comes back to its ring by a second hop. With `RingHttpHandler` the call leaves by a connection
+that lives on the ring of the request: its bytes arrive where the request goes on.
+
+- **HTTP stays `SocketsHttpHandler`'s**: its pool of connections, HTTP/1.1 and HTTP/2, TLS, redirections, cookies, proxies. There is one per
+  ring, whose `ConnectCallback` returns a stream over a connection of that ring, received and sent as [those of the
+  server](#receiving). There is another, ordinary, for the calls that come from no ring.
+- **The ring makes the connection** (`IORING_OP_CONNECT`), one address of the host after the other. .NET never sees the socket: it would
+  watch it with epoll for as long as it lives, and wake a thread at each packet. Names are resolved by .NET.
+- **Only a request in its own context calls from its ring.** Code that left it (`ConfigureAwait(false)`) could block there without
+  the ring being told, on an answer that the ring has to receive: it would wait for good. Its calls go through the ordinary
+  handler. So do those of a request on the thread pool: HTTP/2 requests always, the others after their ring slept or was held.
+- **A call that is given up closes its connection from another thread**, under the read or the write at work: that one ends its side
+  as it leaves, and fails. What was written before an orderly close is still sent, for 5 seconds at most.
+- **An answer that nobody disposes** has its connection closed once the garbage collector finds it, as with a socket.
 
 ### The end of a connection
 
@@ -220,6 +238,34 @@ are there before the first request, and most of them are Kestrel's own.
 | TLS, 64 | 5 B, 100 B | 0, 9 µs | 189, 160 MB |
 | HTTP/2, 16 of 16 streams | 7 B, 7 B | 0, 0 µs | 189, 167 MB |
 | HTTP/2, 64 of 1 stream | 83 B, 89 B | 4, 13 µs | 198, 181 MB |
+
+**A gateway**, that asks another server for each answer: Kestrel's sockets and `HttpClient`'s, against the rings on both sides
+([`RingHttpHandler`](#calls-to-other-servers)). The other server runs beside the load.
+
+| Answer, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
+|---|---|---|---|---|---|
+| 13 bytes, 1 | 8.7K · 103 µs · 375 µs · 168 µs | 10.3K (+23 %) | 87 µs (−17 %) | 381 µs (−6 %) | 54 µs (−67 %) |
+| 13 bytes, 16 | 40K · 341 µs · 4.3 ms · 36 µs | 75K (+87 %) | 165 µs (−52 %) | 3.9 ms (−10 %) | 23 µs (−39 %) |
+| 13 bytes, 64 | 53K · 1.1 ms · 5.1 ms · 32 µs | 95K (+74 %) | 523 µs (−51 %) | 4.0 ms (−15 %) | 19 µs (−36 %) |
+| 64 KiB, 32 | 18K · 1.6 ms · 6.3 ms · 87 µs | 25K (+40 %) | 1.1 ms (−32 %) | 4.8 ms (−27 %) | 74 µs (−17 %) |
+| YARP 2.3, 13 bytes, 1 | 9.7K · 94 µs · 534 µs · 139 µs | 10.9K (+13 %) | 85 µs (−10 %) | 584 µs (+10 %) | 54 µs (−61 %) |
+| YARP 2.3, 13 bytes, 16 | 37K · 402 µs · 4.4 ms · 40 µs | 55K (+48 %) | 236 µs (−41 %) | 4.5 ms (+2 %) | 32 µs (−21 %) |
+| YARP 2.3, 13 bytes, 64 | 48K · 1.2 ms · 4.5 ms · 37 µs | 97K (+101 %) | 519 µs (−56 %) | 3.9 ms (−12 %) | 19 µs (−48 %) |
+
+The rings for the clients alone, with `HttpClient` on its own sockets, change little: −2 to +17 % requests per second, up to 32 % more CPU
+with 16 connections. The request then leaves its ring for the answer, and has to come back.
+
+**At a rate the server can hold**, latency is no longer the inverse of the throughput. 13 bytes, 64 connections, sockets → rings:
+
+| Requests/s | p50 | p99 | p99.9 | CPU per request |
+|---|---|---|---|---|
+| 5,000 | 530 → 334 µs | 939 → 531 µs | 2.7 → 0.6 ms | 22 → 19 µs |
+| 20,000 | 291 → 234 µs | 701 → 591 µs | 2.3 → 0.8 ms | 17 → 8.3 µs |
+| 60,000 | 318 → 266 µs | 909 → 560 µs | 2.1 → 0.7 ms | 14 → 7.9 µs |
+
+**On one processor**, as in a small container, the server warm, requests per second: 13 bytes, 64 connections +115 %; JSON +131 %; 64 KiB
++76 %; 1 MiB +11 %; a file of 4 KiB +200 %; receiving 4 KiB +179 %; `Task.Yield` +88 %; TLS +78 %; a connection per request +36 %; 100 µs of
+computing +10 %.
 
 These figures come from a virtual machine (4 processors of a Xeon at 2.3 GHz, kernel 6.18), the server on two of them and the
 load on the two others, through the loopback: they measure the software, without a network card, its interrupts or its

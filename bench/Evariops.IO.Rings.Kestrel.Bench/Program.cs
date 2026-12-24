@@ -7,6 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Evariops.IO.Rings;
+using Evariops.IO.Rings.Kestrel;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 // The server that compare.py measures: <transport> <port>, HTTP/1.1 on that port, HTTP/2 in the clear on the next one and
@@ -59,6 +60,11 @@ File.WriteAllBytes(file, large.AsSpan(0, 1 << 20));
 if (transport.StartsWith("rings", StringComparison.Ordinal))
     app.UseWhen(context => context.Request.Path.Value!.StartsWith("/file/", StringComparison.Ordinal), files => files.UseRingFiles());
 
+// A gateway: what it is asked under /call/ it asks of the server BACKEND names. The same with HttpClient's own connections under /callsockets/
+Uri? backend = Environment.GetEnvironmentVariable("BACKEND") is { } url ? new Uri(url) : null;
+using var http = new HttpClient(new RingHttpHandler()) { BaseAddress = backend };
+using var httpOnSockets = new HttpClient(new SocketsHttpHandler()) { BaseAddress = backend };
+
 app.Run(async context =>
 {
     HttpResponse response = context.Response;
@@ -110,6 +116,16 @@ app.Run(async context =>
             GC.Collect();
             break;
         default:
+            if (path.StartsWith("/call", StringComparison.Ordinal))
+            {
+                HttpClient client = path.StartsWith("/call/", StringComparison.Ordinal) ? http : httpOnSockets;
+                using HttpResponseMessage answer = await client.GetAsync(path[path.IndexOf('/', 1)..], HttpCompletionOption.ResponseHeadersRead);
+                response.StatusCode = (int)answer.StatusCode;
+                response.ContentLength = answer.Content.Headers.ContentLength;
+                await answer.Content.CopyToAsync(response.Body);
+                return;
+            }
+
             if (path.StartsWith("/bytes/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(7), CultureInfo.InvariantCulture, out int size) && size <= large.Length)
             {
                 response.ContentLength = size;
