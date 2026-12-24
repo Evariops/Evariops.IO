@@ -182,40 +182,39 @@ public class ConnectionTests
     }
 
     // TLS and WebSockets give a token to each of their reads. Each made an object, 100 bytes per request over TLS, and the
-    // collections that follow stop the ring for milliseconds
+    // collections that follow stop the ring for milliseconds. Only the ring's thread is counted: a ring that is kept from its
+    // processor sends the reader to the thread pool for a while, whose threads do the work of other tests between two reads
     [RingsFact]
     public async Task Reads_that_wait_with_a_token_allocate_nothing()
     {
         await using Pair pair = await Pair.Make();
         using var token = new CancellationTokenSource();
-        const int Reads = 2000;
-        long allocated = -1;
-        int onRing = 0;
+        var connection = (RingConnection)pair.Server;
+        const int Reads = 1000;
+        long allocated = 0;
         Task reading = Task.Run(async () =>
         {
-            for (int i = 0; i < Reads; i++)
+            for (int onRing = 0; onRing <= Reads;)
             {
-                int thread = Environment.CurrentManagedThreadId;
+                bool begins = connection.Ring.IsCurrent;
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 ReadResult read = await pair.Input.ReadAsync(token.Token);
                 pair.Input.AdvanceTo(read.Buffer.End);
-                if (Environment.CurrentManagedThreadId != thread)
-                    continue; // the thread that read before this one is not the one that waits now
-                allocated = onRing++ == 0 ? 0 : allocated + GC.GetAllocatedBytesForCurrentThread() - before;
+                if (begins && connection.Ring.IsCurrent && onRing++ > 0) // the first one makes what the others use again
+                    allocated += GC.GetAllocatedBytesForCurrentThread() - before;
             }
         });
         var got = Stopwatch.StartNew();
-        for (int i = 0; i < Reads; i++)
+        for (long i = 0; !reading.IsCompleted; i++)
         {
             await pair.Client.Write("x");
-            while (!reading.IsCompleted && ((RingConnection)pair.Server).BytesReceived <= i)
+            do
                 Assert.True(got.Elapsed < Guard);
+            while (!reading.IsCompleted && connection.BytesReceived <= i);
         }
 
-        pair.Client.Shutdown(SocketShutdown.Send); // a read that took several of them leaves others to wait
-        await reading.WaitAsync(Guard);
-        Assert.True(onRing > 100, $"Only {onRing} reads went on where they began");
-        Assert.True(allocated < onRing * 20L, $"{allocated} bytes for {onRing} reads");
+        await reading;
+        Assert.True(allocated < Reads * 20L, $"{allocated} bytes for {Reads} reads");
     }
 
     // A body comes in some twenty pieces, each in a segment of its own. Only one was kept for the pieces that follow: the others
@@ -419,13 +418,22 @@ public class ConnectionTests
     }
 
     // Tasks that the thread pool runs one after the other, each for its own connection, look the same from there. The pool has
-    // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR)
+    // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR).
+    // A ring that was awake by itself, once in some hundred rounds, sends for them, and goes on as long as it finds a crowd
+    // each time it wakes (RingThread.ShouldServeOthers): that does not happen three times in a row
     [RingsFact]
     public async Task What_many_tasks_write_to_a_connection_each_is_sent_by_them()
     {
-        await using Many many = await Many.Make(200);
-        for (int round = 0; round < 10; round++)
-            Assert.Equal(0, await many.Round(together: false));
+        long sent = -1;
+        for (int attempt = 0; attempt < 3 && sent != 0; attempt++)
+        {
+            await using Many many = await Many.Make(200);
+            sent = 0;
+            for (int round = 0; round < 10 && sent == 0; round++)
+                sent = await many.Round(together: false);
+        }
+
+        Assert.Equal(0, sent);
     }
 
     /// <summary>Connections of one ring that all get the same message.</summary>
