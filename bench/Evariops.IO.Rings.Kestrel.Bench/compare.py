@@ -10,8 +10,10 @@ ratios to the first server of the same round. With HTTP/2 both latencies are the
 collections per million requests, pause us/K is how long they stopped the process per thousand requests, MB its memory. The server and the
 load have processors of their own (--server-cpus, --client-cpus). A server started by root cannot raise its priority, as in
 a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. With `call` the server
-is a gateway: it asks another one, that runs beside the load on the client's processors, for each answer. Needs wrk, and
-h2load for HTTP/2; `idle` measures the memory of connections that wait.
+is a gateway: it asks another one, that runs beside the load on the client's processors, for each answer. With `ws` and `room` a
+request is a message that a WebSocket receives: its own that comes back, or one of 64 bytes to everyone, whose latency is then
+that of the last to get it. Needs wrk, h2load for HTTP/2 and a C compiler for WebSockets (websocket.c); `idle` measures the
+memory of connections that wait.
 """
 import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
@@ -30,6 +32,8 @@ SCENARIOS = {
     'yield1': ('/yield', 1, 1, ''), 'yield64': ('/yield', 64, 2, ''), 'delay256': ('/delay', 256, 2, ''), 'cpu64': ('/cpu', 64, 2, ''),
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
+    'ws64': ('/ws/echo', 64, 2, 'ws echo'), 'room20': ('/ws/room', 20, 1, 'ws room'), 'room50': ('/ws/room', 50, 1, 'ws room'),
+    'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
     'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
     'call64k': ('/call/bytes/65536', 32, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
@@ -85,6 +89,11 @@ def load(server, scenario, seconds, args, scripts):
         requests, elapsed = int(re.search(r'(\d+) succeeded', out)[1]), microseconds(re.search(r'finished in ([\d.]+\w+)', out)[1]) / 1e6
         middle = high = microseconds(re.search(r'time for request:\s+\S+\s+\S+\s+(\S+)', out)[1])  # its mean: h2load gives no percentile
         failed = int(re.search(r'(\d+) failed', out)[1])
+    elif extra.startswith('ws '):
+        out = subprocess.run(client + [scripts['ws'], str(server.port), path, str(connections), str(threads), str(seconds), extra[3:]],
+                             capture_output=True, text=True, check=True).stdout
+        requests, elapsed, middle, high = map(float, out.split())
+        failed = 0
     else:
         options = ['-s', scripts[extra]] if extra in scripts else ['-H', 'Connection: close'] if extra == 'close' else []
         base = f'https://127.0.0.1:{server.port + 2}' if extra == 'tls' else f'http://127.0.0.1:{server.port}'
@@ -154,6 +163,9 @@ def main():
             with open(f'{folder}/{i}.lua', 'w') as f:
                 f.write(text)
             scripts[name] = f.name
+        if any(SCENARIOS[s][3].startswith('ws ') for s in args.scenarios or SCENARIOS if s != 'idle'):
+            scripts['ws'] = f'{folder}/websocket'
+            subprocess.run(['cc', '-O2', '-pthread', f'{HERE}/websocket.c', '-o', scripts['ws']], check=True)
         servers, behind = [], None
         try:
             if any(s.startswith('call') for s in args.scenarios or SCENARIOS):
