@@ -17,6 +17,7 @@ internal sealed class RingDial : RingWorkItem, IRingStream
     private readonly RingThread _ring;
     private readonly IPAddress[] _addresses;
     private readonly int _port;
+    private readonly bool _servesOnRing;
     private readonly TaskCompletionSource<RingConnection> _made = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // The ring's thread
@@ -26,14 +27,18 @@ internal sealed class RingDial : RingWorkItem, IRingStream
     private bool _givenUp;
     private int _errno;           // of the last address
 
-    private RingDial(RingThread ring, IPAddress[] addresses, int port) => (_ring, _addresses, _port) = (ring, addresses, port);
+    private RingDial(RingThread ring, IPAddress[] addresses, int port, bool servesOnRing) =>
+        (_ring, _addresses, _port, _servesOnRing) = (ring, addresses, port, servesOnRing);
 
-    /// <summary>Any thread. Fails as .NET's sockets do, with a <see cref="SocketException"/>.</summary>
-    public static async Task<RingConnection> Connect(RingThread ring, DnsEndPoint to, CancellationToken cancellationToken)
+    /// <summary>
+    /// Any thread. Fails as .NET's sockets do, with a <see cref="SocketException"/>. <paramref name="servesOnRing"/>: whether what
+    /// waits for the connection goes on on the ring, or on the thread pool.
+    /// </summary>
+    public static async Task<RingConnection> Connect(RingThread ring, DnsEndPoint to, bool servesOnRing, CancellationToken cancellationToken)
     {
         IPAddress[] addresses = IPAddress.TryParse(to.Host, out IPAddress? address) ? [address]
             : await Dns.GetHostAddressesAsync(to.Host, to.AddressFamily, cancellationToken).ConfigureAwait(false);
-        var dial = new RingDial(ring, addresses, to.Port);
+        var dial = new RingDial(ring, addresses, to.Port, servesOnRing);
         if (!ring.TryPost(dial))
             throw Stopped();
         using (cancellationToken.UnsafeRegister(static s => ((RingDial)s!).GiveUp(), dial)) // after the dial itself in the ring's inbox
@@ -113,7 +118,7 @@ internal sealed class RingDial : RingWorkItem, IRingStream
         }
 
         _ring.RemoveStream(_stream);
-        var connection = new RingConnection(_ring, _descriptor, RingHttpHandler.MaxReadBufferSize, RingHttpHandler.MaxWriteBufferSize, servesOnRing: true);
+        var connection = new RingConnection(_ring, _descriptor, RingHttpHandler.MaxReadBufferSize, RingHttpHandler.MaxWriteBufferSize, _servesOnRing);
         _descriptor = -1;
         connection.Begin();
         _made.TrySetResult(connection);

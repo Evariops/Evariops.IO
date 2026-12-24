@@ -74,6 +74,8 @@ public class HttpCallTests
         }
     }
 
+    private static int OnRingsApart => RingHttpHandler.Apart.Rings!.CodeRings.Sum(r => r.StreamCount);
+
     private static string Text(byte[] bytes) => Encoding.UTF8.GetString(bytes);
 
     // ---- Where a call goes ----------------------------------------------------------------------------------
@@ -104,14 +106,15 @@ public class HttpCallTests
         Assert.InRange(elsewhere, 0, 25); // the first calls: their code is compiled on the ring, which then takes none for a while
     }
 
-    // From the thread pool, or where the code may no longer block without the ring's knowledge, the ring would have to be
-    // woken for the call, or could wait for itself
+    // From the thread pool, or where the code may block without the ring's knowledge, a call goes over a ring apart: the one that
+    // serves the request would have to be woken for it, or could wait for itself
     [RingsTheory]
     [InlineData("pool")]
     [InlineData("left")]
     [InlineData("sync")]
     public async Task A_call_from_elsewhere_takes_none_of_the_rings_connections(string from)
     {
+        await Until(() => OnRingsApart == 0, "The connections of another test stay on the ring apart");
         await using Gateway gateway = await Gateway.Start(
             context => context.Response.WriteAsync("from behind"),
             async (http, context) =>
@@ -131,6 +134,7 @@ public class HttpCallTests
         }
 
         Assert.Equal(0, gateway.Made);
+        Assert.Equal(from == "sync" ? 0 : 1, OnRingsApart);
 
         static async Task<string> Left(HttpClient http)
         {
@@ -139,9 +143,29 @@ public class HttpCallTests
         }
     }
 
-    // The same program runs everywhere: without io_uring, or outside a server, it is an ordinary handler
+    // The usual way to call without await, by code that left its request's context on the ring: nobody tells the ring that it
+    // is held, and the call must need nothing of it
+    [RingsFact]
+    public async Task Code_that_holds_its_ring_without_a_word_gets_its_answer()
+    {
+        await using Gateway gateway = await Gateway.Start(
+            context => context.Response.WriteAsync("from behind"),
+            (http, context) =>
+            {
+                SynchronizationContext.SetSynchronizationContext(null);
+                string direct = http.GetStringAsync("/").Result;
+                return context.Response.WriteAsync(direct + ", " + Task.Run(() => http.GetStringAsync("/")).GetAwaiter().GetResult());
+            });
+        for (int i = 0; i < 5; i++)
+        {
+            Assert.Equal("from behind, from behind", Text(await gateway.Ask()));
+            await gateway.OnRing();
+        }
+    }
+
+    // The same program runs everywhere: on the ring apart, or on .NET's sockets where there is no io_uring
     [Fact]
-    public async Task Without_a_ring_it_is_an_ordinary_handler()
+    public async Task It_serves_any_program_with_or_without_io_uring()
     {
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -443,7 +467,7 @@ public class HttpCallTests
             listener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0));
             listener.Listen();
             var at = (IPEndPoint)listener.LocalEndPoint!;
-            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint(at.Address.ToString(), at.Port), default).WaitAsync(Guard);
+            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint(at.Address.ToString(), at.Port), servesOnRing: true, default).WaitAsync(Guard);
             return new Made { Pool = pool, Ring = ring, Stream = new RingStream(connection), Peer = await listener.AcceptAsync() };
         }
 
@@ -567,7 +591,7 @@ public class HttpCallTests
         await made.Pool.DisposeAsync().AsTask().WaitAsync(Guard);
         await Assert.ThrowsAsync<IOException>(() => read.WaitAsync(Guard));
         await Assert.ThrowsAsync<IOException>(() => made.Stream.WriteAsync(new byte[10]).AsTask().WaitAsync(Guard));
-        await Assert.ThrowsAsync<IOException>(() => RingDial.Connect(made.Ring, new DnsEndPoint("127.0.0.1", 1), default).WaitAsync(Guard));
+        await Assert.ThrowsAsync<IOException>(() => RingDial.Connect(made.Ring, new DnsEndPoint("127.0.0.1", 1), servesOnRing: true, default).WaitAsync(Guard));
         await made.Stream.DisposeAsync();
         made.Peer.Dispose();
     }
@@ -585,7 +609,7 @@ public class HttpCallTests
         {
             using var listener = new TcpListener(only, 0);
             listener.Start();
-            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint("localhost", ((IPEndPoint)listener.LocalEndpoint).Port), default).WaitAsync(Guard);
+            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint("localhost", ((IPEndPoint)listener.LocalEndpoint).Port), servesOnRing: true, default).WaitAsync(Guard);
             Assert.Equal(only, ((IPEndPoint)connection.RemoteEndPoint!).Address);
             using Socket peer = await listener.AcceptSocketAsync();
             await connection.DisposeAsync();
@@ -607,7 +631,7 @@ public class HttpCallTests
         var waiting = new List<Task<RingConnection>>();
         using var patience = new CancellationTokenSource();
         for (int i = 0; i < 4; i++)
-            waiting.Add(RingDial.Connect(ring, to, patience.Token));
+            waiting.Add(RingDial.Connect(ring, to, servesOnRing: true, patience.Token));
         await Task.Delay(100);
         Task<RingConnection>[] pending = [.. waiting.Where(w => !w.IsCompleted)];
         Assert.NotEmpty(pending);

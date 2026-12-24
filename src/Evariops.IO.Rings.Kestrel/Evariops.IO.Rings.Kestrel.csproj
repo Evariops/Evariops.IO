@@ -5,7 +5,7 @@
     <IsPackable>true</IsPackable>
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Description>Kestrel on io_uring (Linux): the connections of ASP.NET Core accepted, received and sent by the rings of Evariops.IO.Rings, requests served where their bytes arrive. One line to add; Kestrel's own sockets where io_uring is not available.</Description>
+    <Description>Kestrel on io_uring (Linux): the connections of ASP.NET Core accepted, received and sent by the rings of Evariops.IO.Rings, requests served where their bytes arrive, and HttpClient's connections beside them. One line to add; .NET's own sockets where io_uring is not available.</Description>
     <PackageTags>io_uring;kestrel;aspnetcore;transport;sockets;linux;performance</PackageTags>
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>

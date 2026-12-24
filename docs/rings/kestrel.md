@@ -118,15 +118,18 @@ that lives on the ring of the request: its bytes arrive where the request goes o
 
 - **HTTP stays `SocketsHttpHandler`'s**: its pool of connections, HTTP/1.1 and HTTP/2, TLS, redirections, cookies, proxies. There is one per
   ring, whose `ConnectCallback` returns a stream over a connection of that ring, received and sent as [those of the
-  server](#receiving). There is another, ordinary, for the calls that come from no ring.
+  server](#receiving).
 - **The ring makes the connection** (`IORING_OP_CONNECT`), one address of the host after the other. .NET never sees the socket: it would
   watch it with epoll for as long as it lives, and wake a thread at each packet. Names are resolved by .NET.
-- **Only a request in its own context calls from its ring.** Code that left it (`ConfigureAwait(false)`) could block there without
-  the ring being told, on an answer that the ring has to receive: it would wait for good. Its calls go through the ordinary
-  handler. So do those of a request on the thread pool: HTTP/2 requests always, the others after their ring slept or was held.
+- **All other code calls over a ring apart**, and goes on on the thread pool: HTTP/2 requests, those whose ring slept or was held, a
+  server on Kestrel's sockets, a program without a server. There is one such ring per 8 processors.
+- **The ring apart runs no code of the application**, so that none can hold it. A request that left its context
+  (`ConfigureAwait(false)`) uses it too, even on its own ring: it could block there without the ring being told, on an answer that this
+  ring would have to receive, and wait for good.
 - **A call that is given up closes its connection from another thread**, under the read or the write at work: that one ends its side
   as it leaves, and fails. What was written before an orderly close is still sent, for 5 seconds at most.
 - **An answer that nobody disposes** has its connection closed once the garbage collector finds it, as with a socket.
+- **`HttpClient.Send`**, without await, keeps .NET's sockets, whose thread waits in the kernel.
 
 ### The end of a connection
 
@@ -239,21 +242,20 @@ are there before the first request, and most of them are Kestrel's own.
 | HTTP/2, 16 of 16 streams | 7 B, 7 B | 0, 0 µs | 189, 167 MB |
 | HTTP/2, 64 of 1 stream | 83 B, 89 B | 4, 13 µs | 198, 181 MB |
 
-**A gateway**, that asks another server for each answer: Kestrel's sockets and `HttpClient`'s, against the rings on both sides
-([`RingHttpHandler`](#calls-to-other-servers)). The other server runs beside the load.
+**A gateway**, that asks another server for each answer, over [`RingHttpHandler`](#calls-to-other-servers). *Calls only*: the
+server stays on Kestrel's sockets. The other server runs beside the load.
 
-| Answer, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
-|---|---|---|---|---|---|
-| 13 bytes, 1 | 8.7K · 103 µs · 375 µs · 168 µs | 10.3K (+23 %) | 87 µs (−17 %) | 381 µs (−6 %) | 54 µs (−67 %) |
-| 13 bytes, 16 | 40K · 341 µs · 4.3 ms · 36 µs | 75K (+87 %) | 165 µs (−52 %) | 3.9 ms (−10 %) | 23 µs (−39 %) |
-| 13 bytes, 64 | 53K · 1.1 ms · 5.1 ms · 32 µs | 95K (+74 %) | 523 µs (−51 %) | 4.0 ms (−15 %) | 19 µs (−36 %) |
-| 64 KiB, 32 | 18K · 1.6 ms · 6.3 ms · 87 µs | 25K (+40 %) | 1.1 ms (−32 %) | 4.8 ms (−27 %) | 74 µs (−17 %) |
-| YARP 2.3, 13 bytes, 1 | 9.7K · 94 µs · 534 µs · 139 µs | 10.9K (+13 %) | 85 µs (−10 %) | 584 µs (+10 %) | 54 µs (−61 %) |
-| YARP 2.3, 13 bytes, 16 | 37K · 402 µs · 4.4 ms · 40 µs | 55K (+48 %) | 236 µs (−41 %) | 4.5 ms (+2 %) | 32 µs (−21 %) |
-| YARP 2.3, 13 bytes, 64 | 48K · 1.2 ms · 4.5 ms · 37 µs | 97K (+101 %) | 519 µs (−56 %) | 3.9 ms (−12 %) | 19 µs (−48 %) |
-
-The rings for the clients alone, with `HttpClient` on its own sockets, change little: −2 to +17 % requests per second, up to 32 % more CPU
-with 16 connections. The request then leaves its ring for the answer, and has to come back.
+| Answer, connections | Sockets both sides: req/s · p50 · p99 · CPU | Calls only: req/s | CPU | Rings both sides: req/s | p50 | p99 | CPU per request |
+|---|---|---|---|---|---|---|---|
+| 13 bytes, 1 | 10K · 92 µs · 302 µs · 155 µs | −5 % | +4 % | 12K (+24 %) | 75 µs (−20 %) | 242 µs (−11 %) | 45 µs (−70 %) |
+| 13 bytes, 16 | 42K · 328 µs · 4.2 ms · 33 µs | +42 % | −12 % | 81K (+88 %) | 156 µs (−51 %) | 3.4 ms (−19 %) | 21.5 µs (−35 %) |
+| 13 bytes, 64 | 57K · 970 µs · 5.1 ms · 29 µs | +36 % | −26 % | 104K (+91 %) | 472 µs (−51 %) | 4.0 ms (−15 %) | 17.7 µs (−43 %) |
+| 64 KiB, 32 | 23K · 1.3 ms · 5.0 ms · 72 µs | +1 % | level | 30K (+27 %) | 960 µs (−24 %) | 3.7 ms (−27 %) | 62 µs (−15 %) |
+| asked over HTTP/2, 16 of 4 streams | 65K · 958 µs · 958 µs · 25 µs | +41 % | −26 % | 88K (+49 %) | 702 µs (−33 %) | 702 µs (−33 %) | 19.7 µs (−27 %) |
+| asked over HTTP/2, 64 of 1 stream | 52K · 1.2 ms · 1.2 ms · 32 µs | +19 % | −16 % | 73K (+44 %) | 842 µs (−31 %) | 842 µs (−31 %) | 25 µs (−24 %) |
+| YARP 2.3, 13 bytes, 1 | 9.7K · 94 µs · 534 µs · 139 µs | | | 10.9K (+13 %) | 85 µs (−10 %) | 584 µs (+10 %) | 54 µs (−61 %) |
+| YARP 2.3, 13 bytes, 16 | 37K · 402 µs · 4.4 ms · 40 µs | | | 55K (+48 %) | 236 µs (−41 %) | 4.5 ms (+2 %) | 32 µs (−21 %) |
+| YARP 2.3, 13 bytes, 64 | 48K · 1.2 ms · 4.5 ms · 37 µs | | | 97K (+101 %) | 519 µs (−56 %) | 3.9 ms (−12 %) | 19 µs (−48 %) |
 
 **At a rate the server can hold**, latency is no longer the inverse of the throughput. 13 bytes, 64 connections, sockets → rings:
 
@@ -282,6 +284,7 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 - **Memory while serving**: up to 26 MB more, the buffers the rings lend (16 MiB per ring at most, kept once allocated); less in most rows.
 - **Allocations of a request that waits often** (a body received in many pieces): 1.6 KB for 1 MiB received, against 0.9 KB. Coming
   back to the ring costs an object per wait.
+- **Calls to other servers from a server on Kestrel's sockets**, with one connection or answers of 64 KiB: level.
 - **`ResumeOnThreadPool` with few connections**: 16 connections cost 10 % more CPU per request than on the sockets, for 34 % more
   requests.
 
@@ -296,6 +299,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
 | Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |
 | Asking the kernel which pages of a file are cached (`cachestat`) | Refused to who does not own the file, as most services do not own what they serve. |
+| Resuming HTTP/2 connections on the thread pool, where Kestrel runs their requests | No rule holds. In the clear with one stream per connection, 76 % more requests than on the sockets and not 55; over TLS, 12 % and not 30; level with many streams. |
+| Calls that come from the thread pool over the rings that serve requests, rather than over a ring apart | At most as fast, and code that holds such a ring could wait for an answer that this ring has to receive. Two rings apart, on two processors: 20 % more requests than on the sockets with HTTP/2, against 60 with one. |
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
 | Sending from the ring with a system call per connection rather than with its next submission | Level. The submission is kept: one system call, whatever the number of connections. |

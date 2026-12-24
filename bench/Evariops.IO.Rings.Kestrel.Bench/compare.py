@@ -30,7 +30,7 @@ SCENARIOS = {
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
     'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
-    'call64k': ('/call/bytes/65536', 32, 2, ''),
+    'call64k': ('/call/bytes/65536', 32, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
 PIPELINE = 'init=function(args) local r={} for i=1,16 do r[i]=wrk.format(nil) end all=table.concat(r) end\nrequest=function() return all end\n'
 UNITS = {'us': 1, 'ms': 1e3, 's': 1e6, 'm': 6e7}
@@ -137,7 +137,7 @@ def idle(servers, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
-    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool: the first is what the others are compared to')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, ring-calls: the first is what the others are compared to')
     parser.add_argument('--framework', default='net11.0')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--seconds', type=int, default=2)

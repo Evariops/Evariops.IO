@@ -98,26 +98,31 @@ as with any server that sends without copying. Replace files by renaming, as dep
 
 ## Calls to other servers
 
-A request that calls another server gains as much on that side, if the call lives on its ring too:
+`RingHttpHandler` is `HttpClient`'s own handler, with the same HTTP/1.1, HTTP/2 and TLS, over connections that rings carry:
 
 ```csharp
 builder.Services.AddHttpClient("catalog", http => http.BaseAddress = new Uri("http://catalog/"))
     .ConfigurePrimaryHttpMessageHandler(() => new RingHttpHandler());
 ```
 
-`RingHttpHandler` is `HttpClient`'s own handler, with the same HTTP/1.1, HTTP/2 and TLS, over connections that the rings carry. For its
-settings, `new RingHttpHandler(handler => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))`. Without IHttpClientFactory,
-`new HttpClient(new RingHttpHandler())`, one for the life of the application; for YARP, `new HttpMessageInvoker(new RingHttpHandler(…))`
-from an `IForwarderHttpClientFactory`.
+For its settings, `new RingHttpHandler(handler => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))`. Without
+IHttpClientFactory, `new HttpClient(new RingHttpHandler())`, one for the life of the application; for YARP,
+`new HttpMessageInvoker(new RingHttpHandler(…))` from an `IForwarderHttpClientFactory`.
 
-Against Kestrel's sockets and `HttpClient`'s, for a gateway that asks another server for each answer: 23 % more requests per second and 67 %
-less CPU with one connection, 74 to 87 % more and 36 to 39 % less with 16 to 64. YARP on the rings serves twice as many
-requests with 64 connections, for half the CPU of each.
+Requests per second of a gateway that asks another server for each answer, against sockets on both sides:
 
-- **Await the call in the code of the request.** From the thread pool, or after `ConfigureAwait(false)`, a call goes through ordinary
-  connections, as it does where io_uring is not available: it works the same, and gains nothing.
-- **Limits count per ring.** `MaxConnectionsPerServer` and the idle connections are those of each ring, plus those of the ordinary
-  connections. With `MaxConnectionsPerServer = 10` and 8 rings, the other server can see 90.
+| | Calls on the rings, server on Kestrel's sockets | Both on the rings |
+|---|---|---|
+| 1 connection | level | +24 %, −70 % CPU |
+| 16 connections | +42 %, −12 % CPU | +88 %, −35 % CPU |
+| 64 connections | +36 %, −26 % CPU | +91 %, −43 % CPU |
+| 64 connections, YARP | | +101 %, −48 % CPU |
+
+- **It gains the most in the code of a request that its ring serves**: the answer arrives there. After `ConfigureAwait(false)`, or from the
+  thread pool, the call goes over a ring apart, and the code goes on on the thread pool.
+- **It works anywhere**: with Kestrel's sockets, in a program without a server, and over .NET's sockets where io_uring is not available.
+- **Limits count per ring.** `MaxConnectionsPerServer` and the idle connections are those of each ring that serves requests, plus those of
+  all other code. With `MaxConnectionsPerServer = 10` and 8 rings, the other server can see 90.
 
 ## In your application
 
