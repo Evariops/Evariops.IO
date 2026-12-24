@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
@@ -178,6 +179,73 @@ public class ConnectionTests
         }
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pair.Input.ReadAsync(new CancellationToken(canceled: true)));
+    }
+
+    // TLS and WebSockets give a token to each of their reads. Each made an object, 100 bytes per request over TLS, and the
+    // collections that follow stop the ring for milliseconds
+    [RingsFact]
+    public async Task Reads_that_wait_with_a_token_allocate_nothing()
+    {
+        await using Pair pair = await Pair.Make();
+        using var token = new CancellationTokenSource();
+        const int Reads = 2000;
+        long allocated = -1;
+        int onRing = 0;
+        Task reading = Task.Run(async () =>
+        {
+            for (int i = 0; i < Reads; i++)
+            {
+                int thread = Environment.CurrentManagedThreadId;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                ReadResult read = await pair.Input.ReadAsync(token.Token);
+                pair.Input.AdvanceTo(read.Buffer.End);
+                if (Environment.CurrentManagedThreadId != thread)
+                    continue; // the thread that read before this one is not the one that waits now
+                allocated = onRing++ == 0 ? 0 : allocated + GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+        });
+        var got = Stopwatch.StartNew();
+        for (int i = 0; i < Reads; i++)
+        {
+            await pair.Client.Write("x");
+            while (!reading.IsCompleted && ((RingConnection)pair.Server).BytesReceived <= i)
+                Assert.True(got.Elapsed < Guard);
+        }
+
+        pair.Client.Shutdown(SocketShutdown.Send); // a read that took several of them leaves others to wait
+        await reading.WaitAsync(Guard);
+        Assert.True(onRing > 100, $"Only {onRing} reads went on where they began");
+        Assert.True(allocated < onRing * 20L, $"{allocated} bytes for {onRing} reads");
+    }
+
+    // The mark that a read's token would take out serves the next read: the token of the first must not end the second
+    [RingsFact]
+    public async Task A_token_cancels_no_read_after_its_own()
+    {
+        await using Pair pair = await Pair.Make();
+        for (int i = 0; i < 100; i++)
+        {
+            using CancellationTokenSource first = new(), second = new();
+            Task<ReadResult> waits = pair.Input.ReadAsync(first.Token).AsTask();
+            await pair.Client.Write("a");
+            pair.Input.AdvanceTo((await waits.WaitAsync(Guard)).Buffer.End);
+
+            waits = pair.Input.ReadAsync(second.Token).AsTask();
+            first.Cancel();
+            Assert.False(waits.IsCompleted);
+            if (i % 2 == 0)
+            {
+                second.Cancel();
+                Assert.Equal(second.Token, (await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waits.WaitAsync(Guard))).CancellationToken);
+            }
+            else
+            {
+                await pair.Client.Write("b");
+                ReadResult read = await waits.WaitAsync(Guard);
+                Assert.Equal("b", Text(read.Buffer));
+                pair.Input.AdvanceTo(read.Buffer.End);
+            }
+        }
     }
 
     [RingsFact]

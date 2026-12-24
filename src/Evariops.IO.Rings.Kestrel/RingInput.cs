@@ -57,6 +57,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private CancellationToken _token;
     private CancellationTokenRegistration _registration;
     private Wait? _wait;                // the mark of a read whose token can be cancelled
+    private Wait? _spareWait;           // the last one, when its token can cancel it no more
     private short _version;
 
     /// <summary>The bytes received so far (any thread).</summary>
@@ -258,7 +259,8 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         Wait wait = s_waiting;
         if (_token.CanBeCanceled)
         {
-            wait = _wait = new Wait(this);
+            wait = _wait = _spareWait ?? new Wait(this);
+            _spareWait = null;
             _registration = _token.UnsafeRegister(static s => ((Wait)s!).Cancel(), wait);
         }
 
@@ -288,8 +290,12 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private void EndToken()
     {
         CancellationToken token = _token;
+        // Not Dispose, which waits for a callback that runs. One that was taken out never ran and never will: its mark serves
+        // the next read. TLS and WebSockets give a token to each of their reads
+        bool over = _registration.Unregister();
         bool cancelled = _wait is { } wait && Volatile.Read(ref wait.Cancelled);
-        _registration.Unregister(); // not Dispose, which waits for a callback that runs
+        if (over)
+            _spareWait = _wait;
         _registration = default;
         _token = default;
         _wait = null;
