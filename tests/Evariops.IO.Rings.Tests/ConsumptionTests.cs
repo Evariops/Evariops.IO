@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace Evariops.IO.Rings.Tests;
 
@@ -974,26 +975,77 @@ public sealed class ConsumptionTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         using RingFile file = RingFile.Open(path, pool: pool);
 
-        // The consumer looks at one byte in 4 KiB (and the last): it is done long before the device has read the next
-        // chunk, so it always waits for it. Comparing every byte took about as long as reading them from the page cache:
-        // on two processors it found the next chunk ready often enough that the scan stopped at 1.4 MiB (once in 12 runs).
+        // The scan grows each time the consumer finds no chunk ready. Whether it did was left to the machine: with one
+        // processor the scheduler may run the ring and its worker before the consumer, which then finds the next chunk
+        // ready (once in CI the scan stopped at 1 MiB). So the ring is held from the moment it woke the consumer until the
+        // consumer waits again: it publishes nothing meanwhile, the consumer takes what is there and has to wait.
+        RingThread ring = pool.Rings[0];
         var lengths = new List<int>();
         long position = 0;
         bool intact = true;
-        await foreach (IoBlock chunk in file.ScanAsync())
+        IAsyncEnumerator<IoBlock> chunks = file.ScanAsync().GetAsyncEnumerator();
+        await using (chunks)
         {
-            lengths.Add(chunk.Length);
-            intact &= chunk.Offset == position;
-            for (int i = 0; i < chunk.Length; i += 4096)
-                intact &= chunk.Span[i] == content[position + i];
-            intact &= chunk.Span[^1] == content[position + chunk.Length - 1];
-            position += chunk.Length;
+            HeldRing? held = null;
+            try
+            {
+                while (true)
+                {
+                    ValueTask<bool> next = chunks.MoveNextAsync();
+                    if (!next.IsCompleted)
+                    {
+                        held?.Release();
+                        var woken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                        ValueTaskAwaiter<bool> wait = next.GetAwaiter();
+                        wait.UnsafeOnCompleted(woken.SetResult);
+                        await woken.Task; // the chunk is not taken yet
+                        held = new HeldRing();
+                        Assert.True(ring.TryPost(held));
+                        await held.Started;
+                        if (!Take(wait)) // now it is, and the read ahead that asks for waits behind the held ring
+                            break;
+                    }
+                    else if (!await next)
+                    {
+                        break;
+                    }
+
+                    IoBlock chunk = chunks.Current;
+                    lengths.Add(chunk.Length);
+                    intact &= chunk.Offset == position && chunk.Span.SequenceEqual(content.AsSpan((int)position, chunk.Length));
+                    position += chunk.Length;
+                }
+            }
+            finally
+            {
+                held?.Release();
+            }
         }
 
         Assert.True(intact);
         Assert.Equal(content.Length, position);
         Assert.Equal(128 << 10, lengths[0]);
         Assert.Equal(4 << 20, lengths.Max()); // a consumer that waits for the device: the chunks grow to the limit
+    }
+
+    /// <summary>The result of a wait that has ended.</summary>
+    private static bool Take(ValueTaskAwaiter<bool> ended) => ended.GetResult();
+
+    /// <summary>Keeps its ring busy, so that the ring publishes nothing, until it is released.</summary>
+    private sealed class HeldRing : RingWorkItem
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _release = new();
+
+        public Task Started => _started.Task;
+
+        public void Release() => _release.Set();
+
+        public override void Execute()
+        {
+            _started.SetResult();
+            _release.Wait(TimeSpan.FromSeconds(30));
+        }
     }
 
     [Fact]
