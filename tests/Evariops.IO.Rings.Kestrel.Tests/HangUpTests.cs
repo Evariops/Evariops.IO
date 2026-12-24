@@ -17,7 +17,9 @@ public sealed class HangUpTests
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         RingThread ring = pool.CodeRing(0);
         using Watched cut = new(), well = new(), closed = new();
-        closed.Here.Dispose(); // its descriptor means nothing any more
+        // It means nothing to the kernel. That of a socket closed here would: another test opens one meanwhile, which gets the
+        // same number, and is cut
+        closed.Descriptor = int.MaxValue;
         await pool.Run(() =>
         {
             cut.There.LingerState = new LingerOption(true, 0);
@@ -33,22 +35,29 @@ public sealed class HangUpTests
             return ValueTask.CompletedTask;
         }).WaitAsync(Guard);
 
-        await Wire.Until(() => Volatile.Read(ref cut.Told) == 600, "Some that hung up were not told.");
-        int look = await pool.Run(() => ValueTask.FromResult(ring.Look)).WaitAsync(Guard);
-        await pool.Run(() =>
+        try
         {
-            ring.MayHaveHungUp(cut.Id, cut.Descriptor);
-            return ValueTask.CompletedTask;
-        }).WaitAsync(Guard);
-        await Wire.Until(() => Volatile.Read(ref cut.Told) == 601, "The next look never came."); // all of the first is over
-        Assert.Equal(look + 1, await pool.Run(() => ValueTask.FromResult(ring.Look)).WaitAsync(Guard));
-        Assert.Equal((0, 0), (well.Told, closed.Told));
-        await pool.Run(() =>
+            await Wire.Until(() => Volatile.Read(ref cut.Told) == 600, "Some that hung up were not told.");
+            int look = await pool.Run(() => ValueTask.FromResult(ring.Look)).WaitAsync(Guard);
+            await pool.Run(() =>
+            {
+                ring.MayHaveHungUp(cut.Id, cut.Descriptor);
+                return ValueTask.CompletedTask;
+            }).WaitAsync(Guard);
+            await Wire.Until(() => Volatile.Read(ref cut.Told) == 601, "The next look never came."); // all of the first is over
+            Assert.Equal(look + 1, await pool.Run(() => ValueTask.FromResult(ring.Look)).WaitAsync(Guard));
+            Assert.Equal((0, 0), (well.Told, closed.Told));
+        }
+        finally
         {
-            foreach (Watched stream in new[] { cut, well, closed })
-                ring.RemoveStream(stream.Id);
-            return ValueTask.CompletedTask;
-        }).WaitAsync(Guard);
+            // A ring stops once its streams have left: a pool that cannot would hide what failed above
+            await pool.Run(() =>
+            {
+                foreach (Watched stream in new[] { cut, well, closed })
+                    ring.RemoveStream(stream.Id);
+                return ValueTask.CompletedTask;
+            }).WaitAsync(Guard);
+        }
     }
 
     private sealed class Watched : IRingStream, IDisposable
@@ -70,7 +79,7 @@ public sealed class HangUpTests
 
         public Socket Here { get; }
 
-        public int Descriptor { get; }
+        public int Descriptor { get; set; }
 
         public int Id { get; set; }
 
