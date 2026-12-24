@@ -66,10 +66,15 @@ second; without this it served none, for good if the request waited for somethin
 - Code that lives on the ring (`RingPool.Run`) never runs inside another's: it waits until the piece that blocks returns.
 
 What a ring cannot know of (`Thread.Sleep`, a system call of a driver, a computation) holds it. It times what it runs. A piece of code
-that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel), or that blocked as
-above, sends the code of all its connections to the thread pool for a hundred times as long. Whatever the application does, the
-other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
-code is being compiled.
+that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel) is charged to its
+connections. They have 10 ms of credit, given back at a hundredth of the time that passes; past it, the code of all of them goes to the
+thread pool for a hundred times as long as what they owe. A piece that blocked as above sends it there at once. Whatever the
+application does, the other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a
+process, whose code is being compiled.
+
+The credit is for holds that are not the code's: an allocation that meets a garbage collection can stop its thread for 5 ms, and the host
+of a virtual machine takes a processor back for one. Without it, each of them sent every connection of the ring to the thread
+pool for up to half a second: 14 to 18 % of the time under a load that allocates.
 
 **On the thread pool a connection has its turn.** The ring receives while a thread of the pool answers: the next request of a
 near client is there before the thread has gone back, and is served next. Requests that block followed each other so on

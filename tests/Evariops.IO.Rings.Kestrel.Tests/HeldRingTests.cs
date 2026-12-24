@@ -58,6 +58,53 @@ public class HeldRingTests
         Assert.InRange(server.Pool.CodeRings.Sum(r => r.StreamHolds), 1, 3);
     }
 
+    // One hold of a few milliseconds in a while is seldom the code's: a collection, a host that takes the processor back. It
+    // sent the requests of the whole ring to the thread pool for a hundred times as long: a sixth of the time under a load
+    // that allocates. The machine of a test may add holds of its own: one try of ten has to show it
+    [RingsFact]
+    public async Task Code_that_holds_its_ring_once_in_a_while_stays_there()
+    {
+        await using Served server = await Start(WhereItRuns, pool: new RingPool(new RingPoolOptions { Rings = 1 }));
+        using Socket client = await server.Connect();
+        for (int i = 0; i < 10; i++)
+        {
+            await Task.Delay(1000); // the credit is whole again
+            if (await Ask(client, "/hold") && await Ask(client, "/"))
+                return;
+        }
+
+        Assert.Fail("After each hold of 3 ms, the thread pool served the next request");
+    }
+
+    // And code that does so at each request is sent there: past the credit, each hold on the ring sends the next ones away for
+    // 300 ms. Counted over all of them, for a machine that stops for that long lets one more in
+    [RingsFact]
+    public async Task Code_that_holds_its_ring_each_time_goes_to_the_thread_pool()
+    {
+        await using Served server = await Start(WhereItRuns, pool: new RingPool(new RingPoolOptions { Rings = 1 }));
+        using Socket client = await server.Connect();
+        await Ask(client, "/");
+        int onRing = 0;
+        for (int i = 0; i < 40; i++) // 120 ms, where 10 are allowed
+            onRing += await Ask(client, "/hold") ? 1 : 0;
+        Assert.InRange(onRing, 0, 20);
+    }
+
+    private static Task WhereItRuns(HttpContext context)
+    {
+        bool onRing = RingThread.Current is not null;
+        if (context.Request.Path == "/hold")
+            Thread.Sleep(3);
+        return context.Response.WriteAsync(onRing ? "ring" : "pool");
+    }
+
+    private static async Task<bool> Ask(Socket client, string path)
+    {
+        await client.Get(path);
+        (_, byte[] body) = await client.Answer();
+        return Encoding.ASCII.GetString(body) == "ring";
+    }
+
     // A file read by the pool that carries the connections completes on the ring that serves the request, without a hop
     [RingsFact]
     public async Task Files_of_the_same_pool_are_read_by_the_ring_that_serves_the_request()

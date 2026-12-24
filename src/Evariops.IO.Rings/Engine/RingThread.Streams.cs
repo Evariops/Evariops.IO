@@ -157,11 +157,11 @@ internal sealed partial class RingThread
     }
 
     // ---- The code of the application that a stream resumes -----------------------------------------------
-    // It runs on the ring (RingThread.Requests) while its pieces are short. One that held the ring (it blocked, or
-    // computed for long) sends the code of every stream of the ring to the thread pool for a hundred times as long: whatever
-    // the application does, a ring loses a hundredth of its time to it, and otherwise serves as a transport that always
-    // resumes on the pool. The backoff is the ring's and not an async method's (RingThread.NoteOverrun): the method a
-    // stream resumes is its server's loop, the same for every request.
+    // It runs on the ring (RingThread.Requests) while its pieces are short. Those that hold the ring (they block, or
+    // compute for long) for more than they are allowed (ChargeStreamCode) send the code of every stream of the ring to the
+    // thread pool for a hundred times as long: whatever the application does, a ring loses a hundredth of its time to it,
+    // and otherwise serves as a transport that always resumes on the pool. The backoff is the ring's and not an async
+    // method's (RingThread.NoteOverrun): the method a stream resumes is its server's loop, the same for every request.
 
     private long _streamCodeAfter; // no code of a stream runs on this ring before that time (0: it may); written by the ring, a hint elsewhere
     private long _qualifiedHold;   // the last hold NoteHold judged to be its code's

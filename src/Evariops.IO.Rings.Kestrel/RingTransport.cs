@@ -30,8 +30,8 @@ namespace Evariops.IO.Rings.Kestrel
 
         /// <summary>
         /// Whether Kestrel goes on on the thread pool when bytes arrive. False, the default: on the ring that received them,
-        /// without a thread hop. An application that blocks or computes there for long holds the connections of that ring once,
-        /// then is served on the thread pool for a hundred times as long. True: always on the thread pool.
+        /// without a thread hop. An application that blocks or computes there for long, more than once in a while, is then served
+        /// on the thread pool for a hundred times as long. True: always on the thread pool.
         /// </summary>
         public bool ResumeOnThreadPool { get; set; }
 

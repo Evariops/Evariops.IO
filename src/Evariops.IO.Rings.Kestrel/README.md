@@ -60,7 +60,8 @@ By default a request begins on the thread of a ring, which serves other connecti
 - **Code that computes for long, or blocks without the runtime knowing** (`Thread.Sleep`, a synchronous call to a database):
   the connections of that ring wait, once, and new ones go to the other rings.
 
-After either, the ring hands its requests to the thread pool for a hundred times as long as its thread was kept.
+After either, the ring hands its requests to the thread pool for a hundred times as long as its thread was kept. Code that only keeps it for
+a few milliseconds once in a while (10 ms per second at most) stays on the ring.
 
 **One wait does not end**: a loop that only spins or sleeps (`SpinWait`, `Thread.Sleep`) until another piece of the *same request*,
 started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`.

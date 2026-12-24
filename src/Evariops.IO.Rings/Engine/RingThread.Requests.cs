@@ -95,14 +95,33 @@ internal sealed partial class RingThread
             due.Run();
             LeaveCode(since);
             if (_qualifiedHold + _blockedFor > 0)
-            {
-                StreamHolds++;
-                Volatile.Write(ref _streamCodeAfter, _codeStamp + (_qualifiedHold + _blockedFor) * _inlineBackoff);
-            }
+                ChargeStreamCode();
         }
 
         SynchronizationContext.SetSynchronizationContext(_context);
         return true;
+    }
+
+    private static readonly long s_creditTicks = Tuning.Ticks(Tuning.StreamCreditMilliseconds);
+    private long _paidUntil; // ring thread: when what the streams' code took so far will be a hundredth of the time
+
+    /// <summary>
+    /// Ring thread: the piece that just returned held the ring. A hundredth of the ring's time is theirs to take, saved up to
+    /// <see cref="Tuning.StreamCreditMilliseconds"/>: past that, the code of the streams runs on the thread pool until it is
+    /// paid back. Without the credit, one hold in a while, seldom the code's own fault, sent everything away for half a second.
+    /// What the runtime said was a wait has none: that one is the code's.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ChargeStreamCode()
+    {
+        StreamHolds++;
+        long now = _codeStamp;
+        long paid = Math.Max(_paidUntil, now - s_creditTicks * _inlineBackoff) + _qualifiedHold * _inlineBackoff;
+        if (_blockedFor > 0)
+            paid = Math.Max(paid, now + (_qualifiedHold + _blockedFor) * _inlineBackoff);
+        _paidUntil = paid;
+        if (paid > now)
+            Volatile.Write(ref _streamCodeAfter, paid);
     }
 
     // ---- A piece of code that blocks --------------------------------------------------------------------

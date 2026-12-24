@@ -78,6 +78,14 @@ internal static class Tuning
     /// </summary>
     public static readonly double HoldCountMicroseconds = Read(nameof(HoldCountMicroseconds), 400);
 
+    /// <summary>
+    /// What the code of its connections may hold a ring for before it is sent to the thread pool, in milliseconds, given back
+    /// at a hundredth of the time that passes. It covers what looks like that code and is not: an allocation that meets a
+    /// collection and stops for 5 ms, where .NET says it paused for 0.5; a host that takes the processor of a
+    /// virtual machine for a millisecond.
+    /// </summary>
+    public static readonly double StreamCreditMilliseconds = Read(nameof(StreamCreditMilliseconds), 10);
+
     /// <summary>Continuations handed over and not started for this long: the thread pool is stuck, in milliseconds.</summary>
     public static readonly double PoolStallMilliseconds = Read(nameof(PoolStallMilliseconds), 1);
 
