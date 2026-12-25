@@ -545,6 +545,86 @@ public class ServerTests
             await Task.WhenAll(Enumerable.Range(0, 16).Select(k => Exchange(k % 8 == 7 ? 2_000_000 : k * 100))).WaitAsync(Guard);
     }
 
+    // The server's own memory gives TLS 4 KiB at a time, and 256 records for this answer: each has its encryption, its flush and
+    // its place in the socket. Kestrel asks for that memory before it says that TLS is there, and again afterwards
+    // (RingConnection.MemoryPool): in another order, the records would be small again
+    [RingsFact]
+    public async Task A_large_answer_over_tls_fills_its_records()
+    {
+        byte[] body = Bytes(1 << 20, 3);
+        using X509Certificate2 certificate = Certificate();
+        await using Served server = await Start(async context =>
+        {
+            context.Response.ContentLength = body.Length;
+            await context.Response.Body.WriteAsync(body);
+        }, listen: l => l.UseHttps(certificate));
+        using Socket client = await server.Connect();
+        using var records = new Records(new NetworkStream(client));
+        await using var tls = new SslStream(records, false, (_, _, _, _) => true);
+        await tls.AuthenticateAsClientAsync("localhost").WaitAsync(Guard);
+        await tls.WriteAsync("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"u8.ToArray()).AsTask().WaitAsync(Guard);
+        var got = new MemoryStream();
+        await tls.CopyToAsync(got).WaitAsync(Guard);
+        Same(body, got.GetBuffer().AsSpan((int)got.Length - body.Length, body.Length).ToArray());
+        Assert.InRange(records.Count, 64, 64 + 16);
+    }
+
+    /// <summary>What a client of TLS receives, its records of data counted (their type is 23, and their length in bytes 3 and 4).</summary>
+    private sealed class Records(Stream inner) : Stream
+    {
+        private readonly byte[] _header = new byte[5];
+        private int _read, _left;
+        public int Count;
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int length = await inner.ReadAsync(buffer, cancellationToken);
+            for (int at = 0; at < length;)
+            {
+                if (_left > 0)
+                {
+                    int step = Math.Min(_left, length - at);
+                    (at, _left) = (at + step, _left - step);
+                    continue;
+                }
+
+                _header[_read++] = buffer.Span[at++];
+                if (_read < _header.Length)
+                    continue;
+                _read = 0;
+                _left = _header[3] << 8 | _header[4];
+                if (_header[0] == 23)
+                    Count++;
+            }
+
+            return length;
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => inner.WriteAsync(buffer, cancellationToken);
+
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+
+        public override bool CanRead => true;
+
+        public override bool CanWrite => true;
+
+        public override bool CanSeek => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush() => inner.Flush();
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     [RingsFact]
     public async Task An_address_in_use_is_told_as_kestrel_expects()
     {

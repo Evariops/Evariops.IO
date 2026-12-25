@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
@@ -988,6 +989,104 @@ public class ConnectionTests
         Assert.Contains(typeof(IConnectionIdFeature), all);
         features[typeof(IConnectionItemsFeature)] = pair.Server;
         Assert.Same(pair.Server, features[typeof(IConnectionItemsFeature)]);
+    }
+
+    // The server writes what TLS encrypts into the blocks of this memory, and each makes a record: 256 for 1 MiB with those of
+    // 4 KiB. All of 64 KiB would do for the answers, but a client that sends its requests bit by bit would hold as much
+    [RingsFact]
+    public async Task The_memory_of_tls_grows_with_what_its_connection_carries()
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        MemoryPool<byte> pool = pair.Server.Features.Get<IMemoryPoolFeature>()!.MemoryPool;
+        using (IMemoryOwner<byte> before = pool.Rent())
+            Assert.Equal((4096, 4096), (before.Memory.Length, pool.MaxBufferSize)); // the server's own, as long as TLS is not there
+        pair.Server.Features.Set<ITlsConnectionFeature>(new Secured());
+
+        Assert.Equal([16, 64, 64], Rented(3)); // for a response: nothing came
+        Assert.Equal([16, 64], Rented(2));     // the first ones were given back
+        await Receive(200);
+        Assert.Equal([4, 16, 64], Rented(3));
+        await Receive(4097);
+        Assert.Equal([16, 64], Rented(2));
+        await Receive(16_385);
+        Assert.Equal([64], Rented(1));
+
+        MemoryPool<byte> later = pair.Server.Features.Get<IMemoryPoolFeature>()!.MemoryPool; // for the streams of HTTP/2
+        Assert.NotSame(pool, later);
+        Assert.Equal(4096, later.MaxBufferSize);
+
+        IMemoryOwner<byte> once = pool.Rent();
+        once.Dispose();
+        once.Dispose();
+        Assert.Equal([16, 64], Rented(2)); // it was counted once
+
+        int[] Rented(int count)
+        {
+            IMemoryOwner<byte>[] blocks = [.. Enumerable.Range(0, count).Select(_ => pool.Rent(4096))];
+            Array.ForEach(blocks, b => b.Memory.Span.Fill(1));
+            Array.ForEach(blocks, b => b.Dispose());
+            return [.. blocks.Select(b => b.Memory.Length / 1024)];
+        }
+
+        async Task Receive(int bytes)
+        {
+            long until = connection.BytesReceived + bytes;
+            await pair.Client.Write(new string('x', bytes));
+            Assert.True(SpinWait.SpinUntil(() => connection.BytesReceived == until, Guard));
+        }
+    }
+
+    private sealed class Secured : ITlsConnectionFeature
+    {
+        public X509Certificate2? ClientCertificate { get; set; }
+
+        public Task<X509Certificate2?> GetClientCertificateAsync(CancellationToken cancellationToken) => Task.FromResult(ClientCertificate);
+    }
+
+    // An answer of 16 KiB over TLS is a full record and the start of another. Sent alone, the first cost a system call of its
+    // own: a third of the requests per second. Without TLS an answer of that size is whole, and leaves at once
+    [RingsTheory]
+    [InlineData(16_406, true, true)]
+    [InlineData(20_000, true, false)]
+    [InlineData(16_384, false, true)]
+    [InlineData(16_406, false, false)]
+    public async Task A_full_record_waits_on_the_ring_for_what_follows(int length, bool secured, bool waits)
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        Assert.NotNull(pair.Server.Features.Get<IMemoryPoolFeature>()!.MemoryPool);
+        if (secured)
+            pair.Server.Features.Set<ITlsConnectionFeature>(new Secured());
+        var sent = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task serving = Task.Run(async () =>
+        {
+            do
+            {
+                ReadResult read = await pair.Input.ReadAsync();
+                pair.Input.AdvanceTo(read.Buffer.End);
+            }
+            while (!connection.Ring.IsCurrent); // it did not wait: the byte was there already
+
+            pair.Output.Write(new byte[length]);
+            _ = pair.Output.FlushAsync();
+            sent.SetResult(connection.BytesSent);
+            pair.Output.Write(new byte[300]);
+            await pair.Output.FlushAsync();
+        });
+        var since = Stopwatch.StartNew();
+        while (!sent.Task.IsCompleted)
+        {
+            Assert.True(since.Elapsed < Guard);
+            await pair.Client.Write("x");
+            await Task.Delay(1);
+        }
+
+        Assert.Equal(waits ? 0 : length, await sent.Task);
+        await serving.WaitAsync(Guard);
+        byte[] some = new byte[8192];
+        for (int got = 0; got < length + 300;)
+            got += await pair.Client.ReceiveAsync(some.AsMemory()).AsTask().WaitAsync(Guard);
     }
 
     [RingsFact]

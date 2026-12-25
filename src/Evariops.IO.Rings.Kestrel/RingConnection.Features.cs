@@ -27,7 +27,23 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         set => _items = value;
     }
 
-    public MemoryPool<byte> MemoryPool => _listener?.Memory ?? MemoryPool<byte>.Shared;
+    private RecordMemory? _records;
+
+    /// <summary>
+    /// TLS asks for this, then says that it is there (<see cref="ITlsConnectionFeature"/>); the server asks for it afterwards.
+    /// The first gets memory for its records, the other the pool it gave the transport.
+    /// </summary>
+    public MemoryPool<byte> MemoryPool
+    {
+        get
+        {
+            MemoryPool<byte> pool = _listener?.Memory ?? MemoryPool<byte>.Shared;
+            return _records is null ? _records = new RecordMemory(this, pool) : _records.ForRecords ? pool : _records;
+        }
+    }
+
+    /// <summary>What is received and sent are records of TLS.</summary>
+    internal bool HasRecords => _records is { ForRecords: true };
 
     public long BytesSent => _output.Sent;
 
@@ -55,6 +71,8 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         set
         {
             _revision++;
+            if (key == typeof(ITlsConnectionFeature) && _records is { } records)
+                records.ForRecords = true;
             foreach (ref KeyValuePair<Type, object?> added in _added.AsSpan(0, _addedCount))
             {
                 if (added.Key != key)

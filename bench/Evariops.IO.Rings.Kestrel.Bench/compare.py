@@ -30,6 +30,8 @@ SCENARIOS = {
     'up4k': ('/upload', 64, 2, 'post 4096'), 'up1m': ('/upload', 16, 2, 'post 1048576'), 'drain1m': ('/drain', 16, 2, 'post 1048576'),
     'yield1': ('/yield', 1, 1, ''), 'yield64': ('/yield', 64, 2, ''), 'delay256': ('/delay', 256, 2, ''), 'cpu64': ('/cpu', 64, 2, ''),
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
+    'tls4k': ('/bytes/4096', 64, 2, 'tls'), 'tls16k': ('/bytes/16384', 64, 2, 'tls'), 'tls64k': ('/bytes/65536', 32, 2, 'tls'), 'tls1m': ('/bytes/1048576', 16, 2, 'tls'),
+    'tlsup1m': ('/upload', 16, 2, 'tls post 1048576'), 'h2tls': ('/plaintext', 16, 16, 'tls h2'), 'h2tls64k': ('/bytes/65536', 8, 8, 'tls h2'), 'h2tls1m': ('/bytes/1048576', 8, 2, 'tls h2'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
     'ws64': ('/ws/echo', 64, 2, 'ws echo'), 'room20': ('/ws/room', 20, 1, 'ws room'), 'room50': ('/ws/room', 50, 1, 'ws room'),
     'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
@@ -83,8 +85,10 @@ class Server:
 def load(server, scenario, seconds, args, scripts):
     path, connections, threads, extra = SCENARIOS[scenario]
     client = ['taskset', '-c', args.client_cpus]
+    tls, extra = extra.startswith('tls'), extra.removeprefix('tls').lstrip()
+    base = f'https://127.0.0.1:{server.port + 2}' if tls else f'http://127.0.0.1:{server.port + (extra == "h2")}'
     if extra == 'h2':
-        out = subprocess.run(client + ['h2load', '-D', str(seconds), '-c', str(connections), '-m', str(threads), '-t', '2', f'http://127.0.0.1:{server.port + 1}{path}'],
+        out = subprocess.run(client + ['h2load', '-D', str(seconds), '-c', str(connections), '-m', str(threads), '-t', '2', base + path],
                              capture_output=True, text=True).stdout
         requests, elapsed = int(re.search(r'(\d+) succeeded', out)[1]), microseconds(re.search(r'finished in ([\d.]+\w+)', out)[1]) / 1e6
         middle = high = microseconds(re.search(r'time for request:\s+\S+\s+\S+\s+(\S+)', out)[1])  # its mean: h2load gives no percentile
@@ -96,7 +100,6 @@ def load(server, scenario, seconds, args, scripts):
         failed = 0
     else:
         options = ['-s', scripts[extra]] if extra in scripts else ['-H', 'Connection: close'] if extra == 'close' else []
-        base = f'https://127.0.0.1:{server.port + 2}' if extra == 'tls' else f'http://127.0.0.1:{server.port}'
         out = subprocess.run(client + ['wrk', '--latency', '-d', f'{seconds}s', '-c', str(connections), '-t', str(threads)] + options + [base + path],
                              capture_output=True, text=True).stdout
         requests, elapsed = int(re.search(r'(\d+) requests in', out)[1]), microseconds(re.search(r'requests in ([\d.]+\w+)', out)[1]) / 1e6

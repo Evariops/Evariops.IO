@@ -28,6 +28,12 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     /// <summary>What a flush on the ring leaves for the end of the batch, to leave with what the same code flushes next.</summary>
     private const int DeferredAtMost = 16 * 1024;
 
+    /// <summary>
+    /// The same for a connection with TLS: a full record, 16,384 bytes and some 22 around them. The rest of the response comes
+    /// one flush later. Without TLS a response of that size is whole, and waiting for the others costs it a tenth of its latency.
+    /// </summary>
+    private const int DeferredOfRecords = 17 * 1024;
+
     private const int Vectors = 32; // blocks per call
 
     // Between the writer and the sender: null, nobody sends; this mark, a sender is at work and nothing waits for it;
@@ -478,7 +484,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
         }
 
-        HandOver(now: unflushed > DeferredAtMost);
+        HandOver(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && ring.IsCurrent));
         if (_written - Volatile.Read(ref _sent) < (_lends ? 1 : limit) || HasNews)
         {
             _lends = false;
