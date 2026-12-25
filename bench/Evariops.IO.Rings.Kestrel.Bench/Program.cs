@@ -17,7 +17,6 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 string transport = args[0];
 int port = int.Parse(args[1], CultureInfo.InvariantCulture);
 
-RingPool? pool = transport is "rings" or "rings-pool" ? new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount }) : null;
 WebApplicationBuilder builder = WebApplication.CreateEmptyBuilder(new WebApplicationOptions());
 builder.WebHost.UseKestrelCore().UseKestrelHttpsConfiguration();
 switch (transport)
@@ -35,7 +34,7 @@ switch (transport)
     case "rings" or "rings-pool":
         builder.WebHost.UseRings(r =>
         {
-            r.Pool = pool;
+            r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount });
             r.ResumeOnThreadPool = transport == "rings-pool";
         });
         break;
@@ -96,9 +95,6 @@ app.Run(async context =>
             }
 
             break;
-        case "/save": // the same body, into a file that is then deleted
-            await Save(context.Request);
-            break;
         case "/yield": // the rest of the request on the thread pool, as after most awaits of an application
             await Task.Yield();
             break;
@@ -154,28 +150,6 @@ app.Run(async context =>
 });
 app.Run();
 return 0;
-
-async Task Save(HttpRequest request)
-{
-    string path = Path.Combine(Environment.GetEnvironmentVariable("STORE") ?? AppContext.BaseDirectory, $"{Guid.NewGuid():n}.saved");
-    try
-    {
-        if (pool is not null)
-        {
-            using RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.Write, buffered: Environment.GetEnvironmentVariable("DIRECT") is null, pool: pool);
-            await request.ReceiveFileAsync(file);
-        }
-        else
-        {
-            await using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, useAsync: true);
-            await request.Body.CopyToAsync(file);
-        }
-    }
-    finally
-    {
-        File.Delete(path);
-    }
-}
 
 static X509Certificate2 Certificate()
 {

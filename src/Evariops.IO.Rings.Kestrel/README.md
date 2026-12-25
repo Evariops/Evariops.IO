@@ -33,7 +33,6 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | 64 KiB, 32 | +231 % | −76 % | −66 % |
 | a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
 | receive 1 MiB, 16 | +281 % | −76 % | −74 % |
-| receive 1 MiB and keep it in a file, 16 | +472 % | −83 % | −77 % |
 | 13 bytes over TLS, 64 | +74 % | −49 % | −39 % |
 | HTTP/2, 16 connections of 16 streams | level | level | level |
 
@@ -97,22 +96,6 @@ app.MapGet("/video", context =>
 A large file is sent as it is when it leaves: one that is modified in place during a response arrives as a mix of both contents,
 as with any server that sends without copying. Replace files by renaming, as deployments do.
 
-**A body goes straight to a file**, from the memory it was received in:
-
-```csharp
-app.MapPut("/videos/{id:guid}", async (Guid id, HttpRequest request) =>
-{
-    string path = Path.Combine(videos, $"{id}.mp4");
-    using (RingFile file = RingFile.Open(path + ".part", FileMode.Create, FileAccess.Write, buffered: true))
-        await request.ReceiveFileAsync(file);
-    File.Move(path + ".part", path, overwrite: true);
-});
-```
-
-Against `request.Body.CopyToAsync` to a `FileStream` on Kestrel's sockets: 3 to 6 times the requests per second from 4 KiB to 16 MiB,
-and 48 to 77 % less CPU per request, as long as the disk follows. A client that leaves before the end makes it fail. For bytes that
-must survive a power cut, `await file.FlushAsync()` before the file is closed. Forms with files (`IFormFile`) are read by ASP.NET Core as ever.
-
 ## Calls to other servers
 
 `RingHttpHandler` is `HttpClient`'s own handler, with the same HTTP/1.1, HTTP/2 and TLS, over connections that rings carry:
@@ -145,7 +128,7 @@ Requests per second of a gateway that asks another server for each answer, again
 
 Three things that this transport does not decide, and that pay with it:
 
-- **Read a body that is not for a file with `Request.BodyReader`** rather than `Request.Body`: the bytes are read where the kernel wrote them. On bodies of
+- **Read uploads with `Request.BodyReader`** rather than `Request.Body`: the bytes are read where the kernel wrote them. On bodies of
   1 MiB, 16 % more requests per second and 32 % less CPU.
 - **Call `await Response.StartAsync()` before you write with `Response.BodyWriter`.** Until the response has started, Kestrel lends
   memory of its own by 4 KiB, and copies it. For 64 KiB, at least a third more requests per second, and 37 % less CPU.
