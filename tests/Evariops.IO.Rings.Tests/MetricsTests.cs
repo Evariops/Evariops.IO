@@ -96,9 +96,13 @@ public sealed class MetricsTests : IAsyncLifetime
         using (RingFile file = RingFile.Open(path, buffered: true, pool: pool))
         {
             byte[] block = new byte[4096];
-            long until = Environment.TickCount64 + 300;
-            while (Environment.TickCount64 < until)
+            long start = Environment.TickCount64;
+            do
+            {
                 await file.ReadAsync(0, block);
+                Assert.True(Environment.TickCount64 - start < 30_000, "the rings never left 8 under a single flow");
+            }
+            while (Environment.TickCount64 - start < 300 || (OperatingSystem.IsLinux() && !pool.Contended && pool.ActiveRings == 8));
         }
 
         // A regulation (every 20 ms) may fall between the collection and the reads of the pool: collected again then
@@ -114,8 +118,8 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Equal(pool.AllRings.Sum(r => r.FaultyHandOffs), seen["evariops.io.rings.ordinary_code.faulty_handed_over"]);
         if (OperatingSystem.IsLinux() && !pool.Contended)
         {
-            Assert.True(seen["evariops.io.rings.routing.active_ring_changes"] > 0, "the rings never left 8 under a single flow");
-            Assert.InRange(seen["evariops.io.rings.routing.active_rings"], 1, 7);
+            // Not that they are fewer than 8 still: on a machine that is busy, they may be more again by now
+            Assert.True(seen["evariops.io.rings.routing.active_ring_changes"] > 0);
         }
         else if (!OperatingSystem.IsLinux())
         {

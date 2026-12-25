@@ -278,7 +278,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     // The ring, when it can, whichever thread flushes: one submission for all the connections it serves, and one send for
     // the streams of an HTTP/2 connection that answer one after the other. But waking it for one response costs more than
     // to send that response from here: one connection, whose requests end on the thread pool, takes 41 us per request and
-    // not 81. RingThread.ShouldSend decides.
+    // not 81. RingThread.ShouldServeOthers decides, and Round for a message to many.
 
     private static readonly long s_together = Stopwatch.Frequency / 50_000; // 20 us: flushes that close arrive while a ring wakes
     private long _lastFlush, _receivedThen;
@@ -305,13 +305,17 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
         if (!now)
         {
-            if (IsBurst())
+            long time = Stopwatch.GetTimestamp(), received = connection.BytesReceived;
+            bool unasked = received == _receivedThen; // a near peer sends its next request in less than 20 us
+            _receivedThen = received;
+            bool toMany = t_round.IsToMany(this, time, unasked, ring);
+            if (IsBurst(time, unasked))
             {
                 System.Threading.ThreadPool.UnsafeQueueUserWorkItem(_onPool ??= new PoolSend(this), preferLocal: false);
                 return;
             }
 
-            if (ring.ShouldServeOthers)
+            if (toMany || ring.ShouldServeOthers)
             {
                 connection.SendOnRing();
                 return;
@@ -321,12 +325,62 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         SendAll(onRing: false);
     }
 
-    private bool IsBurst()
+    /// <summary>
+    /// The connections a thread flushed one after the other. When one piece of code writes to many (a message to everyone in a
+    /// room), each send made here delays all those behind it, while the rings of these connections sleep: they are woken
+    /// instead, and send while the code writes on.
+    /// </summary>
+    private struct Round
     {
-        long now = Stopwatch.GetTimestamp(), received = connection.BytesReceived;
-        bool close = now - _lastFlush < s_together && received == _receivedThen; // a near peer sends its next request as soon as that
+        // Against never waking them: 2 % fewer messages with 20 connections, 27 % more with 50, 84 with 100, 268 with 1,000.
+        // With 8 here, 18 % fewer with 20: the round is over before a ring is up. With 32, nothing gained with 50
+        private const int Many = 16;
+
+        private int _to, _length;
+        private long _last, _notBefore;
+        private long _completed; // by the thread pool, noted once the round is long enough; -1 before
+
+        /// <summary>Told of each flush of the thread: whether it is one of many, that <paramref name="ring"/>, asleep, had better be woken for.</summary>
+        public bool IsToMany(RingOutput output, long now, bool unasked, RingThread ring)
+        {
+            int to = RuntimeHelpers.GetHashCode(output); // who it was, without keeping it alive
+            bool follows = unasked && to != _to && now - _last < s_together;
+            _to = to;
+            _last = now;
+            if (!follows || now < _notBefore)
+            {
+                _length = 0;
+                _completed = -1;
+                return false;
+            }
+
+            if (++_length < Many || !ring.IsAsleep)
+                return false;
+
+            // The tasks of a thread pool that has many of them to run follow each other as closely (each writes to its own
+            // connection), and lose from 9 to 42 % if the rings are woken for them: the pool runs other work meanwhile,
+            // and counts it
+            long completed = System.Threading.ThreadPool.CompletedWorkItemCount;
+            if (_completed < 0)
+            {
+                _completed = completed;
+                return false;
+            }
+
+            if (completed == _completed)
+                return true;
+            _notBefore = now + Stopwatch.Frequency / 1000; // the count is read thread by thread: not at each flush
+            return false;
+        }
+    }
+
+    [ThreadStatic]
+    private static Round t_round;
+
+    private bool IsBurst(long now, bool unasked)
+    {
+        bool close = now - _lastFlush < s_together && unasked;
         _lastFlush = now;
-        _receivedThen = received;
         _burst = close ? Math.Min(_burst + 1, Bursts) : Math.Max(_burst - 1, 0);
         return _burst >= Bursts / 2;
     }

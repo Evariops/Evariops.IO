@@ -307,6 +307,104 @@ public class ConnectionTests
         await server.DisposeAsync().AsTask().WaitAsync(Guard);
     }
 
+    // A message to everyone: sent from the code that writes it, each send delayed all those behind it, on one processor, while
+    // the ring of these connections slept (a third of the messages of Kestrel's sockets with 1,000 of them)
+    [RingsFact]
+    public async Task What_one_piece_of_code_writes_to_many_connections_is_sent_by_their_ring()
+    {
+        await using Many many = await Many.Make(200);
+        for (long end = Environment.TickCount64 + (long)Guard.TotalMilliseconds; ;)
+        {
+            long sent = await many.Round(together: true);
+            if (sent > 100)
+                return;
+            Assert.True(Environment.TickCount64 < end, $"The ring sent {sent} messages of 200."); // a round may be cut short by whoever takes the processor
+        }
+    }
+
+    // Tasks that the thread pool runs one after the other, each for its own connection, look the same from there. The pool has
+    // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR)
+    [RingsFact]
+    public async Task What_many_tasks_write_to_a_connection_each_is_sent_by_them()
+    {
+        await using Many many = await Many.Make(200);
+        for (int round = 0; round < 10; round++)
+            Assert.Equal(0, await many.Round(together: false));
+    }
+
+    /// <summary>Connections of one ring that all get the same message.</summary>
+    private sealed class Many : IAsyncDisposable
+    {
+        private readonly List<ConnectionContext> _servers = [];
+        private readonly List<Socket> _clients = [];
+        private RingPool _pool = null!;
+        private IConnectionListener _listener = null!;
+
+        public static async Task<Many> Make(int count)
+        {
+            var many = new Many { _pool = new RingPool(new RingPoolOptions { Rings = 1 }) };
+            many._listener = await Pair.Listen(many._pool);
+            for (int i = 0; i < count; i++)
+            {
+                var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                many._clients.Add(client);
+                await client.ConnectAsync(many._listener.EndPoint);
+                many._servers.Add((await many._listener.AcceptAsync().AsTask().WaitAsync(Guard))!);
+            }
+
+            return many;
+        }
+
+        /// <summary>Everyone gets a message, from one piece of code or from a task each: how many the ring sent, once it slept.</summary>
+        public async Task<long> Round(bool together)
+        {
+            RingThread ring = _pool.CodeRing(0);
+            await Settled(ring);
+            long before = ring.Completions;
+            using var written = new CountdownEvent(_servers.Count);
+            if (together)
+                ThreadPool.UnsafeQueueUserWorkItem(_ => _servers.ForEach(Write), null);
+            else
+                _servers.ForEach(s => ThreadPool.UnsafeQueueUserWorkItem(_ => Write(s), null));
+            Assert.True(written.Wait(Guard));
+            byte[] message = new byte[100];
+            foreach (Socket client in _clients)
+            {
+                for (int read = 0; read < message.Length;)
+                    read += await client.ReceiveAsync(message.AsMemory(read)).AsTask().WaitAsync(Guard);
+            }
+
+            await Settled(ring);
+            return ring.Completions - before;
+
+            void Write(ConnectionContext server)
+            {
+                server.Transport.Output.GetSpan(100)[..100].Fill(7);
+                server.Transport.Output.Advance(100);
+                _ = server.Transport.Output.FlushAsync(); // the socket has room: done at once
+                written.Signal();
+            }
+        }
+
+        /// <summary>The ring sleeps, and has counted all it did.</summary>
+        private static async Task Settled(RingThread ring)
+        {
+            for (long seen = -1; seen != ring.Completions || !ring.IsAsleep;)
+            {
+                seen = ring.Completions;
+                await Task.Delay(5);
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _clients.ForEach(c => c.Dispose());
+            await Task.WhenAll(_servers.Select(s => s.DisposeAsync().AsTask())).WaitAsync(Guard);
+            await _listener.DisposeAsync().AsTask().WaitAsync(Guard);
+            await _pool.DisposeAsync().AsTask().WaitAsync(Guard);
+        }
+    }
+
     // Past its limit the connection leaves the bytes to the kernel, so that the client waits; it goes on by itself once the
     // reader has caught up, whatever the way it does
     [RingsTheory]

@@ -96,6 +96,7 @@ from there. Who sends depends on who flushes:
 | the ring | the ring, at the end of its batch of completions | Everything one piece of code flushes leaves in one send, and the sends of all connections in one system call. |
 | another thread, now and then | that thread, at once | Waking the ring for one response costs more than sending it: 41 µs per request and not 81, with one connection. |
 | another thread, while the ring is awake, or serves a crowd | the ring | One wake-up, or none, for many responses. |
+| another thread, that writes to one connection after the other (a message to everyone in a room), from the 17th on | their rings, woken for that | Sent from there, each would delay all those behind it, on one processor, while the rings sleep. 27 % more messages with 50 connections, 84 with 100, ×3.7 with 1,000. |
 | other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
@@ -270,6 +271,19 @@ server stays on Kestrel's sockets. The other server runs beside the load.
 | YARP 2.3, 13 bytes, 16 | 37K · 402 µs · 4.4 ms · 40 µs | | | 55K (+48 %) | 236 µs (−41 %) | 4.5 ms (+2 %) | 32 µs (−21 %) |
 | YARP 2.3, 13 bytes, 64 | 48K · 1.2 ms · 4.5 ms · 37 µs | | | 97K (+101 %) | 519 µs (−56 %) | 3.9 ms (−12 %) | 19 µs (−48 %) |
 
+**WebSockets**, messages of 64 bytes: what the rings change, from the least to the most of four campaigns (two of them after a warm-up
+of 2 s, two after 8 s), for the machine gave from one to another up to three times fewer messages. *Everyone in a room* gets what
+one of them sends, from a loop that writes to one after the other; the next message goes once all have it, and the latency is that
+of the last.
+
+| | Messages/s, sockets | Messages/s | p50 | p99 | CPU per message |
+|---|---|---|---|---|---|
+| each its own message back, 64 connections | 113K to 148K | +109 to +137 % | −50 to −53 % | −65 to −80 % | −45 to −52 % |
+| everyone in a room of 20 | 136K to 224K | −17 to +6 % | −6 to +25 % | −30 to +13 % | −43 to −47 % |
+| of 50 | 183K to 299K | +15 to +41 % | −12 to −21 % | −36 to −54 % | −39 to −42 % |
+| of 200 | 205K to 336K | +29 to +39 % | −15 to −21 % | −20 to −54 % | −31 to −37 % |
+| of 1,000 | 107K to 307K | +20 to +168 % | −10 to −63 % | −56 to +18 % | −26 to −63 % |
+
 **At a rate the server can hold**, latency is no longer the inverse of the throughput. 13 bytes, 64 connections, sockets → rings:
 
 | Requests/s | p50 | p99 | p99.9 | CPU per request |
@@ -298,6 +312,12 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 - **Allocations of a request that waits often** (a body received in many pieces): 1.6 KB for 1 MiB received, against 0.9 KB. Coming
   back to the ring costs an object per wait.
 - **Calls to other servers from a server on Kestrel's sockets**, with one connection or answers of 64 KiB: level.
+- **A message to everyone in a small room**: with 20 connections, from 17 % fewer to 6 % more, for about half the CPU. Kestrel's sockets
+  write and send on two processors at once; here the round is over before a ring could be woken to help.
+- **The p99 of SignalR with few connections**: 3.5 to 4 ms with 16, against 1 to 1.4, on two processors; the median is half. SignalR
+  answers from the thread pool, and a ring that messages keep awake holds its processor until the kernel's next tick (4 ms at 250
+  Hz) while the thread that answers waits for it. With one ring for the two processors, the p99 is 0.5 to 0.7 ms and the median
+  doubles.
 - **`ResumeOnThreadPool` with few connections**: 16 connections cost 10 % more CPU per request than on the sockets, for 34 % more
   requests.
 
@@ -314,8 +334,10 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Asking the kernel which pages of a file are cached (`cachestat`) | Refused to who does not own the file, as most services do not own what they serve. |
 | Resuming HTTP/2 connections on the thread pool, where Kestrel runs their requests | No rule holds. In the clear with one stream per connection, 76 % more requests than on the sockets and not 55; over TLS, 12 % and not 30; level with many streams. |
 | Calls that come from the thread pool over the rings that serve requests, rather than over a ring apart | At most as fast, and code that holds such a ring could wait for an answer that this ring has to receive. Two rings apart, on two processors: 20 % more requests than on the sockets with HTTP/2, against 60 with one. |
+| Waking the rings for any 16 flushes that follow each other on a thread | The tasks of a busy thread pool follow each other as closely, each with its own connection: 9 to 42 % fewer messages with SignalR, 8 to 10 % fewer requests with HTTP/2. The pool's count of what it completed tells them apart. |
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
+| Having a ring that has not slept for a while give its processor up (`sched_yield`), when code waits on the thread pool | After 0.4 ms, SignalR with 16 connections: the same rate, and a p99 of 1.4 ms, not 3.8. With 64 connections, level. After 0.8 ms, 13 % fewer requests for those that end on the thread pool, where the same build measured against itself gives 2 %; after 0.4 ms, not to be told from the noise. After 0.2 ms, 11 % fewer. |
 | Sending from the ring with a system call per connection rather than with its next submission | Level. The submission is kept: one system call, whatever the number of connections. |
 | Sending what is ready before the end of a batch that takes long | Level for short requests; a tenth of the throughput lost for those that compute for 100 µs, one system call each. |
 | A block of its own for each flush that comes from another thread | HTTP/2 with many streams took 10 % more CPU than Kestrel's sockets: the kernel walked through a list of small pieces. Written on in the same block, 1 %. |
@@ -324,7 +346,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 ## Comparing it with Kestrel's sockets
 
 `bench/Evariops.IO.Rings.Kestrel.Bench` is a server that runs on either transport, and `compare.py` measures them in turn on
-one Linux machine: requests per second, latency, CPU and allocation per request. It needs `wrk`, and `h2load` for HTTP/2.
+one Linux machine: requests per second, latency, CPU and allocation per request. It needs `wrk`, `h2load` for HTTP/2, and a C
+compiler for WebSockets.
 
 ```sh
 dotnet build bench/Evariops.IO.Rings.Kestrel.Bench -c Release -f net11.0

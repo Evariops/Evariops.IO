@@ -225,6 +225,9 @@ internal sealed partial class RingThread
         }
     }
 
+    /// <summary>Any thread: whether the ring waits for work (a hint: it may wake, or fall asleep, meanwhile).</summary>
+    internal bool IsAsleep => Volatile.Read(ref _shared.Sleeping) != 0;
+
     /// <summary>
     /// Any thread: hands work to the ring without waking it: it is done with whatever wakes the ring next. False once the
     /// ring has stopped.

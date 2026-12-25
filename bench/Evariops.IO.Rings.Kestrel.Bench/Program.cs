@@ -1,7 +1,9 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
+using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -65,6 +67,10 @@ if (transport.StartsWith("rings", StringComparison.Ordinal))
 using var http = new HttpClient(transport is "sockets" or "inline" ? new SocketsHttpHandler() : new RingHttpHandler());
 if (Environment.GetEnvironmentVariable("BACKEND") is { } backend)
     http.BaseAddress = new Uri(backend);
+
+// Only where it serves: it costs each request a little
+var members = new ConcurrentDictionary<WebSocket, bool>();
+app.UseWhen(context => context.Request.Path.StartsWithSegments("/ws"), sockets => sockets.UseWebSockets().Run(Converse));
 
 app.Run(async context =>
 {
@@ -150,6 +156,42 @@ app.Run(async context =>
 });
 app.Run();
 return 0;
+
+// /ws/echo answers each message to who sent it, /ws/room passes it on to everyone who is there, one after the other
+async Task Converse(HttpContext context)
+{
+    using WebSocket mine = await context.WebSockets.AcceptWebSocketAsync();
+    bool room = context.Request.Path.Value == "/ws/room";
+    if (room)
+        members[mine] = true;
+    byte[] message = new byte[4096];
+    try
+    {
+        while (true)
+        {
+            ValueWebSocketReceiveResult received = await mine.ReceiveAsync(message.AsMemory(), CancellationToken.None);
+            if (received.MessageType == WebSocketMessageType.Close)
+                return;
+            ReadOnlyMemory<byte> bytes = message.AsMemory(0, received.Count);
+            if (!room)
+            {
+                await mine.SendAsync(bytes, received.MessageType, received.EndOfMessage, CancellationToken.None);
+                continue;
+            }
+
+            foreach ((WebSocket member, _) in members)
+                await member.SendAsync(bytes, received.MessageType, received.EndOfMessage, CancellationToken.None);
+        }
+    }
+    catch (WebSocketException)
+    {
+        // the load is over
+    }
+    finally
+    {
+        members.TryRemove(mine, out _);
+    }
+}
 
 static X509Certificate2 Certificate()
 {
