@@ -28,7 +28,6 @@ SCENARIOS = {
     'b4k': ('/bytes/4096', 64, 2, ''), 'b64k': ('/bytes/65536', 32, 2, ''), 'b1m': ('/bytes/1048576', 16, 2, ''), 'b16m': ('/bytes/16777216', 4, 2, ''),
     'f4k': ('/file/4096', 64, 2, ''), 'f64k': ('/file/65536', 32, 2, ''), 'f1m': ('/file/1048576', 16, 2, ''),
     'up4k': ('/upload', 64, 2, 'post 4096'), 'up1m': ('/upload', 16, 2, 'post 1048576'), 'drain1m': ('/drain', 16, 2, 'post 1048576'),
-    'save4k': ('/save', 64, 2, 'post 4096'), 'save64k': ('/save', 32, 2, 'post 65536'), 'save1m': ('/save', 16, 2, 'post 1048576'), 'save16m': ('/save', 4, 2, 'post 16777216'),
     'yield1': ('/yield', 1, 1, ''), 'yield64': ('/yield', 64, 2, ''), 'delay256': ('/delay', 256, 2, ''), 'cpu64': ('/cpu', 64, 2, ''),
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
     'tls4k': ('/bytes/4096', 64, 2, 'tls'), 'tls16k': ('/bytes/16384', 64, 2, 'tls'), 'tls64k': ('/bytes/65536', 32, 2, 'tls'), 'tls1m': ('/bytes/1048576', 16, 2, 'tls'),
@@ -174,7 +173,7 @@ def main():
     print('TCP congestion control: ' + congestion + (', whose pacing hides most of what large responses gain' if congestion == 'bbr' else ''))
     with tempfile.TemporaryDirectory() as folder:
         scripts = {'pipeline': PIPELINE}
-        scripts |= {f'post {n}': f'wrk.method="POST"\nwrk.body=string.rep("x",{n})\n' for n in (4096, 1 << 16, 1 << 20, 1 << 24)}
+        scripts |= {f'post {n}': f'wrk.method="POST"\nwrk.body=string.rep("x",{n})\n' for n in (4096, 1 << 20)}
         for i, (name, text) in enumerate(scripts.items()):
             with open(f'{folder}/{i}.lua', 'w') as f:
                 f.write(text)
