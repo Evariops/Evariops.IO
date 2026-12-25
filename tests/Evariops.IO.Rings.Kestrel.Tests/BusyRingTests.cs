@@ -169,7 +169,7 @@ public sealed class BusyRingTests : IDisposable
 
     public void Dispose() => _kept.ForEach(s => s.Dispose());
 
-    private sealed class Item(Action action) : RingWorkItem
+    internal sealed class Item(Action action) : RingWorkItem
     {
         public override void Execute() => action();
     }
@@ -178,7 +178,7 @@ public sealed class BusyRingTests : IDisposable
     /// Two sockets the kernel watches for the ring. What one receives is taken, and answered by a byte for the other, which
     /// is watched already: the next completion is there before the ring looks for it.
     /// </summary>
-    private sealed class Endless(RingThread ring) : IDisposable
+    internal sealed class Endless(RingThread ring) : IDisposable
     {
         private readonly TaskCompletionSource _running = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);

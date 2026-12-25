@@ -214,6 +214,14 @@ same core; there is one NUMA node, and the drive declares no locality. One deep 
 whose queue interrupts another core, 543K; kept to one CCD and its L3, 507K against 510K. 16 flows: within the noise,
 for up to 15 % more CPU per read (at `57c2234`, 3 passes of 4 s).
 
+What the library does is keep two rings that carry connections off the same processor. When every processor is busy, the
+scheduler counts threads: two rings on one and two threads of the pool on the other look even, and it leaves them there. With
+SignalR on two processors, 16 connections, the two rings shared one 57 to 85 % of the time, and one waited for the other until
+the kernel's next tick (4 ms at 250 Hz). A ring that has had another one, awake, behind it for 0.2 ms now sends it to a processor
+where no ring has work: it narrows the processors of that thread, then gives them all back at once (`sched_setaffinity`, twice).
+No thread stays pinned, a mask of the process (`taskset`) or its cgroup is respected, and with as many rings as processors or
+more nothing is tried but once every 10 ms.
+
 **Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 1.50M to 1.52M
 blocks per second at `ce81abb`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from
 one run to the next: the pool sees two processors and makes two rings, and a debt of one ring at the start (a
