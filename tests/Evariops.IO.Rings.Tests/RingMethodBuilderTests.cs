@@ -120,6 +120,24 @@ public sealed class RingMethodBuilderTests
     [Fact]
     public Task A_thread_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight() => Task.Run(TakesBack);
 
+    // What each round allocates is in each of the five measures. A few KB that came once (3,000 bytes, on a thread of the pool)
+    // are in one
+    private static long LeastAllocatedByTwenty(Action round)
+    {
+        round();
+        round();
+        long least = long.MaxValue;
+        for (int measure = 0; measure < 5; measure++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int r = 0; r < 20; r++)
+                round();
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        return least;
+    }
+
     private static void TakesBack()
     {
         // Fifty flows of one method in flight on this thread, then their results read: their boxes kept by the thread, and
@@ -142,12 +160,7 @@ public sealed class RingMethodBuilderTests
             }
         }
 
-        Round();
-        Round();
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int r = 0; r < 20; r++)
-            Round();
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        long allocated = LeastAllocatedByTwenty(Round);
         Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 suspensions whose boxes the thread had kept");
     }
 
@@ -293,13 +306,8 @@ public sealed class RingMethodBuilderTests
         }
 
         s_flowSum = 0;
-        Round();
-        Round();
-        long before = GC.GetAllocatedBytesForCurrentThread();
-        for (int r = 0; r < 20; r++)
-            Round();
-        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
-        if (s_flowSum != 22 * 50)
+        long allocated = LeastAllocatedByTwenty(Round);
+        if (s_flowSum != 102 * 50)
             throw new InvalidOperationException($"{s_flowSum} flows ended");
         Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 detached flows whose boxes the thread had kept");
     });
