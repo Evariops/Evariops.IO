@@ -209,6 +209,36 @@ public class ConnectionTests
         await Assert.ThrowsAsync<ConnectionResetException>(async () => await pair.Input.ReadAsync());
     }
 
+    // Kestrel aborts without a reason what its peer has left, and what was cut for a reason too: the first ends in order, the
+    // second with a reset
+    [RingsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_abort_without_a_reason_is_an_orderly_end_unless_there_was_a_reason_before(bool reason)
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        byte[] sent = Bytes(300_000); // more than the client's kernel takes before it reads: the rest is with the server's
+        await pair.Output.WriteAsync(sent);
+        await Until(() => connection.BytesSent == sent.Length, "The bytes are not sent");
+        Assert.True(connection.Ring.TryPost(new OnRing(() => // where what they ask can only come after both
+        {
+            if (reason)
+                connection.Abort(new ConnectionAbortedException("for a reason"));
+            connection.Abort(null!);
+        })));
+        await ((IRingConnectionFeature)connection).Ended.WaitAsync(Guard);
+        if (reason)
+            await Assert.ThrowsAsync<SocketException>(async () => await pair.Client.Rest());
+        else
+            Same(sent, await pair.Client.Rest());
+    }
+
+    private sealed class OnRing(Action what) : RingWorkItem
+    {
+        public override void Execute() => what();
+    }
+
     // Past its limit the connection leaves the bytes to the kernel, so that the client waits; it goes on by itself once the
     // reader has caught up, whatever the way it does
     [RingsTheory]

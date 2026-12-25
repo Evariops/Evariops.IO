@@ -113,8 +113,13 @@ response, by the same rules.
 ### The end of a connection
 
 A connection counts who uses its descriptor, and the last closes it: an abort that comes late never touches the socket of
-another connection which was given the same number. An answer cut short ends with a reset, never with an orderly end that
-would look like the end of the answer. A pool disposed under a running server ends its connections, then stops its rings.
+another connection which was given the same number. An answer that the application or a limit of Kestrel cuts short ends with
+a reset, never with an orderly end that would look like the end of the answer. A pool disposed under a running server ends its
+connections the same way, then stops its rings.
+
+A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
+aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
+followed by an orderly end.
 
 ## What it brings
 
