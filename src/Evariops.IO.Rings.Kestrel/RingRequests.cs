@@ -20,15 +20,40 @@ internal sealed class RingRequests : IStartupFilter
         next(app);
     };
 
+    /// <summary>On the thread pool, the requests of HTTP/2 are queued one by one: their connection does not wait for them, nor follows them.</summary>
     [SupportedOSPlatform("linux")]
     private static RequestDelegate OnTheRing(RequestDelegate application) =>
         context => RingThread.Current is { HostsRequests: true } ring ? Serve(ring, application, context)
-            : HadItsTurn(context) ? ServeAfterOthers(application, context)
-            : application(context);
+            : HttpProtocol.IsHttp2(context.Request.Protocol) || HttpProtocol.IsHttp3(context.Request.Protocol) ? application(context)
+            : ServeElsewhere(application, context);
 
-    /// <summary>HTTP/1.1: its requests follow each other on a thread, and its features are the connection itself. Those of HTTP/2 are queued one by one.</summary>
+    /// <summary>The context of the connection that a request of HTTP/1 came by; null when it does not serve on a ring.</summary>
     [SupportedOSPlatform("linux")]
-    private static bool HadItsTurn(HttpContext context) => HttpProtocol.IsHttp11(context.Request.Protocol) && PoolTurn.IsOver(context.Features);
+    private static RingRequestContext? Find(HttpContext context)
+    {
+        if (context.Features.Get<IRingConnectionFeature>() is not RingConnection { ServesOnRing: true } connection)
+            return null;
+        connection.Requests.Server = context.Features;
+        return connection.Requests;
+    }
+
+    [SupportedOSPlatform("linux")]
+    private static Task ServeElsewhere(RequestDelegate application, HttpContext context)
+    {
+        RingRequestContext? requests = Find(context);
+        requests?.Begin();
+        Task? request = null;
+        try
+        {
+            request = PoolTurn.IsOver(context.Features) ? ServeAfterOthers(application, context) : application(context);
+        }
+        finally
+        {
+            requests?.Follow(request);
+        }
+
+        return request;
+    }
 
     [SupportedOSPlatform("linux")]
     private static async Task ServeAfterOthers(RequestDelegate application, HttpContext context)
@@ -41,21 +66,24 @@ internal sealed class RingRequests : IStartupFilter
     private static Task Serve(RingThread ring, RequestDelegate application, HttpContext context)
     {
         SynchronizationContext? outer = SynchronizationContext.Current;
-        SynchronizationContext.SetSynchronizationContext(ring.RequestContext);
-        Task request;
+        // The features of HTTP/1 are what serves the connection: its requests all have the same
+        RingRequestContext requests = ring.Serving is { } serving && serving.Server == context.Features ? serving : Find(context) ?? ring.RequestContext;
+        SynchronizationContext.SetSynchronizationContext(requests);
+        Task? request = null;
+        requests.Begin();
         try
         {
             request = application(context);
         }
-        catch
+        finally
         {
-            SynchronizationContext.SetSynchronizationContext(outer);
-            throw;
+            // Not over: the server awaits it from here with the context, and goes on where it ends
+            bool isOver = request is null || request.IsCompleted;
+            if (isOver)
+                SynchronizationContext.SetSynchronizationContext(outer);
+            requests.Follow(isOver ? null : request);
         }
 
-        // Not over: the server awaits it from here with the context, and goes on where it ends
-        if (request.IsCompleted)
-            SynchronizationContext.SetSynchronizationContext(outer);
         return request;
     }
 }

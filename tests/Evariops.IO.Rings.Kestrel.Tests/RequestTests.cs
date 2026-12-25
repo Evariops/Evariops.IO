@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
@@ -126,6 +127,208 @@ public class RequestTests
                 await Ask(client);
             }
         }));
+    }
+
+    /// <summary>What another thread completes, once it is awaited: a task may be over before, and its awaiter never leave.</summary>
+    internal readonly struct FromElsewhere : INotifyCompletion
+    {
+        public FromElsewhere GetAwaiter() => this;
+
+        public bool IsCompleted => false;
+
+        public void GetResult()
+        {
+        }
+
+        public void OnCompleted(Action continuation)
+        {
+            SynchronizationContext? context = SynchronizationContext.Current;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (context is null)
+                    continuation();
+                else
+                    context.Post(static c => ((Action)c!)(), continuation);
+            });
+        }
+    }
+
+    // Events, the tokens of a model: each piece of such a response comes from another thread. The request came back to its ring for each,
+    // a post and often a wake-up: a third of the requests per second that Kestrel's sockets serve
+    [RingsFact]
+    public async Task A_request_comes_back_from_other_threads_once()
+    {
+        int cameBack = 0, most = 0;
+        await using Served server = await Start(async context =>
+        {
+            int back = 0;
+            for (int i = 0; i < 10; i++)
+            {
+                await new FromElsewhere();
+                if (RingThread.Current is not null)
+                    back++;
+            }
+
+            if (back > 0)
+                Interlocked.Increment(ref cameBack);
+            for (int seen = Volatile.Read(ref most); back > seen;)
+                seen = Interlocked.CompareExchange(ref most, back, seen) is var now && now == seen ? back : now;
+            await context.Response.WriteAsync("ok");
+        }, pool: Brief());
+        await Task.WhenAll(Enumerable.Range(0, 64).Select(async _ =>
+        {
+            using Socket client = await server.Connect();
+            long start = Stopwatch.GetTimestamp();
+            while (Volatile.Read(ref cameBack) < 100)
+            {
+                Assert.True(Stopwatch.GetElapsedTime(start) < Guard, $"{cameBack} requests came back to their ring");
+                await Ask(client);
+            }
+        }));
+        Assert.Equal(1, most);
+    }
+
+    // What will not stay on the ring had better not begin there: 13 % fewer requests than on the sockets for two pieces of work
+    // elsewhere, and 10 % more. But where only some requests are of that kind, the others need the ring
+    [RingsFact]
+    public async Task A_connection_begins_on_the_thread_pool_while_its_requests_do_not_stay_on_the_ring()
+    {
+        await using Served server = await Start(context => Task.CompletedTask);
+        var connection = new RingRequestContext(server.Pool.CodeRings.First(), ofConnection: true);
+
+        bool Request(int comesBack)
+        {
+            if (!connection.Resumes(hasContext: false))
+                return false;
+            for (int i = 0; i < comesBack; i++)
+                Assert.Equal(i == 0, connection.MayReturn());
+            return true;
+        }
+
+        void Away()
+        {
+            Assert.True(connection.Resumes(hasContext: true)); // it would come back by itself
+            for (int i = 0; i < 16; i++)
+                Assert.False(Request(0));
+        }
+
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.True(Request(1)); // one return is no reason
+            Assert.True(Request(i % 4 == 0 ? 5 : 0)); // nor is one request in a while
+        }
+
+        Assert.True(Request(5));
+        Assert.True(Request(0));
+        Assert.True(Request(2)); // two of three are
+        Away();
+        Assert.True(Request(5)); // the one that shows whether it is still so
+        Away();
+        for (int i = 0; i < 20; i++)
+            Assert.True(Request(1)); // it is not any more
+
+        // Code whose connection is not known does not come back: nothing would count for whom
+        Assert.False(new RingRequestContext(server.Pool.CodeRings.First(), ofConnection: false).MayReturn());
+    }
+
+    [RingsFact]
+    public async Task The_next_requests_of_such_a_connection_are_served_on_the_thread_pool_then_on_the_ring_again()
+    {
+        await using Served server = await Start(context =>
+        {
+            if (context.Request.Path == "/leaves") // as one that other threads resume twice
+            {
+                RingRequestContext requests = ((RingConnection)context.Features.Get<IRingConnectionFeature>()!).Requests;
+                for (int i = 0; i < 2; i++)
+                    requests.MayReturn();
+            }
+
+            return context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+        }, pool: Brief());
+        using Socket client = await server.Connect(), other = await server.Connect();
+        await OnRing(client);
+        await OnRing(other);
+        for (int inRow = 0; inRow < 2;)
+            inRow = await Ask(client, "/leaves") == "ring" ? inRow + 1 : 0;
+        for (int i = 0; i < 16; i++)
+            Assert.Equal("pool", await Ask(client));
+        await OnRing(client);
+        await OnRing(other);
+    }
+
+    // Once on the thread pool without the ring's context, a request that read its body went on where the bytes came: on the ring,
+    // which nobody told when it blocked there. It waited for itself, for good
+    [RingsFact]
+    public async Task A_request_that_left_its_ring_comes_back_with_its_context()
+    {
+        bool isTold = true;
+        int cameBack = 0;
+        await using Served server = await Start(async context =>
+        {
+            if (context.Request.Path != "/leaves")
+            {
+                await context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+                return;
+            }
+
+            SynchronizationContext.SetSynchronizationContext(null); // as ConfigureAwait(false) does
+            await new FromElsewhere();
+            await context.Request.Body.ReadExactlyAsync(new byte[3]).ConfigureAwait(false);
+            if (RingThread.Current is not null)
+            {
+                cameBack++;
+                isTold &= SynchronizationContext.Current is RingRequestContext;
+            }
+
+            await context.Response.WriteAsync("ok");
+        }, pool: Brief());
+        using Socket client = await server.Connect();
+        for (int i = 0; cameBack < 5; i++)
+        {
+            Assert.True(i < 20, "The requests never come back: this test says nothing");
+            await OnRing(client);
+            await client.Write("POST /leaves HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n");
+            await Task.Delay(50); // the request waits
+            await client.Write("abc");
+            await client.Answer();
+            Assert.True(isTold, "A request is on the ring, which would not know that it blocks");
+        }
+
+        await OnRing(client); // the next requests of the connection are served there as ever
+    }
+
+    private sealed class OnRingThread(Action code) : RingWorkItem
+    {
+        public override void Execute() => code();
+    }
+
+    // The layers of an await go on one after the other, each made due by the one before. Behind what all the other connections had
+    // due, every layer of every connection was under way at once, and .NET had none of the objects they wait with to use again. A
+    // piece of code that yields for ever still lets the others go on
+    [RingsFact]
+    public async Task What_follows_from_a_piece_of_code_runs_right_after_it_but_not_for_ever()
+    {
+        await using Served server = await Start(context => Task.CompletedTask, pool: new RingPool(new RingPoolOptions { Rings = 1 }));
+        RingThread ring = RingOf(server);
+        var order = new List<string>();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Due(string name, int more) => ring.RunSoon((Action<object?>)(_ =>
+        {
+            order.Add(name);
+            if (more > 0)
+                Due(name, more - 1);
+            else if (order.Count == 26)
+                done.SetResult();
+        }), null, null, request: false);
+        Assert.True(ring.TryPost(new OnRingThread(() =>
+        {
+            Due("three layers", 2);
+            Due("yields", 20);
+            Due("one", 0);
+            Due("another", 0);
+        })));
+        await done.Task.WaitAsync(Guard);
+        Assert.Equal(["three layers", "three layers", "three layers", .. Enumerable.Repeat("yields", 9), "one", "another"], order.Take(14));
     }
 
     [RingsFact]

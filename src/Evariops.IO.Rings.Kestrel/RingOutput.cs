@@ -64,6 +64,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     private Action<object?>? _continuation;
     private object? _state;
     private ExecutionContext? _context;
+    private RingWaiter _waiter;    // who the writer is
     private int _isWaiting;        // the number of the wait, or 0: whoever puts 0 back resumes the writer, once
     private int _waits;
     private int _cancelled;        // CancelPendingFlush
@@ -554,6 +555,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         _state = state;
         _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
         _continuation = continuation;
+        _waiter = connection.Waiter;
         if (++_waits == 0)
             _waits = 1;
         int wait = _waits;
@@ -609,7 +611,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             object? state = _state;
             _continuation = null;
             _state = null;
-            ring.RunStreamCode(continuation, state);
+            ring.RunStreamCode(continuation, state, connection.Requests, request: _waiter == RingWaiter.LostRequest);
             return;
         }
 

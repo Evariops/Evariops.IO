@@ -340,11 +340,11 @@ internal struct RingCompletionCore
         }
         else if (_executionContext is null)
         {
-            ring.RunSoon(continuation, state, request: true);
+            ring.RunSoon(continuation, state, _scheduler as RingRequestContext, request: true);
         }
         else
         {
-            ring.RunSoon(s_invoke, new Invocation(continuation, state, _executionContext), request: true);
+            ring.RunSoon(s_invoke, new Invocation(continuation, state, _executionContext), _scheduler as RingRequestContext, request: true);
         }
 
         return true;
@@ -458,7 +458,7 @@ internal struct RingCompletionCore
         {
             if (!pinned && !handOff && ring.HostsRequests)
             {
-                ring.RunSoon(s_invokeLate, this, request: true); // as SignalRequest
+                ring.RunSoon(s_invokeLate, this, null, request: true); // as SignalRequest
                 return;
             }
 

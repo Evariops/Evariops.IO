@@ -50,9 +50,25 @@ The ring resumes Kestrel's code where the bytes arrive, without a thread hop. Th
 `SynchronizationContext` of the library, which does two things.
 
 **After an `await`, the request comes back to its ring**, with the connection it answers and the caches it filled. It promises no
-more: the request goes on on the thread pool when the ring takes no code (a piece held it lately, or waits on it), or sleeps with
-few connections to serve: waking it then costs more than the request gains there (138 µs per request and not 123, with one
-connection whose requests call another server).
+more. The request goes on on the thread pool:
+
+- when the ring takes no code: a piece held it lately, or waits on it;
+- when the ring sleeps with few connections to serve: waking it then costs more than the request gains there (138 µs per request and
+  not 123, with one connection whose requests call another server);
+- when it came back once already from another thread, until its connection has something for it again: the next request, a message of a
+  WebSocket, a piece of a body. One return pays for itself. The next ones cost a post each, and often a wake-up: a response whose fifty
+  pieces come from other threads was served three times more slowly than on Kestrel's sockets.
+
+**The next requests of a connection begin where its last ones went.** When two of its last three came back too often, the next sixteen begin
+on the thread pool, then one shows whether it is still so. A single one changes nothing: where one request in fifty is of that kind, the
+others would lose half of what the ring gives them.
+
+What completes on the ring itself never counts: a file read through the same `RingPool`, a call through `RingHttpHandler`, `Task.Yield`.
+Neither does what the connection waits for. A request that left its ring and reads its body goes on on the ring, where the bytes are,
+with its context.
+
+**What follows from a piece of code runs right after it**, up to eight times, before what the other connections have due: the layers of
+an `await` complete one after the other, and .NET uses the objects they wait with again.
 
 **When the code is about to block, the runtime tells the context** (a task's `Result`, a contended lock, a semaphore). The ring
 does not wait with the code: from inside the wait it goes on accepting, receiving, sending and completing, and hands all code
@@ -281,6 +297,26 @@ At a rate that both can hold, 1 MiB takes 1.1 ms and not 3.1, with a p99 of 5 ms
 1.6 ms and not 6. On one processor, the memory for whole records brings 5 % more answers of 64 KiB, with a p99 of 3.4 ms and not 2.8, and
 70 % more of 1 MiB; the process takes 125 to 145 MB there, and took 330 to 350.
 
+**Code that other threads resume**, with Reno too, another day: the sockets once, the rings in two processes, of which this is the slower one. The
+last column is what the slower of two gained while [a request came back to its ring each time](#where-a-request-runs).
+
+| Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request | req/s before |
+|---|---|---|---|---|---|---|
+| 50 pieces, each flushed, 64 | 66K · 890 µs · 2.7 ms · 29 µs | 111K (+66 %) | 546 µs (−39 %) | 1.0 ms (−61 %) | 18.0 µs (−37 %) | +66 % |
+| 50 pieces that come from the thread pool, each flushed, 64 | 48K · 1.2 ms · 3.9 ms · 40 µs | 49K (+2 %) | 1.1 ms (−10 %) | 4.9 ms (+27 %) | 40 µs (level) | −64 % |
+| 20 pieces, one per millisecond, 256 | 3.1K · 80 ms · 89 ms · 263 µs | 3.1K (level) | 80 ms (level) | 85 ms (−4 %) | 225 µs (−17 %) | level |
+| 13 bytes after one piece of work on the thread pool, 64 | 153K · 349 µs · 4.3 ms · 10.8 µs | 175K (+15 %) | 298 µs (−14 %) | 3.5 ms (−21 %) | 10.1 µs (−7 %) | +9 % |
+| 13 bytes after five, 64 | 133K · 402 µs · 4.4 ms · 12.4 µs | 144K (+8 %) | 244 µs (−39 %) | 4.4 ms (+1 %) | 12.5 µs (+1 %) | −20 % |
+| the same for one request in twenty, 64 | 174K · 318 µs · 3.1 ms · 10.5 µs | 276K (+67 %) | 120 µs (−63 %) | 3.5 ms (+11 %) | 7.0 µs (−34 %) | +66 % |
+| WebSocket, a message sent back, 64 | 147K · 365 µs · 1.5 ms · 12.2 µs | 310K (+110 %) | 184 µs (−49 %) | 485 µs (−68 %) | 6.4 µs (−48 %) | +125 % |
+| WebSocket, after three pieces of work on the thread pool, 64 | 127K · 410 µs · 3.0 ms · 13.3 µs | 124K (+1 %) | 265 µs (−37 %) | 4.4 ms (+43 %) | 13.9 µs (level) | −7 % |
+
+Two rows paid for the others. Pieces that come one per millisecond took 25 to 32 % less of the processors than the sockets when each brought
+its request back to the ring, for a timer brings many back with one wake-up; they take 8 to 20 % less now, from one series of measures to
+another. A WebSocket opened by a new connection was served without the context that tells the ring when its code blocks: a blocked one could
+hold the ring for good. It has that context now, for some 5 % of its messages. On one processor, the rings serve 5 to 12 % fewer of the
+responses in fifty pieces from the thread pool than the sockets, and served 16 to 18 % fewer.
+
 To keep a body in a file is `CopyToAsync` to a `FileStream` on the sockets, and `ReceiveFileAsync` on the rings. Each request makes its
 file, writes it and deletes it, in the system's cache (ext4): a disk that has to follow sets the pace of both.
 
@@ -317,7 +353,7 @@ connections, and it allocates 145 bytes per request. *Always on the pool*: the r
 | HTTP/2, 16 of 16 streams | −43 % | +94 % | +4 % | +1 % |
 | HTTP/2, 64 of 1 stream | −17 % | +39 % | +69 % | −31 % |
 
-Allocations, collections and memory, sockets first. A connection that waits costs 6.9 KB, against 10.7 KB (5,000 of them,
+Allocations, collections and memory, sockets first. A connection that waits costs 6.9 KB, and 0.1 more with [the context of its requests](#where-a-request-runs), against 10.7 KB (5,000 of them,
 one request made on each, on a server just started; one that served a load before reuses memory, and shows less). Of the 6.9 KB, 5.7
 are there before the first request, and most of them are Kestrel's own.
 
@@ -400,6 +436,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 ## Where it does not win
 
 - **HTTP/2 with many streams on few connections**: level. The work is in Kestrel's streams, on the thread pool.
+- **Code that other threads resume again and again** (events, the tokens of a model, several calls to a database): level to 8 % more requests,
+  for the request then runs on the thread pool, as on the sockets. The median is 10 to 39 % shorter, the p99 up to 43 % longer.
 - **Large responses from memory that is copied** (over HTTP/2, without a `Content-Length` or without `UseRingFiles`) gain the
   least of all sizes: 28 % at 1 MiB with BBR, 72 % without.
 - **1 MiB sent to another server on the same machine, with BBR**: 27 % fewer requests than on the sockets. BBR takes the rings' connections
@@ -427,6 +465,11 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Idea | Result |
 |---|---|
 | Resuming requests on their ring with the context of the code that lives there (`RingPool.Run`) | A request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. Hence [a context of their own](#where-a-request-runs), under which the ring goes on. |
+| Bringing a request back to its ring after each `await` | A response in fifty pieces that come from other threads: 60 to 74 % fewer requests than on the sockets, and 2 to 10 % more with [the rule](#where-a-request-runs). |
+| A number of returns for each request, without the memory of what the last ones of the connection did | The same response: 16 to 18 % fewer requests than on the sockets with one return, 28 % with two, 37 with four. |
+| Never bringing it back | One piece of work elsewhere: 2 % fewer requests than on the sockets, and not 15 % more. 256 requests that wait for a timer: 18 % less CPU, and not 32. |
+| Beginning the next requests of a connection on the thread pool after a single one that came back too often | Where one request in fifty does, 58 % more requests than on the sockets, and not 118. |
+| Resuming all that waits for a connection with the context of its request, rather than what lost it | Where there is a context, .NET hands an `await` that has none to the thread pool. Calls to another server: 5 % fewer, and a p99 of 3.4 ms and not 2. |
 | Learning of the end of a wait through an `eventfd` registered on the ring, rather than with a second thread | The kernel (6.18) signals it up to 20 ms late: 50 requests per second served during a wait, not 11,000. |
 | Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
 | Sending large pieces of memory [from where they are](#large-pieces-of-memory) in every application, without `UseRingFiles` | Whoever answers shortly pays for the look at each response: 1 to 3 % fewer requests of 13 bytes and of JSON. |
