@@ -35,11 +35,14 @@ namespace Evariops.IO.Rings.Kestrel
         {
             using Source used = source;
             await body.StartAsync(cancellationToken); // the memory of the response is the connection's from there on
-            if (count == 0 || HttpMethods.IsHead(context.Request.Method))
+            // The server's own object: HttpContext.Request keeps what it found for one thread, and the application may read
+            // the body of the request from another meanwhile. One of the two then found nothing, now and then
+            IHttpRequestFeature request = context.Features.GetRequiredFeature<IHttpRequestFeature>();
+            if (count == 0 || HttpMethods.IsHead(request.Method))
                 return;
 
             PipeWriter writer = body.Writer;
-            RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context) : null;
+            RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context, request) : null;
             while (count > 0)
             {
                 int length = 0;
@@ -72,9 +75,9 @@ namespace Evariops.IO.Rings.Kestrel
         /// The connection's output, when the response's bytes go to it as they are written: HTTP/1.1, in clear, with a
         /// length (without one, the server writes the chunks' in between). What else may be in between, it finds by itself.
         /// </summary>
-        private static RingOutput? DirectOutput(HttpContext context) =>
+        private static RingOutput? DirectOutput(HttpContext context, IHttpRequestFeature request) =>
             OperatingSystem.IsLinux() && context.Response.ContentLength is not null
-            && (HttpProtocol.IsHttp11(context.Request.Protocol) || HttpProtocol.IsHttp10(context.Request.Protocol))
+            && (HttpProtocol.IsHttp11(request.Protocol) || HttpProtocol.IsHttp10(request.Protocol))
             && context.Features.Get<ITlsConnectionFeature>() is null
                 ? (context.Features.Get<IRingConnectionFeature>() as RingConnection)?.Direct
                 : null;

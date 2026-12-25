@@ -22,7 +22,20 @@ internal sealed class RingRequests : IStartupFilter
 
     [SupportedOSPlatform("linux")]
     private static RequestDelegate OnTheRing(RequestDelegate application) =>
-        context => RingThread.Current is { HostsRequests: true } ring ? Serve(ring, application, context) : application(context);
+        context => RingThread.Current is { HostsRequests: true } ring ? Serve(ring, application, context)
+            : HadItsTurn(context) ? ServeAfterOthers(application, context)
+            : application(context);
+
+    /// <summary>HTTP/1.1: its requests follow each other on a thread, and its features are the connection itself. Those of HTTP/2 are queued one by one.</summary>
+    [SupportedOSPlatform("linux")]
+    private static bool HadItsTurn(HttpContext context) => HttpProtocol.IsHttp11(context.Request.Protocol) && PoolTurn.IsOver(context.Features);
+
+    [SupportedOSPlatform("linux")]
+    private static async Task ServeAfterOthers(RequestDelegate application, HttpContext context)
+    {
+        await PoolTurn.Queue();
+        await application(context);
+    }
 
     [SupportedOSPlatform("linux")]
     private static Task Serve(RingThread ring, RequestDelegate application, HttpContext context)

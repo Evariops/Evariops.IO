@@ -281,7 +281,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     // not 81. RingThread.ShouldSend decides.
 
     private static readonly long s_together = Stopwatch.Frequency / 50_000; // 20 us: flushes that close arrive while a ring wakes
-    private long _lastFlush;
+    private long _lastFlush, _receivedThen;
     private const int Bursts = 8;
     private int _burst;            // 0 to 8: whether the flushes of other threads come close together lately
     private PoolSend? _onPool;
@@ -323,9 +323,10 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     private bool IsBurst()
     {
-        long now = Stopwatch.GetTimestamp();
-        bool close = now - _lastFlush < s_together;
+        long now = Stopwatch.GetTimestamp(), received = connection.BytesReceived;
+        bool close = now - _lastFlush < s_together && received == _receivedThen; // a near peer sends its next request as soon as that
         _lastFlush = now;
+        _receivedThen = received;
         _burst = close ? Math.Min(_burst + 1, Bursts) : Math.Max(_burst - 1, 0);
         return _burst >= Bursts / 2;
     }

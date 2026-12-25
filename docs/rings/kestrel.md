@@ -32,6 +32,14 @@ when it has bytes to put there, among those the ring lends to all its connection
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into memory of its own rather than wait.
 
+**The kernel may keep the end of a connection to itself.** A receive that stays armed takes the last bytes, and goes back to
+waiting without a look at the reset that came behind them: up to Linux 6.18 and its updates of spring 2026
+([CVE-2026-23473](https://nvd.nist.gov/vuln/detail/CVE-2026-23473)) whenever both are there as it looks, and since then when
+more than 33 pieces wait as the receive is armed (seen on 6.18.44 and 7.0: a client that leaves in the middle of a large
+upload). The reader would wait for ever, and the connection never be closed. A ring therefore asks the kernel, once a second
+at most and in one call for all of them, which of the connections that said "bytes, and nothing left" hung up since; those
+receive anew, and are told the end. A receive pays one comparison for this.
+
 Past `MaxReadBufferSize` bytes that the application has not looked at, the receive is cancelled, and the client waits, as
 the kernel's own buffer fills. It starts again once half of them were looked at. As with a `Pipe`, bytes looked at and
 not consumed do not count: a message larger than the limit is still received whole.
@@ -63,6 +71,11 @@ above, sends the code of all its connections to the thread pool for a hundred ti
 other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
 code is being compiled.
 
+**On the thread pool a connection has its turn.** The ring receives while a thread of the pool answers: the next request of a
+near client is there before the thread has gone back, and is served next. Requests that block followed each other so on
+the only thread of a small container. A connection that has kept its thread for 10 ms queues behind the others before its next
+request: with one connection whose requests sleep for 100 ms, on one processor, the others wait for 100 ms at most and not 600.
+
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
 rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
 
@@ -83,7 +96,7 @@ from there. Who sends depends on who flushes:
 | the ring | the ring, at the end of its batch of completions | Everything one piece of code flushes leaves in one send, and the sends of all connections in one system call. |
 | another thread, now and then | that thread, at once | Waking the ring for one response costs more than sending it: 41 µs per request and not 81, with one connection. |
 | another thread, while the ring is awake, or serves a crowd | the ring | One wake-up, or none, for many responses. |
-| other threads, in bursts (the streams of an HTTP/2 connection) | the thread pool, once those that write had their turn | One send for many streams. |
+| other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When

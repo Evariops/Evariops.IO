@@ -39,12 +39,12 @@ internal sealed class ReceiveBuffers
     private readonly int[] _read = new int[Entries];                      // the kernel is done with them, not all their readers
     private int _readCount;
 
-    private unsafe ReceiveBuffers(nint entries, bool incremental)
+    private unsafe ReceiveBuffers(nint entries, bool incremental, int size)
     {
         _entries = (io_uring_buf*)entries;
         Incremental = incremental;
-        _size = incremental ? LargeSize : SmallSize;
-        _wanted = incremental ? 2 : 16;
+        _size = size != 0 ? size : incremental ? LargeSize : SmallSize;
+        _wanted = size != 0 ? Entries : incremental ? 2 : 16;
         TopUp();
     }
 
@@ -54,15 +54,15 @@ internal sealed class ReceiveBuffers
     /// <summary>The memory of the buffers (diagnostics).</summary>
     public long Bytes => (long)Volatile.Read(ref _count) * _size;
 
-    /// <summary>Ring thread: null when the kernel refuses (its sockets then receive into memory of their own).</summary>
-    public static unsafe ReceiveBuffers? Create(UringEngine uring)
+    /// <summary>Ring thread: null when the kernel refuses (its sockets then receive into memory of their own). <paramref name="size"/>: that of a buffer, all of them lent at once; 0, the usual ones.</summary>
+    public static unsafe ReceiveBuffers? Create(UringEngine uring, int size = 0)
     {
         nint entries = RawMemory.AlignedAlloc(4096, 4096); // 256 entries of 16 bytes, on a page of its own
         NativeMemory.Clear((void*)entries, 4096);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: true))
-            return new ReceiveBuffers(entries, incremental: true);
+            return new ReceiveBuffers(entries, incremental: true, size);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: false))
-            return new ReceiveBuffers(entries, incremental: false);
+            return new ReceiveBuffers(entries, incremental: false, size);
         RawMemory.AlignedFree(entries);
         return null;
     }

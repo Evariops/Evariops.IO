@@ -454,6 +454,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Early submission | both | half the depth | 32 and 128 measured the same, 4 costs 4 %. |
 | Submission while fetching completions (code rings) | Linux | 16 operations, no more in the device than wait | One flow with 32 writes in flight, bare-metal NVMe: 519K → 631K writes/s at the same CPU; 256 writers unchanged. |
 | One-second sleep | both | 1 s | A lost wake-up costs a second, not a hung ring; it also lets an idle ring watch the others. |
+| Look at the sockets that may have hung up | Linux | 1 s, 64 sockets a call | A receive that stays armed may miss a reset ([Receiving](kestrel.md#receiving)): one connection in 3,000 to 10,000 cut in the middle of 2 MB was never closed, none of 23,000 since. 2 µs for 64 sockets, 25 when they are out of the cache. |
 | Ring alarms | both | — (a sleep ends at the next alarm's time) | The object store's speculative reads, a `Task.Delay` per read of a part: 2.2 context switches of the thread pool and the timer thread a GET of 1 MiB, 280 µs of CPU; on the ring, 0.02 and 261–269 µs. |
 
 Six behaviours differ between the systems by their default (adaptive rings, busy from CPU time, run-delay sample,

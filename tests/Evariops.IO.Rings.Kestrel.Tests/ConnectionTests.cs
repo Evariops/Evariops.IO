@@ -274,6 +274,39 @@ public class ConnectionTests
         public override void Execute() => what();
     }
 
+    // The kernel gives the last bytes to a receive that stays armed, and may go back to waiting without a look at the end
+    // that came behind them: when they come in more pieces than it takes at once (33), or, before Linux 7.0, whenever both
+    // are there as it looks. Nothing more ever comes from such a socket: the reader waited for ever, and so did the close
+    [RingsTheory]
+    [InlineData(1)]
+    [InlineData(33)]
+    [InlineData(34)]
+    [InlineData(100)]
+    public async Task A_cut_that_comes_with_the_last_bytes_is_seen(int pieces)
+    {
+        const int size = 512;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        pool.CodeRing(0).ReceiveBufferSize = size;
+        await using IConnectionListener listener = await Pair.Listen(pool);
+        await pool.Run(() => // the ring looks once all of it is there
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            client.Connect(listener.EndPoint);
+            client.Send(new byte[pieces * size]);
+            client.LingerState = new LingerOption(true, 0); // closed with a reset
+            return ValueTask.CompletedTask;
+        }).WaitAsync(Guard);
+
+        ConnectionContext server = (await listener.AcceptAsync().AsTask().WaitAsync(Guard))!;
+        await Assert.ThrowsAsync<ConnectionResetException>(async () =>
+        {
+            while (true)
+                server.Transport.Input.AdvanceTo((await server.Transport.Input.ReadAsync().AsTask().WaitAsync(Guard)).Buffer.End);
+        });
+        Assert.Equal(pieces * size, server.Features.GetRequiredFeature<IRingConnectionFeature>().BytesReceived);
+        await server.DisposeAsync().AsTask().WaitAsync(Guard);
+    }
+
     // Past its limit the connection leaves the bytes to the kernel, so that the client waits; it goes on by itself once the
     // reader has caught up, whatever the way it does
     [RingsTheory]
