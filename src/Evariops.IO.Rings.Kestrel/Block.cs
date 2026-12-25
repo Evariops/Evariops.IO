@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -7,10 +8,13 @@ namespace Evariops.IO.Rings.Kestrel;
 
 /// <summary>A piece of pinned memory that a connection writes its responses into, then its socket sends.</summary>
 [SupportedOSPlatform("linux")]
-internal sealed class Block
+internal sealed class Block : IMemoryOwner<byte>
 {
     /// <summary>What a response of a few headers and a small body fits in.</summary>
     public const int Small = 4096;
+
+    /// <summary>What a record of TLS holds (<see cref="RecordMemory"/>).</summary>
+    public const int Medium = 16 * 1024;
 
     /// <summary>What the rest of a larger one goes to: fewer pieces for the kernel to walk through.</summary>
     public const int Large = 64 * 1024;
@@ -30,6 +34,7 @@ internal sealed class Block
     public int End;      // ... to there
     public Block? Next;  // in its chain, or among the free ones
     public Block? Last;  // of the chain it is the first of
+    public RecordMemory? RentedFrom; // by the server, rather than by the connection's output
 
     private Block(byte[] array, int offset, int capacity)
     {
@@ -134,6 +139,7 @@ internal sealed class Block
     public static Block Rent(int size)
     {
         Block block = size <= Small ? FreeBlocks.OfThread.Small.Rent()
+            : size <= Medium ? FreeBlocks.OfThread.Medium.Rent()
             : size <= Large ? FreeBlocks.OfThread.Large.Rent()
             : new Block(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size); // asked for in one piece: not kept
         Volatile.Write(ref block._holders, 1);
@@ -167,9 +173,16 @@ internal sealed class Block
         Last = null;
         if (Capacity == Small)
             FreeBlocks.OfThread.Small.Return(this);
+        else if (Capacity == Medium)
+            FreeBlocks.OfThread.Medium.Return(this);
         else if (Capacity == Large)
             FreeBlocks.OfThread.Large.Return(this);
     }
+
+    Memory<byte> IMemoryOwner<byte>.Memory => MemoryMarshal.CreateFromPinnedArray(_array, _offset, Capacity);
+
+    /// <summary>Whoever rented it from <see cref="RecordMemory"/> is done with it. Once: the second time, it may be another's.</summary>
+    void IDisposable.Dispose() => Interlocked.Exchange(ref RentedFrom, null)?.Return(this);
 
     /// <summary>Fills <paramref name="blocks"/> with new ones, cut from one array and aligned on its pages: a file that bypasses the system's cache is read straight into them.</summary>
     public static void Allocate(Block?[] blocks, int size)
@@ -194,10 +207,10 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
 {
     public sealed class Kept
     {
-        public readonly FreeBlocks Small = new(Block.Small, 16, s_small), Large = new(Block.Large, 4, s_large);
+        public readonly FreeBlocks Small = new(Block.Small, 16, s_small), Medium = new(Block.Medium, 8, s_medium), Large = new(Block.Large, 4, s_large);
     }
 
-    private static readonly Block?[]?[] s_small = new Block?[]?[64], s_large = new Block?[]?[32];
+    private static readonly Block?[]?[] s_small = new Block?[]?[64], s_medium = new Block?[]?[32], s_large = new Block?[]?[32];
 
     [ThreadStatic]
     private static Kept? t_kept;

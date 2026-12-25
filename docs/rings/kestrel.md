@@ -108,6 +108,21 @@ A flush whose bytes still wait for their sender is written on in the same block,
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When
 the socket is full the ring waits for room, and the writer's `FlushAsync` waits past `MaxWriteBufferSize`.
 
+### TLS
+
+TLS is .NET's (`SslStream`), between Kestrel and the transport. A record of TLS holds up to 16 KiB, but one is made of each block of memory
+that Kestrel writes a response in, and those of its own pool are 4 KiB: 256 records for 1 MiB, each with its encryption, its flush and
+its place in the socket. That took 1.1 ms of processor, of which encrypting the bytes is 0.15.
+
+- **The transport gives TLS blocks that grow**: 16 KiB for the first of a response, 64 KiB for the next. The records are full, and 1 MiB
+  makes some seventy.
+- **What a client sends gets the smallest block that takes it**, of 4, 16 or 64 KiB. A client that sends its request bit by bit makes the
+  server hold what it did before.
+- **A full record waits for what follows it** when the ring sends: an answer of 16 KiB is one, and the first bytes of another. They leave
+  together.
+
+The streams of HTTP/2 keep the blocks of Kestrel's pool: each holds one, and with larger ones short answers lose 15 to 22 %.
+
 ### Files
 
 With `UseRingFiles`, or `SendFileAsync` on a `RingFile`, who reads depends on where the bytes are:
@@ -248,6 +263,24 @@ In both tables, the rows of 1 MiB and 16 MiB were measured another day than the 
 [sent large memory from where it is](#large-pieces-of-memory). The sockets sent 16 MiB more slowly on that day, 156 to 158 times
 per second and not 244 to 260: against their better days, the rings gain 84 % with BBR and 131 % without.
 
+**Bodies over TLS**, with Reno too, another day: the sockets once, the rings in three processes of which this is the middle one. The last
+column is what the rings gained before [TLS had memory for whole records](#tls).
+
+| Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request | req/s before |
+|---|---|---|---|---|---|---|
+| 4 KiB, 64 | 87K · 651 µs · 2.2 ms · 21 µs | 186K (+99 %) | 302 µs (−50 %) | 614 µs (−72 %) | 10.6 µs (−43 %) | +74 % |
+| 16 KiB, 64 | 61K · 950 µs · 2.2 ms · 31 µs | 112K (+97 %) | 462 µs (−51 %) | 970 µs (−55 %) | 17.6 µs (−48 %) | +59 % |
+| 64 KiB, 32 | 22K · 1.4 ms · 3.9 ms · 85 µs | 45K (+100 %) | 658 µs (−48 %) | 1.5 ms (−62 %) | 44 µs (−45 %) | +62 % |
+| 1 MiB, 16 | 1.5K · 10 ms · 20 ms · 1.28 ms | 3.1K (+105 %) | 4.5 ms (−56 %) | 17 ms (−16 %) | 635 µs (−51 %) | +20 % |
+| receive 1 MiB, 16 | 1.6K · 9.5 ms · 23 ms · 1.28 ms | 2.6K (+69 %) | 5.3 ms (−43 %) | 15 ms (−36 %) | 739 µs (−42 %) | +24 % |
+| HTTP/2, 13 bytes, 16 of 16 streams | 214K · 1.1 ms · 1.1 ms · 8.4 µs | 222K (+6 %) | 1.0 ms (−5 %) | 1.0 ms (−5 %) | 7.4 µs (−10 %) | +1 % |
+| HTTP/2, 64 KiB, 8 of 8 streams | 17K · 3.8 ms · 3.8 ms · 114 µs | 28K (+66 %) | 2.2 ms (−40 %) | 2.2 ms (−40 %) | 70 µs (−39 %) | +9 % |
+| HTTP/2, 1 MiB, 8 of 2 streams | 1.0K · 16 ms · 16 ms · 1.97 ms | 2.2K (+120 %) | 7.2 ms (−55 %) | 7.2 ms (−55 %) | 904 µs (−54 %) | +16 % |
+
+At a rate that both can hold, 1 MiB takes 1.1 ms and not 3.1, with a p99 of 5 ms and not 21; 64 KiB takes 0.4 ms and not 1.3, with a p99 of
+1.6 ms and not 6. On one processor, the memory for whole records brings 5 % more answers of 64 KiB, with a p99 of 3.4 ms and not 2.8, and
+70 % more of 1 MiB; the process takes 125 to 145 MB there, and took 330 to 350.
+
 To keep a body in a file is `CopyToAsync` to a `FileStream` on the sockets, and `ReceiveFileAsync` on the rings. Each request makes its
 file, writes it and deletes it, in the system's cache (ext4): a disk that has to follow sets the pace of both.
 
@@ -367,7 +400,7 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 ## Where it does not win
 
 - **HTTP/2 with many streams on few connections**: level. The work is in Kestrel's streams, on the thread pool.
-- **Large responses from memory that is copied** (over TLS or HTTP/2, without a `Content-Length` or without `UseRingFiles`) gain the
+- **Large responses from memory that is copied** (over HTTP/2, without a `Content-Length` or without `UseRingFiles`) gain the
   least of all sizes: 28 % at 1 MiB with BBR, 72 % without.
 - **1 MiB sent to another server on the same machine, with BBR**: 27 % fewer requests than on the sockets. BBR takes the rings' connections
   for slower ones (87 to 130 Gbit/s, and not 175 to 262), and spaces their packets with a timer, a fifth of the CPU there. 12 to 17 %
