@@ -236,7 +236,15 @@ public class ConnectionTests
                     Assert.True(got.Elapsed < Guard);
             }
 
-            ReadResult read = await pair.Input.ReadAsync();
+            // The last one is counted a moment before it can be read. Not awaited: this would go on on the ring, and wait there
+            ReadResult read;
+            while (!pair.Input.TryRead(out read) || read.Buffer.Length < Pieces * 3)
+            {
+                Assert.True(got.Elapsed < Guard);
+                if (!read.Buffer.IsEmpty)
+                    pair.Input.AdvanceTo(read.Buffer.Start, read.Buffer.End);
+            }
+
             Assert.Equal(string.Concat(Enumerable.Range(1, Pieces).Select(p => $"{(char)('a' + p)}{round:00}")), Text(read.Buffer));
             for (var segment = (ReadOnlySequenceSegment<byte>?)read.Buffer.Start.GetObject(); segment is not null; segment = segment.Next)
                 segments.Add(segment);
