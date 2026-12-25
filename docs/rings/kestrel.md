@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [bodies kept in files](#bodies-kept-in-files) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -160,20 +160,6 @@ from where it is: nothing copies it into the connection's blocks.
 
 `RingHttpHandler` sends the large contents of its calls in the same way, unless over TLS.
 
-### Bodies kept in files
-
-`ReceiveFileAsync` writes the body of a request into a `RingFile` from the buffers the kernel received it in: nothing copies it
-in between, and the request stays on its ring.
-
-- **What comes during a write leaves with the next one**, in one operation of up to 1,024 pieces. The kernel does each write that makes a
-  file longer on a thread of its own: at 1 MiB, one operation for each piece received gave two thirds of the requests and took 40 % more CPU.
-- **A file opened without `buffered: true`** is written by whole sectors, from four blocks of 256 KiB. That takes more CPU than the
-  system's cache for bodies of 1 MiB (1.5 ms and not 0.5): it is for files that should not pass through the cache.
-- **A body cut short is a failure**, never a short file taken for a whole one.
-
-`Request.Body.CopyToAsync` to a `FileStream` works as everywhere. It gains from the rings (76 % more requests at 1 MiB) but keeps
-its copies, and a hop to the thread pool and back for each piece.
-
 ### Calls to other servers
 
 A gateway waits for another server in every request. Over `HttpClient`'s own sockets the answer arrives through epoll, on the
@@ -231,10 +217,6 @@ the mean, all that `h2load` gives.
 | receive 4 KiB, 64 | 134K · 418 µs · 3.3 ms · 13.8 µs | 338K (+154 %) | 149 µs (−65 %) | 2.4 ms (−25 %) | 5.5 µs (−60 %) |
 | receive 1 MiB, 16 | 3.0K · 4.8 ms · 12 ms · 615 µs | 11K (+281 %) | 1.2 ms (−76 %) | 2.7 ms (−78 %) | 162 µs (−74 %) |
 | receive 1 MiB with `BodyReader`, 16 | 3.8K · 3.7 ms · 11 ms · 468 µs | 13K (+247 %) | 800 µs (−79 %) | 2.3 ms (−79 %) | 111 µs (−77 %) |
-| keep 4 KiB in a file, 64 | 12K · 4.9 ms · 14 ms · 85 µs | 42K (+246 %) | 1.3 ms (−74 %) | 5.6 ms (−58 %) | 43 µs (−48 %) |
-| keep 64 KiB in a file, 32 | 8.4K · 3.4 ms · 11 ms · 191 µs | 28K (+230 %) | 1.0 ms (−69 %) | 3.7 ms (−70 %) | 68 µs (−63 %) |
-| keep 1 MiB in a file, 16 | 730 · 21 ms · 40 ms · 1.8 ms | 4.2K (+472 %) | 3.5 ms (−83 %) | 9.7 ms (−77 %) | 466 µs (−77 %) |
-| keep 16 MiB in a file, 4 | 41 · 95 ms · 130 ms · 31 ms | 192 (+372 %) | 21 ms (−78 %) | 30 ms (−77 %) | 9.3 ms (−71 %) |
 | `Task.Yield`, 1 | 21K · 44 µs · 99 µs · 86 µs | 28K (+29 %) | 33 µs (−25 %) | 65 µs (−37 %) | 19.1 µs (−77 %) |
 | `Task.Yield`, 64 | 147K · 374 µs · 3.9 ms · 11.8 µs | 297K (+100 %) | 161 µs (−56 %) | 2.5 ms (−41 %) | 6.3 µs (−44 %) |
 | `Task.Delay(1)`, 256 | 62K · 4.0 ms · 6.1 ms · 13.8 µs | 62K (−1 %) | 4.0 ms (level) | 6.0 ms (−1 %) | 9.0 µs (−41 %) |
@@ -280,9 +262,6 @@ column is what the rings gained before [TLS had memory for whole records](#tls).
 At a rate that both can hold, 1 MiB takes 1.1 ms and not 3.1, with a p99 of 5 ms and not 21; 64 KiB takes 0.4 ms and not 1.3, with a p99 of
 1.6 ms and not 6. On one processor, the memory for whole records brings 5 % more answers of 64 KiB, with a p99 of 3.4 ms and not 2.8, and
 70 % more of 1 MiB; the process takes 125 to 145 MB there, and took 330 to 350.
-
-To keep a body in a file is `CopyToAsync` to a `FileStream` on the sockets, and `ReceiveFileAsync` on the rings. Each request makes its
-file, writes it and deletes it, in the system's cache (ext4): a disk that has to follow sets the pace of both.
 
 Two other ways to serve the same load, against the same sockets. *Tuned*: `UnsafePreferInlineScheduling`, completions
 inline and two epoll threads, the most Kestrel's sockets offer for short requests; code that blocks then stops the other
@@ -433,8 +412,6 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Lending a ring's connections 8 receive buffers at most, so that they stay in the processor's cache | 12 to 16 % fewer bodies of 1 MiB received, 14 to 17 % more CPU: the kernel ran out all the time. The number that follows the need settles at 32. |
 | Receive buffers in pages of 2 MiB | 2 to 6 % fewer bodies of 1 MiB received, and 10 to 14 MB more. |
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
-| Moving a body from the socket to its file with `splice`, without the copy to the ring's buffers | 10 to 25 % less CPU on ext4, 10 % more on tmpfs, in the kernel alone. The server would have to be told of bytes it never saw. |
-| Reserving a file's space before its body comes (`fallocate`) | Level. |
 | Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |
 | Asking the kernel which pages of a file are cached (`cachestat`) | Refused to who does not own the file, as most services do not own what they serve. |
 | Resuming HTTP/2 connections on the thread pool, where Kestrel runs their requests | No rule holds. In the clear with one stream per connection, 76 % more requests than on the sockets and not 55; over TLS, 12 % and not 30; level with many streams. |

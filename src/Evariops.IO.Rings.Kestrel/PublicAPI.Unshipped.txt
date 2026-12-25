@@ -25,5 +25,3 @@ static Microsoft.AspNetCore.Builder.RingFilesApplicationBuilderExtensions.UseRin
 static Microsoft.AspNetCore.Http.RingFileHttpResponseExtensions.SendFileAsync(this Microsoft.AspNetCore.Http.HttpResponse! response, Evariops.IO.Rings.RingFile! file, long offset = 0, long? count = null, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 Evariops.IO.Rings.Kestrel.RingHttpHandler
 Evariops.IO.Rings.Kestrel.RingHttpHandler.RingHttpHandler(System.Action<System.Net.Http.SocketsHttpHandler!>? configure = null) -> void
-Microsoft.AspNetCore.Http.RingFileHttpRequestExtensions
-static Microsoft.AspNetCore.Http.RingFileHttpRequestExtensions.ReceiveFileAsync(this Microsoft.AspNetCore.Http.HttpRequest! request, Evariops.IO.Rings.RingFile! file, long offset = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<long>!
