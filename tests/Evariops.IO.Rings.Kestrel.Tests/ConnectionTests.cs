@@ -420,21 +420,26 @@ public class ConnectionTests
 
     // Tasks that the thread pool runs one after the other, each for its own connection, look the same from there. The pool has
     // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR).
-    // A ring that was awake by itself, once in some hundred rounds, sends for them, and goes on as long as it finds a crowd
-    // each time it wakes (RingThread.ShouldServeOthers): that does not happen three times in a row
+    // A ring that was awake by itself sends for them, and goes on as long as it finds a crowd each time it wakes
+    // (RingThread.ShouldServeOthers): one series of rounds in twenty, on a machine with twice as many busy threads as processors.
+    // Woken for the tasks, the ring sent in 95 rounds of 100. So most of the series tell, not a single one
     [RingsFact]
     public async Task What_many_tasks_write_to_a_connection_each_is_sent_by_them()
     {
-        long sent = -1;
-        for (int attempt = 0; attempt < 3 && sent != 0; attempt++)
+        int byThem = 0;
+        var byTheRing = new List<int>();
+        while (byThem < 5)
         {
             await using Many many = await Many.Make(200);
-            sent = 0;
-            for (int round = 0; round < 10 && sent == 0; round++)
-                sent = await many.Round(together: false);
+            int rounds = 0;
+            for (int round = 0; round < 10; round++)
+                rounds += await many.Round(together: false) > 0 ? 1 : 0;
+            if (rounds < 5)
+                byThem++;
+            else
+                byTheRing.Add(rounds);
+            Assert.True(byTheRing.Count < 5, $"The ring sent in {string.Join(", ", byTheRing)} rounds of 10; {byThem} series were sent by the tasks");
         }
-
-        Assert.Equal(0, sent);
     }
 
     /// <summary>Connections of one ring that all get the same message.</summary>

@@ -163,7 +163,8 @@ public sealed class RingMethodBuilderTests
     public async Task A_caller_on_the_ring_where_its_method_completes_goes_on_in_line_and_allocates_nothing()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
-        (long allocated, int inLine) = await pool.Run(() =>
+        var allocated = new long[1000]; // by round: 2,872 bytes in all, once, on a Windows CI runner, and nobody knows whose
+        int inLine = await pool.Run(() =>
         {
             var gate = new Gate();
             int goneOn = 0;
@@ -184,12 +185,19 @@ public sealed class RingMethodBuilderTests
             Round();
             Round();
             long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < allocated.Length; i++)
+            {
                 Round();
-            return ValueTask.FromResult((GC.GetAllocatedBytesForCurrentThread() - before, goneOn));
+                long now = GC.GetAllocatedBytesForCurrentThread();
+                allocated[i] = now - before;
+                before = now;
+            }
+
+            return ValueTask.FromResult(goneOn);
         });
         Assert.Equal(1002, inLine);
-        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 rounds");
+        Assert.True(allocated.Sum() < 1024, $"{allocated.Sum()} bytes allocated by 1,000 rounds: "
+            + string.Join(", ", allocated.Select((bytes, round) => (bytes, round)).Where(a => a.bytes > 0).Take(20).Select(a => $"{a.bytes} in round {a.round}")));
     }
 
     [Fact]
