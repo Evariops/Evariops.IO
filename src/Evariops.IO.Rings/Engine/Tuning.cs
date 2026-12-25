@@ -46,6 +46,9 @@ internal static class Tuning
     /// <summary>How often a ring thread samples its wait for a processor (Linux, schedstat), in milliseconds.</summary>
     public static readonly double ContentionSampleMilliseconds = Read(nameof(ContentionSampleMilliseconds), 10);
 
+    /// <summary>How long a ring that has connections runs with another one waiting behind it before it sends that one to another processor (Linux), in milliseconds.</summary>
+    public static readonly double ApartAfterMilliseconds = Read(nameof(ApartAfterMilliseconds), 0.2);
+
     /// <summary><see cref="RegulationSettings.SpreadSwitches"/>.</summary>
     public static readonly long SpreadSwitches = (long)Read(nameof(SpreadSwitches), 64);
 

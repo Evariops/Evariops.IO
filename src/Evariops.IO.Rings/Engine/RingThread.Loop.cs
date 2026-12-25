@@ -124,6 +124,8 @@ internal sealed partial class RingThread
                         Submit();
                     if (_stopping && !_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
                         Abandon(); // it may never be idle
+                    if (_streamCount > 0 && (Turns & 3) == 0)
+                        LookBehind(); // RingThread.Placement
                     continue;
                 }
 
@@ -173,6 +175,7 @@ internal sealed partial class RingThread
         finally
         {
             DropAlarms(); // a ring that stopped runs none
+            LeaveProcessors(); // RingThread.Placement
             _attendant?.End(); // RingThread.Requests
             _engine.Dispose();
             if (_engine.SlabReleasable)
