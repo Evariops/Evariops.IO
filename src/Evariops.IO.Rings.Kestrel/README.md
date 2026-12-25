@@ -33,7 +33,7 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | 64 KiB, 32 | +231 % | −76 % | −66 % |
 | a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
 | receive 1 MiB, 16 | +281 % | −76 % | −74 % |
-| 13 bytes over TLS, 64 | +74 % | −49 % | −39 % |
+| 13 bytes over TLS, 64 | +85 % | −48 % | −39 % |
 | HTTP/2, 16 connections of 16 streams | level | level | level |
 
 A connection that waits costs 6.9 KB of the process, against 10.7 KB.
@@ -59,7 +59,8 @@ By default a request begins on the thread of a ring, which serves other connecti
 - **Code that computes for long, or blocks without the runtime knowing** (`Thread.Sleep`, a synchronous call to a database):
   the connections of that ring wait, once, and new ones go to the other rings.
 
-After either, the ring hands its requests to the thread pool for a hundred times as long as its thread was kept.
+After either, the ring hands its requests to the thread pool for a hundred times as long as its thread was kept. Code that only keeps it for
+a few milliseconds once in a while (10 ms per second at most) stays on the ring.
 
 **One wait does not end**: a loop that only spins or sleeps (`SpinWait`, `Thread.Sleep`) until another piece of the *same request*,
 started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`.

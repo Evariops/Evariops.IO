@@ -66,10 +66,15 @@ second; without this it served none, for good if the request waited for somethin
 - Code that lives on the ring (`RingPool.Run`) never runs inside another's: it waits until the piece that blocks returns.
 
 What a ring cannot know of (`Thread.Sleep`, a system call of a driver, a computation) holds it. It times what it runs. A piece of code
-that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel), or that blocked as
-above, sends the code of all its connections to the thread pool for a hundred times as long. Whatever the application does, the
-other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a process, whose
-code is being compiled.
+that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel) is charged to its
+connections. They have 10 ms of credit, given back at a hundredth of the time that passes; past it, the code of all of them goes to the
+thread pool for a hundred times as long as what they owe. A piece that blocked as above sends it there at once. Whatever the
+application does, the other connections of a ring lose about a hundredth of its time to it. This also covers the first requests of a
+process, whose code is being compiled.
+
+The credit is for holds that are not the code's: an allocation that meets a garbage collection can stop its thread for 5 ms, and the host
+of a virtual machine takes a processor back for one. Without it, each of them sent every connection of the ring to the thread
+pool for up to half a second: 14 to 18 % of the time under a load that allocates.
 
 **On the thread pool a connection has its turn.** The ring receives while a thread of the pool answers: the next request of a
 near client is there before the thread has gone back, and is served next. Requests that block followed each other so on
@@ -186,9 +191,24 @@ the mean, all that `h2load` gives.
 | `Task.Delay(1)`, 256 | 62K · 4.0 ms · 6.1 ms · 13.8 µs | 62K (−1 %) | 4.0 ms (level) | 6.0 ms (−1 %) | 9.0 µs (−41 %) |
 | 100 µs of computing, 64 | 17K · 3.4 ms · 15 ms · 115 µs | 19K (+10 %) | 3.2 ms (−7 %) | 6.1 ms (−58 %) | 106 µs (−7 %) |
 | a connection per request, 64 | 40K · 1.2 ms · 5.2 ms · 38 µs | 74K (+72 %) | 464 µs (−61 %) | 2.6 ms (−51 %) | 24 µs (−36 %) |
-| TLS, 64 | 118K · 442 µs · 3.7 ms · 14.5 µs | 204K (+74 %) | 227 µs (−49 %) | 3.9 ms (−3 %) | 9.4 µs (−39 %) |
 | HTTP/2, 16 of 16 streams | 375K · 627 µs · 627 µs · 4.9 µs | 389K (+4 %) | 610 µs (−3 %) | 610 µs (−3 %) | 4.7 µs (−1 %) |
 | HTTP/2, 64 of 1 stream | 113K · 522 µs · 522 µs · 14.4 µs | 155K (+38 %) | 395 µs (−24 %) | 395 µs (−24 %) | 12.2 µs (−17 %) |
+
+**Without the pacing of BBR.** The table above was measured where TCP's congestion control is BBR, the default of that machine. BBR spaces
+what it sends with a timer, even through the loopback, and arming it is slow in a virtual machine: a file of 1 MiB takes the rings 308 µs
+of CPU with it, and 110 without. CUBIC, the default of Linux, has no such timer. The same machine with Reno, which has none
+either, seven rounds, after TLS stopped allocating for each read:
+
+| Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
+|---|---|---|---|---|---|
+| 13 bytes, 64 | 184K · 292 µs · 3.9 ms · 9.4 µs | 404K (+119 %) | 114 µs (−62 %) | 335 µs (−89 %) | 4.6 µs (−50 %) |
+| TLS, 64 | 113K · 477 µs · 4.0 ms · 14.5 µs | 219K (+85 %) | 244 µs (−48 %) | 593 µs (−83 %) | 8.9 µs (−39 %) |
+| 64 KiB, 32 | 44K · 636 µs · 5.0 ms · 35 µs | 133K (+205 %) | 201 µs (−70 %) | 339 µs (−93 %) | 14.3 µs (−61 %) |
+| 1 MiB, 16 | 5.7K · 2.6 ms · 6.1 ms · 333 µs | 9.8K (+72 %) | 1.6 ms (−40 %) | 3.2 ms (−47 %) | 202 µs (−39 %) |
+| 16 MiB, 4 | 244 · 15 ms · 32 ms · 7.6 ms | 516 (+114 %) | 6.9 ms (−52 %) | 16 ms (−50 %) | 3.7 ms (−51 %) |
+| file of 64 KiB, 32 | 27K · 1.0 ms · 5.6 ms · 62 µs | 126K (+371 %) | 232 µs (−77 %) | 980 µs (−81 %) | 15.6 µs (−75 %) |
+| file of 1 MiB, 16 | 2.7K · 5.4 ms · 15 ms · 698 µs | 12.8K (+377 %) | 757 µs (−85 %) | 1.7 ms (−88 %) | 110 µs (−84 %) |
+| receive 1 MiB, 16 | 3.3K · 4.5 ms · 11 ms · 578 µs | 9.1K (+186 %) | 1.6 ms (−64 %) | 2.9 ms (−75 %) | 218 µs (−62 %) |
 
 Two other ways to serve the same load, against the same sockets. *Tuned*: `UnsafePreferInlineScheduling`, completions
 inline and two epoll threads, the most Kestrel's sockets offer for short requests; code that blocks then stops the other
@@ -252,7 +272,7 @@ are there before the first request, and most of them are Kestrel's own.
 | `Task.Delay(1)`, 256 | 552 B, 697 B | 78, 92 µs | 188, 151 MB |
 | 100 µs of computing, 64 | 22 B, 15 B | 0, 0 µs | 193, 152 MB |
 | a connection per request, 64 | 10,810 B, 6,760 B | 761, 569 µs | 174, 156 MB |
-| TLS, 64 | 5 B, 100 B | 0, 9 µs | 189, 160 MB |
+| TLS, 64 (measured with the table without BBR) | 6 B, 4 B | 0, 3 µs | 81, 82 MB |
 | HTTP/2, 16 of 16 streams | 7 B, 7 B | 0, 0 µs | 189, 167 MB |
 | HTTP/2, 64 of 1 stream | 83 B, 89 B | 4, 13 µs | 198, 181 MB |
 
@@ -296,7 +316,7 @@ of the last.
 +76 %; 1 MiB +11 %; a file of 4 KiB +200 %; receiving 4 KiB +179 %; `Task.Yield` +88 %; TLS +78 %; a connection per request +36 %; 100 µs of
 computing +10 %.
 
-These figures come from a virtual machine (4 processors of a Xeon at 2.3 GHz, kernel 6.18), the server on two of them and the
+Except where Reno is named, all this was measured with BBR. These figures come from a virtual machine (4 processors of a Xeon at 2.3 GHz, kernel 6.18), the server on two of them and the
 load on the two others, through the loopback: they measure the software, without a network card, its interrupts or its
 distance. The server is saturated in most rows: its latency is then the inverse of its throughput. Differences below 10 % come and
 go from one run to the next, more for a p99. Nothing was measured on arm64, nor on a machine of many processors.
@@ -304,8 +324,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 ## Where it does not win
 
 - **HTTP/2 with many streams on few connections**: level. The work is in Kestrel's streams, on the thread pool.
-- **Large responses of 1 MiB from memory** gain the least of all sizes, 28 %. Their p99 comes from a few requests and says little: 63 % above in
-  this campaign, level or below in five runs made after it, where the median and the p90 were 10 to 30 % lower each time.
+- **Large responses of 1 MiB from memory** gain the least of all sizes: 28 % with BBR, 72 % without. What is left is copies of memory, which
+  both do.
 - **Code that computes** (100 µs per request) gains what the transport cost: 10 %.
 - **A timer, or a server that is waited for**: the wait decides the rate. What is gained is CPU: 41 % less with `Task.Delay(1)`.
 - **Memory while serving**: up to 26 MB more, the buffers the rings lend (16 MiB per ring at most, kept once allocated); less in most rows.
