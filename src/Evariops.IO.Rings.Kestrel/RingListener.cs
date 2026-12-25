@@ -344,7 +344,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             object? state = _state;
             _continuation = null;
             _state = null;
-            _ring.RunStreamCode(continuation, state);
+            _ring.RunStreamCode(continuation, state, null, request: false);
             return;
         }
 

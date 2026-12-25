@@ -12,7 +12,8 @@ internal sealed partial class RingThread
     {
         public Delegate Code; // Action<object?> or SendOrPostCallback
         public object? State;
-        public bool Request;  // it runs with the ring's request context; the server's own code runs without any
+        public RingRequestContext? Context; // of the connection it serves, if known
+        public bool Request;                // it runs with that context, or the ring's; the server's own code runs without any
 
         public readonly void Run()
         {
@@ -26,14 +27,18 @@ internal sealed partial class RingThread
     private DueCode[] _due = []; // circular, a power of two long
     private int _dueFirst, _dueCount;
     private RingRequestContext? _requestContext;
+    private RingRequestContext? _serving; // of the piece of code that runs now
 
-    /// <summary>Ring thread: the context of the requests this ring serves.</summary>
-    internal RingRequestContext RequestContext => _requestContext ??= new RingRequestContext(this);
+    /// <summary>Ring thread: the context of a request that is served here, when its connection is not known.</summary>
+    internal RingRequestContext RequestContext => _requestContext ??= new RingRequestContext(this, ofConnection: false);
+
+    /// <summary>Ring thread: the context of the connection whose code runs now, if known. That code may go on with the request of another.</summary>
+    internal RingRequestContext? Serving => _serving;
 
     /// <summary>Ring thread: <paramref name="code"/> runs here once the batch at hand is handled; on the thread pool if the ring takes no code by then.</summary>
-    internal void RunSoon(Delegate code, object? state, bool request)
+    internal void RunSoon(Delegate code, object? state, RingRequestContext? context, bool request)
     {
-        var due = new DueCode { Code = code, State = state, Request = request };
+        var due = new DueCode { Code = code, State = state, Context = context, Request = request };
         if (_blocked)
         {
             RunOnPool(due);
@@ -63,6 +68,20 @@ internal sealed partial class RingThread
         return due;
     }
 
+    private DueCode TakeLastDue()
+    {
+        ref DueCode place = ref _due[(_dueFirst + --_dueCount) & (_due.Length - 1)];
+        DueCode due = place;
+        place = default;
+        return due;
+    }
+
+    // What a piece of code makes due by itself is most often its own rest: the layers of an await, one after the other. It runs right
+    // after it, up to this many times. Behind the pieces of all the other connections, each layer of each of them was under way
+    // at once: .NET keeps one or two of the objects they wait with for the next, and made the rest anew (WebSockets, 64 connections:
+    // 685 bytes per message and not 117, and 25 % fewer messages).
+    private const int MostFollowing = 8;
+
     private static void RunOnPool(DueCode due) => ThreadPool.UnsafeQueueUserWorkItem(
         static d =>
         {
@@ -73,8 +92,8 @@ internal sealed partial class RingThread
         due, preferLocal: false);
 
     /// <summary>
-    /// Runs what was due so far; false when nothing was. What it makes due in turn waits for the next time: code that
-    /// yields in a loop does not keep the ring from its completions.
+    /// Runs what was due so far, each piece with what follows from it (<see cref="MostFollowing"/>); false when nothing was. What
+    /// it makes due beyond that waits for the next time: code that yields in a loop does not keep the ring from its completions.
     /// </summary>
     private bool RunDue()
     {
@@ -83,21 +102,30 @@ internal sealed partial class RingThread
         for (int count = _dueCount; count > 0 && _dueCount > 0; count--)
         {
             DueCode due = TakeDue();
-            if (!TakesStreamCode)
+            for (int follows = MostFollowing; ; follows--)
             {
-                RunOnPool(due); // the one before it held the ring
-                continue;
-            }
+                if (!TakesStreamCode)
+                {
+                    RunOnPool(due); // the one before it held the ring
+                    break;
+                }
 
-            _qualifiedHold = _blockedFor = 0;
-            long since = EnterCode(due.State);
-            SynchronizationContext.SetSynchronizationContext(due.Request ? RequestContext : null);
-            due.Run();
-            LeaveCode(since);
-            if (_qualifiedHold + _blockedFor > 0)
-                ChargeStreamCode();
+                int others = _dueCount;
+                _qualifiedHold = _blockedFor = 0;
+                long since = EnterCode(due.State);
+                _serving = due.Context;
+                SynchronizationContext.SetSynchronizationContext(due.Request ? due.Context ?? RequestContext : null);
+                due.Run();
+                LeaveCode(since);
+                if (_qualifiedHold + _blockedFor > 0)
+                    ChargeStreamCode();
+                if (follows == 0 || _dueCount != others + 1)
+                    break;
+                due = TakeLastDue();
+            }
         }
 
+        _serving = null; // a connection that is over would live on here
         SynchronizationContext.SetSynchronizationContext(_context);
         return true;
     }

@@ -58,6 +58,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private Action<object?>? _continuation;
     private object? _state;
     private ExecutionContext? _context;
+    private RingWaiter _waiter;         // who the reader is
     private CancellationToken _token;
     private CancellationTokenRegistration _registration;
     private Wait? _wait;                // the mark of a read whose token can be cancelled
@@ -142,13 +143,13 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     /// <summary>Whoever took the reader's mark: the reader goes on, on the ring when it can.</summary>
     private void Resume()
     {
-        if (_context is null && connection.ServesOnRing && ring.IsCurrent && ring.TakesStreamCode)
+        if (_context is null && connection.ServesOnRing && ring.IsCurrent && ring.TakesStreamCode && connection.Requests.Resumes(_waiter == RingWaiter.Request))
         {
             Action<object?> continuation = _continuation!;
             object? state = _state;
             _continuation = null;
             _state = null;
-            ring.RunStreamCode(continuation, state);
+            ring.RunStreamCode(continuation, state, connection.Requests, request: _waiter == RingWaiter.LostRequest);
             return;
         }
 
@@ -267,6 +268,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         _state = state;
         _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
         _continuation = continuation;
+        _waiter = connection.Waiter;
         Wait wait = s_waiting;
         if (_token.CanBeCanceled)
         {

@@ -15,6 +15,26 @@ using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Kestrel;
 
+/// <summary>Who waits for a connection, to read from it or to write to it.</summary>
+internal enum RingWaiter : byte
+{
+    /// <summary>The server, between two requests: its code runs without a context.</summary>
+    Server,
+
+    /// <summary>
+    /// A request, or a call it makes, on the ring. The code of .NET and of the server that waits for it may be without a context there: the
+    /// application's, behind it, comes back with its own.
+    /// </summary>
+    Request,
+
+    /// <summary>
+    /// One that left the ring and its context. It is given one if it goes on on the ring, which it would otherwise hold for good, should
+    /// it block there on something that the ring is to receive. Only then: where there is a context, .NET hands an await that has none
+    /// to the thread pool (calls to another server: 5 % fewer, and a p99 of 3.4 ms and not 2).
+    /// </summary>
+    LostRequest,
+}
+
 /// <summary>
 /// One of Kestrel's connections, or one that a request makes (<see cref="RingDial"/>), on a code ring for life. The ring receives into its buffers for as long as the reader
 /// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
@@ -75,6 +95,19 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
     public bool ServesOnRing { get; }
+
+    private RingRequestContext? _requests;
+
+    /// <summary>
+    /// Where the code of its requests runs (<see cref="RingRequests"/>): made when it is first asked for, by whoever serves the
+    /// connection then. One that a request made carries what that request waits for: its ring asks.
+    /// </summary>
+    internal RingRequestContext Requests => _requests ??= _listener is null ? _ring.RequestContext : new RingRequestContext(_ring, ofConnection: true);
+
+    /// <summary>Who is about to wait for the connection, on this thread.</summary>
+    internal RingWaiter Waiter =>
+        _listener is not null && !(_requests is { } requests && requests.IsServing()) ? RingWaiter.Server
+        : _ring.IsCurrent || SynchronizationContext.Current is RingRequestContext ? RingWaiter.Request : RingWaiter.LostRequest;
 
     // ---- What Kestrel sees --------------------------------------------------------------------------------
 

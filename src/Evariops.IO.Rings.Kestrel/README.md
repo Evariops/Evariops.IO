@@ -30,6 +30,8 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | 13 bytes, 64 | +182 % | −68 % | −59 % |
 | 13 bytes after an `await` that suspends, 64 | +100 % | −56 % | −44 % |
 | JSON, 256 | +110 % | −50 % | −51 % |
+| 50 small pieces, each flushed, 64 | +66 % | −39 % | −37 % |
+| the same, each from the thread pool, 64 | level | −10 % | level |
 | 64 KiB, 32 | +231 % | −76 % | −66 % |
 | a file of 64 KiB, 32 | +303 % | −74 % | −74 % |
 | receive 1 MiB, 16 | +281 % | −76 % | −74 % |
@@ -37,7 +39,7 @@ Against Kestrel's sockets with their defaults, on two processors (.NET 11, Linux
 | 1 MiB over TLS, 16 | +105 % | −56 % | −51 % |
 | HTTP/2, 16 connections of 16 streams | level | level | level |
 
-A connection that waits costs 6.9 KB of the process, against 10.7 KB.
+A connection that waits costs 7 KB of the process, against 10.7 KB.
 [docs/rings/kestrel.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/kestrel.md) has every scenario, the
 sockets tuned for this load, where the rings do not win, how they work, and how to measure them on your machine.
 
@@ -51,8 +53,9 @@ costs is then a small part of it. HTTP/3 is not concerned: it does not go throug
 
 ## Your code on a ring
 
-By default a request begins on the thread of a ring, which serves other connections too, and comes back there after each
-`await`. Write it as for any ASP.NET Core application. What the ring does with code that keeps its thread:
+By default a request begins on the thread of a ring, which serves other connections too, and comes back there after what it
+awaits. One that other threads resume again and again (events, the tokens of a model) stays on the thread pool, and the next ones of
+its connection begin there. Write it as for any ASP.NET Core application. What the ring does with code that keeps its thread:
 
 - **Code that waits for a lock or a task** (`.Result`, `.Wait()`, a contended `lock`, a `SemaphoreSlim`): the ring goes on serving
   the others from inside the wait, and what the request waits for runs elsewhere. Blocking on an async method ends, as in any
@@ -146,7 +149,7 @@ Three things that this transport does not decide, and that pay with it:
 | `RingTransportOptions` | Default | |
 |---|---|---|
 | `Pool` | `RingPool.Shared` | The pool whose rings carry the connections. Share it with the files a request reads. |
-| `ResumeOnThreadPool` | `false` | Whether requests always begin on the thread pool, rather than on the ring. |
+| `ResumeOnThreadPool` | `false` | Whether requests always begin on the thread pool, rather than on the ring where that is faster. |
 | `MaxReadBufferSize` | 1 MiB | Received and not read yet by the application: past it, the connection stops receiving. |
 | `MaxWriteBufferSize` | 64 KiB | Written and not sent yet: past it, `FlushAsync` waits. |
 | `Backlog` | 512 | Connections the kernel keeps until they are accepted. |

@@ -146,6 +146,38 @@ app.Run(async context =>
                 return;
             }
 
+            // Pieces of 200 bytes, each flushed. Of /events/, each comes from the thread pool; of /ticks/, after a millisecond
+            if ((path.StartsWith("/stream/", StringComparison.Ordinal) || path.StartsWith("/events/", StringComparison.Ordinal) || path.StartsWith("/ticks/", StringComparison.Ordinal))
+                && int.TryParse(path.AsSpan(path.LastIndexOf('/') + 1), CultureInfo.InvariantCulture, out int pieces))
+            {
+                for (int i = 0; i < pieces; i++)
+                {
+                    if (path[1] == 'e')
+                        await Task.Run(static () => { });
+                    else if (path[1] == 't')
+                        await Task.Delay(1);
+                    await response.Body.WriteAsync(large.AsMemory(i * 200, 200));
+                    await response.Body.FlushAsync();
+                }
+
+                return;
+            }
+
+            // Pieces of work on the thread pool that the request awaits, one after the other: N of them, or five for N requests in a hundred
+            if (path.StartsWith("/hops/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(6), CultureInfo.InvariantCulture, out int hops))
+            {
+                for (int i = 0; i < hops; i++)
+                    await Task.Run(static () => { });
+                break;
+            }
+
+            if (path.StartsWith("/mix/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(5), CultureInfo.InvariantCulture, out int percent))
+            {
+                for (int i = 0, count = Random.Shared.Next(100) < percent ? 5 : 0; i < count; i++)
+                    await Task.Run(static () => { });
+                break;
+            }
+
             if (path.StartsWith("/file/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(6), CultureInfo.InvariantCulture, out int length) && length <= 1 << 20)
             {
                 response.ContentLength = length;
@@ -164,13 +196,15 @@ app.Run(async context =>
 app.Run();
 return 0;
 
-// /ws/echo answers each message to who sent it, /ws/room passes it on to everyone who is there, one after the other
+// /ws/echo answers each message to who sent it, /ws/hops after three pieces of work on the thread pool, /ws/room passes it on to
+// everyone who is there, one after the other
 async Task Converse(HttpContext context)
 {
     using WebSocket mine = await context.WebSockets.AcceptWebSocketAsync();
     bool room = context.Request.Path.Value == "/ws/room";
     if (room)
         members[mine] = true;
+    bool leaves = context.Request.Path.Value == "/ws/hops";
     byte[] message = new byte[4096];
     try
     {
@@ -179,6 +213,8 @@ async Task Converse(HttpContext context)
             ValueWebSocketReceiveResult received = await mine.ReceiveAsync(message.AsMemory(), CancellationToken.None);
             if (received.MessageType == WebSocketMessageType.Close)
                 return;
+            for (int i = 0; leaves && i < 3; i++)
+                await Task.Run(static () => { });
             ReadOnlyMemory<byte> bytes = message.AsMemory(0, received.Count);
             if (!room)
             {

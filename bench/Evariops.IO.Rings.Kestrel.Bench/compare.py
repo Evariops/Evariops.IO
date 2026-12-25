@@ -32,6 +32,10 @@ SCENARIOS = {
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
     'tls4k': ('/bytes/4096', 64, 2, 'tls'), 'tls16k': ('/bytes/16384', 64, 2, 'tls'), 'tls64k': ('/bytes/65536', 32, 2, 'tls'), 'tls1m': ('/bytes/1048576', 16, 2, 'tls'),
     'tlsup1m': ('/upload', 16, 2, 'tls post 1048576'), 'h2tls': ('/plaintext', 16, 16, 'tls h2'), 'h2tls64k': ('/bytes/65536', 8, 8, 'tls h2'), 'h2tls1m': ('/bytes/1048576', 8, 2, 'tls h2'),
+    'stream50': ('/stream/50', 64, 2, ''), 'events50': ('/events/50', 64, 2, ''), 'ticks256': ('/ticks/20', 256, 2, ''), 'h2stream50': ('/stream/50', 16, 4, 'h2'), 'h2events50': ('/events/50', 16, 4, 'h2'),
+    'hops1': ('/hops/1', 64, 2, ''), 'hops5': ('/hops/5', 64, 2, ''), 'mix5': ('/mix/5', 64, 2, ''), 'wshops64': ('/ws/hops', 64, 2, 'ws echo'),
+    'tlsclose': ('/plaintext', 64, 2, 'tls close'),
+    'h2up1k': ('/upload', 16, 16, 'h2 post 1024'), 'h2up64k': ('/upload', 8, 8, 'h2 post 65536'), 'h2up1m': ('/upload', 8, 2, 'h2 post 1048576'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
     'ws64': ('/ws/echo', 64, 2, 'ws echo'), 'room20': ('/ws/room', 20, 1, 'ws room'), 'room50': ('/ws/room', 50, 1, 'ws room'),
     'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
@@ -86,10 +90,14 @@ def load(server, scenario, seconds, args, scripts):
     path, connections, threads, extra = SCENARIOS[scenario]
     client = ['taskset', '-c', args.client_cpus]
     tls, extra = extra.startswith('tls'), extra.removeprefix('tls').lstrip()
-    base = f'https://127.0.0.1:{server.port + 2}' if tls else f'http://127.0.0.1:{server.port + (extra == "h2")}'
-    if extra == 'h2':
-        out = subprocess.run(client + ['h2load', '-D', str(seconds), '-c', str(connections), '-m', str(threads), '-t', '2', base + path],
-                             capture_output=True, text=True).stdout
+    h2 = extra.startswith('h2')
+    base = f'https://127.0.0.1:{server.port + 2}' if tls else f'http://127.0.0.1:{server.port + h2}'
+    if h2:
+        with tempfile.NamedTemporaryFile() as body:
+            body.write(b'x' * int(extra[8:] or 0))
+            body.flush()
+            out = subprocess.run(client + ['h2load', '-D', str(seconds), '-c', str(connections), '-m', str(threads), '-t', '2', base + path] + ['-d', body.name] * (extra != 'h2'),
+                                 capture_output=True, text=True).stdout
         requests, elapsed = int(re.search(r'(\d+) succeeded', out)[1]), microseconds(re.search(r'finished in ([\d.]+\w+)', out)[1]) / 1e6
         middle = high = microseconds(re.search(r'time for request:\s+\S+\s+\S+\s+(\S+)', out)[1])  # its mean: h2load gives no percentile
         failed = int(re.search(r'(\d+) failed', out)[1])

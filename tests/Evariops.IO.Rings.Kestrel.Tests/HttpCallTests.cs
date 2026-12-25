@@ -106,6 +106,58 @@ public class HttpCallTests
         Assert.InRange(elsewhere, 0, 25); // the first calls: their code is compiled on the ring, which then takes none for a while
     }
 
+    /// <summary>A body that the application writes itself, from the thread pool, and that says where it goes on.</summary>
+    private sealed class Written(Action goesOn) : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            SynchronizationContext.SetSynchronizationContext(null); // as ConfigureAwait(false) does
+            await new RequestTests.FromElsewhere();
+            for (int i = 0; i < 64; i++)
+            {
+                await stream.WriteAsync(new byte[1 << 18]).ConfigureAwait(false);
+                goesOn();
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 64 << 18;
+            return true;
+        }
+    }
+
+    // The application's code that writes to a slow server went on where there was room again: on the ring, which nobody told when it
+    // blocked there. It waited for itself, for good
+    [RingsFact]
+    public async Task What_writes_the_body_of_a_call_is_not_on_the_ring_without_a_context()
+    {
+        int untold = 0;
+        await using Gateway gateway = await Gateway.Start(
+            async context =>
+            {
+                await Task.Delay(50); // the one that writes waits
+                await context.Request.Body.CopyToAsync(Stream.Null);
+            },
+            async (http, context) =>
+            {
+                using var body = new Written(() =>
+                {
+                    if (RingThread.Current is not null && SynchronizationContext.Current is not RingRequestContext)
+                        Interlocked.Increment(ref untold);
+                });
+                using HttpResponseMessage answer = await http.PostAsync("/", body);
+                await context.Response.WriteAsync($"{(int)answer.StatusCode}");
+            }, listen: l => l.KestrelServerOptions.Limits.MaxRequestBodySize = null);
+        for (int i = 0; i < 5; i++)
+        {
+            await gateway.OnRing();
+            Assert.Equal("200", Text(await gateway.Ask()));
+        }
+
+        Assert.Equal(0, untold);
+    }
+
     // From the thread pool, or where the code may block without the ring's knowledge, a call goes over a ring apart: the one that
     // serves the request would have to be woken for it, or could wait for itself
     [RingsTheory]
