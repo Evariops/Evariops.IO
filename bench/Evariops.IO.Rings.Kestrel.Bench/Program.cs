@@ -61,7 +61,7 @@ new Random(1).NextBytes(large);
 string file = Path.Combine(AppContext.BaseDirectory, $"sent-{port}.bin");
 File.WriteAllBytes(file, large.AsSpan(0, 1 << 20));
 if (transport.StartsWith("rings", StringComparison.Ordinal))
-    app.UseWhen(context => context.Request.Path.Value!.StartsWith("/file/", StringComparison.Ordinal), files => files.UseRingFiles());
+    app.UseWhen(context => context.Request.Path.Value is { } path && (path.StartsWith("/file/", StringComparison.Ordinal) || path.StartsWith("/bytes/", StringComparison.Ordinal)), large => large.UseRingFiles());
 
 // A gateway: what it is asked under /call/ it asks of the server BACKEND names
 using var http = new HttpClient(transport is "sockets" or "inline" ? new SocketsHttpHandler() : new RingHttpHandler());
@@ -129,6 +129,13 @@ app.Run(async context =>
                 response.StatusCode = (int)answer.StatusCode;
                 response.ContentLength = answer.Content.Headers.ContentLength;
                 await answer.Content.CopyToAsync(response.Body);
+                return;
+            }
+
+            if (path.StartsWith("/send/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(6), CultureInfo.InvariantCulture, out int sent) && sent <= large.Length)
+            {
+                using HttpResponseMessage answer = await http.PostAsync("/drain", new ReadOnlyMemoryContent(large.AsMemory(0, sent)));
+                response.StatusCode = (int)answer.StatusCode;
                 return;
             }
 

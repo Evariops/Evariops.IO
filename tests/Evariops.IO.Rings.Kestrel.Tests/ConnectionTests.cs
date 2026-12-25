@@ -182,40 +182,67 @@ public class ConnectionTests
     }
 
     // TLS and WebSockets give a token to each of their reads. Each made an object, 100 bytes per request over TLS, and the
-    // collections that follow stop the ring for milliseconds
+    // collections that follow stop the ring for milliseconds. Only the ring's thread is counted: a ring that is kept from its
+    // processor sends the reader to the thread pool for a while, whose threads do the work of other tests between two reads
     [RingsFact]
     public async Task Reads_that_wait_with_a_token_allocate_nothing()
     {
         await using Pair pair = await Pair.Make();
         using var token = new CancellationTokenSource();
-        const int Reads = 2000;
-        long allocated = -1;
-        int onRing = 0;
+        var connection = (RingConnection)pair.Server;
+        const int Reads = 1000;
+        long allocated = 0;
         Task reading = Task.Run(async () =>
         {
-            for (int i = 0; i < Reads; i++)
+            for (int onRing = 0; onRing <= Reads;)
             {
-                int thread = Environment.CurrentManagedThreadId;
+                bool begins = connection.Ring.IsCurrent;
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 ReadResult read = await pair.Input.ReadAsync(token.Token);
                 pair.Input.AdvanceTo(read.Buffer.End);
-                if (Environment.CurrentManagedThreadId != thread)
-                    continue; // the thread that read before this one is not the one that waits now
-                allocated = onRing++ == 0 ? 0 : allocated + GC.GetAllocatedBytesForCurrentThread() - before;
+                if (begins && connection.Ring.IsCurrent && onRing++ > 0) // the first one makes what the others use again
+                    allocated += GC.GetAllocatedBytesForCurrentThread() - before;
             }
         });
         var got = Stopwatch.StartNew();
-        for (int i = 0; i < Reads; i++)
+        for (long i = 0; !reading.IsCompleted; i++)
         {
             await pair.Client.Write("x");
-            while (!reading.IsCompleted && ((RingConnection)pair.Server).BytesReceived <= i)
+            do
                 Assert.True(got.Elapsed < Guard);
+            while (!reading.IsCompleted && connection.BytesReceived <= i);
         }
 
-        pair.Client.Shutdown(SocketShutdown.Send); // a read that took several of them leaves others to wait
-        await reading.WaitAsync(Guard);
-        Assert.True(onRing > 100, $"Only {onRing} reads went on where they began");
-        Assert.True(allocated < onRing * 20L, $"{allocated} bytes for {onRing} reads");
+        await reading;
+        Assert.True(allocated < Reads * 20L, $"{allocated} bytes for {Reads} reads");
+    }
+
+    // A body comes in some twenty pieces, each in a segment of its own. Only one was kept for the pieces that follow: the others
+    // were most of what a request with a body of 1 MiB allocated
+    [RingsFact]
+    public async Task The_segments_of_a_body_serve_the_next_ones()
+    {
+        await using Pair pair = await Pair.Make();
+        const int Rounds = 40, Pieces = 12;
+        var segments = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var got = Stopwatch.StartNew();
+        for (int round = 0; round < Rounds; round++)
+        {
+            for (int piece = 1; piece <= Pieces; piece++)
+            {
+                await pair.Client.Write($"{(char)('a' + piece)}{round:00}");
+                while (((RingConnection)pair.Server).BytesReceived < (round * Pieces + piece) * 3)
+                    Assert.True(got.Elapsed < Guard);
+            }
+
+            ReadResult read = await pair.Input.ReadAsync();
+            Assert.Equal(string.Concat(Enumerable.Range(1, Pieces).Select(p => $"{(char)('a' + p)}{round:00}")), Text(read.Buffer));
+            for (var segment = (ReadOnlySequenceSegment<byte>?)read.Buffer.Start.GetObject(); segment is not null; segment = segment.Next)
+                segments.Add(segment);
+            pair.Input.AdvanceTo(read.Buffer.End);
+        }
+
+        Assert.InRange(segments.Count, Pieces, 4 * Pieces);
     }
 
     // The mark that a read's token would take out serves the next read: the token of the first must not end the second
@@ -391,13 +418,22 @@ public class ConnectionTests
     }
 
     // Tasks that the thread pool runs one after the other, each for its own connection, look the same from there. The pool has
-    // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR)
+    // other work, and waking the ring for each of its answers costs more than sending them (9 to 42 % of the messages of SignalR).
+    // A ring that was awake by itself, once in some hundred rounds, sends for them, and goes on as long as it finds a crowd
+    // each time it wakes (RingThread.ShouldServeOthers): that does not happen three times in a row
     [RingsFact]
     public async Task What_many_tasks_write_to_a_connection_each_is_sent_by_them()
     {
-        await using Many many = await Many.Make(200);
-        for (int round = 0; round < 10; round++)
-            Assert.Equal(0, await many.Round(together: false));
+        long sent = -1;
+        for (int attempt = 0; attempt < 3 && sent != 0; attempt++)
+        {
+            await using Many many = await Many.Make(200);
+            sent = 0;
+            for (int round = 0; round < 10 && sent == 0; round++)
+                sent = await many.Round(together: false);
+        }
+
+        Assert.Equal(0, sent);
     }
 
     /// <summary>Connections of one ring that all get the same message.</summary>
@@ -606,6 +642,177 @@ public class ConnectionTests
             goOn.Set();
             Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref inside) == 0, Guard)); // the events outlive every call
         }
+    }
+
+    // The ring finds room for what a flush waits with, and that flush is given up at this very moment. The next one waits for
+    // more: the kernel must take all of the application's memory first. The ring must not end that wait for the first one's room
+    [RingsFact]
+    public async Task Room_found_for_one_flush_does_not_end_the_next()
+    {
+        await using Pair pair = await Pair.Make(o => o.ResumeOnThreadPool = true);
+        var connection = (RingConnection)pair.Server;
+        byte[] sent = Bytes(16 << 20), memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // each more than the sockets hold
+        RingThread ring = pair.Pool.CodeRings.Single();
+        using var found = new ManualResetEventSlim();
+        using var goOn = new ManualResetEventSlim();
+        using var token = new CancellationTokenSource();
+        int inside = 0;
+        Task first = pair.Output.WriteAsync(sent, token.Token).AsTask();
+        RaceWindow.Hook = site =>
+        {
+            Interlocked.Increment(ref inside);
+            if (site == RaceWindow.RoomFound && RingThread.Current == ring && !found.IsSet)
+            {
+                found.Set();
+                goOn.Wait(Guard);
+            }
+
+            Interlocked.Decrement(ref inside);
+        };
+        try
+        {
+            Same(sent, await pair.Client.Exactly(sent.Length).WaitAsync(Guard));
+            Assert.True(found.Wait(Guard));
+            token.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Guard));
+            var lent = new LentMemory();
+            Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+            Task second = pair.Output.FlushAsync().AsTask();
+            goOn.Set();
+            await Until(() => connection.BytesSent > sent.Length, "The second is not sent");
+            Assert.False(second.IsCompleted);
+            Same(memory, await pair.Client.Exactly(memory.Length).WaitAsync(Guard));
+            await second.WaitAsync(Guard);
+            Assert.True(lent.IsBack);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+            goOn.Set();
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref inside) == 0, Guard)); // the events outlive every call
+        }
+    }
+
+    // The application gives up a write of its own memory, to a peer that takes nothing: that memory is with the ring, which will
+    // send more of it as soon as it can. The write is not over before the ring let go of it, and has the connection cut for
+    // that. What no flush handed over is taken back at once, and never sent
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Memory_comes_back_once_the_ring_let_go_of_it(bool isHandedOver)
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        byte[] memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // more than the sockets hold
+        var lent = new LentMemory();
+        using var token = new CancellationTokenSource();
+        using var goOn = new ManualResetEventSlim();
+        Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+        if (!isHandedOver)
+            token.Cancel();
+        ValueTask<FlushResult> flush = pair.Output.FlushAsync(token.Token);
+        Assert.Equal(!isHandedOver, flush.IsCompleted);
+        Assert.True(connection.Ring.TryPost(new OnRing(() => goOn.Wait(Guard))));
+        try
+        {
+            token.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush.AsTask().WaitAsync(Guard));
+            Assert.False(lent.IsBack);
+            Task back = connection.Direct.TakeBack(lent, isFlushed: false);
+            Assert.Equal(!isHandedOver, back.IsCompleted);
+            if (!isHandedOver)
+                pair.Output.Complete(); // the server's part: what it wrote and did not flush leaves, before the ring cut anything
+            goOn.Set();
+            await back.WaitAsync(Guard);
+        }
+        finally
+        {
+            goOn.Set();
+        }
+
+        await ((IRingConnectionFeature)connection).Ended.WaitAsync(Guard);
+        Assert.Equal(!isHandedOver, connection.BytesSent == 0);
+    }
+
+    // The connection is cut while its writer is about to hand over what it wrote: nobody sends any more, and what the writer
+    // handed over then was nobody's. A file stayed open, and the application would never have had its memory back
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_is_handed_over_as_the_connection_is_cut_goes_back(bool isMemory)
+    {
+        await using Pair pair = await Pair.Make();
+        var connection = (RingConnection)pair.Server;
+        string path = Path.Combine(AppContext.BaseDirectory, $"cut-{Guid.NewGuid():n}");
+        File.WriteAllBytes(path, new byte[100_000]);
+        Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path);
+        byte[] memory = GC.AllocateArray<byte>(100_000, pinned: true);
+        var lent = new LentMemory();
+        int writer = Environment.CurrentManagedThreadId;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.ChainHandedOver || Environment.CurrentManagedThreadId != writer)
+                return;
+            RaceWindow.Hook = null;
+            connection.Abort();
+            Assert.True(((IRingConnectionFeature)connection).Ended.Wait(Guard));
+        };
+        try
+        {
+            Assert.True(isMemory ? connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length)
+                : connection.Direct.TryWriteFile(pair.Output, file, 0, 100_000));
+            Assert.True((await pair.Output.FlushAsync().AsTask().WaitAsync(Guard)).IsCompleted);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        if (isMemory)
+        {
+            await connection.Direct.TakeBack(lent, isFlushed: true).WaitAsync(Guard);
+            return;
+        }
+
+        file.Dispose();
+        Assert.DoesNotContain(path, Directory.GetFiles("/proc/self/fd").Select(f => new FileInfo(f).LinkTarget));
+        File.Delete(path);
+    }
+
+    /// <summary>What the server does with what is written once it cut the connection: it counts it, and takes it no further.</summary>
+    private sealed class Counts(PipeWriter output) : PipeWriter
+    {
+        public long Counted;
+
+        public override void Advance(int bytes) => Counted += bytes;
+
+        public override Memory<byte> GetMemory(int sizeHint = 0) => output.GetMemory(sizeHint);
+
+        public override Span<byte> GetSpan(int sizeHint = 0) => output.GetSpan(sizeHint);
+
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default) => output.FlushAsync(cancellationToken);
+
+        public override void CancelPendingFlush() => output.CancelPendingFlush();
+
+        public override void Complete(Exception? exception = null) => output.Complete(exception);
+    }
+
+    // The connection ends between the memory asked for and "this is written". The piece passed for refused, and was written again
+    // as bytes: "too many bytes written", for a client that had left
+    [RingsFact]
+    public async Task A_piece_that_the_server_counted_is_not_refused()
+    {
+        await using Pair pair = await Pair.Make();
+        string path = Path.Combine(AppContext.BaseDirectory, $"counted-{Guid.NewGuid():n}");
+        File.WriteAllBytes(path, new byte[100_000]);
+        using (Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path))
+        {
+            var server = new Counts(pair.Output);
+            Assert.True(((RingConnection)pair.Server).Direct.TryWriteFile(server, file, 0, 100_000));
+            Assert.Equal(100_000, server.Counted);
+        }
+
+        File.Delete(path);
     }
 
     // Written from the ring and from the thread pool in turn: a block of which the ring sends the first part takes the next

@@ -81,7 +81,9 @@ internal sealed class RingStream(RingConnection connection) : Stream
         Enter(ref _writer, "writes");
         try
         {
-            FlushResult flushed = await _output.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            FlushResult flushed = buffer.Length >= RingOutput.WorthLending
+                ? (await connection.Direct.WriteLent(_output, buffer, cancellationToken).ConfigureAwait(false))!.Value
+                : await _output.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
             if (flushed.IsCompleted)
                 throw new IOException(connection.Reason?.Message ?? "The connection ended.", connection.Reason);
         }
