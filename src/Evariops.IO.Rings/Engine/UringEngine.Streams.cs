@@ -50,11 +50,15 @@ internal sealed partial class UringEngine
     public bool AcceptAlways(int fd, int stream) =>
         PrepStream(IORING_OP_ACCEPT, fd, 0, 0, SOCK_CLOEXEC, StreamData(stream, StreamOp.Accept), IORING_ACCEPT_MULTISHOT);
 
+    /// <summary>One completion, once the socket is connected or cannot be: <paramref name="address"/>, a sockaddr, comes from <see cref="Scratch"/>.</summary>
+    public bool Connect(int fd, int stream, nint address, int length) =>
+        PrepStream(IORING_OP_CONNECT, fd, (ulong)address, 0, 0, StreamData(stream, StreamOp.Connect), offset: (ulong)length);
+
     /// <summary>Asks the kernel to end an operation, whose completion then comes; nothing if it holds it no more.</summary>
     public bool Cancel(int stream, StreamOp op) => PrepStream(IORING_OP_ASYNC_CANCEL, -1, StreamData(stream, op), 0, 0, EngineCancelUserData);
 
     /// <summary>Fills one entry; false when the kernel takes nothing more (it is out of memory).</summary>
-    private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0)
+    private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0, ulong offset = 0)
     {
         if (_sqLocalTail - Volatile.Read(ref *_sqHead) >= _sqEntries)
         {
@@ -64,7 +68,7 @@ internal sealed partial class UringEngine
         }
 
         uint slot = _sqLocalTail & _sqMask;
-        Prep(opcode, fd, address, length, 0, opFlags, userData, 0, sqeFlags); // the buffers' group is 0, the only one
+        Prep(opcode, fd, address, length, offset, opFlags, userData, 0, sqeFlags); // the buffers' group is 0, the only one
         _sqes[slot].ioprio = modifiers;
         _unsubmitted++;
         return true;
@@ -77,7 +81,7 @@ internal sealed partial class UringEngine
     private int _scratchUsed;
 
     /// <summary>
-    /// Memory for the header and the vectors of a message: the kernel copies them as it takes the entry
+    /// Memory for the header and the vectors of a message, or for an address: the kernel copies them as it takes the entry
     /// (IORING_FEAT_SUBMIT_STABLE), so all of it is free again once nothing waits to be submitted. 0: none is left, the
     /// kernel takes no entry.
     /// </summary>

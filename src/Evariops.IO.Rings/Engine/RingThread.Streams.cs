@@ -12,10 +12,11 @@ internal enum StreamOp
     Room,
     Bytes,
     Accept,
+    Connect,
 }
 
 /// <summary>
-/// A socket that lives on a code ring (Evariops.IO.Rings.Kestrel: a connection, a listener). Everything here is called on
+/// A socket that lives on a code ring (Evariops.IO.Rings.Kestrel: a connection, one being made, a listener). Everything here is called on
 /// the ring's thread. Its operations end when the peer wants, perhaps never: they take neither a slot of the ring's depth,
 /// which bounds what the device is asked, nor a buffer of its slab.
 /// </summary>

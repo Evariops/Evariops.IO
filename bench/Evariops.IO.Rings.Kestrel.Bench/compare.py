@@ -9,7 +9,8 @@ machine does meanwhile falls on all of them. Each figure is the median of the ro
 ratios to the first server of the same round. With HTTP/2 both latencies are the mean, all that h2load gives. gc/M counts the
 collections per million requests, pause us/K is how long they stopped the process per thousand requests, MB its memory. The server and the
 load have processors of their own (--server-cpus, --client-cpus). A server started by root cannot raise its priority, as in
-a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. Needs wrk, and
+a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. With `call` the server
+is a gateway: it asks another one, that runs beside the load on the client's processors, for each answer. Needs wrk, and
 h2load for HTTP/2; `idle` measures the memory of connections that wait.
 """
 import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
@@ -28,6 +29,8 @@ SCENARIOS = {
     'yield1': ('/yield', 1, 1, ''), 'yield64': ('/yield', 64, 2, ''), 'delay256': ('/delay', 256, 2, ''), 'cpu64': ('/cpu', 64, 2, ''),
     'close64': ('/plaintext', 64, 2, 'close'), 'tls64': ('/plaintext', 64, 2, 'tls'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
+    'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
+    'call64k': ('/call/bytes/65536', 32, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
 PIPELINE = 'init=function(args) local r={} for i=1,16 do r[i]=wrk.format(nil) end all=table.concat(r) end\nrequest=function() return all end\n'
 UNITS = {'us': 1, 'ms': 1e3, 's': 1e6, 'm': 6e7}
@@ -45,12 +48,12 @@ def middle_of(values):
 
 
 class Server:
-    def __init__(self, name, port, args):
+    def __init__(self, name, port, args, cpus=None):
         self.name, self.port, self.log = name, port, tempfile.TemporaryFile()
         dll = f'{HERE}/bin/Release/{args.framework}/Evariops.IO.Rings.Kestrel.Bench.dll'
         env = dict(os.environ, **(SOCKETS_TUNED if name == 'inline' else {}))
         plain = ['setpriv', '--inh-caps=-sys_nice', '--bounding-set=-sys_nice'] if os.geteuid() == 0 else []
-        self.process = subprocess.Popen(plain + ['taskset', '-c', args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
+        self.process = subprocess.Popen(plain + ['taskset', '-c', cpus or args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
         for _ in range(100):
             try:
                 self.get('/plaintext')
@@ -134,7 +137,7 @@ def idle(servers, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
-    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool: the first is what the others are compared to')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, ring-calls: the first is what the others are compared to')
     parser.add_argument('--framework', default='net11.0')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--seconds', type=int, default=2)
@@ -150,8 +153,11 @@ def main():
             with open(f'{folder}/{i}.lua', 'w') as f:
                 f.write(text)
             scripts[name] = f.name
-        servers = []
+        servers, behind = [], None
         try:
+            if any(s.startswith('call') for s in args.scenarios or SCENARIOS):
+                behind = Server('rings', args.port + 90, args, args.client_cpus)
+                os.environ['BACKEND'] = f'http://127.0.0.1:{behind.port}'
             for i, name in enumerate(args.servers.split(',')):
                 servers.append(Server(name, args.port + 10 * i, args))
             for scenario in args.scenarios or SCENARIOS:
@@ -178,7 +184,7 @@ def main():
                             line += ' ' * 7
                     print(line, flush=True)
         finally:
-            for server in servers:
+            for server in servers + [behind] * (behind is not None):
                 server.process.kill()
 
 

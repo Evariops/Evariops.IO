@@ -27,7 +27,7 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         set => _items = value;
     }
 
-    public MemoryPool<byte> MemoryPool => _listener.Memory;
+    public MemoryPool<byte> MemoryPool => _listener?.Memory ?? MemoryPool<byte>.Shared;
 
     public long BytesSent => _output.Sent;
 
@@ -111,7 +111,7 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         {
             if (!_localRead)
             {
-                _local = _listener.SharedLocalEndPoint ?? ReadEndPoint(remote: false);
+                _local = _listener?.SharedLocalEndPoint ?? ReadEndPoint(remote: false);
                 _localRead = true;
             }
 
