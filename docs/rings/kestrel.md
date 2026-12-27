@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection) · [when the thread pool waits](#when-the-thread-pool-waits)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -31,6 +31,13 @@ when it has bytes to put there, among those the ring lends to all its connection
   buffers, which stay in the processor's cache. Before, each receive takes a 16 KiB buffer.
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into memory of its own rather than wait.
+
+**With thousands of connections, the ring asks for memory ahead.** What the transport and Kestrel keep for a connection has left the
+processor's caches by the time it speaks again, and each line of 64 bytes read from further away takes 0.2 µs, one after the other: a request
+of 13 bytes takes 0.9 µs of managed code with 64 connections, and 3 with 4,096. A batch of completions says whose turn comes
+next. While the ring serves one connection, it has the processor fetch what the next ones will need: the transport's objects, then Kestrel's own for
+the connection. That takes 8 to 11 % off the CPU per request with 4,096 connections, 3 to 4 % with 1,024, and changes nothing with 64
+or with one. On x64 only: .NET gives no such instruction on arm64.
 
 **The kernel may keep the end of a connection to itself.** A receive that stays armed takes the last bytes, and goes back to
 waiting without a look at the reset that came behind them: up to Linux 6.18 and its updates of spring 2026
@@ -210,6 +217,40 @@ A client that stops sending (`shutdown`) has left as far as Kestrel is concerned
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
 followed by an orderly end.
 
+Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
+rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool. What waits for
+`IRingConnectionFeature.Ended` goes on on the thread pool, unless it awaited it in a context of its own: there, without the context of a
+request, a wait for something that the ring is to receive would hold the ring for good, for nobody would tell it of the wait.
+
+### When the thread pool waits
+
+The rings never spend a processor to wait. .NET's thread pool does: a thread that runs out of work looks for more in a loop for a while
+before it sleeps. That helps whoever needs it again at once and has a processor to spare. A server on rings gives it little work, in
+small pieces, and those loops take processors from the rings: 12 % of all the CPU with a connection per request. An application can switch them off
+in its project file:
+
+```xml
+<ItemGroup>
+  <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+</ItemGroup>
+```
+
+What that changes for the rings, on two processors, .NET 11, median of 12 to 24 pairs of measures:
+
+| Load, connections | Requests/s | p50 | p99 | CPU per request |
+|---|---|---|---|---|
+| a connection per request, 64 | 63K to 71K → 82K to 85K | 490 → 380 µs | 3.0 → 2.6 ms | −6 to −17 % |
+| SignalR, a message sent back, 16 | +9 % | 85 → 133 µs | 3.5 → 1.1 ms | −15 % |
+| SignalR, a message sent back, 64 | +7 % | level | −8 % | −6 % |
+| HTTP/2, 64 of 1 stream | +6 % | −9 % (mean) | | −6 % |
+| 13 bytes after five pieces of work on the thread pool, 64 | level | level | −4 % | −8 % |
+| the same, 8 | +3 % | level | 3.4 → 1.1 ms | level |
+| the same, 1 | −25 % | 40 → 58 µs | not known | −4 to −7 % |
+| 13 bytes, 64; HTTP/2, 16 of 16 streams | level | level | level | level |
+
+One client alone pays for it, 4 µs each time its request goes through the pool. The library does not touch the setting: it is the whole
+application's.
+
 ## What it brings
 
 .NET 11, HTTP/1.1 unless said otherwise, against Kestrel's sockets with their defaults: the percentages. "p99" of HTTP/2 is
@@ -251,6 +292,7 @@ either, seven rounds, after TLS stopped allocating for each read:
 | Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
 |---|---|---|---|---|---|
 | 13 bytes, 64 | 184K · 292 µs · 3.9 ms · 9.4 µs | 404K (+119 %) | 114 µs (−62 %) | 335 µs (−89 %) | 4.6 µs (−50 %) |
+| 13 bytes, 4,096 (three rounds, another day) | 87K · 38 ms · 82 ms · 22 µs | 211K (+143 %) | 17 ms (−55 %) | 29 ms (−65 %) | 9.1 µs (−59 %) |
 | TLS, 64 | 113K · 477 µs · 4.0 ms · 14.5 µs | 219K (+85 %) | 244 µs (−48 %) | 593 µs (−83 %) | 8.9 µs (−39 %) |
 | 64 KiB, 32 | 44K · 636 µs · 5.0 ms · 35 µs | 133K (+205 %) | 201 µs (−70 %) | 339 µs (−93 %) | 14.3 µs (−61 %) |
 | 1 MiB, 16 | 5.2K · 2.9 ms · 7.3 ms · 366 µs | 10.2K (+98 %) | 1.2 ms (−59 %) | 2.2 ms (−68 %) | 175 µs (−58 %) |
@@ -456,6 +498,10 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
 | Sending large pieces of memory [from where they are](#large-pieces-of-memory) in every application, without `UseRingFiles` | Whoever answers shortly pays for the look at each response: 1 to 3 % fewer requests of 13 bytes and of JSON. |
 | Lending a ring's connections 8 receive buffers at most, so that they stay in the processor's cache | 12 to 16 % fewer bodies of 1 MiB received, 14 to 17 % more CPU: the kernel ran out all the time. The number that follows the need settles at 32. |
+| Naming a connection's socket by its place in a table of the ring (`IOSQE_FIXED_FILE`) when sending, so that the kernel does not look its descriptor up | Nothing certain, with 64, 1,024 or 4,096 connections: from 4 % less CPU to 2 % more. It takes two calls more for each connection. |
+| Handling 64 or 256 completions at a time rather than 32 | Nothing, with 64, 1,024 or 4,096 connections (from 3 % less CPU to 4 % more). |
+| [Asking ahead](#receiving) for the bytes received, the objects of a request's headers, or what the waiting task refers to, too | Nothing more than what the connection's objects give. |
+| Large pages for the whole process (`transparent_hugepage=always`) | Nothing, with 64 or 1,024 connections. |
 | Receive buffers in pages of 2 MiB | 2 to 6 % fewer bodies of 1 MiB received, and 10 to 14 MB more. |
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
 | Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |

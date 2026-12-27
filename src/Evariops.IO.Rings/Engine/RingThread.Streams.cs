@@ -32,6 +32,11 @@ internal interface IRingStream
     void HungUp()
     {
     }
+
+    /// <summary>One of its completions comes a few places further in the batch: it asks for the memory that will take (<see cref="Prefetch"/>).</summary>
+    void Approaching()
+    {
+    }
 }
 
 /// <summary>Something to do once the completions of a batch have all been handled (<see cref="RingThread.Defer"/>).</summary>
@@ -110,6 +115,23 @@ internal sealed partial class RingThread
         if (stream is null)
             ThrowUnexpectedCompletion((int)(uint)userData, null);
         stream.Completed((StreamOp)((userData >> UringEngine.StreamOpShift) & 0xF), result, flags);
+    }
+
+    private const int Far = 6, Near = 3; // completions ahead: each takes 0.1 us or so, and a line of memory 0.1 to 0.2
+
+    /// <summary>
+    /// Ring thread: completion <paramref name="i"/> of the batch is next. Of those behind it, asks for the memory of one stream, then of what
+    /// it refers to, once that one is there.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void LookAhead(Span<RingCompletion> batch, int i)
+    {
+        if (i + Near >= batch.Length)
+            return;
+        if (i + Far < batch.Length && (ulong)batch[i + Far].UserData is var far && far >= UringEngine.StreamBase)
+            Prefetch.Lines(_streams[(int)(uint)far], 0, 4);
+        if ((ulong)batch[i + Near].UserData is var near && near >= UringEngine.StreamBase)
+            _streams[(int)(uint)near]?.Approaching();
     }
 
     /// <summary>Ring thread, stopping: every stream is told, once. False when they were already.</summary>

@@ -102,6 +102,8 @@ internal sealed partial class RingThread
         for (int count = _dueCount; count > 0 && _dueCount > 0; count--)
         {
             DueCode due = TakeDue();
+            if (_dueCount > 0)
+                LookAheadOfCode();
             for (int follows = MostFollowing; ; follows--)
             {
                 if (!TakesStreamCode)
@@ -128,6 +130,24 @@ internal sealed partial class RingThread
         _serving = null; // a connection that is over would live on here
         SynchronizationContext.SetSynchronizationContext(_context);
         return true;
+    }
+
+    private const int ServerLines = 14; // Kestrel's object for a connection of HTTP/1: 840 bytes on .NET 11
+
+    /// <summary>
+    /// Ring thread: a piece of code is about to run, which takes a microsecond or more. Asks for the memory of the two behind it: what each waits
+    /// with, and what its server serves the connection with, in two halves.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void LookAheadOfCode()
+    {
+        DueCode[] due = _due;
+        Prefetch.Lines(due[_dueFirst].Context?.ServerOfNext, ServerLines / 2, ServerLines);
+        if (_dueCount == 1)
+            return;
+        ref DueCode second = ref due[(_dueFirst + 1) & (due.Length - 1)];
+        Prefetch.Lines(second.State, 0, 2);
+        Prefetch.Lines(second.Context?.ServerOfNext, 0, ServerLines / 2);
     }
 
     private static readonly long s_creditTicks = Tuning.Ticks(Tuning.StreamCreditMilliseconds);

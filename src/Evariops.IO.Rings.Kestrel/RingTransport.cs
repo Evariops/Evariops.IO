@@ -15,7 +15,10 @@ namespace Evariops.IO.Rings.Kestrel
         /// <summary>The bytes the socket took so far.</summary>
         long BytesSent { get; }
 
-        /// <summary>Completes once the connection neither receives nor sends any more: its counts are final.</summary>
+        /// <summary>
+        /// Completes once the connection neither receives nor sends any more: its counts are final. Whoever waits for it goes on on the
+        /// thread pool, or with the context it awaited it in; never on the connection's ring without one.
+        /// </summary>
         Task Ended { get; }
     }
 

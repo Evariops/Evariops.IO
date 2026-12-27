@@ -23,7 +23,7 @@ SOCKETS_TUNED = {'DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS': '1', 'DOTNET_SY
 # name: (path, connections, threads of the client, what else)
 SCENARIOS = {
     'plain1': ('/plaintext', 1, 1, ''), 'plain16': ('/plaintext', 16, 2, ''), 'plain64': ('/plaintext', 64, 2, ''),
-    'plain256': ('/plaintext', 256, 2, ''), 'plain1k': ('/plaintext', 1024, 2, ''), 'pipe256': ('/plaintext', 256, 2, 'pipeline'),
+    'plain256': ('/plaintext', 256, 2, ''), 'plain1k': ('/plaintext', 1024, 2, ''), 'plain4k': ('/plaintext', 4096, 2, ''), 'pipe256': ('/plaintext', 256, 2, 'pipeline'),
     'json64': ('/json', 64, 2, ''), 'json256': ('/json', 256, 2, ''),
     'b4k': ('/bytes/4096', 64, 2, ''), 'b64k': ('/bytes/65536', 32, 2, ''), 'b1m': ('/bytes/1048576', 16, 2, ''), 'b16m': ('/bytes/16777216', 4, 2, ''),
     'f4k': ('/file/4096', 64, 2, ''), 'f64k': ('/file/65536', 32, 2, ''), 'f1m': ('/file/1048576', 16, 2, ''),
