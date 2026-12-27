@@ -678,14 +678,6 @@ internal static class Linux
 
     // ---- The processors of a thread ------------------------------------------------------------------
 
-    [DllImport(Libc)]
-    private static extern nint sysconf(int name);
-
-    private const int _SC_NPROCESSORS_CONF = 83; // glibc and musl
-
-    /// <summary>The processors the system has, whether this process may use them or not.</summary>
-    public static int ConfiguredProcessors => (int)sysconf(_SC_NPROCESSORS_CONF);
-
     /// <summary>The processor the calling thread runs on: some nanoseconds, without a system call where the C library or the kernel's page can tell.</summary>
     [DllImport(Libc), SuppressGCTransition]
     public static extern int sched_getcpu();

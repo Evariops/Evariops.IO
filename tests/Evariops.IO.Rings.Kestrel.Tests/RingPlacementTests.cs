@@ -1,3 +1,4 @@
+using System.Globalization;
 using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
@@ -25,9 +26,10 @@ public sealed class RingPlacementTests
         RingThread[] rings = [pool.CodeRing(0), pool.CodeRing(1)];
         BusyRingTests.Endless[] endless = [.. rings.Select(r => new BusyRingTests.Endless(r))];
         bool over = false;
-        Thread[] others = [.. processors.Skip(1).SelectMany(p => new[] { p, p }).Select(p => new Thread(() =>
+        // Each processor is busier than the one of the rings: the scheduler moves neither ring there by itself, only a send does
+        Thread[] others = [.. processors.Skip(1).SelectMany(p => new[] { p, p, p }).Select(p => new Thread(() =>
         {
-            SetAffinity(0, Mask(all.Length, p)); // the scheduler finds each processor as busy as the one of the rings
+            SetAffinity(0, Mask(all.Length, p));
             while (!Volatile.Read(ref over))
                 Thread.SpinWait(100);
         }))];
@@ -40,11 +42,11 @@ public sealed class RingPlacementTests
 
             Together(one);
             await Task.Delay(20); // a ring may be sending the other away as they are put together
-            long before = SentAway();
+            long before = SentAway(), movedBefore = MovedAway();
             await Task.Delay(50);
             Assert.Equal(before, SentAway()); // it may use no other processor
 
-            for (long end = Environment.TickCount64 + 20_000; SentAway() == before;)
+            for (long end = Environment.TickCount64 + 20_000; SentAway() - before < 3;)
             {
                 Assert.True(Environment.TickCount64 < end, "The rings stay on one processor");
                 Together(one);
@@ -52,6 +54,12 @@ public sealed class RingPlacementTests
                 Together(allowed);
                 await Task.Delay(50);
             }
+
+            // A count of the sends would not tell one that moved nothing: the ring sent away tells, at its next look, where it is. A send
+            // that moves nothing is tried again at once, thousands of times a second, and the scheduler moves one ring in a thousand
+            await Task.Delay(20);
+            long sent = SentAway() - before, moved = MovedAway() - movedBefore;
+            Assert.True(moved * 2 >= sent, $"Of {sent} rings sent away, {moved} went");
         }
         finally
         {
@@ -66,7 +74,18 @@ public sealed class RingPlacementTests
 
         long SentAway() => rings.Sum(r => Volatile.Read(ref r.SentAway));
 
+        long MovedAway() => rings.Sum(r => Volatile.Read(ref r.MovedAway));
+
         void Together(ulong[] mask) => Array.ForEach(rings, r => Assert.Equal(0, SetAffinity(r.ThreadId, mask)));
+    }
+
+    // It is told where it runs by a number, which may be higher than the count of processors it may use (a cgroup of processors 4 to 7)
+    [RingsFact]
+    public void Every_processor_of_the_machine_has_its_place()
+    {
+        string possible = File.ReadAllText("/sys/devices/system/cpu/possible").Trim(); // "0-31", or "0,2-5"
+        int highest = possible.Split(',').Max(range => int.Parse(range.Split('-')[^1], CultureInfo.InvariantCulture));
+        Assert.InRange(RingThread.ProcessorNumbers(), highest + 1, highest + 64);
     }
 
     private static ulong[] Mask(int words, params int[] processors)
