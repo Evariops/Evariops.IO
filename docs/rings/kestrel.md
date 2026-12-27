@@ -3,7 +3,7 @@
 How Evariops.IO.Rings.Kestrel serves ASP.NET Core's connections with io_uring, what it brings against Kestrel's own
 sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.Rings.Kestrel/README.md) says how to use it.
 
-- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection)
+- [How it works](#how-it-works): [receiving](#receiving) · [where a request runs](#where-a-request-runs) · [sending](#sending) · [files](#files) · [large pieces of memory](#large-pieces-of-memory) · [calls to other servers](#calls-to-other-servers) · [the end of a connection](#the-end-of-a-connection) · [when the thread pool waits](#when-the-thread-pool-waits)
 - [What it brings](#what-it-brings) · [Where it does not win](#where-it-does-not-win) · [Measured and dropped](#measured-and-dropped)
 - [Comparing it with Kestrel's sockets](#comparing-it-with-kestrels-sockets)
 
@@ -214,6 +214,38 @@ connections the same way, then stops its rings.
 A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
 followed by an orderly end.
+
+Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
+rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool.
+
+### When the thread pool waits
+
+The rings never spend a processor to wait. .NET's thread pool does: a thread that runs out of work looks for more in a loop for a while
+before it sleeps. That helps whoever needs it again at once and has a processor to spare. A server on rings gives it little work, in
+small pieces, and those loops take processors from the rings: 12 % of all the CPU with a connection per request. An application can switch them off
+in its project file:
+
+```xml
+<ItemGroup>
+  <RuntimeHostConfigurationOption Include="System.Threading.ThreadPool.UnfairSemaphoreSpinLimit" Value="0" />
+</ItemGroup>
+```
+
+What that changes for the rings, on two processors, .NET 11, median of 12 to 24 pairs of measures:
+
+| Load, connections | Requests/s | p50 | p99 | CPU per request |
+|---|---|---|---|---|
+| a connection per request, 64 | 63K to 71K → 82K to 85K | 490 → 380 µs | 3.0 → 2.6 ms | −6 to −17 % |
+| SignalR, a message sent back, 16 | +9 % | 85 → 133 µs | 3.5 → 1.1 ms | −15 % |
+| SignalR, a message sent back, 64 | +7 % | level | −8 % | −6 % |
+| HTTP/2, 64 of 1 stream | +6 % | −9 % (mean) | | −6 % |
+| 13 bytes after five pieces of work on the thread pool, 64 | level | level | −4 % | −8 % |
+| the same, 8 | +3 % | level | 3.4 → 1.1 ms | level |
+| the same, 1 | −25 % | 40 → 58 µs | not known | −4 to −7 % |
+| 13 bytes, 64; HTTP/2, 16 of 16 streams | level | level | level | level |
+
+One client alone pays for it, 4 µs each time its request goes through the pool. The library does not touch the setting: it is the whole
+application's.
 
 ## What it brings
 

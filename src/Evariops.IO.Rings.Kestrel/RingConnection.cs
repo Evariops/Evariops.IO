@@ -54,7 +54,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private readonly Asks _asks;
     private readonly RingListener? _listener; // null: this process made the connection
     private readonly CancellationTokenSource _closed = new();
-    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: who waits for it goes on from there
 
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive
@@ -401,9 +401,21 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         _noMore = true;
         bool held = _receiving;
         _input.End(Volatile.Read(ref _reason) ?? error);
-        System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static c => c.TellClosed(), this, preferLocal: false); // the application's code: not on the ring
+        Follows(static c => ((RingConnection)c!).TellClosed(), isApplication: true);
         if (!held)
             ReceivingOver();
+    }
+
+    /// <summary>
+    /// Any thread: code of the server or of the application that the end of the connection calls for. On the ring like its requests, once the batch is
+    /// handled: a connection of one request went through the thread pool twice more to end.
+    /// </summary>
+    private void Follows(Action<object?> code, bool isApplication)
+    {
+        if (ServesOnRing && _ring.IsCurrent && _ring.TakesStreamCode)
+            _ring.RunStreamCode(code, this, _requests, request: isApplication);
+        else
+            System.Threading.ThreadPool.UnsafeQueueUserWorkItem(code, this, preferLocal: false);
     }
 
     private void TellClosed()
@@ -527,7 +539,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             Leave();
         else
             Ask(Asked.Leave, wake: false);
-        _ended.TrySetResult();
+        Follows(static c => ((RingConnection)c!)._ended.TrySetResult(), isApplication: false);
     }
 
     private void Leave() => _ring.RemoveStream(_stream);

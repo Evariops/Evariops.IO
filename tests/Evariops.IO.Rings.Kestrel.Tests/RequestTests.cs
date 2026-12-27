@@ -656,6 +656,74 @@ public class RequestTests
         }
     });
 
+    // Its end took a connection through the thread pool twice more: once for those who watch it, once for the server to forget it
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_end_of_a_connection_is_told_on_its_ring_when_its_requests_run_there(bool serves)
+    {
+        bool toldOnRing = false;
+        var told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Served server = await Start(context => context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring"), pool: Brief(),
+            transport: t => t.ResumeOnThreadPool = !serves,
+            listen: l => l.Use(next => connection =>
+            {
+                connection.ConnectionClosed.Register(() =>
+                {
+                    toldOnRing = RingThread.Current is not null;
+                    told.TrySetResult();
+                });
+                return next(connection);
+            }));
+        long start = Stopwatch.GetTimestamp();
+        do // code that runs for the first time is compiled there, which may hold the ring: what follows goes to the thread pool for a while
+        {
+            told = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (Socket client = await server.Connect())
+            {
+                if (serves)
+                    await OnRing(client);
+                else
+                    Assert.Equal("pool", await Ask(client));
+            }
+
+            await told.Task.WaitAsync(Guard);
+        }
+        while (serves && !toldOnRing && Stopwatch.GetElapsedTime(start) < Guard);
+
+        Assert.Equal(serves, toldOnRing);
+    }
+
+    // The application's code, whatever it does: it may wait for another request of the same ring
+    [RingsFact]
+    public async Task Code_that_blocks_when_told_of_the_end_of_a_connection_leaves_the_ring_to_the_others()
+    {
+        using var asked = new ManualResetEventSlim();
+        var told = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocks = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Served server = await Start(context =>
+        {
+            if (context.Request.Path == "/asked")
+                asked.Set();
+            return context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+        }, pool: Brief(), listen: l => l.Use(next => connection =>
+        {
+            connection.ConnectionClosed.Register(() =>
+            {
+                blocks.TrySetResult();
+                told.TrySetResult(asked.Wait(Guard));
+            });
+            return next(connection);
+        }));
+        using Socket quick = await server.Connect(), leaves = await server.Connect();
+        await OnRing(quick);
+        await OnRing(leaves);
+        leaves.Dispose();
+        await blocks.Task.WaitAsync(Guard);
+        await Ask(quick, "/asked").WaitAsync(Guard);
+        Assert.True(await told.Task.WaitAsync(Guard));
+    }
+
     // The ring looks at the next completions of a batch before it handles them, and a connection may have ended by then
     [RingsFact]
     public async Task Connections_that_speak_and_leave_together_are_all_answered()
