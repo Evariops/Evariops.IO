@@ -839,7 +839,8 @@ public sealed class HeldRingTests : IAsyncLifetime
 
     // The report while the hold lasts comes from a peer, at its regulation. An idle peer regulates once a second, and a
     // watch right after a collection is skipped: one skipped watch made the report come at the end instead (seen once in
-    // a full run). A peer kept busy by a flow of reads looks every 10 ms, so the report comes while the hold lasts.
+    // a full run). A peer kept busy looks every 10 ms, so the report comes while the hold lasts. Its code yields, and reads
+    // nothing: a disk that keeps a read for as long as the hold leaves it asleep, and the report came at the end (once, on a runner).
     [Fact(Skip = RuntimeAsync.NoBoxes)]
     public async Task Ring_code_that_holds_its_ring_is_reported_with_its_name_while_it_lasts()
     {
@@ -850,10 +851,8 @@ public sealed class HeldRingTests : IAsyncLifetime
         bool done = false;
         Task busyPeer = pool.Run(async () => // the first code ring: the holder gets the second one
         {
-            for (int i = 0; !Volatile.Read(ref done); i++)
-            {
-                using IoLease lease = await file.ReadAsync((i % 64) * 4096L, 4096);
-            }
+            while (!Volatile.Read(ref done))
+                await Task.Yield();
         });
 
         async ValueTask HoldsItsRing()
