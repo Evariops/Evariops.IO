@@ -371,6 +371,13 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         }
     }
 
+    void IRingStream.Approaching()
+    {
+        Prefetch.Lines(_input, 0, 4);
+        Prefetch.Lines(_output, 0, 4);
+        Prefetch.Lines(_requests, 0, 1);
+    }
+
     void IRingStream.HungUp()
     {
         if (_receiving && !_awaitsBytes)

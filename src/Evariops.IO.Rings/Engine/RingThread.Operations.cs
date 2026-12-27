@@ -49,6 +49,7 @@ internal sealed partial class RingThread
                 {
                     if ((ulong)userData >= UringEngine.StreamBase)
                     {
+                        LookAhead(batch[..n], i);
                         StreamCompleted(userData, cqe.Status, (uint)cqe.Bytes); // a socket's: its result and its flags
                         continue;
                     }

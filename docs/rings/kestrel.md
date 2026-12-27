@@ -32,6 +32,13 @@ when it has bytes to put there, among those the ring lends to all its connection
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into memory of its own rather than wait.
 
+**With thousands of connections, the ring asks for memory ahead.** What the transport and Kestrel keep for a connection has left the
+processor's caches by the time it speaks again, and each line of 64 bytes read from further away takes 0.2 µs, one after the other: a request
+of 13 bytes takes 0.9 µs of managed code with 64 connections, and 3 with 4,096. A batch of completions says whose turn comes
+next. While the ring serves one connection, it has the processor fetch what the next ones will need: the transport's objects, then Kestrel's own for
+the connection. That takes 8 to 11 % off the CPU per request with 4,096 connections, 3 to 4 % with 1,024, and changes nothing with 64
+or with one. On x64 only: .NET gives no such instruction on arm64.
+
 **The kernel may keep the end of a connection to itself.** A receive that stays armed takes the last bytes, and goes back to
 waiting without a look at the reset that came behind them: up to Linux 6.18 and its updates of spring 2026
 ([CVE-2026-23473](https://nvd.nist.gov/vuln/detail/CVE-2026-23473)) whenever both are there as it looks, and since then when
@@ -249,6 +256,7 @@ either, seven rounds, after TLS stopped allocating for each read:
 | Response, connections | Sockets: req/s · p50 · p99 · CPU | Rings: req/s | p50 | p99 | CPU per request |
 |---|---|---|---|---|---|
 | 13 bytes, 64 | 184K · 292 µs · 3.9 ms · 9.4 µs | 404K (+119 %) | 114 µs (−62 %) | 335 µs (−89 %) | 4.6 µs (−50 %) |
+| 13 bytes, 4,096 (three rounds, another day) | 87K · 38 ms · 82 ms · 22 µs | 211K (+143 %) | 17 ms (−55 %) | 29 ms (−65 %) | 9.1 µs (−59 %) |
 | TLS, 64 | 113K · 477 µs · 4.0 ms · 14.5 µs | 219K (+85 %) | 244 µs (−48 %) | 593 µs (−83 %) | 8.9 µs (−39 %) |
 | 64 KiB, 32 | 44K · 636 µs · 5.0 ms · 35 µs | 133K (+205 %) | 201 µs (−70 %) | 339 µs (−93 %) | 14.3 µs (−61 %) |
 | 1 MiB, 16 | 5.2K · 2.9 ms · 7.3 ms · 366 µs | 10.2K (+98 %) | 1.2 ms (−59 %) | 2.2 ms (−68 %) | 175 µs (−58 %) |
@@ -453,6 +461,10 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
 | Sending large pieces of memory [from where they are](#large-pieces-of-memory) in every application, without `UseRingFiles` | Whoever answers shortly pays for the look at each response: 1 to 3 % fewer requests of 13 bytes and of JSON. |
 | Lending a ring's connections 8 receive buffers at most, so that they stay in the processor's cache | 12 to 16 % fewer bodies of 1 MiB received, 14 to 17 % more CPU: the kernel ran out all the time. The number that follows the need settles at 32. |
+| Naming a connection's socket by its place in a table of the ring (`IOSQE_FIXED_FILE`) when sending, so that the kernel does not look its descriptor up | Nothing certain, with 64, 1,024 or 4,096 connections: from 4 % less CPU to 2 % more. It takes two calls more for each connection. |
+| Handling 64 or 256 completions at a time rather than 32 | Nothing, with 64, 1,024 or 4,096 connections (from 3 % less CPU to 4 % more). |
+| [Asking ahead](#receiving) for the bytes received, the objects of a request's headers, or what the waiting task refers to, too | Nothing more than what the connection's objects give. |
+| Large pages for the whole process (`transparent_hugepage=always`) | Nothing, with 64 or 1,024 connections. |
 | Receive buffers in pages of 2 MiB | 2 to 6 % fewer bodies of 1 MiB received, and 10 to 14 MB more. |
 | Sending small files from the cache without a copy | 7 % more CPU than reading them, up to 32 KiB. |
 | Mapping files into memory, or `splice`, rather than `sendfile` | A mapping costs what reading does; `splice` is level with `sendfile`. |

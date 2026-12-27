@@ -655,4 +655,41 @@ public class RequestTests
             return true;
         }
     });
+
+    // The ring looks at the next completions of a batch before it handles them, and a connection may have ended by then
+    [RingsFact]
+    public async Task Connections_that_speak_and_leave_together_are_all_answered()
+    {
+        const int Count = 150;
+        await using Served server = await Start(context =>
+        {
+            if (context.Request.Path == "/hold")
+                Thread.Sleep(30); // the runtime says nothing of it: the others gather in one batch
+            return context.Response.WriteAsync(context.Request.Path.Value!);
+        }, pool: Brief());
+        using Socket holds = await server.Connect();
+        for (int round = 0; round < 5; round++)
+        {
+            var clients = new Socket[Count];
+            for (int i = 0; i < Count; i++)
+                Assert.Equal("/first", await Ask(clients[i] = await server.Connect(), "/first"));
+            await holds.Get("/hold");
+            for (int i = 0; i < Count; i++)
+            {
+                if (i % 3 == 0)
+                    clients[i].Dispose(); // the end alone
+                else
+                    await clients[i].Write($"GET /{i} HTTP/1.1\r\nHost: a\r\n{(i % 3 == 1 ? "Connection: close\r\n" : "")}\r\n"); // answered, then the end; or answered
+            }
+
+            for (int i = 0; i < Count; i++)
+            {
+                if (i % 3 != 0)
+                    Assert.Equal($"/{i}", Encoding.ASCII.GetString((await clients[i].Answer().WaitAsync(Guard)).Body));
+                clients[i].Dispose();
+            }
+
+            Assert.Equal("/hold", Encoding.ASCII.GetString((await holds.Answer()).Body));
+        }
+    }
 }
