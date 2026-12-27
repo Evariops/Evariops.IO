@@ -216,7 +216,9 @@ aborted, and what the application writes from then on goes nowhere. What the ker
 followed by an orderly end.
 
 Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
-rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool.
+rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool. What waits for
+`IRingConnectionFeature.Ended` goes on on the thread pool, unless it awaited it in a context of its own: there, without the context of a
+request, a wait for something that the ring is to receive would hold the ring for good, for nobody would tell it of the wait.
 
 ### When the thread pool waits
 

@@ -47,7 +47,11 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
 
     public long BytesSent => _output.Sent;
 
-    Task IRingConnectionFeature.Ended => _ended.Task;
+    // Once it ended, nothing waits that would go on on the ring: no task need be made
+    Task IRingConnectionFeature.Ended => Volatile.Read(ref _endedForOthers)?.Task ?? (_ended.Task.IsCompleted ? Task.CompletedTask : EndedForOthers());
+
+    /// <summary>The end as Kestrel waits for it (<see cref="DisposeAsync"/>): who waits for it goes on where the connection ended.</summary>
+    internal Task EndedForServer => _ended.Task;
 
     // ---- The collection -----------------------------------------------------------------------------------
 

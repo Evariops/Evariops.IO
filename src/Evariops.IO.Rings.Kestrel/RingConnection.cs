@@ -54,7 +54,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private readonly Asks _asks;
     private readonly RingListener? _listener; // null: this process made the connection
     private readonly CancellationTokenSource _closed = new();
-    private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: who waits for it goes on from there
+    private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: Kestrel, which waits for it, goes on from there
+    private TaskCompletionSource? _endedForOthers;        // the same for the application (IRingConnectionFeature.Ended), once asked for
 
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive
@@ -539,7 +540,29 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             Leave();
         else
             Ask(Asked.Leave, wake: false);
-        Follows(static c => ((RingConnection)c!)._ended.TrySetResult(), isApplication: false);
+        Follows(static c => ((RingConnection)c!).SetEnded(), isApplication: false);
+    }
+
+    /// <summary>
+    /// Kestrel goes on from here, where the connection ended: on the ring, without a context. Whoever else waits goes on on the thread
+    /// pool. The application's code would hold the ring there for good, with all its connections, should it wait for something that the
+    /// ring is to receive: nobody would tell the ring of that wait (RingWaiter.LostRequest).
+    /// </summary>
+    private void SetEnded()
+    {
+        _ended.TrySetResult();
+        Volatile.Read(ref _endedForOthers)?.TrySetResult(); // read after the end: one made meanwhile sees it (EndedForOthers)
+    }
+
+    /// <summary>Any thread: what <see cref="IRingConnectionFeature.Ended"/> gives while the connection lives, made the first time it is asked for.</summary>
+    private Task EndedForOthers()
+    {
+        var made = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _endedForOthers, made, null) is { } first)
+            return first.Task;
+        if (_ended.Task.IsCompleted) // SetEnded may have looked before this was there
+            made.TrySetResult();
+        return made.Task;
     }
 
     private void Leave() => _ring.RemoveStream(_stream);

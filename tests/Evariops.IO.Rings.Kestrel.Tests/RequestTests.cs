@@ -694,6 +694,45 @@ public class RequestTests
         Assert.Equal(serves, toldOnRing);
     }
 
+    // Kestrel goes on where the connection ended, on the ring, and is spared the thread pool. Not the application's code that waits for
+    // the end: there, without the context of a request, a wait for something that the ring is to receive would hold the ring for good
+    [RingsTheory]
+    [InlineData(true)]  // awaited, by code that has no context
+    [InlineData(false)] // a continuation that asks to run where the task completes
+    public async Task Who_waits_for_the_end_of_a_connection_goes_on_off_its_ring(bool awaited)
+    {
+        (Task<bool> Server, Task<bool> Application) went = (null!, null!); // by the connection that the server accepted last
+        await using Served server = await Start(context => context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring"), pool: Brief(),
+            listen: l => l.Use(next => connection =>
+            {
+                var ring = (RingConnection)connection.Features.Get<IRingConnectionFeature>()!;
+                Task ended = ((IRingConnectionFeature)ring).Ended;
+                went = (OnRingAfter(ring.EndedForServer), awaited ? OnRingAfterAwaiting(ended) : OnRingAfter(ended));
+                return next(connection);
+            }));
+        bool serverOnRing = false;
+        long start = Stopwatch.GetTimestamp();
+        do // code that runs for the first time is compiled there, which may hold the ring: what follows goes to the thread pool for a while
+        {
+            using (Socket client = await server.Connect())
+                await OnRing(client);
+            serverOnRing = await went.Server.WaitAsync(Guard);
+            Assert.False(await went.Application.WaitAsync(Guard), "The application's code went on on the ring, without a context");
+        }
+        while (!serverOnRing && Stopwatch.GetElapsedTime(start) < Guard);
+
+        Assert.True(serverOnRing, "Kestrel never went on on the ring");
+
+        static Task<bool> OnRingAfter(Task ended) =>
+            ended.ContinueWith(_ => RingThread.Current is not null, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+        static async Task<bool> OnRingAfterAwaiting(Task ended)
+        {
+            await ended.ConfigureAwait(false);
+            return RingThread.Current is not null;
+        }
+    }
+
     // The application's code, whatever it does: it may wait for another request of the same ring
     [RingsFact]
     public async Task Code_that_blocks_when_told_of_the_end_of_a_connection_leaves_the_ring_to_the_others()
