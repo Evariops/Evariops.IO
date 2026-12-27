@@ -544,6 +544,68 @@ public class RequestTests
         }
     });
 
+    // The compiler puts what waits (Monitor, Condition) into what calls it once that is hot, and the stack of the wait no longer
+    // names it. On .NET 11 the ring then waited by itself, looking at its connections in between: 133 requests of the others
+    // served in 0.3 s, not 3,700
+    [RingsTheory]
+    [InlineData("semaphore")]
+    [InlineData("task")]
+    [InlineData("reader-writer lock")]
+    [InlineData("mutex")] // belongs to the thread that gets it, hot or not: the ring's own waits for it
+    public Task A_wait_whose_code_is_hot_leaves_the_ring_to_the_others(string what) => Retry(async () =>
+    {
+        using var never = new SemaphoreSlim(0);
+        using var gate = new ReaderWriterLockSlim();
+        using var mutex = new Mutex();
+        var pending = new TaskCompletionSource();
+        bool Waits(int milliseconds) => what switch
+        {
+            "semaphore" => never.Wait(milliseconds),
+            "task" => pending.Task.Wait(milliseconds),
+            "mutex" => mutex.WaitOne(milliseconds),
+            _ => gate.TryEnterReadLock(milliseconds),
+        };
+
+        using var over = new ManualResetEventSlim();
+        using var held = new ManualResetEventSlim();
+        var holder = new Thread(() =>
+        {
+            gate.EnterWriteLock();
+            mutex.WaitOne();
+            held.Set();
+            over.Wait(Guard);
+            mutex.ReleaseMutex();
+            gate.ExitWriteLock();
+        });
+        holder.Start();
+        held.Wait(Guard);
+        try
+        {
+            for (int i = 0; i < 400; i++)
+                Assert.False(Waits(1)); // compiled anew in the background meanwhile
+            bool onRing = false;
+            (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
+            {
+                onRing = RingThread.Current is not null;
+                return context.Response.WriteAsync(Waits(100) ? "released" : "timed out");
+            });
+            await using (server)
+            using (quick)
+            using (blocked)
+            {
+                await Ask(blocked, "/block");
+                if (onRing)
+                    Assert.Equal((1, what == "mutex" ? 1 : 0), (RingOf(server).Blocks, RingOf(server).BlocksInTurns));
+                return onRing;
+            }
+        }
+        finally
+        {
+            over.Set();
+            holder.Join();
+        }
+    });
+
     // Code that lives on the ring (RingPool.Run) never runs inside another's: it waits until the request returns, as it does
     // for any piece of code, then goes on in the order it came
     [RingsFact]
