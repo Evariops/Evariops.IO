@@ -538,7 +538,9 @@ public class RequestTests
             for (Task<(string, byte[] Body)> answer = blocked.Answer(); !answer.IsCompleted; served++)
                 await Ask(quick);
             Assert.InRange(waited, 290, 3000); // the runtime's own waits are up to 4 ms early (its clock has steps of that)
-            Assert.True(served > 100, $"{served} requests served meanwhile");
+            // One when the ring is frozen, which answers when the wait ends. How many otherwise is up to the machine: the thread pool
+            // serves them, 3,700 when it is idle and 30 when it has four times more to do than processors
+            Assert.True(served > 5, $"{served} requests served meanwhile");
             Assert.Equal(onRing ? 1 : 0, RingOf(server).Blocks);
             return onRing;
         }

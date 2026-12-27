@@ -676,6 +676,34 @@ internal static class Linux
         }
     }
 
+    // ---- The processors of a thread ------------------------------------------------------------------
+
+    [DllImport(Libc)]
+    private static extern nint sysconf(int name);
+
+    private const int _SC_NPROCESSORS_CONF = 83; // glibc and musl
+
+    /// <summary>The processors the system has, whether this process may use them or not.</summary>
+    public static int ConfiguredProcessors => (int)sysconf(_SC_NPROCESSORS_CONF);
+
+    /// <summary>The processor the calling thread runs on: some nanoseconds, without a system call where the C library or the kernel's page can tell.</summary>
+    [DllImport(Libc), SuppressGCTransition]
+    public static extern int sched_getcpu();
+
+    private static long SYS_sched_getaffinity => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 123 : 204; // x64 or arm64
+    private static long SYS_sched_setaffinity => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 122 : 203;
+
+    /// <summary>The processors thread <paramref name="tid"/> may use, one bit each. Returns how many words the kernel wrote, or -errno.</summary>
+    public static unsafe int GetAffinity(int tid, ulong* mask, int words) =>
+        syscall(SYS_sched_getaffinity, tid, words * sizeof(ulong), (long)mask, 0, 0, 0) is var bytes and >= 0 ? (int)bytes / sizeof(ulong) : -Marshal.GetLastPInvokeError();
+
+    /// <summary>
+    /// Thread <paramref name="tid"/> may use these processors, those of its cgroup among them; it leaves the one it is on at
+    /// once if that is none of them. Returns 0, or -errno.
+    /// </summary>
+    public static unsafe int SetAffinity(int tid, ulong* mask, int words) =>
+        syscall(SYS_sched_setaffinity, tid, words * sizeof(ulong), (long)mask, 0, 0, 0) == 0 ? 0 : -Marshal.GetLastPInvokeError();
+
     // ---- futex ------------------------------------------------------------------------------------
 
     private static long SYS_futex => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 98 : 202; // x64 or arm64
