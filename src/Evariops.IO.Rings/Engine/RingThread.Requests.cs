@@ -169,6 +169,9 @@ internal sealed partial class RingThread
     /// <summary>Pieces of code that blocked, while the ring went on (ring thread; read by diagnostics).</summary>
     internal long Blocks;
 
+    /// <summary>Those of <see cref="Blocks"/> whose wait this thread did itself (<see cref="WaitInTurns"/>).</summary>
+    internal long BlocksInTurns;
+
     /// <summary>A short wait, as most contended locks are, is over before the ring could turn to something else.</summary>
     private const int BriefMilliseconds = 1;
 
@@ -286,6 +289,7 @@ internal sealed partial class RingThread
     /// </summary>
     private int WaitInTurns(nint[] handles, int milliseconds)
     {
+        BlocksInTurns++;
         long deadline = milliseconds < 0 ? long.MaxValue : Stopwatch.GetTimestamp() + milliseconds * (Stopwatch.Frequency / 1000);
         for (int turn = 1; ; turn = ServeOnce() ? 1 : Math.Min(turn * 2, 16))
         {

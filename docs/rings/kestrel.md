@@ -78,7 +78,9 @@ second; without this it served none, for good if the request waited for somethin
 - A wait of less than a millisecond, as most contended locks are, is simply done.
 - A longer one is done by another thread, started for the first of them, and the ring sleeps as ever until it has work.
 - A handle that the application waits for itself (`WaitHandle.WaitOne`) may be a mutex, which belongs to the thread that got it: the
-  ring's thread does that wait, and looks at its connections in between, every 1 to 16 ms.
+  ring's thread does that wait, and looks at its connections in between, every 1 to 16 ms: 440 requests of the others per second. The
+  stack says which it is. On .NET 11, a method of the application that calls `Monitor.Wait` or `ManualResetEventSlim.Wait` itself and
+  has become hot looks the same, for the compiler has put them into it. A lock, a task, a semaphore and a reader-writer lock do not.
 - Code that lives on the ring (`RingPool.Run`) never runs inside another's: it waits until the piece that blocks returns.
 
 What a ring cannot know of (`Thread.Sleep`, a system call of a driver, a computation) holds it. It times what it runs. A piece of code

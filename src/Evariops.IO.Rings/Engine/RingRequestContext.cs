@@ -138,18 +138,23 @@ internal sealed class RingRequestContext : SynchronizationContext
     /// Whether another thread may do the wait this one was just asked for: yes for the runtime's own locks and conditions (a
     /// lock, a task's Result, a SemaphoreSlim), which wait for a mere event. Not for a handle the application waits for
     /// itself: it may be a mutex, which belongs to the thread that got it, and a handle does not say what it is.
+    /// The application's method right above says nothing: hot code may hold its wait, or the runtime's.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static bool WaitMayMove()
     {
         foreach (StackFrame frame in new StackTrace(fNeedFileInfo: false).GetFrames())
         {
-            switch (DiagnosticMethodInfo.Create(frame)?.DeclaringTypeName)
+            var method = DiagnosticMethodInfo.Create(frame);
+            switch (method?.DeclaringTypeName)
             {
                 case "Evariops.IO.Rings.RingRequestContext" or "Evariops.IO.Rings.RingThread" or "System.Threading.SynchronizationContext" or "System.Threading.WaitHandle":
                     continue;
                 case "System.Threading.Monitor" or "System.Threading.Lock" or "System.Threading.Condition":
+                case "System.Threading.SemaphoreSlim" or "System.Threading.ManualResetEventSlim" or "System.Threading.ReaderWriterLockSlim": // the compiler puts those into them once they are hot
                     return true;
+                case "System.Threading.Tasks.Task": // the same, by its methods that wait: others run the application's code, which may wait for a mutex
+                    return method.Name is "InternalWait" or "InternalWaitCore" or "SpinThenBlockingWait";
                 default:
                     return false;
             }
