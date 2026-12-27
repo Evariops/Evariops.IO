@@ -55,7 +55,8 @@ costs is then a small part of it. HTTP/3 is not concerned: it does not go throug
 
 By default a request begins on the thread of a ring, which serves other connections too, and comes back there after what it
 awaits. One that other threads resume again and again (events, the tokens of a model) stays on the thread pool, and the next ones of
-its connection begin there. Write it as for any ASP.NET Core application. What the ring does with code that keeps its thread:
+its connection begin there. What watches the end of a connection (`ConnectionClosed`) is told on its ring too, when its requests run
+there. Write it as for any ASP.NET Core application. What the ring does with code that keeps its thread:
 
 - **Code that waits for a lock or a task** (`.Result`, `.Wait()`, a contended `lock`, a `SemaphoreSlim`): the ring goes on serving
   the others from inside the wait, and what the request waits for runs elsewhere. Blocking on an async method ends, as in any
