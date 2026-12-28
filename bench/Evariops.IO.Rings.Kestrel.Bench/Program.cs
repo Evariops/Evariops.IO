@@ -11,11 +11,13 @@ using System.Text.Json.Serialization;
 using Evariops.IO.Rings;
 using Evariops.IO.Rings.Kestrel;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.SignalR;
 
 // The server that compare.py measures: <transport> <port>, HTTP/1.1 on that port, HTTP/2 in the clear on the next one and
 // TLS on the one after. Transports: sockets, Kestrel's own with their defaults; inline, the same as tuned as they can be for
-// short requests (with the environment compare.py sets); rings, and rings-pool, which resumes on the thread pool; ring-calls,
-// Kestrel's sockets, and the rings for the calls to another server only.
+// short requests (with the environment compare.py sets); rings, and rings-pool, which resumes on the thread pool; rings-nospin,
+// rings whose thread pool does not spin as it waits (the environment compare.py sets); ring-calls, Kestrel's sockets, and the
+// rings for the calls to another server only.
 string transport = args[0];
 int port = int.Parse(args[1], CultureInfo.InvariantCulture);
 
@@ -33,7 +35,7 @@ switch (transport)
             s.IOQueueCount = Environment.ProcessorCount;
         });
         break;
-    case "rings" or "rings-pool":
+    case "rings" or "rings-pool" or "rings-nospin":
         builder.WebHost.UseRings(r =>
         {
             r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount });
@@ -41,7 +43,7 @@ switch (transport)
         });
         break;
     default:
-        Console.Error.WriteLine("sockets, inline, rings, rings-pool or ring-calls");
+        Console.Error.WriteLine("sockets, inline, rings, rings-pool, rings-nospin or ring-calls");
         return 1;
 }
 
@@ -52,6 +54,12 @@ builder.WebHost.ConfigureKestrel(k =>
     k.Listen(IPAddress.Loopback, port, l => l.Protocols = HttpProtocols.Http1);
     k.Listen(IPAddress.Loopback, port + 1, l => l.Protocols = HttpProtocols.Http2);
     k.Listen(IPAddress.Loopback, port + 2, l => l.UseHttps(certificate));
+});
+
+builder.Services.AddSignalR(hub =>
+{
+    hub.KeepAliveInterval = TimeSpan.FromMinutes(10); // no ping amid the load, whose answers websocket.c counts by their bytes
+    hub.ClientTimeoutInterval = TimeSpan.FromMinutes(20);
 });
 
 WebApplication app = builder.Build();
@@ -71,6 +79,7 @@ if (Environment.GetEnvironmentVariable("BACKEND") is { } backend)
 // Only where it serves: it costs each request a little
 var members = new ConcurrentDictionary<WebSocket, bool>();
 app.UseWhen(context => context.Request.Path.StartsWithSegments("/ws"), sockets => sockets.UseWebSockets().Run(Converse));
+app.UseWhen(context => context.Request.Path.StartsWithSegments("/signalr"), hub => hub.UseRouting().UseEndpoints(e => e.MapHub<EchoHub>("/signalr")));
 
 app.Run(async context =>
 {
@@ -245,6 +254,12 @@ static X509Certificate2 Certificate()
 }
 
 internal sealed record Message(string message);
+
+/// <summary>/signalr: each message sent back to who sent it.</summary>
+internal sealed class EchoHub : Hub
+{
+    public Task Echo(string message) => Clients.Caller.SendAsync("echo", message);
+}
 
 [JsonSerializable(typeof(Message))]
 internal sealed partial class MessageContext : JsonSerializerContext;

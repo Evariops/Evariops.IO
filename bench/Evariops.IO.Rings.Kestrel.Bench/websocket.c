@@ -1,7 +1,9 @@
-// The load of compare.py's WebSocket scenarios: websocket <port> <path> <connections> <threads> <seconds> <echo|room>
+// The load of compare.py's WebSocket scenarios: websocket <port> <path> <connections> <threads> <seconds> <echo|room|signalr>
 //
 // echo: each connection sends 64 bytes, and again once it has the answer.
 // room: the first connection sends 64 bytes, which the server passes on to all of them, and again once all have it.
+// signalr: as echo, through a hub of SignalR (its JSON protocol, without negotiation): it calls Echo with 64 bytes, and the hub
+// calls echo back with them.
 //
 // Prints the messages received, the seconds it took, and in microseconds the median and the 99th percentile of the time from a
 // message to its answer (echo), or to the last connection that gets it (room).
@@ -20,7 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { PAYLOAD = 64, SENT = 6 + PAYLOAD, RECEIVED = 2 + PAYLOAD, SAMPLES = 1 << 22 }; // a client masks what it sends: 4 bytes more
+enum { PAYLOAD = 64, SAMPLES = 1 << 22 };
 
 struct connection {
     int fd, received; // of the message under way
@@ -35,8 +37,9 @@ struct worker {
 };
 
 static const char *path;
-static int port, connections, seconds, room;
-static unsigned char message[SENT];
+static int port, connections, seconds, room, signalr;
+static unsigned char message[256];
+static int sent, expected; // what a message takes on the wire, sent (a client masks it: 4 bytes more) and received
 static pthread_barrier_t together;
 static double end;           // set by the first thread between two barriers
 static int speaker;          // the connection that sends to the room
@@ -58,8 +61,33 @@ static double now(void)
 
 static void say(int fd)
 {
-    if (send(fd, message, SENT, MSG_NOSIGNAL) != SENT) // a message at a time: there is room
+    if (send(fd, message, sent, MSG_NOSIGNAL) != sent) // a message at a time: there is room
         fail("send");
+}
+
+// A text frame of fewer than 126 bytes, masked by zeros. Returns its length.
+static int frame(unsigned char *to, const char *text, int length)
+{
+    to[0] = 0x81;
+    to[1] = 0x80 | length;
+    memset(to + 2, 0, 4);
+    memcpy(to + 6, text, length);
+    return 6 + length;
+}
+
+// SignalR: the protocol, then the server's empty answer (a frame of 3 bytes: {} and the separator)
+static void greet(int fd)
+{
+    static const char hello[] = "{\"protocol\":\"json\",\"version\":1}\x1e";
+    unsigned char out[64], in[5];
+    int length = frame(out, hello, sizeof hello - 1), got = 0;
+    if (send(fd, out, length, MSG_NOSIGNAL) != length)
+        fail("send");
+    while (got < (int)sizeof in)
+        if (recv(fd, in + got, 1, 0) != 1 || (got++ == 0 && in[0] != 0x81))
+            fail("handshake");
+    if (memcmp(in + 2, "{}\x1e", 3))
+        fail("handshake");
 }
 
 static int join(void)
@@ -82,6 +110,8 @@ static int join(void)
         fputs(head, stderr);
         exit(1);
     }
+    if (signalr)
+        greet(fd);
     fcntl(fd, F_SETFL, O_NONBLOCK);
     return fd;
 }
@@ -142,7 +172,7 @@ static void *work(void *argument)
             int bytes = recv(c->fd, buffer, sizeof buffer, 0);
             if (bytes == 0 || (bytes < 0 && errno != EAGAIN))
                 fail("recv");
-            for (c->received += bytes > 0 ? bytes : 0; c->received >= RECEIVED; c->received -= RECEIVED)
+            for (c->received += bytes > 0 ? bytes : 0; c->received >= expected; c->received -= expected)
                 got_message(w, c);
         }
     }
@@ -159,7 +189,7 @@ static int ascending(const void *a, const void *b)
 int main(int count, char **arguments)
 {
     if (count != 7) {
-        fputs("websocket <port> <path> <connections> <threads> <seconds> <echo|room>\n", stderr);
+        fputs("websocket <port> <path> <connections> <threads> <seconds> <echo|room|signalr>\n", stderr);
         return 1;
     }
 
@@ -169,9 +199,16 @@ int main(int count, char **arguments)
     int threads = atoi(arguments[4]);
     seconds = atoi(arguments[5]);
     room = !strcmp(arguments[6], "room");
-    message[0] = 0x81; // text, whole
-    message[1] = 0x80 | PAYLOAD; // masked, by zeros
-    memset(message + 6, 'x', PAYLOAD);
+    signalr = !strcmp(arguments[6], "signalr");
+    char text[192], x[PAYLOAD + 1];
+    memset(x, 'x', PAYLOAD);
+    x[PAYLOAD] = 0;
+    // What the hub sends back is what it was sent, its method's name aside: SignalR writes the fields in this order
+    int length = signalr ? snprintf(text, sizeof text, "{\"type\":1,\"target\":\"Echo\",\"arguments\":[\"%s\"]}\x1e", x) : PAYLOAD;
+    if (!signalr)
+        memcpy(text, x, PAYLOAD);
+    sent = frame(message, text, length);
+    expected = 2 + length;
 
     struct worker *workers = calloc(threads, sizeof *workers);
     pthread_barrier_init(&together, 0, threads);

@@ -12,13 +12,14 @@ load have processors of their own (--server-cpus, --client-cpus). A server start
 a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which costs CPU with one connection. With `call` the server
 is a gateway: it asks another one, that runs beside the load on the client's processors, for each answer. With `ws` and `room` a
 request is a message that a WebSocket receives: its own that comes back, or one of 64 bytes to everyone, whose latency is then
-that of the last to get it. Needs wrk, h2load for HTTP/2 and a C compiler for WebSockets (websocket.c); `idle` measures the
-memory of connections that wait.
+that of the last to get it; with `sr16` and `sr64`, one of SignalR's hubs sends it back. Needs wrk, h2load for HTTP/2 and a C
+compiler for WebSockets (websocket.c); `idle` measures the memory of connections that wait.
 """
 import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SOCKETS_TUNED = {'DOTNET_SYSTEM_NET_SOCKETS_INLINE_COMPLETIONS': '1', 'DOTNET_SYSTEM_NET_SOCKETS_THREAD_COUNT': '2'}
+NO_SPIN = {'DOTNET_ThreadPool_UnfairSemaphoreSpinLimit': '0'}  # what docs/rings/kestrel.md calls the thread pool that waits
 
 # name: (path, connections, threads of the client, what else)
 SCENARIOS = {
@@ -33,12 +34,13 @@ SCENARIOS = {
     'tls4k': ('/bytes/4096', 64, 2, 'tls'), 'tls16k': ('/bytes/16384', 64, 2, 'tls'), 'tls64k': ('/bytes/65536', 32, 2, 'tls'), 'tls1m': ('/bytes/1048576', 16, 2, 'tls'),
     'tlsup1m': ('/upload', 16, 2, 'tls post 1048576'), 'h2tls': ('/plaintext', 16, 16, 'tls h2'), 'h2tls64k': ('/bytes/65536', 8, 8, 'tls h2'), 'h2tls1m': ('/bytes/1048576', 8, 2, 'tls h2'),
     'stream50': ('/stream/50', 64, 2, ''), 'events50': ('/events/50', 64, 2, ''), 'ticks256': ('/ticks/20', 256, 2, ''), 'h2stream50': ('/stream/50', 16, 4, 'h2'), 'h2events50': ('/events/50', 16, 4, 'h2'),
-    'hops1': ('/hops/1', 64, 2, ''), 'hops5': ('/hops/5', 64, 2, ''), 'mix5': ('/mix/5', 64, 2, ''), 'wshops64': ('/ws/hops', 64, 2, 'ws echo'),
+    'hops1': ('/hops/1', 64, 2, ''), 'hops5': ('/hops/5', 64, 2, ''), 'hops5x8': ('/hops/5', 8, 2, ''), 'mix5': ('/mix/5', 64, 2, ''), 'wshops64': ('/ws/hops', 64, 2, 'ws echo'),
     'tlsclose': ('/plaintext', 64, 2, 'tls close'),
     'h2up1k': ('/upload', 16, 16, 'h2 post 1024'), 'h2up64k': ('/upload', 8, 8, 'h2 post 65536'), 'h2up1m': ('/upload', 8, 2, 'h2 post 1048576'),
     'h2': ('/plaintext', 16, 16, 'h2'), 'h2one': ('/plaintext', 64, 1, 'h2'),
     'ws64': ('/ws/echo', 64, 2, 'ws echo'), 'room20': ('/ws/room', 20, 1, 'ws room'), 'room50': ('/ws/room', 50, 1, 'ws room'),
     'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
+    'sr16': ('/signalr', 16, 2, 'ws signalr'), 'sr64': ('/signalr', 64, 2, 'ws signalr'),
     'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
     'call64k': ('/call/bytes/65536', 32, 2, ''), 'callup1m': ('/send/1048576', 16, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
@@ -61,7 +63,7 @@ class Server:
     def __init__(self, name, port, args, cpus=None):
         self.name, self.port, self.log = name, port, tempfile.TemporaryFile()
         dll = f'{HERE}/bin/Release/{args.framework}/Evariops.IO.Rings.Kestrel.Bench.dll'
-        env = dict(os.environ, **(SOCKETS_TUNED if name == 'inline' else {}))
+        env = dict(os.environ, **(SOCKETS_TUNED if name == 'inline' else {}), **(NO_SPIN if name.endswith('-nospin') else {}))
         plain = ['setpriv', '--inh-caps=-sys_nice', '--bounding-set=-sys_nice'] if os.geteuid() == 0 else []
         self.process = subprocess.Popen(plain + ['taskset', '-c', cpus or args.server_cpus, 'dotnet', dll, name, str(port)], env=env, stdout=self.log, stderr=self.log)
         for _ in range(100):
@@ -158,7 +160,7 @@ def idle(servers, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
-    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, ring-calls: the first is what the others are compared to')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, rings-nospin, ring-calls: the first is what the others are compared to')
     parser.add_argument('--framework', default='net11.0')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--seconds', type=int, default=2)
