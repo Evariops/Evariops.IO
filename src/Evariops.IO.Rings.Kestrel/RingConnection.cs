@@ -65,6 +65,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private bool _awaitsBytes;    // the kernel watches for bytes: what holds the receive is that
     private bool _noMore;         // nothing more is to be received
     private bool _cut;
+    private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
     private Exception? _reason;   // why the connection was cut, for Kestrel's reads
@@ -301,6 +302,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         bool follows = true; // the reader does
         if (result > 0)
         {
+            if (Volatile.Read(ref _shut))
+                ResetAtClose(); // the descriptor is open: this direction is not over
             InputSegment segment = _input.Segment();
             if ((flags & IORING_CQE_F_BUFFER) != 0)
             {
@@ -468,13 +471,24 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         Interlocked.CompareExchange(ref _reason, errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure, null);
     }
 
-    /// <summary>The sender's last act, on any thread: nothing more leaves. The peer reads to the end, and a receive that waits for it ends too.</summary>
+    /// <summary>
+    /// The sender's last act, on any thread: nothing more leaves. The peer reads to the end, and a receive that waits for it ends too.
+    /// The kernel resets the connection of a peer that still sends (a body that was refused), at once or as the socket is closed with
+    /// bytes in it. But a receive that is armed takes those after the shutdown, when a full socket has told the peer that there is no
+    /// room: the close found nothing to say, and the peer waited for room for up to a minute. Such a receive asks for the reset.
+    /// </summary>
     public void SendingOver()
     {
         if (Volatile.Read(ref _reason) is ConnectionAbortedException)
+        {
             ResetAtClose(); // what the peer got is not the whole of it: it must see that
+        }
         else
+        {
+            Volatile.Write(ref _shut, true);
             _ = shutdown(Descriptor, SHUT_RDWR); // refused once the peer reset it: over already
+        }
+
         DirectionOver();
     }
 

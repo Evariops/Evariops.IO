@@ -1139,4 +1139,36 @@ public class ConnectionTests
         Assert.Null(await waits.WaitAsync(Guard));
         await listener.DisposeAsync();
     }
+
+    // The server answers and closes while the client still sends. What the socket held then was received after the shutdown, and the close
+    // found nothing to tell the client, which had seen the socket full: it waited for room, on a connection that was no more
+    [RingsFact]
+    public async Task A_client_whose_large_body_is_refused_hears_of_it_at_once()
+    {
+        const int Clients = 16, Rounds = 4;
+        await using Served server = await Start(context => context.Request.Body.CopyToAsync(Stream.Null), kestrel: k => k.Limits.MaxRequestBodySize = 1 << 20);
+        for (int round = 0; round < Rounds; round++)
+        {
+            (TimeSpan Sent, string Answer)[] clients = await Task.WhenAll(Enumerable.Range(0, Clients).Select(_ => Task.Run(() =>
+            {
+                using var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { SendTimeout = 5_000, ReceiveTimeout = 5_000 };
+                client.Connect(server.At);
+                long start = Stopwatch.GetTimestamp();
+                client.Send("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000000\r\n\r\n"u8);
+                var bytes = new byte[256 << 10];
+                try
+                {
+                    while (true)
+                        client.Send(bytes);
+                }
+                catch (SocketException)
+                {
+                    TimeSpan sent = Stopwatch.GetElapsedTime(start); // it tells, not the error: .NET calls some resets a timeout
+                    return (sent, Encoding.ASCII.GetString(bytes, 0, client.Receive(bytes)));
+                }
+            })));
+            Assert.All(clients, c => Assert.True(c.Sent < TimeSpan.FromSeconds(4), $"A client was left sending for {c.Sent.TotalSeconds:F1} s"));
+            Assert.All(clients, c => Assert.StartsWith("HTTP/1.1 413 ", c.Answer));
+        }
+    }
 }
