@@ -1149,7 +1149,7 @@ public class ConnectionTests
         await using Served server = await Start(context => context.Request.Body.CopyToAsync(Stream.Null), kestrel: k => k.Limits.MaxRequestBodySize = 1 << 20);
         for (int round = 0; round < Rounds; round++)
         {
-            (TimeSpan Sent, string Answer)[] clients = await Task.WhenAll(Enumerable.Range(0, Clients).Select(_ => Task.Run(() =>
+            (TimeSpan Sent, string Answer)[] clients = await Task.WhenAll(Enumerable.Range(0, Clients).Select(_ => Task.Factory.StartNew(() =>
             {
                 using var client = new Socket(SocketType.Stream, ProtocolType.Tcp) { SendTimeout = 5_000, ReceiveTimeout = 5_000 };
                 client.Connect(server.At);
@@ -1166,7 +1166,7 @@ public class ConnectionTests
                     TimeSpan sent = Stopwatch.GetElapsedTime(start); // it tells, not the error: .NET calls some resets a timeout
                     return (sent, Encoding.ASCII.GetString(bytes, 0, client.Receive(bytes)));
                 }
-            })));
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default))); // threads of their own: the server needs those of the pool
             Assert.All(clients, c => Assert.True(c.Sent < TimeSpan.FromSeconds(4), $"A client was left sending for {c.Sent.TotalSeconds:F1} s"));
             Assert.All(clients, c => Assert.StartsWith("HTTP/1.1 413 ", c.Answer));
         }
