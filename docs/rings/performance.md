@@ -220,7 +220,10 @@ SignalR on two processors, 16 connections, the two rings shared one 57 to 85 % o
 the kernel's next tick (4 ms at 250 Hz). A ring that has had another one, awake, behind it for 0.2 ms now sends it to a processor
 where no ring has work: it narrows the processors of that thread, then gives them all back at once (`sched_setaffinity`, twice).
 No thread stays pinned, a mask of the process (`taskset`) or its cgroup is respected, and with as many rings as processors or
-more nothing is tried but once every 10 ms.
+more nothing is tried but once every 10 ms. The kernel only tells which processors a thread may use, not the mask it was given:
+should the cgroup change later, these two threads may leave a mask that covered all its processors, and keep to what one partly
+outside it shared with it. A ring looks every 4 turns that have work, every 16 where the number of its processor takes a system
+call: 225 ns rather than 1 on x64, on arm64 with a C library that registers no rseq (glibc before 2.35, musl).
 
 **Trials.** Under a CPU quota of two processors (a systemd scope), 256 flows in the default mode read 1.50M to 1.52M
 blocks per second at `ce81abb`, against 0.33M to 0.34M for a synchronous thread per flow. Before it, 0.84M to 1.54M from

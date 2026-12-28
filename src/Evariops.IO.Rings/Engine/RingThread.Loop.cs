@@ -124,7 +124,7 @@ internal sealed partial class RingThread
                         Submit();
                     if (_stopping && !_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
                         Abandon(); // it may never be idle
-                    if (_streamCount > 0 && (Turns & 3) == 0)
+                    if (_streamCount > 0 && (Turns & LookMask) == 0)
                         LookBehind(); // RingThread.Placement
                     continue;
                 }

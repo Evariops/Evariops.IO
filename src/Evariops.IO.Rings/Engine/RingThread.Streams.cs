@@ -102,7 +102,10 @@ internal sealed partial class RingThread
         _freeStreams[_freeStreamCount++] = id;
         Volatile.Write(ref _streamCount, _streamCount - 1);
         if (_streamCount == 0)
+        {
             ((UringEngine)_engine).CarriesStreams = false;
+            Volatile.Write(ref _processor, -1); // it looks no more (RingThread.Placement): no other ring is to take it for one behind it
+        }
     }
 
     /// <summary>Ring thread: the ring stops, and has told its streams (<see cref="IRingStream.RingStopping"/>).</summary>

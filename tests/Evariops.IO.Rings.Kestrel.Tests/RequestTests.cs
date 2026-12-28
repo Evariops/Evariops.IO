@@ -797,54 +797,84 @@ public class RequestTests
         }
     }
 
-    // The application's code, whatever it does: it may wait for another request of the same ring
+    // The application's code, whatever it does: it may wait for another request of the same ring. Told on the ring, a callback that blocks
+    // has the ring serve the others meanwhile
     [RingsFact]
     public async Task Code_that_blocks_when_told_of_the_end_of_a_connection_leaves_the_ring_to_the_others()
     {
-        using var asked = new ManualResetEventSlim();
-        var told = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var blocks = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool watch = false; // whether the next connection to come is watched
+        (ManualResetEventSlim Asked, TaskCompletionSource<bool> OnRing, TaskCompletionSource<bool> Answered) round = (null!, null!, null!); // that of the connection watched last
         await using Served server = await Start(context =>
         {
             if (context.Request.Path == "/asked")
-                asked.Set();
+                round.Asked.Set();
             return context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
         }, pool: Brief(), listen: l => l.Use(next => connection =>
         {
-            connection.ConnectionClosed.Register(() =>
+            if (Volatile.Read(ref watch))
             {
-                blocks.TrySetResult();
-                told.TrySetResult(asked.Wait(Guard));
-            });
+                var watched = round;
+                connection.ConnectionClosed.Register(() =>
+                {
+                    watched.OnRing.TrySetResult(RingThread.Current is not null);
+                    watched.Answered.TrySetResult(watched.Asked.Wait(Guard));
+                });
+            }
+
             return next(connection);
         }));
-        using Socket quick = await server.Connect(), leaves = await server.Connect();
+        using Socket quick = await server.Connect();
         await OnRing(quick);
-        await OnRing(leaves);
-        leaves.Dispose();
-        await blocks.Task.WaitAsync(Guard);
-        await Ask(quick, "/asked").WaitAsync(Guard);
-        Assert.True(await told.Task.WaitAsync(Guard));
+        bool onRing = false;
+        long start = Stopwatch.GetTimestamp();
+        do // code that runs for the first time is compiled there, which may hold the ring: what follows goes to the thread pool for a while
+        {
+            round = (new ManualResetEventSlim(), new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously));
+            Volatile.Write(ref watch, true);
+            using (Socket leaves = await server.Connect())
+            {
+                await OnRing(leaves);
+                Volatile.Write(ref watch, false);
+            }
+
+            onRing = await round.OnRing.Task.WaitAsync(Guard);
+            await Ask(quick, "/asked").WaitAsync(Guard);
+            Assert.True(await round.Answered.Task.WaitAsync(Guard), "The callback never got what it waited for");
+            round.Asked.Dispose();
+        }
+        while (!onRing && Stopwatch.GetElapsedTime(start) < Guard);
+
+        Assert.True(onRing, "The end of a connection was never told on its ring");
     }
 
-    // The ring looks at the next completions of a batch before it handles them, and a connection may have ended by then
+    // The ring looks at the next completions of a batch before it handles them, and a connection may have ended by then. Held while the
+    // others speak or leave, it finds their completions together: a round where the thread pool served /hold counts for nothing
     [RingsFact]
     public async Task Connections_that_speak_and_leave_together_are_all_answered()
     {
-        const int Count = 150;
+        const int Count = 150, Held = 3;
+        var holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using Served server = await Start(context =>
         {
-            if (context.Request.Path == "/hold")
-                Thread.Sleep(30); // the runtime says nothing of it: the others gather in one batch
-            return context.Response.WriteAsync(context.Request.Path.Value!);
+            if (context.Request.Path != "/hold")
+                return context.Response.WriteAsync(context.Request.Path.Value!);
+            bool onRing = RingThread.Current is not null;
+            holding.TrySetResult();
+            if (onRing)
+                Thread.Sleep(30); // the runtime says nothing of it: the others gather in batches
+            return context.Response.WriteAsync(onRing ? "held" : "pool");
         }, pool: Brief());
         using Socket holds = await server.Connect();
-        for (int round = 0; round < 5; round++)
+        long start = Stopwatch.GetTimestamp();
+        for (int held = 0; held < Held;)
         {
+            Assert.True(Stopwatch.GetElapsedTime(start) < Guard, $"The ring was held {held} times");
             var clients = new Socket[Count];
             for (int i = 0; i < Count; i++)
                 Assert.Equal("/first", await Ask(clients[i] = await server.Connect(), "/first"));
+            holding = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await holds.Get("/hold");
+            await holding.Task.WaitAsync(Guard);
             for (int i = 0; i < Count; i++)
             {
                 if (i % 3 == 0)
@@ -860,7 +890,8 @@ public class RequestTests
                 clients[i].Dispose();
             }
 
-            Assert.Equal("/hold", Encoding.ASCII.GetString((await holds.Answer()).Body));
+            if (Encoding.ASCII.GetString((await holds.Answer()).Body) == "held")
+                held++;
         }
     }
 }
