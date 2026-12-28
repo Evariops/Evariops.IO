@@ -399,12 +399,14 @@ public sealed class RingFileTests : IAsyncLifetime
             await using var pool = new RingPool(new RingPoolOptions { Rings = 1, DirectIo = false });
             bool uring = pool.Backend.StartsWith("io_uring", StringComparison.Ordinal);
             RingFile file = RingFile.Open(path, access: FileAccess.ReadWrite, buffered: true, pool: pool);
-            using RingMemory memory = RingMemory.Allocate(4096);
+            // Nobody reads the pipe, which holds 4 KiB at least and 8 once the user has too many of them (fs.pipe-user-pages-soft), not 64
+            const int Length = 1024;
+            using RingMemory memory = RingMemory.Allocate(Length);
             for (int i = 0; i < 3; i++)
             {
                 try
                 {
-                    Assert.Equal(4096, await file.WriteAsync(i * 4096L, memory.Memory));
+                    Assert.Equal(Length, await file.WriteAsync(i * (long)Length, memory.Memory[..Length]).AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
                     Assert.True(uring);
                 }
                 catch (IoRingException) when (!uring)

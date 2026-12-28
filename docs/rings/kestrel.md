@@ -217,6 +217,11 @@ A client that stops sending (`shutdown`) has left as far as Kestrel is concerned
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
 followed by an orderly end.
 
+A client that still sends when its connection is closed, because its body was too large for instance (413), is told by a reset, as with
+Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out
+after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
+a minute. The transport now asks for the reset when it receives bytes after the shutdown, which costs the other connections nothing.
+
 Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
 rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool. What waits for
 `IRingConnectionFeature.Ended` goes on on the thread pool, unless it awaited it in a context of its own: there, without the context of a
