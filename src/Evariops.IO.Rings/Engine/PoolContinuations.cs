@@ -71,7 +71,9 @@ internal static class ThreadPoolHighPriority
 /// </remarks>
 internal static unsafe class PoolContinuations
 {
-    private static readonly int s_maxDrainers = Environment.ProcessorCount;
+    // Two at least: with one, on one processor, a drainer blocked by a caller's code left every continuation to the starved pool
+    private static readonly int s_maxDrainers = Math.Max(2, Environment.ProcessorCount);
+    private static readonly bool s_severalProcessors = Environment.ProcessorCount > 1; // on one, a second busy drainer would only share it
     private static readonly long s_lingerTicks = Stopwatch.Frequency;        // asleep for a second without a continuation: the I/O is idle
     private static readonly long s_lateTicks = Stopwatch.Frequency / 100;    // no drainer got on for 10 ms: blocked, or as good as
     private static readonly long s_slowTicks = Stopwatch.Frequency / 40_000; // a batch that takes more than 25 µs keeps the next one waiting for as long
@@ -358,7 +360,7 @@ internal static unsafe class PoolContinuations
 
             if (now - window > s_lateTicks)
             {
-                if (longest > s_slowTicks && slept < (now - window) * (1 - Busy))
+                if (s_severalProcessors && longest > s_slowTicks && slept < (now - window) * (1 - Busy))
                     Capture(another: true);
                 (window, slept, longest) = (now, 0, 0);
             }
