@@ -649,6 +649,8 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int getpriority(int which, uint who);
 
+    private const int SCHED_OTHER = 0;
+    private static long SYS_sched_getscheduler => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 120 : 145; // x64 or arm64
     private static long SYS_sched_setattr => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 274 : 314; // x64 or arm64
 
     [StructLayout(LayoutKind.Sequential)]
@@ -667,10 +669,13 @@ internal static class Linux
     /// <summary>
     /// Thread <paramref name="tid"/> keeps the normal policy with nice value <paramref name="nice"/>, and asks the
     /// scheduler for slices of <paramref name="nanoseconds"/> (0.1 to 100 ms). No privilege is needed, as long as the nice
-    /// value does not go down. Returns 0, or -errno.
+    /// value does not go down. Returns 0, or -errno. A thread that its operator put under another policy (<c>chrt -b</c>)
+    /// is left as it is: this call would take it out of it.
     /// </summary>
     public static int SetFairSlice(int tid, long nanoseconds, int nice)
     {
+        if (syscall(SYS_sched_getscheduler, tid, 0, 0, 0, 0, 0) != SCHED_OTHER)
+            return -EPERM;
         SchedAttr attr = new() { Size = 48, Nice = nice, Runtime = (ulong)nanoseconds };
         unsafe
         {

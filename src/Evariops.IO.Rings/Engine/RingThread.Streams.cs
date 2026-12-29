@@ -102,8 +102,9 @@ internal sealed partial class RingThread
     private void GrowStreams()
     {
         int count = _streams.Length, larger = Math.Max(64, count * 2);
+        var free = new int[larger]; // every place is taken: the stack is empty. Before the places: both grow, or none
         Array.Resize(ref _streams, larger);
-        _freeStreams = new int[larger]; // every place is taken: the stack is empty
+        _freeStreams = free;
         for (int i = larger - 1; i >= count; i--)
             _freeStreams[_freeStreamCount++] = i;
     }

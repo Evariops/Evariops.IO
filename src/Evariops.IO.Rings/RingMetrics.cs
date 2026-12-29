@@ -31,7 +31,7 @@ internal static class RingMetrics
         Counter("evariops.io.rings.ordinary_code.inline", "{continuation}", "Continuations of ordinary code that a ring ran itself, without a thread hop (ResumeMode.Ring).", r => Volatile.Read(ref r.Inlined));
         Counter("evariops.io.rings.ordinary_code.handed_over", "{continuation}", "Continuations of ordinary code that a ring handed to the thread pool: every one with ResumeMode.ThreadPool, long or blocking code with ResumeMode.Ring.", r => r.HandedOver);
         Counter("evariops.io.rings.ordinary_code.overruns", "{continuation}", "Continuations of ordinary code that held a ring for more than 400 µs: CPU-heavy or blocking code after an await (ResumeMode.Ring).", r => Volatile.Read(ref r.InlineOverruns));
-        Counter("evariops.io.rings.ordinary_code.overrun_time", "ms", "The time those continuations held their ring.", r => Volatile.Read(ref r.OverrunTicks) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+        Counter("evariops.io.rings.ordinary_code.overrun_time", "ms", "The time those continuations held their ring.", r => Milliseconds(Volatile.Read(ref r.OverrunTicks)));
         PoolGauge("evariops.io.rings.ordinary_code.held_rings", "{ring}", "Rings that the ordinary code they resumed holds right now, for more than 25 ms: new operations go to the other rings.", p => p.HeldServiceRings);
         Counter("evariops.io.rings.ordinary_code.debts", "{continuation}", "Continuations of ordinary code longer than the inline budget on a ring with many operations waiting: inlining paused on that ring for 100 times their excess (ResumeMode.Ring).", r => Volatile.Read(ref r.InlineDebts));
         Counter("evariops.io.rings.ordinary_code.faulty_handed_over", "{continuation}", "Continuations handed to the thread pool because their async method held a ring for 25 ms or more not long ago (ResumeMode.Ring).", r => Volatile.Read(ref r.FaultyHandOffs));
@@ -75,13 +75,17 @@ internal static class RingMetrics
         TaggedCounter("evariops.io.rings.direct_calls", "{call}", "Single operations a ring ran as a synchronous system call instead of through the I/O ring, by kind (read, write, write_through, flush).",
             directSeries, (r, i) => Volatile.Read(ref r.DirectCalls[i]));
         TaggedCounter("evariops.io.rings.direct_calls.time", "ms", "The time those calls took, by kind: the ring's thread waited for the device meanwhile.",
-            directSeries, (r, i) => Volatile.Read(ref r.DirectTicks[i]) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+            directSeries, (r, i) => Milliseconds(Volatile.Read(ref r.DirectTicks[i])));
 
         // Ring code (RingPool.Run): the rings its pieces held
         Counter("evariops.io.rings.ring_code.holds", "{hold}", "Pieces of ring code (started with RingPool.Run) that held their ring for more than 400 µs: blocking or CPU-heavy code.", r => Volatile.Read(ref r.Holds));
-        Counter("evariops.io.rings.ring_code.held_time", "ms", "The time ring code held its ring, in pieces of more than 400 µs.", r => Volatile.Read(ref r.HeldTicks) * 1000 / System.Diagnostics.Stopwatch.Frequency);
+        Counter("evariops.io.rings.ring_code.held_time", "ms", "The time ring code held its ring, in pieces of more than 400 µs.", r => Milliseconds(Volatile.Read(ref r.HeldTicks)));
         PoolGauge("evariops.io.rings.ring_code.held_rings", "{ring}", "Code rings that their code holds right now, for more than 400 µs: new code goes to the other code rings.", p => p.HeldCodeRings);
     }
+
+    /// <summary>Multiplied first, the ticks of 106 days (Linux: nanoseconds) no longer fit, and the counter went down.</summary>
+    internal static long Milliseconds(long ticks) =>
+        ticks / System.Diagnostics.Stopwatch.Frequency * 1000 + ticks % System.Diagnostics.Stopwatch.Frequency * 1000 / System.Diagnostics.Stopwatch.Frequency;
 
     /// <summary>Adds a pool that has started; returns its number, the value of its <see cref="PoolTag"/>.</summary>
     public static int Register(RingPool pool)

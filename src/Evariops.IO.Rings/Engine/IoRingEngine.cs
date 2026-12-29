@@ -128,11 +128,15 @@ internal sealed class IoRingEngine : RingEngine
         _inFlight++;
         uint submitted = 0;
         KernelCalls++;
-        if (SubmitIoRing(_handle, 1, 1000, ref submitted) < 0 || submitted == 0)
+        _ = SubmitIoRing(_handle, 1, 1000, ref submitted);
+        if (submitted == 0)
         {
             _unsubmitted++; // still queued: it goes with the next submission
             return;
         }
+
+        // Submitted, and not done within the second: the call says that it failed, and the completion comes later. Counted as
+        // still queued, it kept the ring from ever sleeping
 
         while (PopIoRingCompletion(_handle, out IORING_CQE cqe) == S_OK)
         {

@@ -427,4 +427,12 @@ public sealed class MetricsTests : IAsyncLifetime
             Assert.True(seen.ContainsKey("evariops.io.rings.direct_calls.time|read"));
         }
     }
+
+    [Fact]
+    public void Times_of_many_days_do_not_overflow()
+    {
+        long day = 24 * 3600 * System.Diagnostics.Stopwatch.Frequency;
+        Assert.Equal(300L * 24 * 3600 * 1000, RingMetrics.Milliseconds(300 * day));
+        Assert.Equal(1234, RingMetrics.Milliseconds(System.Diagnostics.Stopwatch.Frequency * 1234 / 1000));
+    }
 }

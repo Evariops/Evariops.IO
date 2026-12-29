@@ -102,6 +102,7 @@ internal sealed partial class RingThread
                 _inlineStamp = 0; // a new turn: a new inline budget
                 _codeStamp = 0;   // and the next piece of ring code reads the clock (it may follow a submission, a sleep)
                 bool progress = DrainInbox();
+                _broken?.Throw(); // RingThread.Requests
                 progress |= DrainReturnedBuffers();
                 if (_alarmCount > 0)
                     progress |= FireAlarms(); // RingThread.Alarms
