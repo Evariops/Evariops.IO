@@ -1022,8 +1022,8 @@ public sealed class EdgeTests : IAsyncLifetime
         int starting = 0;
         RaceWindow.Hook = site =>
         {
-            if (site == RaceWindow.RingStarting && Interlocked.Increment(ref starting) == 3)
-                throw new OutOfMemoryException("Injected: no thread."); // the third ring
+            if (site == RaceWindow.RingStarting && Interlocked.Increment(ref starting) == 2)
+                throw new OutOfMemoryException("Injected: no thread."); // the second ring
         };
         try
         {
@@ -1037,6 +1037,115 @@ public sealed class EdgeTests : IAsyncLifetime
         for (int wait = 0; wait < 100 && RingEngine.LiveSlabs != slabs; wait++)
             await Task.Delay(20);
         Assert.Equal(slabs, RingEngine.LiveSlabs); // every ring stopped and released its engine and its slab
+    }
+
+    // Every ring had its thread from the start, whatever the load: 32 on 32 processors, next to those of a server whose
+    // connections never used one
+    [LinuxFact]
+    public async Task Rings_get_their_threads_as_the_load_comes()
+    {
+        int slabs = RingEngine.LiveSlabs;
+        await using (var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 }))
+        {
+            Assert.Equal(2, pool.Rings.Count(r => r.IsStarted)); // one that serves, one that watches
+            using RingFile file = RingFile.Open(NewBlockFile(256), FileMode.Open, FileAccess.Read, pool: pool);
+            for (int i = 0; i < 100; i++)
+            {
+                using IoLease lease = await file.ReadAsync(i * 4096L, 4096);
+            }
+
+            if (!pool.Contended)
+                Assert.InRange(pool.Rings.Count(r => r.IsStarted), 2, 4);
+            using var stop = new CancellationTokenSource();
+            Task[] flows = [.. Enumerable.Range(0, 128).Select(_ => Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    using IoLease lease = await file.ReadAsync(Random.Shared.Next(256) * 4096L, 4096);
+                }
+            }))];
+            bool grown = await Eventually.Until(() => pool.Rings.Count(r => r.IsStarted) >= 4);
+            stop.Cancel();
+            await Task.WhenAll(flows);
+            Assert.True(grown, $"{pool.Rings.Count(r => r.IsStarted)} threads for 128 flows");
+        }
+
+        Assert.True(await Eventually.Until(() => RingEngine.LiveSlabs == slabs), "a ring without a thread kept its engine");
+    }
+
+    // The threads that a pool cannot have are no reason to stop: those it has serve
+    [LinuxFact]
+    public async Task A_pool_that_cannot_have_more_threads_serves_with_those_it_has()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(256), FileMode.Open, FileAccess.Read, pool: pool);
+        int refused = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.RingStarting)
+                return;
+            Interlocked.Increment(ref refused);
+            throw new OutOfMemoryException("Injected: no thread.");
+        };
+        try
+        {
+            using var stop = new CancellationTokenSource();
+            long reads = 0;
+            Task[] flows = [.. Enumerable.Range(0, 128).Select(_ => Task.Run(async () =>
+            {
+                while (!stop.IsCancellationRequested)
+                {
+                    using IoLease lease = await file.ReadAsync(Random.Shared.Next(256) * 4096L, 4096);
+                    Interlocked.Increment(ref reads);
+                }
+            }))];
+            bool tried = await Eventually.Until(() => Volatile.Read(ref refused) > 2);
+            long before = Interlocked.Read(ref reads);
+            bool serves = await Eventually.Until(() => Interlocked.Read(ref reads) > before + 1000);
+            stop.Cancel();
+            await Task.WhenAll(flows);
+            Assert.True(tried, "it never asked for one");
+            Assert.True(serves, "it stopped serving");
+            Assert.Equal(1, pool.ActiveRings);
+            using RingFile written = RingFile.Open(NewPath(), FileMode.CreateNew, FileAccess.ReadWrite, pool: pool);
+            await using (RingWriter writer = written.CreateWriter(0, parallelism: 4, bufferCount: 4, bufferSize: 4096))
+                await writer.WriteAsync(new byte[64 * 1024]);
+            Assert.Equal(64 * 1024, written.Length);
+            Assert.Equal(2, pool.Rings.Count(r => r.IsStarted));
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+    }
+
+    // Every ring that takes callers held at once, by code that waits for one of them: the ring that takes none sees it
+    [LinuxFact]
+    public async Task When_every_ring_that_serves_is_held_another_one_takes_the_callers()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
+        using var gate = new ManualResetEventSlim();
+        try
+        {
+            for (int held = 1; held <= 3; held++)
+            {
+                RingThread ring = pool.Rings[held - 1];
+                Assert.True(await Eventually.Until(() => ring.IsStarted), $"ring {ring.Index} has no thread");
+                ring.Post(new Holds(gate));
+                Assert.True(await Eventually.Until(() => pool.IsServiceRingHeld(ring.Index)), $"nobody saw ring {ring.Index} held");
+                RingThread next = pool.NextRing();
+                Assert.False(pool.IsServiceRingHeld(next.Index), $"callers still go to ring {next.Index}");
+            }
+        }
+        finally
+        {
+            gate.Set();
+        }
+    }
+
+    private sealed class Holds(ManualResetEventSlim gate) : RingWorkItem
+    {
+        public override void Execute() => gate.Wait();
     }
 
     // ---- R26: one engine for every ring of a pool --------------------------------------------------------

@@ -212,6 +212,7 @@ internal sealed partial class RingThread
         Volatile.Write(ref _stopAt, Stopwatch.GetTimestamp());
         _stopping = true;
         TryPost(new NoOp()); // wakes the ring
+        ReleaseUnstarted();
     }
 
     private sealed class NoOp : RingWorkItem

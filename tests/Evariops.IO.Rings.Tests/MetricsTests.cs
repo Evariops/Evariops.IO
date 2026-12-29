@@ -85,8 +85,8 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Empty(seen);
     }
 
-    // The regulation's decisions are published, so that a service sees whether a threshold fires on its machine: here a
-    // light load on 8 rings, which the adaptive rings (Linux) route to fewer of them
+    // The regulation's decisions are published, so that a service sees whether a threshold fires on its machine: here
+    // more flows than one ring of the 8 is for, which the adaptive rings (Linux) route to more of them
     [Fact]
     public async Task The_routing_of_the_pool_is_published()
     {
@@ -95,14 +95,18 @@ public sealed class MetricsTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8 });
         using (RingFile file = RingFile.Open(path, buffered: true, pool: pool))
         {
-            byte[] block = new byte[4096];
-            long start = Environment.TickCount64;
-            do
+            using var enough = new CancellationTokenSource();
+            Task[] flows = [.. Enumerable.Range(0, 64).Select(_ => Task.Run(async () =>
             {
-                await file.ReadAsync(0, block);
-                Assert.True(Environment.TickCount64 - start < 30_000, "the rings never left 8 under a single flow");
-            }
-            while (Environment.TickCount64 - start < 300 || (OperatingSystem.IsLinux() && !pool.Contended && pool.ActiveRings == 8));
+                byte[] block = new byte[4096];
+                while (!enough.IsCancellationRequested)
+                    await file.ReadAsync(0, block);
+            }))];
+            await Task.Delay(300);
+            bool more = !OperatingSystem.IsLinux() || await Eventually.Until(() => pool.ActiveRingChanges > 0);
+            enough.Cancel();
+            await Task.WhenAll(flows);
+            Assert.True(more, "one ring all along for 64 flows");
         }
 
         // A regulation (every 20 ms) may fall between the collection and the reads of the pool: collected again then
@@ -116,12 +120,12 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Equal(pool.FlowMoves, seen["evariops.io.rings.routing.flows_moved"]);
         Assert.Equal(pool.AllRings.Sum(r => r.InlineDebts), seen["evariops.io.rings.ordinary_code.debts"]);
         Assert.Equal(pool.AllRings.Sum(r => r.FaultyHandOffs), seen["evariops.io.rings.ordinary_code.faulty_handed_over"]);
-        if (OperatingSystem.IsLinux() && !pool.Contended)
+        if (OperatingSystem.IsLinux())
         {
-            // Not that they are fewer than 8 still: on a machine that is busy, they may be more again by now
+            // Not how many they are: fewer again by now, or every one on a machine that is busy
             Assert.True(seen["evariops.io.rings.routing.active_ring_changes"] > 0);
         }
-        else if (!OperatingSystem.IsLinux())
+        else
         {
             Assert.Equal(8, seen["evariops.io.rings.routing.active_rings"]); // no regulation: every ring
             Assert.Equal(0, seen["evariops.io.rings.routing.active_ring_changes"]);

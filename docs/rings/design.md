@@ -38,7 +38,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 ## The pieces
 
 - **`RingPool`**: the executor. One dedicated thread per ring, one I/O ring per thread, for life. *Service rings*
-  (by default one per logical processor, up to 32) carry the operations of ordinary code; *code rings* host the code
+  (by default one per logical processor, up to 32) carry the operations of ordinary code; with adaptive rings, each gets its
+  thread when the load first needs it, two at the start (one serves, one watches it). *Code rings* host the code
   started with `pool.Run` and carry only its operations, created when `Run` first needs them, up to as many, and a spare
   one when requests of a server block them all ([kestrel.md](kestrel.md#where-a-request-runs)).
 - **A ring's turn**: take the work posted by other threads, reap completions and resume their awaiters, submit
@@ -452,6 +453,7 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay sampled every 10 ms, and read again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
 | Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses (and on Linux the thread's waits for a processor) not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
 | Thread-pool starvation detection and drainers | both | 1 ms, 100 ms; one more drainer after 10 ms without progress, or 60 % of 10 ms busy with batches over 25 µs; asleep for 1 s at most | I/O keeps going when the thread pool starts nothing, for as few threads as serve. |
+| Threads of the service rings started by the load | Linux (adaptive rings) | one more than the active rings, which watches them | On 32 processors, a server whose connections live on code rings kept 32 threads that never served. The one that watches takes no callers: every active ring may be held at once by code that waits for another. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
 | Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
 | Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |

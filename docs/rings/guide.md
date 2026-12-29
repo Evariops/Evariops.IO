@@ -418,7 +418,7 @@ a reason.
 
 | `RingPoolOptions` | Default | Change it when |
 |---|---|---|
-| `Rings` | One per logical processor, up to 32 | The application must leave processors to other work. An idle ring costs a sleeping thread. At most 64. |
+| `Rings` | One per logical processor, up to 32 | The application must leave processors to other work. A ring gets its thread when the load first needs it (on Linux; on Windows at the start), and keeps it. At most 64. |
 | `Depth` | 64 operations in the kernel per ring | The device's latency is a millisecond or more. On a fast NVMe drive a deeper queue adds nothing and lengthens the tail under overload. |
 | `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. With 0 buffers there are no leases: a leased read throws, and reads into your own memory go on. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
