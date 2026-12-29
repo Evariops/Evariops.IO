@@ -139,9 +139,7 @@ internal sealed class Block : IMemoryOwner<byte>
     /// <summary>A block of <paramref name="size"/> bytes at least, empty.</summary>
     public static Block Rent(int size)
     {
-        Block block = size <= Small ? FreeBlocks.OfThread.Small.Rent()
-            : size <= Medium ? FreeBlocks.OfThread.Medium.Rent()
-            : size <= Large ? FreeBlocks.OfThread.Large.Rent()
+        Block block = size <= Large ? BlockStock.Rent(size)
             : new Block(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size); // asked for in one piece: not kept
         Volatile.Write(ref block._holders, 1);
         return block;
@@ -172,12 +170,8 @@ internal sealed class Block : IMemoryOwner<byte>
 
         Written = Start = End = 0;
         Last = null;
-        if (Capacity == Small)
-            FreeBlocks.OfThread.Small.Return(this);
-        else if (Capacity == Medium)
-            FreeBlocks.OfThread.Medium.Return(this);
-        else if (Capacity == Large)
-            FreeBlocks.OfThread.Large.Return(this);
+        if (Capacity is Small or Medium or Large)
+            BlockStock.Return(this);
     }
 
     Memory<byte> IMemoryOwner<byte>.Memory => MemoryMarshal.CreateFromPinnedArray(_array, _offset, Capacity);
@@ -198,25 +192,148 @@ internal sealed class Block : IMemoryOwner<byte>
 }
 
 /// <summary>
-/// The blocks that wait to be used again. Each thread has some of its own, last used first: their bytes are still in its
-/// processor's cache. One that returns more than it rents (it sends what others write) passes them on by the crate, with one
+/// The blocks that wait to be used again. A ring has some of its own; the threads of the pool share those of the processor they run on,
+/// which one of them takes for as long as it rents or returns. Kept by each thread, as they were until 29 December, a hundred threads
+/// that had each served one block of each size held 46 MB, pinned, for as long as they lived.
+/// </summary>
+/// <remarks>
+/// After a calm time, what nobody used goes to the collector, which says when it is worth it: at each full collection (<see cref="Trim"/>).
+/// </remarks>
+[SupportedOSPlatform("linux")]
+internal static class BlockStock
+{
+    /// <summary>What nobody touched for that long goes at the next full collection, in milliseconds.</summary>
+    private const int Calm = 10_000;
+
+    private const int Apart = 128 / 8; // references between two processors' places: they share no line, nor a pair that the processor fetches together
+
+    [ThreadStatic]
+    private static Kept? t_ofRing;
+
+    private static readonly Kept?[] s_ofProcessors = new Kept?[Environment.ProcessorCount * Apart];
+
+    static BlockStock() => _ = new AtFullCollections();
+
+    /// <summary>Blocks of the three sizes.</summary>
+    private sealed class Kept
+    {
+        public readonly FreeBlocks Small = new(Block.Small, 16, FreeBlocks.SmallShelves), Medium = new(Block.Medium, 8, FreeBlocks.MediumShelves), Large = new(Block.Large, 4, FreeBlocks.LargeShelves);
+        public long UsedAt;
+
+        public FreeBlocks Of(int size) => size <= Block.Small ? Small : size <= Block.Medium ? Medium : Large;
+    }
+
+    /// <summary>A block of <paramref name="size"/> bytes at least, of <see cref="Block.Large"/> at most.</summary>
+    public static Block Rent(int size)
+    {
+        if (RingThread.Current is not null)
+            return (t_ofRing ??= new Kept()).Of(size).Rent();
+        Kept kept = Take();
+        Block block = kept.Of(size).Rent();
+        PutBack(kept);
+        return block;
+    }
+
+    public static void Return(Block block)
+    {
+        if (RingThread.Current is not null)
+        {
+            (t_ofRing ??= new Kept()).Of(block.Capacity).Return(block);
+            return;
+        }
+
+        Kept kept = Take();
+        kept.Of(block.Capacity).Return(block);
+        PutBack(kept);
+    }
+
+    // The processor's own, or those of another one: a thread that lost its processor may hold them
+    private static Kept Take()
+    {
+        Kept?[] all = s_ofProcessors;
+        int place = Thread.GetCurrentProcessorId() * Apart % all.Length;
+        for (int looked = 0; looked < all.Length; looked += Apart)
+        {
+            if (Volatile.Read(ref all[place]) is not null && Interlocked.Exchange(ref all[place], null) is { } kept)
+                return kept;
+            place = place + Apart == all.Length ? 0 : place + Apart;
+        }
+
+        return new Kept();
+    }
+
+    private static void PutBack(Kept kept)
+    {
+        kept.UsedAt = Environment.TickCount64;
+        Kept?[] all = s_ofProcessors;
+        int place = Thread.GetCurrentProcessorId() * Apart % all.Length;
+        for (int looked = 0; looked < all.Length; looked += Apart)
+        {
+            if (Volatile.Read(ref all[place]) is null && Interlocked.CompareExchange(ref all[place], kept, null) is null)
+                return;
+            place = place + Apart == all.Length ? 0 : place + Apart;
+        }
+
+        // More threads at once than processors: the collector's
+    }
+
+    /// <summary>Gives the collector what nobody used for <paramref name="calm"/> milliseconds (any thread).</summary>
+    internal static void Trim(int calm = Calm)
+    {
+        long before = Environment.TickCount64 - calm;
+        for (int i = 0; i < s_ofProcessors.Length; i += Apart)
+        {
+            if (Volatile.Read(ref s_ofProcessors[i]) is { } seen && Volatile.Read(ref seen.UsedAt) <= before
+                && Interlocked.Exchange(ref s_ofProcessors[i], null) is { } kept && kept.UsedAt > before)
+                PutBack(kept); // used, or another's, in between
+        }
+
+        FreeBlocks.Trim(before);
+    }
+
+    /// <summary>An object nothing refers to: the runtime runs its finalizer after a collection, a full one once it is old.</summary>
+    private sealed class AtFullCollections
+    {
+        ~AtFullCollections()
+        {
+            if (Environment.HasShutdownStarted)
+                return;
+            Trim();
+            GC.ReRegisterForFinalize(this);
+        }
+    }
+}
+
+/// <summary>
+/// Free blocks of one size, last used first: their bytes are still in the processor's cache. Used by one thread at a time. A ring that
+/// returns more than it rents (it sends what others write) passes them on by the crate, with one
 /// atomic operation for the lot, to those that rent more than they return. Beyond what the common shelves hold, the
-/// collector takes them: a burst leaves nothing behind but those.
+/// collector takes them: a burst leaves nothing behind but those, for a while (<see cref="BlockStock.Trim"/>).
 /// </summary>
 [SupportedOSPlatform("linux")]
 internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
 {
-    public sealed class Kept
+    public static readonly Block?[]?[] SmallShelves = new Block?[]?[64], MediumShelves = new Block?[]?[32], LargeShelves = new Block?[]?[32];
+
+    private static long s_usedAt; // when a crate last came to a shelf, or left one
+
+    public static void Trim(long before)
     {
-        public readonly FreeBlocks Small = new(Block.Small, 16, s_small), Medium = new(Block.Medium, 8, s_medium), Large = new(Block.Large, 4, s_large);
+        if (Volatile.Read(ref s_usedAt) > before)
+            return;
+        Clear(SmallShelves);
+        Clear(MediumShelves);
+        Clear(LargeShelves);
+
+        static void Clear(Block?[]?[] shelves)
+        {
+            for (int i = 0; i < shelves.Length; i++)
+            {
+                if (Volatile.Read(ref shelves[i]) is not null)
+                    Interlocked.Exchange(ref shelves[i], null);
+            }
+        }
     }
-
-    private static readonly Block?[]?[] s_small = new Block?[]?[64], s_medium = new Block?[]?[32], s_large = new Block?[]?[32];
-
-    [ThreadStatic]
-    private static Kept? t_kept;
-
-    public static Kept OfThread => t_kept ??= new Kept();
 
     private Block?[] _crate = new Block?[perCrate], _other = new Block?[perCrate]; // the other is full, or empty
     private int _count, _otherCount;
@@ -248,6 +365,7 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
                     continue;
                 _other = full;
                 _otherCount = full.Length;
+                Volatile.Write(ref s_usedAt, Environment.TickCount64);
                 break;
             }
 
@@ -270,7 +388,10 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
             for (int i = 0; i < shelves.Length; i++)
             {
                 if (Volatile.Read(ref shelves[i]) is null && Interlocked.CompareExchange(ref shelves[i], _other, null) is null)
+                {
+                    Volatile.Write(ref s_usedAt, Environment.TickCount64);
                     break;
+                }
             }
 
             _other = new Block?[perCrate]; // on a shelf, or the collector's

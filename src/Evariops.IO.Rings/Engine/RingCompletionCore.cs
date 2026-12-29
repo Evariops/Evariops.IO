@@ -166,7 +166,7 @@ internal struct RingCompletionCore
             if (owner is not null && _scheduler is null
                 && owner.TryPost(new LateContinuation(owner, continuation, state, _executionContext, RunAsynchronously, _pinned)))
                 return;
-            Dispatch(continuation, state, forceAsync: true, carrier); // no ring, or it stopped: through the carrier to the pool
+            Resume(_scheduler is null ? Way.Pool : Way.Scheduler, null, continuation, state, carrier); // no ring, or it stopped: through the carrier to the pool
         }
     }
 
@@ -265,140 +265,144 @@ internal struct RingCompletionCore
         if (continuation is null)
             return; // no awaiter yet: it may consume the result from now on, the core is no longer ours
 
-        // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
+        // An awaiter is registered: it only runs when we resume it, so the core is still ours until then.
         object? state = _state;
-        bool runAsynchronously = RunAsynchronously;
 
         // Ordinary code that a service ring resumed, and that waits there for an enumerator or a writer: it goes on under the
         // rules of any ordinary code. As code that lives on the ring, it had no budget, nobody counted what it took, and the
         // report of a held ring named nobody: a consumer that hashed each block held its neighbours for 17 ms at a time
-        if (ring is null && !runAsynchronously && _scheduler is null && RingThread.Current is { IsCodeRing: false } service)
+        if (ring is null && !RunAsynchronously && _scheduler is null && RingThread.Current is { IsCodeRing: false } service)
             ring = service;
-        if (ring is null || runAsynchronously)
-        {
-            Dispatch(continuation, state, runAsynchronously, carrier);
-            return;
-        }
+        Way way = Choose(ring, _scheduler, _pinned, RunAsynchronously, state, out bool keepsRing);
+        Resume(way, ring, continuation, state, carrier, keepsRing);
+    }
 
-        // An awaiter that lives on a ring and is completed on that very ring (a log record, a writer over several
-        // rings: whoever completes it was not known when it was awaited) runs here, as posting it there would.
-        bool ownRing = _scheduler is RingSynchronizationContext context && context.Ring == ring;
-        if (ring.HostsRequests && SignalRequest(ring, carrier, continuation, state, ownRing))
-            return;
-        if (_scheduler is not null && !ownRing)
-        {
-            Dispatch(continuation, state, runAsynchronously, carrier);
-            return;
-        }
+    /// <summary>Where an awaiter goes on once what it waits for has completed.</summary>
+    private enum Way
+    {
+        /// <summary>Now, on the thread that completes: code that lives on this ring.</summary>
+        Here,
 
-        // The awaiter's ExecutionContext, when it flows one, wraps the continuation wherever the mode sends it (inline,
-        // counted against the turn's budget, or to the thread pool through RunQueued)
-        ExternalContinuations mode = _pinned || ownRing ? ExternalContinuations.Inline : ring.ExternalMode;
-        if (mode == ExternalContinuations.Inline)
-        {
-            long since = ring.EnterCode(state); // a code ring times its code (RingThread.Held); nothing on a service ring
-            if (_executionContext is null)
-                continuation(state);
-            else
-                new Invocation(continuation, state, _executionContext).Invoke();
-            ring.LeaveCode(since);
-        }
-        else if (mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
-        {
-            if (_executionContext is null)
-                ring.RunInline(continuation, state, state);
-            else
-                ring.RunInline(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state, _executionContext), state);
-        }
-        else
-        {
-            // Handed over by a penalty of its ring (a debt, an overrun, a faulty method) rather than beyond the turn's
-            // budget: the flow keeps its ring (RingPool.RingForCaller)
-            bool keepsRing = mode == ExternalContinuations.Adaptive && ring.InPenalty(state);
-            if (keepsRing)
-                ring.PenaltyHandOffs++;
-            Hand(carrier, continuation, state, keepsRing);
-        }
+        /// <summary>Now, on the thread that completes: ordinary code, within the budget of a service ring.</summary>
+        Inline,
+
+        /// <summary>On this ring, once its batch is handled: a request.</summary>
+        Soon,
+
+        /// <summary>On this ring, once the piece of code that blocks there returns.</summary>
+        Aside,
+
+        /// <summary>On the thread pool, or on a drainer while it is starved.</summary>
+        Pool,
+
+        /// <summary>Where the awaiter's own context or task scheduler takes it.</summary>
+        Scheduler,
     }
 
     /// <summary>
-    /// On a ring that serves sockets (<see cref="RingThread.HostsRequests"/>), an awaiter that is not of the ring's own code
-    /// is a request's: it goes on there once the batch is handled, with the context of the requests. While a piece of code
-    /// below blocks, the ring's own code waits for its turn. False when neither is the case.
+    /// The one place that decides where an awaiter goes on, whether it was there when its operation completed or came after
+    /// (<see cref="LateContinuation"/>). <paramref name="ring"/>: the one whose operation completed, whose thread this is; null: something bound
+    /// to no ring's policy. <paramref name="keepsRing"/>: handed over by a penalty of its ring (a debt, an overrun, a faulty method) rather
+    /// than beyond the turn's budget: the flow's next operations go back to that ring (RingPool.RingForCaller).
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private bool SignalRequest(RingThread ring, IPoolCarrier carrier, Action<object?> continuation, object? state, bool ownRing)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Way Choose(RingThread? ring, object? scheduler, bool pinned, bool runAsynchronously, object? flow, out bool keepsRing)
     {
-        if (_pinned || ownRing)
+        keepsRing = false;
+        if (runAsynchronously || ring is null)
+            return ChooseWithoutRing(scheduler, runAsynchronously);
+
+        // An awaiter that lives on a ring and is completed on that very ring (a log record, a writer over several
+        // rings: whoever completes it was not known when it was awaited) goes on here, as posting it there would.
+        bool own = pinned || (scheduler is RingSynchronizationContext context && context.Ring == ring);
+        if (ring.HostsRequests && (!own || ring.IsBlocked))
+            return own ? Way.Aside : ChooseForRequest(ring, scheduler);
+        if (own)
+            return Way.Here;
+        if (scheduler is not null)
+            return Way.Scheduler;
+        if (ring.ExternalMode == ExternalContinuations.Inline)
+            return Way.Here;
+        if (ring.ExternalMode == ExternalContinuations.Adaptive)
         {
-            if (!ring.IsBlocked)
-                return false;
-            SignalAside(ring, continuation, state);
-            return true;
+            if (ring.TryBeginInline() && !ring.IsFaulty(flow))
+                return Way.Inline;
+            keepsRing = ring.InPenalty(flow);
+            if (keepsRing)
+                ring.PenaltyHandOffs++;
         }
 
-        if (_scheduler is not null && !(_scheduler is RingRequestContext requests && requests.Ring == ring))
-            return false;
-        if (!ring.TakesStreamCode)
-        {
-            _scheduler = null; // the request goes on with the thread pool, as all of them for now
-            Hand(carrier, continuation, state);
-        }
-        else if (_executionContext is null)
-        {
-            ring.RunSoon(continuation, state, _scheduler as RingRequestContext, request: true);
-        }
-        else
-        {
-            ring.RunSoon(s_invoke, new Invocation(continuation, state, _executionContext), _scheduler as RingRequestContext, request: true);
-        }
-
-        return true;
+        return Way.Pool;
     }
 
-    /// <summary>Ring thread, blocked: the ring's own code goes on once the piece that blocks returns.</summary>
+    private static Way ChooseWithoutRing(object? scheduler, bool runAsynchronously) =>
+        scheduler is not null ? Way.Scheduler
+        : runAsynchronously ? Way.Pool
+        : RingThread.Current is { IsBlocked: true } ? Way.Aside
+        : Way.Here; // the awaiter lives on the ring that completes it (a scan, a log, a writer completing code of its ring)
+
+    /// <summary>
+    /// On a ring that serves sockets (<see cref="RingThread.HostsRequests"/>), an awaiter that is not of the ring's own code
+    /// is a request's: it goes on there once the batch is handled, with the context of the requests; or with the thread pool, as all
+    /// of them while the ring takes none.
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void SignalAside(RingThread ring, Action<object?> continuation, object? state) => ring.SetAside(new Invocation(continuation, state, _executionContext));
+    private static Way ChooseForRequest(RingThread ring, object? scheduler)
+    {
+        if (scheduler is not null && !(scheduler is RingRequestContext requests && requests.Ring == ring))
+            return Way.Scheduler;
+        return ring.TakesStreamCode ? Way.Soon : Way.Pool;
+    }
 
     private static readonly Action<object?> s_invoke = static s => ((Invocation)s!).Invoke();
 
     private static readonly bool s_checkDispatches = IoOp.TraceResets;
 
-    private void Dispatch(Action<object?> continuation, object? state, bool forceAsync, IPoolCarrier carrier)
+    /// <summary>
+    /// The awaiter goes on, once, by the way chosen for it. Its ExecutionContext, when it flows one, wraps the continuation
+    /// wherever that is (the thread pool: <see cref="RunQueued"/>).
+    /// </summary>
+    private void Resume(Way way, RingThread? ring, Action<object?> continuation, object? state, IPoolCarrier carrier, bool keepsRing = false)
     {
         if (s_checkDispatches && Interlocked.Increment(ref _dispatches) > 1)
-            ThrowDispatchedTwice(Version, forceAsync);
-        if (_scheduler is { } scheduler)
+            ThrowDispatchedTwice(Version, way);
+        object? flow = state;
+        if (_executionContext is { } context && way < Way.Pool)
         {
-            // Another ring's context: the library's own post (one CAS into that ring's inbox). Any other context or
-            // scheduler is the application's code, and a ring runs none: its Post goes through the thread pool (RunQueued).
-            if (scheduler is RingSynchronizationContext or RingRequestContext || RingThread.Current is null)
-                Schedule(scheduler, continuation, state);
-            else
-                Hand(carrier, continuation, state);
-            return;
+            state = new Invocation(continuation, state, context);
+            continuation = s_invoke;
         }
 
-        if (forceAsync)
+        switch (way)
         {
-            Hand(carrier, continuation, state); // through the carrier, the context restored by RunQueued
-            return;
+            case Way.Here:
+                ring ??= RingThread.Current;
+                RingThread.OuterPiece outer = ring?.EnterCode(flow) ?? default; // a code ring times its code (RingThread.Held)
+                continuation(state);
+                ring?.LeaveCode(outer);
+                break;
+            case Way.Inline:
+                ring!.RunInline(continuation, state, flow);
+                break;
+            case Way.Soon:
+                ring!.RunSoon(continuation, state, _scheduler as RingRequestContext, request: true);
+                break;
+            case Way.Aside:
+                (ring ?? RingThread.Current!).SetAside(state as Invocation ?? new Invocation(continuation, state));
+                break;
+            case Way.Pool:
+                _scheduler = null; // a request whose ring takes none now goes on without its context
+                Hand(carrier, continuation, state, keepsRing);
+                break;
+            default:
+                // Another ring's context: the library's own post (one CAS into that ring's inbox). Any other context or
+                // scheduler is the application's code, and a ring runs none: its Post goes through the thread pool (RunQueued).
+                if (_scheduler is RingSynchronizationContext or RingRequestContext || RingThread.Current is null)
+                    Schedule(_scheduler!, continuation, state);
+                else
+                    Hand(carrier, continuation, state);
+                break;
         }
-
-        // Inline: the awaiter lives on the ring that completes it (a scan, a log, a writer completing code of its ring)
-        RingThread? current = RingThread.Current;
-        if (current is { IsBlocked: true })
-        {
-            SignalAside(current, continuation, state);
-            return;
-        }
-
-        long since = current?.EnterCode(state) ?? 0;
-        if (_executionContext is null)
-            continuation(state);
-        else
-            new Invocation(continuation, state, _executionContext).Invoke();
-        current?.LeaveCode(since);
     }
 
     /// <summary>The continuation goes to the awaiter's context or task scheduler.</summary>
@@ -411,8 +415,8 @@ internal struct RingCompletionCore
     }
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ThrowDispatchedTwice(short version, bool forceAsync) =>
-        throw new InvalidOperationException($"Continuation dispatched twice for version {version} (forceAsync {forceAsync}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
+    private static void ThrowDispatchedTwice(short version, Way way) =>
+        throw new InvalidOperationException($"Continuation dispatched twice for version {version} ({way}, thread {Environment.CurrentManagedThreadId}, ring {RingThread.Current?.Index}).");
 
     [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowMisuse() =>
@@ -459,33 +463,29 @@ internal struct RingCompletionCore
 
         private static readonly Action<object?> s_invokeLate = static s => ((LateContinuation)s!).Invoke();
 
-        /// <summary>On the ring: inline as the ring's mode allows, handed over otherwise.</summary>
+        /// <summary>On the ring: as if the operation completed now.</summary>
         public override void Execute()
         {
-            if (!pinned && !handOff && ring.HostsRequests)
+            switch (Choose(ring, null, pinned, handOff, state, out _keepsRing))
             {
-                ring.RunSoon(s_invokeLate, this, null, request: true); // as SignalRequest
-                return;
-            }
-
-            ExternalContinuations mode = pinned ? ExternalContinuations.Inline : ring.ExternalMode;
-            if (!handOff && mode == ExternalContinuations.Inline)
-            {
-                Invoke();
-            }
-            else if (!handOff && mode == ExternalContinuations.Adaptive && ring.TryBeginInline() && !ring.IsFaulty(state))
-            {
-                ring.RunInline(static s => ((LateContinuation)s!).Invoke(), this, state);
-            }
-            else
-            {
-                // Not rare: without this, a flow that a penalty hands over left its ring at its first late completion,
-                // as all of them did before 866258d (its test failed 8 runs in 12 on .NET 11, either engine; none on .NET 10)
-                _keepsRing = !handOff && mode == ExternalContinuations.Adaptive && ring.InPenalty(state);
-                if (_keepsRing)
-                    ring.PenaltyHandOffs++;
-                ring.NoteHandedOver(this);
-                PoolContinuations.Queue(this);
+                case Way.Here:
+                    Invoke(); // a piece of the application's code already (IsApplicationCode)
+                    break;
+                case Way.Inline:
+                    ring.RunInline(s_invokeLate, this, state);
+                    break;
+                case Way.Soon:
+                    ring.RunSoon(s_invokeLate, this, null, request: true);
+                    break;
+                case Way.Aside:
+                    ring.SetAside(this);
+                    break;
+                default:
+                    // Not rare: without what _keepsRing says, a flow that a penalty hands over left its ring at its first late completion,
+                    // as all of them did before 866258d (its test failed 8 runs in 12 on .NET 11, either engine; none on .NET 10)
+                    ring.NoteHandedOver(this);
+                    PoolContinuations.Queue(this);
+                    break;
             }
         }
 

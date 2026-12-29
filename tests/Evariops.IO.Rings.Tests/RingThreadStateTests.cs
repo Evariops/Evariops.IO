@@ -125,7 +125,7 @@ public sealed class RingThreadStateTests : IAsyncLifetime
     [Fact]
     public void The_runtime_flags_the_thread_changes_the_rings_reset()
     {
-        Assert.True(RingThread.ReadsThreadChangeFlag, "Thread._mayNeedResetForThreadPool is gone: the rings compare the thread's state at each regulation instead");
+        Assert.True(OwnThread.ReadsChangeFlag, "Thread._mayNeedResetForThreadPool is gone: the rings compare the thread's state at each regulation instead");
     }
 
     // The same for code that lives on a ring: one piece changes its thread, the next piece on that ring finds it as it was

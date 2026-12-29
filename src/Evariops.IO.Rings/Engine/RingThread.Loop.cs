@@ -31,7 +31,7 @@ internal sealed partial class RingThread
 
         if (_doubts.Count + _lookedAt.Count > 0)
             LookForHangUps(now); // RingThread.HangUps
-        CheckThread(); // only on a runtime whose flag of thread changes the ring cannot read (RingThread.Resumption)
+        _own.Check(); // only on a runtime whose flag of thread changes the ring cannot read
 
         worked |= !_codeRing && Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
         worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
@@ -62,11 +62,76 @@ internal sealed partial class RingThread
         return since != 0 && now > since ? idle + (now - since) : idle;
     }
 
-    /// <summary>Without the creator's ExecutionContext: a ring serves every caller, it must not carry one's AsyncLocals.</summary>
+    // A ring gets its thread when the pool first routes something to it (RingPool): one that nobody uses costs none
+    private int _life = Unstarted;
+    private const int Unstarted = 0, Starting = 1, Started = 2, Released = 3;
+
+    /// <summary>Whether the ring has its thread (any thread).</summary>
+    internal bool IsStarted => Volatile.Read(ref _life) == Started;
+
+    /// <summary>Starts the ring's thread; throws when the process cannot have one more.</summary>
     public void Start()
     {
+        _life = Starting;
+        try
+        {
+            StartThread();
+        }
+        catch
+        {
+            _life = Unstarted;
+            throw;
+        }
+
+        Volatile.Write(ref _life, Started);
+    }
+
+    /// <summary>
+    /// Any thread: gives the ring its thread if it has none yet. False when it cannot have it (the process is at its limit of
+    /// threads, the pool is disposed) or when another thread is starting it: the caller takes another ring.
+    /// </summary>
+    internal bool TryStart()
+    {
+        if (IsStarted)
+            return true;
+        if (Interlocked.CompareExchange(ref _life, Starting, Unstarted) != Unstarted)
+            return false;
+        try
+        {
+            StartThread();
+        }
+        catch (Exception)
+        {
+            Interlocked.Exchange(ref _life, Unstarted);
+            if (_stopping) // Stop marks the ring, then releases one without a thread: one of the two sees the other
+                ReleaseUnstarted();
+            return false;
+        }
+
+        Volatile.Write(ref _life, Started);
+        return true;
+    }
+
+    // Without the ExecutionContext of whoever starts it: a ring serves every caller, it must not carry one's AsyncLocals
+    private void StartThread()
+    {
         RaceWindow.At(RaceWindow.RingStarting);
-        _thread.UnsafeStart();
+        new Thread(Loop) // the default stack: code started with RingPool.Run runs here, as on a thread-pool worker
+        {
+            IsBackground = true,
+            Name = _codeRing ? $"Evariops.IO ring {Index} (code)" : $"Evariops.IO ring {Index}",
+            Priority = _priority,
+        }.UnsafeStart();
+    }
+
+    /// <summary>A ring that is stopped before it had a thread ends here.</summary>
+    private void ReleaseUnstarted()
+    {
+        if (Interlocked.CompareExchange(ref _life, Released, Unstarted) != Unstarted)
+            return;
+        Interlocked.Exchange(ref _shared.InboxHead, s_closed); // nobody posts to a ring without a thread but the one that stops it
+        DisposeUnstarted();
+        _exited.TrySetResult();
     }
 
     /// <summary>
@@ -82,7 +147,10 @@ internal sealed partial class RingThread
     private void Loop()
     {
         t_current = this;
-        SynchronizationContext.SetSynchronizationContext(_context);
+        long born = Stopwatch.GetTimestamp();
+        Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (born - _shared.IdleSince)); // it waited until now
+        Volatile.Write(ref _shared.IdleSince, 0);
+        _own = new OwnThread(_context);
         if (OperatingSystem.IsLinux())
             AttachLinuxThread();
         else
@@ -303,6 +371,7 @@ internal sealed partial class RingThread
 
         if (_handedOver != _shedRunSeen)
             ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
+        ForgetHandedOver();
         Regulate(t1);
     }
 

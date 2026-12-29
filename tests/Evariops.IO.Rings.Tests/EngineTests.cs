@@ -353,7 +353,21 @@ public sealed class EngineTests : IAsyncLifetime
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
         using RingFile file = RingFile.Open(NewContentFile(1 << 20), FileMode.Open, FileAccess.Read, pool: pool);
-        Assert.Equal(8, pool.GetStatistics().ActiveRings);
+        Assert.Equal(1, pool.GetStatistics().ActiveRings);
+        using (var enough = new CancellationTokenSource())
+        {
+            Task[] flows = [.. Enumerable.Range(0, 128).Select(_ => Task.Run(async () =>
+            {
+                while (!enough.IsCancellationRequested)
+                {
+                    using IoLease lease = await file.ReadAsync(Random.Shared.Next(0, 256) * 4096L, 4096);
+                }
+            }))];
+            bool every = await Eventually.Until(() => pool.GetStatistics().ActiveRings == 8);
+            enough.Cancel();
+            await Task.WhenAll(flows);
+            Assert.True(every, $"{pool.GetStatistics().ActiveRings} rings for 128 flows");
+        }
 
         long until = Environment.TickCount64 + 1500;
         await Task.WhenAll(Enumerable.Range(0, 2).Select(_ => Task.Run(async () =>

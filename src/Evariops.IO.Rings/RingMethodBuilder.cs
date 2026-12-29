@@ -268,16 +268,42 @@ internal static class RingBoxes
     public static object Of(object state) => state is Action { Target: IRingBox box } ? box : state;
 }
 
-internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TResult>, IRingBox where TStateMachine : IAsyncStateMachine
+/// <summary>
+/// The boxes of one method that a thread keeps for its next calls: the last one given back first, whose memory the processor still has.
+/// As many as its flows of that method in flight, <see cref="Kept"/> at most.
+/// </summary>
+internal static class BoxStock<TBox> where TBox : class, IRingBox
 {
-    private const int Kept = 256; // a thread's boxes of one method: as many as its flows of it in flight, at most
+    private const int Kept = 256;
 
     [ThreadStatic]
-    private static RingMethodBox<TResult, TStateMachine>?[]? t_kept;
+    private static TBox?[]? t_kept;
 
     [ThreadStatic]
     private static int t_count;
 
+    /// <summary>Null when this thread keeps none.</summary>
+    public static TBox? Take()
+    {
+        if (t_kept is not { } kept || t_count == 0)
+            return null;
+        int last = --t_count;
+        TBox? box = kept[last];
+        kept[last] = null;
+        return box;
+    }
+
+    /// <summary>One that nothing refers to any more, and that refers to nothing of its flow.</summary>
+    public static void GiveBack(TBox box)
+    {
+        TBox?[] kept = t_kept ??= new TBox?[Kept];
+        if (t_count < kept.Length)
+            kept[t_count++] = box;
+    }
+}
+
+internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TResult>, IRingBox where TStateMachine : IAsyncStateMachine
+{
     public TStateMachine StateMachine = default!;
     public ExecutionContext? Context;
     public readonly Action MoveNextAction;
@@ -287,18 +313,7 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
     void IRingBox.RunStateMachine() => StateMachine.MoveNext();
 
     /// <summary>The thread's last box given back, or a new one.</summary>
-    public static RingMethodBox<TResult, TStateMachine> Take()
-    {
-        if (t_kept is { } kept && t_count > 0)
-        {
-            int last = --t_count;
-            RingMethodBox<TResult, TStateMachine> box = kept[last]!;
-            kept[last] = null;
-            return box;
-        }
-
-        return new RingMethodBox<TResult, TStateMachine>();
-    }
+    public static RingMethodBox<TResult, TStateMachine> Take() => BoxStock<RingMethodBox<TResult, TStateMachine>>.Take() ?? new();
 
     private void MoveNext()
     {
@@ -316,9 +331,7 @@ internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TRes
         StateMachine = default!;
         Context = null;
         Core.Reset();
-        RingMethodBox<TResult, TStateMachine>?[] kept = t_kept ??= new RingMethodBox<TResult, TStateMachine>?[Kept];
-        if (t_count < kept.Length)
-            kept[t_count++] = this;
+        BoxStock<RingMethodBox<TResult, TStateMachine>>.GiveBack(this);
     }
 }
 
@@ -397,14 +410,6 @@ internal abstract class RingFlowBox
 
 internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where TStateMachine : IAsyncStateMachine
 {
-    private const int Kept = 256;
-
-    [ThreadStatic]
-    private static RingFlowBox<TStateMachine>?[]? t_kept;
-
-    [ThreadStatic]
-    private static int t_count;
-
     public TStateMachine StateMachine = default!;
     public ExecutionContext? Context;
     public readonly Action MoveNextAction;
@@ -414,18 +419,8 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where T
 
     void IRingBox.RunStateMachine() => StateMachine.MoveNext();
 
-    public static RingFlowBox<TStateMachine> Take()
-    {
-        if (t_kept is { } kept && t_count > 0)
-        {
-            int last = --t_count;
-            RingFlowBox<TStateMachine> box = kept[last]!;
-            kept[last] = null;
-            return box;
-        }
-
-        return new RingFlowBox<TStateMachine>();
-    }
+    /// <summary>The thread's last box given back, or a new one.</summary>
+    public static RingFlowBox<TStateMachine> Take() => BoxStock<RingFlowBox<TStateMachine>>.Take() ?? new();
 
     // The state machine still runs when it ends (SetResult is its last call): the box goes back after MoveNext returns
     public override void End() => _endedOn = Environment.CurrentManagedThreadId;
@@ -444,8 +439,6 @@ internal sealed class RingFlowBox<TStateMachine> : RingFlowBox, IRingBox where T
         _endedOn = 0;
         StateMachine = default!;
         Context = null;
-        RingFlowBox<TStateMachine>?[] kept = t_kept ??= new RingFlowBox<TStateMachine>?[Kept];
-        if (t_count < kept.Length)
-            kept[t_count++] = this;
+        BoxStock<RingFlowBox<TStateMachine>>.GiveBack(this);
     }
 }

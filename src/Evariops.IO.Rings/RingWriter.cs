@@ -96,7 +96,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         _rings = new RingThread[parallelism];
         int start = first.Index % pool.RingCount; // code rings are numbered after the service rings
         for (int i = 0; i < parallelism; i++) // the rings of the caller's group: code that lives on a ring writes through code rings
-            _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.Rings[(start + i) % pool.RingCount];
+            _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.ServiceRing((start + i) % pool.RingCount);
 
         _start = offset;
         _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);

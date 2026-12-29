@@ -512,7 +512,7 @@ public sealed class RingPool : IAsyncDisposable
         [FieldOffset(64)] public int Value;
     }
 
-    /// <summary>Starts a pool: one thread and one I/O ring per <see cref="RingPoolOptions.Rings"/>. Dispose it with <see cref="DisposeAsync"/>.</summary>
+    /// <summary>Starts a pool: one I/O ring per <see cref="RingPoolOptions.Rings"/>, each with its thread once the load needs it. Dispose it with <see cref="DisposeAsync"/>.</summary>
     public RingPool(RingPoolOptions? options = null)
     {
         RingEngine.ThrowIfUnsupported();
@@ -527,8 +527,8 @@ public sealed class RingPool : IAsyncDisposable
         _watchSince = new long[_rings.Length];
         _watchPaused = new long[_rings.Length];
         _watchReported = new bool[_rings.Length];
-        _active = _rings.Length;
         _adaptiveRings = Options.AdaptiveRings && _rings.Length > 1;
+        _active = _adaptiveRings ? 1 : _rings.Length;
         _regulationSettings = RegulationSettings.From(Options);
         _regulationPeriod = Tuning.Ticks(Tuning.RegulationPeriodMilliseconds);
         _regulation = new RegulationState(_rings.Length) { Time = Stopwatch.GetTimestamp() };
@@ -577,29 +577,45 @@ public sealed class RingPool : IAsyncDisposable
     }
 
     /// <summary>
-    /// Starts the rings' threads. One that cannot start (the process at its limit of threads or of memory) fails the
-    /// constructor: the rings started stop, and release their engines as they end; the others release theirs now.
+    /// Starts the threads of the active rings, and of the one after them, which takes no callers: asleep, it sees the others
+    /// held by what they run (<see cref="WatchServiceRing"/>), even all at once, and takes their callers then. The others get
+    /// theirs when the regulation routes callers to them (<see cref="WithThreads"/>), or when a writer asks for them
+    /// (<see cref="ServiceRing"/>): on 32 processors, a server whose connections all live on code rings kept 32 threads that
+    /// never served, each waking once per second. One that cannot start (the process at its limit of threads or of memory)
+    /// fails the constructor: every ring stops, those without a thread release their engines at once.
     /// </summary>
     private void Start()
     {
-        int started = 0;
         try
         {
-            for (; started < _rings.Length; started++)
-                _rings[started].Start();
+            for (int i = 0; i < Math.Min(_active + 1, _rings.Length); i++)
+                _rings[i].Start();
         }
         catch
         {
-            for (int i = 0; i < _rings.Length; i++)
-            {
-                if (i < started)
-                    _rings[i].Stop();
-                else
-                    _rings[i].DisposeUnstarted();
-            }
-
+            foreach (RingThread ring in _rings)
+                ring.Stop();
             throw;
         }
+    }
+
+    /// <summary>
+    /// Starts the threads missing for <paramref name="wanted"/> rings to take callers, <paramref name="active"/> of them having
+    /// theirs, and for one more that watches. How many can take callers: fewer when the process cannot have more threads.
+    /// </summary>
+    private int WithThreads(int active, int wanted)
+    {
+        int started = active;
+        while (started < _rings.Length && started <= wanted && _rings[started].TryStart())
+            started++;
+        return started == _rings.Length ? wanted : Math.Max(active, started - 1);
+    }
+
+    /// <summary>Service ring <paramref name="index"/>, its thread started if need be; the first one if it cannot have one.</summary>
+    internal RingThread ServiceRing(int index)
+    {
+        RingThread ring = _rings[index];
+        return ring.TryStart() ? ring : _rings[0];
     }
 
     /// <summary>The number of this pool in the process (the <c>evariops.io.rings.pool</c> tag of its metrics).</summary>
@@ -1119,6 +1135,8 @@ public sealed class RingPool : IAsyncDisposable
         _regulationSnapshots[ring] = previous;
         Volatile.Write(ref _contended, contended ? 1 : 0);
         Volatile.Write(ref _nextRegulation, now + _regulationPeriod);
+        if (next > active)
+            next = WithThreads(active, next);
         if (next != active)
         {
             Volatile.Write(ref _active, next);
@@ -1299,15 +1317,23 @@ public sealed class RingPool : IAsyncDisposable
         int k = (int)((uint)Interlocked.Increment(ref _nextRing.Value) % (uint)active);
         long held = Volatile.Read(ref _heldServiceRings); // a line nobody writes while every ring serves
         if (held != 0 && k < 64 && (held & (1L << k)) != 0)
-            k = NextUnheld(k, active, _rings.Length, held);
+            return AroundHeld(k, active, held);
         return _rings[k];
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingThread AroundHeld(int k, int active, long held)
+    {
+        int other = NextUnheld(k, active, _rings.Length, held);
+        if (other >= active)
+            WithThreads(other, other + 1); // it takes callers from now on: the next one watches
+        return _rings[_rings[other].IsStarted ? other : k];
     }
 
     /// <summary>
     /// The next active ring that its resumed code does not hold; if every active ring is held, a ring the adaptive rings
     /// left aside (idle, it serves at once); the one given if every ring is held.
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
     private static int NextUnheld(int k, int active, int rings, long held)
     {
         for (int step = 1; step < active; step++)

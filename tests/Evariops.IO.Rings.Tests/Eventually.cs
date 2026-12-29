@@ -30,4 +30,15 @@ internal static class Eventually
 
         return true;
     }
+
+    /// <summary>The same on the calling thread, which it holds: for a test that starves the thread pool, where nothing awaited comes back.</summary>
+    public static void Here(Func<bool> condition, string otherwise)
+    {
+        long start = Stopwatch.GetTimestamp();
+        while (!condition())
+        {
+            Assert.True(Stopwatch.GetElapsedTime(start) < Guard, otherwise);
+            Thread.Sleep(5);
+        }
+    }
 }

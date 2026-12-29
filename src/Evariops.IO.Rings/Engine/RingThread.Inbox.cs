@@ -104,9 +104,9 @@ internal sealed partial class RingThread
             any = true;
             if (item.IsApplicationCode)
             {
-                long since = EnterCode(item); // a code ring times the application's code (RingThread.Held)
+                OuterPiece outer = EnterCode(item); // a code ring times the application's code (RingThread.Held)
                 item.Execute();
-                LeaveCode(since);
+                LeaveCode(outer);
                 item.Ran();
             }
             else
@@ -212,6 +212,7 @@ internal sealed partial class RingThread
         Volatile.Write(ref _stopAt, Stopwatch.GetTimestamp());
         _stopping = true;
         TryPost(new NoOp()); // wakes the ring
+        ReleaseUnstarted();
     }
 
     private sealed class NoOp : RingWorkItem

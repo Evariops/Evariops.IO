@@ -91,9 +91,9 @@ public sealed class RingAlarm : IDisposable
         object? state = _state;
         _action = null;
         _state = null;
-        long since = ring.EnterCode(action); // a code ring times the application's code (RingThread.Held)
+        RingThread.OuterPiece outer = ring.EnterCode(action); // a code ring times the application's code (RingThread.Held)
         action(state);
-        ring.LeaveCode(since);
+        ring.LeaveCode(outer);
         return true;
     }
 

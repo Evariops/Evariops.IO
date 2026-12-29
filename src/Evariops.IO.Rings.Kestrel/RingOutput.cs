@@ -61,9 +61,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     private volatile bool _finished; // ... and nobody is there to give back what the writer hands over
 
     // The wait of a flush, when the peer is slower than the application
-    private Action<object?>? _continuation;
-    private object? _state;
-    private ExecutionContext? _context;
+    private RingAwaiter _awaiter;
     private RingWaiter _waiter;    // who the writer is
     private int _isWaiting;        // the number of the wait, or 0: whoever puts 0 back resumes the writer, once
     private int _waits;
@@ -550,11 +548,9 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     void IValueTaskSource<FlushResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
-        if (token != _version || _continuation is not null)
+        if (token != _version || _awaiter.IsSet)
             ThrowMisuse();
-        _state = state;
-        _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
-        _continuation = continuation;
+        _awaiter.Set(continuation, state, flags);
         _waiter = connection.Waiter;
         if (++_waits == 0)
             _waits = 1;
@@ -605,29 +601,16 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     private void Resume()
     {
-        if (_context is null && connection.ServesOnRing && ring.IsCurrent && ring.TakesStreamCode)
+        if (connection.ServesOnRing && _awaiter.MayRunOn(ring))
         {
-            Action<object?> continuation = _continuation!;
-            object? state = _state;
-            _continuation = null;
-            _state = null;
-            ring.RunStreamCode(continuation, state, connection.Requests, request: _waiter == RingWaiter.LostRequest);
+            _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
             return;
         }
 
         ResumeOnPool();
     }
 
-    void IThreadPoolWorkItem.Execute()
-    {
-        Action<object?> continuation = _continuation!;
-        object? state = _state;
-        ExecutionContext? context = _context;
-        _continuation = null;
-        _state = null;
-        _context = null;
-        Resumption.Run(continuation, state, context);
-    }
+    void IThreadPoolWorkItem.Execute() => _awaiter.RunOnPool();
 
     // ---- Sending ----------------------------------------------------------------------------------------
     // The sender is whoever put the first chain in _waiting (it was null), until it puts null back.

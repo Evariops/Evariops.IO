@@ -38,7 +38,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 ## The pieces
 
 - **`RingPool`**: the executor. One dedicated thread per ring, one I/O ring per thread, for life. *Service rings*
-  (by default one per logical processor, up to 32) carry the operations of ordinary code; *code rings* host the code
+  (by default one per logical processor, up to 32) carry the operations of ordinary code; with adaptive rings, each gets its
+  thread when the load first needs it, two at the start (one serves, one watches it). *Code rings* host the code
   started with `pool.Run` and carry only its operations, created when `Run` first needs them, up to as many, and a spare
   one when requests of a server block them all ([kestrel.md](kestrel.md#where-a-request-runs)).
 - **A ring's turn**: take the work posted by other threads, reap completions and resume their awaiters, submit
@@ -142,11 +143,18 @@ hop per completion. Every operation goes through the I/O ring then: an asynchron
 the I/O (the callers' own synchronous calls, removed on 10 December, see "Measured and dropped").
 
 - A ring counts every continuation it hands to the thread pool and every start. When the pool starts nothing for
-  **100 ms**, library threads (`Evariops.IO continuations`, one per
-  logical processor at most) take over what was bound for it, starting with what the rings of every pool handed over
-  lately, and leave once a probe shows the pool answers again, or nothing came for 2 ms. At 10 ms these threads
-  started for nothing under ordinary full load: pool workers can wait 10 to 30 ms for a processor when the rings
-  take them all.
+  **100 ms**, a library thread (`Evariops.IO continuations`) takes over what was bound for it, starting with what the
+  rings of every pool handed over lately. At 10 ms it started for nothing under ordinary full load: pool workers can wait 10 to
+  30 ms for a processor when the rings take them all.
+- That thread sleeps while nothing comes, and whoever hands a continuation over wakes it. One more starts only when none
+  sleeps and none has got on for 10 ms (blocked by the code it runs), or when one was busy for 60 % of 10 ms with batches of
+  more than 25 µs; one per logical processor at most, and two on a machine of one, where only a blocked one calls another.
+  At most one sleeps: another with nothing to run ends. The last one leaves once a probe shows the pool answers again, or after a
+  second without a continuation.
+- Until 29 December they polled for 2 ms, then ended: next to a starved pool, a read every 5 ms cost a thread and 44 % of a
+  processor, and behind a blocked thread each continuation waited 100 ms (under 0.1 ms since). Sleeping is a trade, for fewer
+  threads and less CPU per operation: about the same throughput with many flows, and about half of it with 16 flows that
+  compute 10 µs after each read, on 3 threads instead of 13.
 - While the probe of the last of these threads still waits for a pool worker, the pool is still starved: the next
   continuation handed over starts one at once. A flow on a device that answers in 5 ms paid 100 ms per operation
   before, each completion arriving after the thread had left.
@@ -445,7 +453,8 @@ A list to keep the design in view: each one is justified by a measurement, and e
 | Garbage collections not charged | both | 25 ms | A collection is not code that held a ring (650K → 921K reads/s with frequent collections). Under 25 ms once the pauses are taken off, forgiven; beyond, charged without them, so that a long hold that met a collection is still counted and named. |
 | Compilations and waits for a processor not charged | both (waits: Linux) | — (run delay sampled every 10 ms, and read again when a hold is long) | Under a CPU quota of two processors, 16 rings had holds of 40 to 81 ms in a method that only loops, past the 25 ms that mark a method faulty. Taken off strictly: a small wait from a wake-up does not forgive a real overrun. |
 | Watch and routing around a held service ring | both | 10 ms watch, 25 ms hold, the collector's pauses (and on Linux the thread's waits for a processor) not counted | A deadlock of ordinary code stays on its ring (0 good consumers stuck, against 41 of 64). The watch used to skip its turn after any collection: under frequent collections it never ran, and a ring held for 5 s went unreported. |
-| Thread-pool starvation detection and drainers | both | 1 ms, 100 ms | I/O keeps going when the thread pool starts nothing. |
+| Thread-pool starvation detection and drainers | both | 1 ms, 100 ms; one more drainer after 10 ms without progress, or 60 % of 10 ms busy with batches over 25 µs; asleep for 1 s at most | I/O keeps going when the thread pool starts nothing, for as few threads as serve. |
+| Threads of the service rings started by the load | Linux (adaptive rings) | one more than the active rings, which watches them | On 32 processors, a server whose connections live on code rings kept 32 threads that never served. The one that watches takes no callers: every active ring may be held at once by code that waits for another. |
 | Reset of the ring thread's state | both | — | What ordinary code changes on the thread does not reach the next caller. |
 | Direct call of a solo flow (ring) | both | 4 operations in a row, 1 ms, 1 s | The shortest path for dependent reads. |
 | Adaptive rings | Linux | 8 operations per ring, 60 %, 20 ms | 16 callers on 2 rings: same throughput as 16 rings, a fifth of the CPU. Nothing gained on Windows. Growth at 60 % busy rather than 75 %: 16 flows computing 50 µs after each read no longer share rings (95K → 110K reads/s, .NET 108K to 112K). |
@@ -471,14 +480,22 @@ reset flag, and the synchronization context set and put back. Profiled at 256 ca
 included, and none of the others reaches 0.76 %; under 4 % of an operation in all. Most of the rest is the kernel
 (block layer and io_uring, about 70 %).
 
-**One dependency on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
+**Three dependencies on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
 a private field the runtime raises when code sets a thread's name, priority or background state (the thread pool
 resets its workers the same way, `Thread.ResetThreadPoolThread`). It is read through `UnsafeAccessor`: no reflection
 at run time, and nothing breaks if the field disappears. A runtime without it makes the accessor throw
 `MissingFieldException` once, at startup; the ring then compares the three properties at its regulation instead (every
 64 turns and after each sleep), so a change lasts a few turns at most. A test says which path the runtime takes
-(`RingThread.ReadsThreadChangeFlag`), so a runtime that drops the field is seen in the suite, not in production.
+(`OwnThread.ReadsChangeFlag`), so a runtime that drops the field is seen in the suite, not in production.
 To settle before publication: keep it, or ask .NET for a public way to read the flag.
+
+The second is the thread pool's high-priority queue (`ThreadPool.UnsafeQueueHighPriorityWorkItemInternal`), where .NET runs the
+continuations of its own I/O: found once by reflection, and without it the ordinary queue serves
+(`ThreadPoolHighPriority.IsAvailable`), so continuations wait behind the work a busy pool already holds.
+
+The third is the names of the runtime's own waits (`RingRequestContext.WaitMayMove`): when a request blocks its ring, the stack says
+whether the wait is a lock's or a task's, which another thread may do in its place, or a handle of the application's, which may be a
+mutex. A name that changes makes the ring wait itself, in short turns: slower, never wrong.
 
 ## How the code is checked
 

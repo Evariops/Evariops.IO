@@ -27,7 +27,6 @@ internal sealed partial class RingThread
     private static readonly long s_faultyTicks = Tuning.Ticks(Tuning.FaultyHoldMilliseconds);               // an overrun marks its async method faulty (NoteOverrun)
     private static readonly long s_forgivenTicks = Tuning.Ticks(Tuning.ForgivenCollectionMilliseconds);     // an overrun that met a collection is forgiven below it (NoteOverrun)
 
-    private int _codeDepth;           // ring thread: pieces of ring code on its stack (a piece may complete an operation that resumes another)
     private long _codeStamp;          // ring thread: when the last piece of this turn returned (0: none yet): the next one starts there
     private long _pieceStart;         // ring thread: when the piece running now started (moved by the library's own slow work, ExcludeFromCode)
     internal long Holds;              // ring thread: pieces of ring code that held this ring longer than s_holdTicks (collections excluded)
@@ -113,9 +112,39 @@ internal sealed partial class RingThread
         return Linux.IsRunnable(tid) ? Math.Max(waited, Stopwatch.GetTimestamp() - sampledAt - NanosecondsToTicks(ran - ranAt)) : waited;
     }
 
+    // ---- In and out of the application's code ----
+    // What a piece changed on the thread is put back as it returns (OwnThread). Most pieces run right under the ring's loop, where
+    // that is known beforehand. One inside another (code that disposes what other code of the ring waits for) finds the contexts of
+    // the outer one, and must leave them.
+
+    private OwnThread _own = null!; // ring thread: from the start of its loop
+    private int _pieces;            // pieces of the application's code on the stack
+
+    /// <summary>What a piece of code that runs inside another one found on the thread; nothing for one that does not.</summary>
+    internal readonly struct OuterPiece(ExecutionContext? context, SynchronizationContext? synchronization)
+    {
+        public readonly ExecutionContext? Context = context;
+        public readonly SynchronizationContext? Synchronization = synchronization;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private OuterPiece EnterPiece() => _pieces++ == 0 ? default : FindOuter();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static OuterPiece FindOuter() => new(ExecutionContext.Capture(), SynchronizationContext.Current);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void LeavePiece(in OuterPiece outer)
+    {
+        if (--_pieces == 0)
+            _own.AfterCode();
+        else
+            OwnThread.AfterInnerCode(outer.Context, outer.Synchronization);
+    }
+
     /// <summary>
-    /// Code ring thread: a piece of ring code starts (<paramref name="what"/> names it: a state machine, a delegate, a work
-    /// item). Returns its start, for <see cref="LeaveCode"/>; 0 on a service ring, or inside another piece.
+    /// Ring thread: a piece of the application's code starts (<paramref name="what"/> names it: a state machine, a delegate, a
+    /// work item), which a code ring times. Returns what <see cref="LeaveCode"/> puts back.
     /// </summary>
     /// <remarks>
     /// One clock read per piece, as the adaptive mode reads one per inline continuation: a piece that follows another in
@@ -123,23 +152,29 @@ internal sealed partial class RingThread
     /// charged to it: far below the threshold). Two reads per piece cost 5 % on a null device (14 ns a continuation).
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal long EnterCode(object? what)
+    internal OuterPiece EnterCode(object? what)
     {
-        if (!_codeRing || _codeDepth++ != 0)
-            return 0;
+        OuterPiece outer = EnterPiece();
+        if (_codeRing && _pieces == 1)
+            StartHold(what);
+        return outer;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void StartHold(object? what)
+    {
         long now = _codeStamp != 0 ? _codeStamp : Stopwatch.GetTimestamp();
         _pieceStart = now;
         _shared.HeldBy = what;
         Volatile.Write(ref _shared.HeldSince, now);
-        return now;
     }
 
-    /// <summary>Code ring thread: the piece started by <see cref="EnterCode"/> returned.</summary>
+    /// <summary>Ring thread: the piece started by <see cref="EnterCode"/> returned.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal void LeaveCode(long since)
+    internal void LeaveCode(OuterPiece outer)
     {
-        ResetThreadIfChanged(); // what the application's code changed on the thread (RingThread.Resumption)
-        if (!_codeRing || --_codeDepth != 0)
+        LeavePiece(outer);
+        if (!_codeRing || _pieces != 0)
             return;
         long now = Stopwatch.GetTimestamp();
         _codeStamp = now;
@@ -155,7 +190,7 @@ internal sealed partial class RingThread
     /// </summary>
     private void ExcludeFromCode(long now)
     {
-        if (_codeDepth == 0 || IsBlocked) // blocked, the piece is not timed (RingThread.ServeWhileBlocked)
+        if (!_codeRing || _pieces == 0 || IsBlocked) // blocked, the piece is not timed (RingThread.ServeWhileBlocked)
             return;
         _pieceStart = now;
         Volatile.Write(ref _shared.HeldSince, now);
@@ -164,7 +199,7 @@ internal sealed partial class RingThread
     /// <summary>Ring thread: from <paramref name="since"/> on, the kernel worked for the ring (it sent a large piece of a file), not for the code that asked for it.</summary>
     internal void ExcludeSending(long since)
     {
-        if (_codeDepth != 0 && !IsBlocked)
+        if (_codeRing && _pieces != 0 && !IsBlocked)
             _pieceStart += Stopwatch.GetTimestamp() - since;
     }
 

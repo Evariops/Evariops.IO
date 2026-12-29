@@ -31,8 +31,6 @@ internal sealed partial class RingThread
 
     private readonly RingEngine _engine;
     private readonly RingSynchronizationContext _context;
-    private readonly Thread _thread;
-    private readonly string _threadName;
     private readonly int _depth;
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
@@ -309,13 +307,7 @@ internal sealed partial class RingThread
             _freeBuffers[_freeBufferCount++] = i;
 
         _context = new RingSynchronizationContext(this);
-        _threadName = codeRing ? $"Evariops.IO ring {index} (code)" : $"Evariops.IO ring {index}";
-        _thread = new Thread(Loop) // the default stack: code started with RingPool.Run runs here, as on a thread-pool worker
-        {
-            IsBackground = true,
-            Name = _threadName,
-            Priority = options.Priority,
-        };
+        _shared.IdleSince = Stopwatch.GetTimestamp(); // without a thread it waits for work, as one that sleeps does
     }
 
     /// <summary>Whether this ring hosts code started with <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/> (a code ring) rather than serving ordinary callers.</summary>
@@ -382,7 +374,7 @@ internal sealed partial class RingThread
 
     internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
 
-    /// <summary>A ring whose thread never started (its pool could not be built): its engine and slab are released.</summary>
+    /// <summary>A ring whose thread never started: its engine and slab are released.</summary>
     internal void DisposeUnstarted()
     {
         _engine.Dispose();
