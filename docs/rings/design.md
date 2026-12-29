@@ -148,8 +148,9 @@ the I/O (the callers' own synchronous calls, removed on 10 December, see "Measur
   30 ms for a processor when the rings take them all.
 - That thread sleeps while nothing comes, and whoever hands a continuation over wakes it. One more starts only when none
   sleeps and none has got on for 10 ms (blocked by the code it runs), or when one was busy for 60 % of 10 ms with batches of
-  more than 25 µs; one per logical processor at most. At most one sleeps: another with nothing to run ends. The last one leaves
-  once a probe shows the pool answers again, or after a second without a continuation.
+  more than 25 µs; one per logical processor at most, and two on a machine of one, where only a blocked one calls another.
+  At most one sleeps: another with nothing to run ends. The last one leaves once a probe shows the pool answers again, or after a
+  second without a continuation.
 - Until 29 December they polled for 2 ms, then ended: next to a starved pool, a read every 5 ms cost a thread and 44 % of a
   processor, and behind a blocked thread each continuation waited 100 ms (under 0.1 ms since). Sleeping is a trade, for fewer
   threads and less CPU per operation: about the same throughput with many flows, and about half of it with 16 flows that
