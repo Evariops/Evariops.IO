@@ -312,6 +312,40 @@ public class ConnectionTests
         await Assert.ThrowsAsync<ConnectionResetException>(async () => await pair.Input.ReadAsync());
     }
 
+    // What came before it is read first, and what waits for the end of the connection learns it all the same
+    [RingsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reset_is_an_end_for_who_says_so(bool afterBytes)
+    {
+        await using Pair pair = await Pair.Make();
+        IRingConnectionFeature ring = pair.Server.Features.Get<IRingConnectionFeature>()!;
+        Assert.False(ring.EndsOnReset);
+        ring.EndsOnReset = true;
+        if (afterBytes)
+        {
+            await pair.Client.Write("last");
+            ReadResult some = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+            pair.Input.AdvanceTo(some.Buffer.Start, some.Buffer.End);
+        }
+
+        Task<ReadResult> waits = pair.Input.ReadAsync().AsTask();
+        pair.Client.LingerState = new LingerOption(true, 0);
+        pair.Client.Dispose();
+        ReadResult read = await waits.WaitAsync(Guard);
+        Assert.True(read.IsCompleted);
+        Assert.Equal(afterBytes ? "last" : "", Text(read.Buffer));
+        pair.Input.AdvanceTo(read.Buffer.End);
+        Assert.True((await pair.Input.ReadAsync().AsTask().WaitAsync(Guard)).IsCompleted);
+        await Task.Delay(Timeout.Infinite, pair.Server.ConnectionClosed).WaitAsync(Guard).ContinueWith(_ => { }, TaskScheduler.Default);
+        Assert.True(pair.Server.ConnectionClosed.IsCancellationRequested);
+
+        // Its writer learns it as ever: the flush says that nobody reads any more
+        await pair.Output.WriteAsync(new byte[10]).AsTask().WaitAsync(Guard);
+        await pair.Server.DisposeAsync().AsTask().WaitAsync(Guard);
+        Assert.True(ring.Ended.IsCompleted);
+    }
+
     // Kestrel aborts without a reason what its peer has left, and what was cut for a reason too: the first ends in order, the
     // second with a reset
     [RingsTheory]

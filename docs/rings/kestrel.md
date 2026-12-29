@@ -267,6 +267,10 @@ A client that stops sending (`shutdown`) has left as far as Kestrel is concerned
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
 followed by an orderly end.
 
+Kestrel expects a read to throw when the client resets the connection. A protocol of one's own, on the connections of Kestrel, may see no difference
+between that and a client that closes: with `EndsOnReset`, of `IRingConnectionFeature`, the read is over and throws nothing. In a small server of ours,
+whose connections lasted ten requests, those exceptions took 14 % of the time spent outside the kernel.
+
 A client that still sends when its connection is closed, because its body was too large for instance (413), is told by a reset, as with
 Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out
 after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
