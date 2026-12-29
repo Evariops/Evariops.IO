@@ -423,6 +423,7 @@ a reason.
 | `Buffers` x `BufferSize` | 32 x 64 KiB per ring | Leases are larger than 64 KiB, or a ring holds more than 32 at once. With 0 buffers there are no leases: a leased read throws, and reads into your own memory go on. The pool allocates them when it starts: on Windows they count against the commit limit at once (64 MiB for 32 rings), and physical memory is taken on first use. |
 | `QueueLimit` | 0 (no limit) | Requests arrive on their own schedule and latency must stay bounded. |
 | `Resume` | `ResumeMode.Ring`: short code resumes on the ring | `ResumeMode.ThreadPool` when the code after your awaits is not yours to control (it may block, or wait synchronously for its own I/O), or the latency of each caller must not depend on its neighbours. Every completion then costs a thread hop: 14 % to 18 % fewer reads at 256 callers, about 40 % at 16 callers on a fast device. |
+| `MaxPerformance` | `false`: a ring with nothing to do sleeps | Latency matters more than processors, and they have nothing else to do (Linux). With few operations at once: 10 to 15 % more of them and a few microseconds less each, for two to four times the CPU. Little once the rings are busy ([figures](design.md#sleeping-or-looking-for-work)). |
 
 Scans, `RingStream` and `RingWriter` use their own memory, not the lease buffers.
 

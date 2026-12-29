@@ -95,7 +95,7 @@ internal sealed partial class RingThread
         [FieldOffset(64)] public long PostedOps;       // by the threads that post
         [FieldOffset(72)] public long ShedRun;         // handed-over continuations started (by the thread pool, or a drainer)
         [FieldOffset(80)] public long Refused;         // operations refused by QueueLimit
-        [FieldOffset(88)] public int Sleeping;         // 1 while the ring thread sleeps (or is about to)
+        [FieldOffset(88)] public int Sleeping;         // 1 while the ring thread sleeps (or is about to), 2 while it looks for work (RingThread.Loop)
         [FieldOffset(92)] public int UnconsumedDirect; // direct results not read yet: an operation issued now is not a dependent one
         [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, or in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
@@ -278,6 +278,7 @@ internal sealed partial class RingThread
         _shareFlushes = options.ShareFlushes;
         _directSlowTicks = Math.Max(1, Stopwatch.Frequency * options.DirectSlowMicroseconds / 1_000_000);
         _priority = options.Priority;
+        _lookTicks = options.MaxPerformance && OperatingSystem.IsLinux() ? Tuning.Ticks(Tuning.LookMicroseconds / 1000) : 0;
         _sliceNanoseconds = options.RingSlice.Ticks * 100;
         _opsCap = 4 * _depth + 64;
         _maxRegistered = RegisteredOps(_depth);

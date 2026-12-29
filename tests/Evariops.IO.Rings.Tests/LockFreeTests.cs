@@ -6,8 +6,8 @@ public class LockFreeTests
     [Fact]
     public void The_library_references_no_lock_and_no_blocking_wait()
     {
-        // A drainer waits for the next continuation while the pool is starved: for work (rings never poll since 6 December)
-        IEnumerable<string> found = NoLocks.LocksIn(typeof(RingPool).Assembly);
+        // A ring asked for performance looks for work before it sleeps (RingPoolOptions.MaxPerformance): for work, not for a thread
+        IEnumerable<string> found = NoLocks.LocksIn(typeof(RingPool).Assembly, "Evariops.IO.Rings.RingThread.LookForWork");
         Assert.True(!found.Any(), "Evariops.IO.Rings must not lock: " + string.Join(", ", found));
     }
 

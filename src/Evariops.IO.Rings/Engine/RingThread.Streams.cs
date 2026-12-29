@@ -245,7 +245,7 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Any thread: whether a send, or the rest of a request, is better left to the ring than done elsewhere. Yes while the ring
-    /// is awake, unless a piece of code holds it: the send leaves with what the ring sends already. Asleep, yes if it had several
+    /// works, unless a piece of code holds it: the send leaves with what the ring sends already. Asleep, or looking for work, yes if it had several
     /// sockets to serve each time it woke: more will come while it wakes. With one connection, waking it costs more than
     /// it saves. A hint: the ring may fall asleep meanwhile.
     /// </summary>

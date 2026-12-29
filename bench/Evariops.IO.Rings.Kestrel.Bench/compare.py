@@ -160,7 +160,7 @@ def idle(servers, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
-    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, rings-nospin, ring-calls: the first is what the others are compared to')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, rings-nospin, rings-max, ring-calls: the first is what the others are compared to')
     parser.add_argument('--framework', default='net11.0')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--seconds', type=int, default=2)

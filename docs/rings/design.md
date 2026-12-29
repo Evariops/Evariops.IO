@@ -337,7 +337,7 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   wake-ups with `DEFER_TASKRUN` before their fixes).
 - **Adaptive rings**: outside callers are routed to as many rings as the load needs (8 operations per active ring,
   twice as many when the active rings are saturated, every ring while the ring threads wait for processors; adjusted
-  every 20 ms), so that each active ring has something to batch. A ring that waits sleeps: it never polls. 16 callers:
+  every 20 ms), so that each active ring has something to batch. A ring that waits sleeps (see [below](#sleeping-or-looking-for-work)). 16 callers:
   the same throughput as with every ring, at a fifth of the CPU. On Windows light load is already served by direct
   calls, and this brought nothing, so it is on for Linux only.
 - **Registered buffers**: each ring registers a table with the kernel when it starts: places for its slab, filled when
@@ -365,6 +365,38 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   512), and end after 20 s idle. A pool whose rings cannot all have io_uring (the locked-memory limit reached on the
   way) runs every ring on worker threads, rather than letting the slowest ring set the pace of the round robin. A
   refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again.
+
+## Sleeping or looking for work
+
+A ring with nothing to do sleeps in the kernel and uses no processor. That is the default, and the rule the rest of the design
+follows. An application that would rather spend its processors than wait asks for it with `RingPoolOptions.MaxPerformance`
+(Linux): a ring then looks for work before it sleeps, for about twice as long as work usually takes to come and 50 µs at
+most, and not at all where it usually takes longer. While it looks, whoever posts to it makes no system call, and the
+time it spends so does not count as work for the adaptive rings.
+
+What it changes, Kestrel over the loopback, medians of two to four rounds on a quiet machine. With 16 processors for the server
+and 16 for the load:
+
+| Load | Requests/s | p50 | CPU per request |
+|---|---|---|---|
+| 1 connection | 55.6K → 63.5K | 17 → 15 µs | 6.8 → 13.0 µs |
+| 8 connections | 404K → 460K | 18 → 16 µs | 7.4 → 14.5 µs |
+| 64 connections, saturated | 1.02M → 1.02M | 49 → 36 µs | 7.0 → 12.0 µs |
+| 1,000 connections, saturated | 1.04M → 1.02M | 468 → 456 µs | 6.3 → 9.1 µs |
+| 64 connections, 100K requests/s in all | the same | 20 → 16 µs | 8.0 → 33.0 µs |
+
+With 2 processors for the server, whose rings leave them to the other threads as soon as those want them:
+
+| Load | Requests/s | p50 | CPU per request |
+|---|---|---|---|
+| 1 connection | 72.4K → 83.7K | 12 → 11 µs | 5.7 → 10.3 µs |
+| 8 connections | 255K → 258K | 30 → 30 µs | 4.1 → 5.4 µs |
+| 64 connections, saturated | 358K → 370K | 41 → 40 µs | 3.5 → 3.9 µs |
+| 64 SignalR connections | 208K → 209K | 223 → 228 µs | 6.4 → 6.6 µs |
+
+So it buys latency where few operations are in progress at once, a few microseconds each time, which a real network hides; and
+little once the rings always have work. The price is highest in between: at 100K requests/s on 16 rings, each one looks for most of
+its time, and a request costs four times the CPU. The threads that stand in for a starved thread pool sleep in both modes.
 
 ## Defaults
 
@@ -413,7 +445,7 @@ The `def.*` benchmark cases redo the sweeps.
 | Deciding a caller's direct calls by the operations its thread issued | The thread pool runs many flows on one thread: their operations broke every run (16 callers: no direct call). |
 | Spilling a loaded ring's next operation to an idle ring (Windows) | One flow at queue depth 32: 136K → 216K reads/s for 1.1 → 6.2 cores. Each read gained cost 64 µs of CPU, 7.6 times a normal read. Removed (spec-ring-code.md). |
 | Polling the completion of a ring's direct call (Windows) | 58.9 → 54.8 µs per read at queue depth 1, for 0.35 → 0.8 core while the flow waits. Removed. |
-| Spinning before sleeping with operations in flight (Linux, adaptive spin) | Default until 6 December: +22 % reads at 16 callers on the 50 µs bed for twice the CPU per read, nothing on a device that answers at once. Off: a ring that waits does not use a processor. |
+| Spinning before sleeping with operations in flight (Linux, adaptive spin) | Default until 6 December, an option since 29 December ([above](#sleeping-or-looking-for-work)): +22 % reads at 16 callers on the 50 µs bed for twice the CPU per read, nothing on a device that answers at once. Off: a ring that waits does not use a processor. |
 | Keeping a caller thread's burst of submissions on one ring (ordinary code, 50 µs window) | 16 flows with 32 reads in flight each: ×2.6 to ×3.4 on Linux (each flow on one ring, as `pool.Run` does). 16 callers with one read each on the device without latency: 8.3M → 3.6M reads/s, a thread-pool worker runs several of them in one burst and they all landed on one ring. No window separates the two. Not kept: deep ordinary flows are a documented limit (guide.md). |
 | Stopping the callers' direct calls (`ResumeMode.ThreadPool`) for a second when the thread pool stalls | The defect it answers, found by the final benchmarks: at 256 callers the callers' synchronous calls block the pool's workers, their rings go idle, which invites more of them; one pass in three ran 95 % of its reads as direct calls, 128K reads/s instead of 620K (Windows), and 256 flows computing 1 ms after each read read 20K instead of 29K with a p99 of 143 ms. Stopped at the first late start (1 ms): fixed on Windows (29.5K, p99 14.5 ms), but 16 callers on a device without latency fell from 4.9M to 0.85M reads/s, a pool kept busy by fast direct calls being late, not blocked. Stopped at a starvation (100 ms): no longer fixed (3 passes in 5 still collapsed). Not kept; the callers' direct calls themselves were removed on 10 December (next row). |
 | Direct calls of the caller (`ResumeMode.ThreadPool`): a solo operation's synchronous call made on the caller's own thread when its ring was idle | One flow: 11.8K reads/s at 20 µs of CPU per read, against 10.0K at 59 µs without; 27.3K durable commits/s against 17.6K. Removed on 10 December: an asynchronous call returned only once the I/O was over, so code that issued a write under a lock held the lock for the whole write (a journal under a lock, 16 writers: 22,866 commits/s instead of 164,947, waits of 0.7 s; Linux 10,806 instead of 91,244), and with hundreds of callers these calls blocked the thread pool's workers and fed on each other. |

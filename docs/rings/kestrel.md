@@ -246,7 +246,8 @@ that blocks on bytes of its connection stops the ring and all its connections. I
 
 ### When the thread pool waits
 
-The rings never spend a processor to wait. .NET's thread pool does: a thread that runs out of work looks for more in a loop for a while
+The rings do not spend a processor to wait, unless their pool was made with `MaxPerformance`
+([what it gives](design.md#sleeping-or-looking-for-work)). .NET's thread pool does: a thread that runs out of work looks for more in a loop for a while
 before it sleeps. That helps whoever needs it again at once and has a processor to spare. A server on rings gives it little work, in
 small pieces, and those loops take processors from the rings: 12 % of all the CPU with a connection per request. An application can switch them off
 in its project file:

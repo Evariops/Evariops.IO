@@ -115,6 +115,15 @@ public sealed record RingPoolOptions
     /// </summary>
     public ResumeMode Resume { get; init; }
 
+    /// <summary>
+    /// Whether the rings use more of the processor to answer sooner. Default false: a ring with nothing to do sleeps, and uses
+    /// none. True (Linux; no effect on Windows): it first looks for work for a short while, where work usually comes within
+    /// that time. It helps most when few operations are in progress at once, for two to four times the processor time per
+    /// operation, and hardly at all once the rings are busy (what it gives and costs: docs/rings/design.md, "Sleeping or
+    /// looking for work"). For machines whose processors have nothing else to do.
+    /// </summary>
+    public bool MaxPerformance { get; init; }
+
     // ---- Internal options: the measured defaults, kept adjustable for the tests and the benchmark (docs/rings/design.md) ---
 
     /// <summary>

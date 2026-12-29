@@ -682,6 +682,12 @@ internal static class Linux
     [DllImport(Libc), SuppressGCTransition]
     public static extern int sched_getcpu();
 
+    /// <summary>Lets another thread that waits for this processor have it (sched_yield); returns at once when none does.</summary>
+    public static void Yield() => _ = sched_yield();
+
+    [DllImport(Libc)]
+    private static extern int sched_yield();
+
     private static long SYS_sched_getaffinity => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 123 : 204; // x64 or arm64
     private static long SYS_sched_setaffinity => RuntimeInformation.ProcessArchitecture is Architecture.Arm64 ? 122 : 203;
 

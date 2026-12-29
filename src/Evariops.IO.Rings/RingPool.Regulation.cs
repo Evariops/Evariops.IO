@@ -87,7 +87,8 @@ public sealed partial class RingPool
             RingThread r = _rings[i];
             long idle = r.IdleTicksAt(now);
             long waitedNow = r.SampledWait(out long slicesNow);
-            long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime : 0; // read from here: one system call per ring and period
+            // Read from here: one system call per ring and period. The time spent looking for work is no work
+            long cpu = fromCpu && !r.OnThreads ? (long)r.CycleTime - (long)(Volatile.Read(ref r.LookedTicks) * nanosecondsPerTick) : 0;
             long inlineSwitches = Volatile.Read(ref r.InlineSwitches);
             if (i < active)
             {

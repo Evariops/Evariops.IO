@@ -16,7 +16,8 @@ using Microsoft.AspNetCore.SignalR;
 // The server that compare.py measures: <transport> <port>, HTTP/1.1 on that port, HTTP/2 in the clear on the next one and
 // TLS on the one after. Transports: sockets, Kestrel's own with their defaults; inline, the same as tuned as they can be for
 // short requests (with the environment compare.py sets); rings, and rings-pool, which resumes on the thread pool; rings-nospin,
-// rings whose thread pool does not spin as it waits (the environment compare.py sets); ring-calls, Kestrel's sockets, and the
+// rings whose thread pool does not spin as it waits (the environment compare.py sets); rings-max, rings that look for work
+// before they sleep (RingPoolOptions.MaxPerformance); ring-calls, Kestrel's sockets, and the
 // rings for the calls to another server only.
 string transport = args[0];
 int port = int.Parse(args[1], CultureInfo.InvariantCulture);
@@ -35,15 +36,15 @@ switch (transport)
             s.IOQueueCount = Environment.ProcessorCount;
         });
         break;
-    case "rings" or "rings-pool" or "rings-nospin":
+    case "rings" or "rings-pool" or "rings-nospin" or "rings-max":
         builder.WebHost.UseRings(r =>
         {
-            r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount });
+            r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount, MaxPerformance = transport == "rings-max" });
             r.ResumeOnThreadPool = transport == "rings-pool";
         });
         break;
     default:
-        Console.Error.WriteLine("sockets, inline, rings, rings-pool, rings-nospin or ring-calls");
+        Console.Error.WriteLine("sockets, inline, rings, rings-pool, rings-nospin, rings-max or ring-calls");
         return 1;
 }
 
