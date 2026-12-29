@@ -34,6 +34,11 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private static readonly InputSegment s_closed = new(); // the reader is done: nothing is added any more
     private const int MostKept = 16;                       // segments that wait to be given to the ring: those of 1 MiB
 
+    /// <summary>What a piece counts for at least: a peer that sends byte after byte would have a segment, of 88 bytes, for each.</summary>
+    private const int LeastPiece = 256;
+
+    private readonly int _mostPieces = (int)Math.Clamp(limit / LeastPiece, 16, int.MaxValue);
+
     // What the reader has not taken, the last received on top; or one of the marks
     private InputSegment? _stack;
 
@@ -116,14 +121,18 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             }
 
             segment.Below = seen;
+            segment.Count = seen is null ? 1 : seen.Count + 1;
             if (Interlocked.CompareExchange(ref _stack, segment, seen) == seen)
                 break;
         }
 
-        if (_received - Volatile.Read(ref _examined) < limit)
+        bool many = segment.Count >= _mostPieces;
+        if (!many && _received - Volatile.Read(ref _examined) < limit)
             return true;
         Interlocked.Exchange(ref _paused, 1); // said (a full fence) before the reader's count is read again: one side sees the other
-        return _received - Volatile.Read(ref _examined) < limit && Interlocked.Exchange(ref _paused, 0) != 0;
+        // The reader takes all the pieces at once, with a full fence, then looks at the mark
+        many = many && Volatile.Read(ref _stack) == segment;
+        return !many && _received - Volatile.Read(ref _examined) < limit && Interlocked.Exchange(ref _paused, 0) != 0;
     }
 
     /// <summary>Ring thread: nothing more comes, for <paramref name="error"/> or because the peer finished.</summary>
@@ -133,6 +142,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             return;
         _error = error;
         _ended = true;
+        Interlocked.MemoryBarrier(); // against a reader that marks its wait, then looks at the end: one side sees the other
         if (TakeWait())
             Resume();
     }
@@ -189,13 +199,22 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         _tail = segment;
     }
 
-    /// <summary>Takes what was received since the last time.</summary>
+    /// <summary>Takes what was received since the last time. Never the mark of a read that waits: it is no segment, and it is shared by all the connections.</summary>
     private void Take()
     {
-        InputSegment? seen = Volatile.Read(ref _stack);
-        if (seen is null || seen == s_closed)
-            return;
-        InputSegment? top = Interlocked.Exchange(ref _stack, null);
+        InputSegment? top = Volatile.Read(ref _stack);
+        while (top is not null)
+        {
+            if (top is Wait)
+                ThrowMisuse();
+            if (top == s_closed)
+                throw new InvalidOperationException("Reading is not allowed after the reader was completed.");
+            InputSegment? seen = Interlocked.CompareExchange(ref _stack, null, top);
+            if (seen == top)
+                break;
+            top = seen; // more came
+        }
+
         InputSegment? first = null;
         while (top is not null) // in the order they came
         {
@@ -334,10 +353,11 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             else if (kept is not null && kept.TryAbsorb(segment))
             {
                 kept.Append(next);
-                segment.Release(ring);
+                Release(segment);
             }
             else
             {
+                DoneWithBlock(segment);
                 segment.MoveToOwnBlock(segment == _head ? _headIndex : 0, ring);
                 if (segment == _head)
                     _headIndex = 0;
@@ -388,7 +408,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
             _head = head.Following;
             _headIndex = 0;
-            head.Release(ring);
+            Release(head);
             KeepForLater(head);
             if (head == to)
                 break;
@@ -396,6 +416,19 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
         if (_head is null)
             _tail = null;
+    }
+
+    /// <summary>The bytes of the segment were read, or copied.</summary>
+    private void Release(InputSegment segment)
+    {
+        DoneWithBlock(segment);
+        segment.Release(ring);
+    }
+
+    private void DoneWithBlock(InputSegment segment)
+    {
+        if (segment.PieceOf is { } block)
+            connection.DoneWith(block);
     }
 
     /// <summary>
@@ -438,6 +471,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         InputSegment? unread = Interlocked.Exchange(ref _stack, s_closed);
         if (unread == s_closed)
             return;
+        bool waits = unread is Wait;
         for (InputSegment? segment = _head; segment is not null;)
         {
             InputSegment? next = segment.Following;
@@ -456,6 +490,8 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         Interlocked.Exchange(ref _examined, long.MaxValue / 2); // it holds nothing back any more
         if (Interlocked.Exchange(ref _paused, 0) != 0)
             connection.ReceiveAgain();
+        if (waits)
+            ResumeOnPool(); // a read that waits fails: whoever awaits it still has its own to put back (the loop of a WebSocket)
     }
 
     [DoesNotReturn]

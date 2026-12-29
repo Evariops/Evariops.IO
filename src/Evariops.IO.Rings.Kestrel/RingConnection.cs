@@ -60,6 +60,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive
     private Block? _receivesInto; // the block of a receive without the ring's buffers
+    private bool _hasBytes;       // the socket has something to read: bytes, or its end
     private bool _sending;        // the kernel holds a send
     private bool _awaitsRoom;     // the kernel watches for room in the socket
     private bool _awaitsBytes;    // the kernel watches for bytes: what holds the receive is that
@@ -67,6 +68,10 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private bool _cut;
     private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
+
+    // The last block received into, if it has room, held for the next receive: that hold belongs to whoever takes the block out of here,
+    // the ring for that receive, or the reader that has read what is in it
+    private Block? _hasRoom;
 
     private Exception? _reason;   // why the connection was cut, for Kestrel's reads
     private int _directions = 2;  // not over yet: the last to be closes the socket
@@ -258,7 +263,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             return;
         if (_ring.ReceiveBuffers is null)
         {
-            ReceiveIntoOwnBlock();
+            ReceiveWithoutBuffers();
             return;
         }
 
@@ -267,12 +272,45 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             ReceivingFailed(ENOMEM);
     }
 
-    private void ReceiveIntoOwnBlock()
+    /// <summary>
+    /// The ring has no buffer to lend: the connection receives into memory of its own, once there is something to receive. One that waits
+    /// holds none, then neither.
+    /// </summary>
+    private void ReceiveWithoutBuffers()
     {
-        _receivesInto = Block.Rent(Block.Large);
-        _receiving = _ring.Uring!.Receive(Descriptor, Stream, _receivesInto.Address, _receivesInto.Capacity);
+        if (_hasBytes)
+        {
+            // Behind what the last one received, unless it was read: a peer that sends byte after byte to a reader that does not follow
+            // took 64 KiB for each
+            Block block = _receivesInto = Interlocked.Exchange(ref _hasRoom, null) ?? Block.Rent(Block.Large);
+            _receiving = _ring.Uring!.Receive(Descriptor, Stream, block.Address + block.Written, block.Left);
+        }
+        else
+        {
+            _receiving = _awaitsBytes = _ring.Uring!.AwaitBytes(Descriptor, Stream);
+        }
+
         if (!_receiving)
             ReceivingFailed(ENOMEM);
+    }
+
+    /// <summary>What a receive put into <see cref="_receivesInto"/>.</summary>
+    private void SetPiece(InputSegment segment, int length)
+    {
+        Block block = _receivesInto!;
+        _receivesInto = null;
+        segment.Set(block, length, _input.Received, isPiece: true); // the receive's hold is the segment's from here on
+        if (block.Left >= Block.Small && block.TryHold())
+            Volatile.Write(ref _hasRoom, block);
+    }
+
+    /// <summary>
+    /// The reader: it has read a piece of this block. What is received next goes into another, for a connection that waits holds no memory.
+    /// </summary>
+    public void DoneWith(Block block)
+    {
+        if (Volatile.Read(ref _hasRoom) == block && Interlocked.CompareExchange(ref _hasRoom, null, block) == block)
+            block.Return();
     }
 
     void IRingStream.Completed(StreamOp op, int result, uint flags)
@@ -292,6 +330,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
                 break;
             case StreamOp.Bytes:
                 _awaitsBytes = false;
+                _hasBytes = result >= 0;
                 Received(result < 0 ? result : -EINTR, 0); // received again, there is something now
                 break;
         }
@@ -312,10 +351,10 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
             }
             else
             {
-                segment.Set(_receivesInto!, result, _input.Received);
-                _receivesInto = null;
+                SetPiece(segment, result);
             }
 
+            _hasBytes = (flags & IORING_CQE_F_SOCK_NONEMPTY) != 0;
             if ((flags & IORING_CQE_F_MORE) == 0)
                 _receiving = false;
             follows = _input.Add(segment); // Kestrel goes on from here: it serves the request
@@ -358,7 +397,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
                 EndReceiving(null);
                 break;
             case ENOBUFS when !_ring.ReceiveBuffers!.RanOut():
-                ReceiveIntoOwnBlock(); // every buffer is being read: this one goes on with memory of its own
+                ReceiveWithoutBuffers(); // every buffer is being read
                 break;
             case EAGAIN: // the application made the socket non-blocking (IConnectionSocketFeature): the kernel does not wait by itself
                 _receiving = _awaitsBytes = _ring.Uring!.AwaitBytes(Descriptor, Stream);
@@ -438,6 +477,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     private void ReceivingOver()
     {
+        Interlocked.Exchange(ref _hasRoom, null)?.Return();
         if (Interlocked.Increment(ref _receivingOver) == 2)
             DirectionOver();
     }

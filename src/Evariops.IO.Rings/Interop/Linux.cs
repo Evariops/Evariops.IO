@@ -212,7 +212,6 @@ internal static class Linux
     public const byte IORING_OP_RECV = 27;
 
     // In the entry's ioprio
-    public const ushort IORING_RECVSEND_POLL_FIRST = 1 << 0;
     public const ushort IORING_RECV_MULTISHOT = 1 << 1;
     public const ushort IORING_ACCEPT_MULTISHOT = 1 << 0;
 

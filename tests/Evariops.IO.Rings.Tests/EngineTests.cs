@@ -117,8 +117,10 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(submits, UringEngine.SubmitsWhenFetching(unsubmitted, inFlight));
 
     // Only code rings submit while fetching: on a service ring that call runs between the continuations of a turn, and a
-    // submission there ate the turn's inline budget. A deep flow of ring code reaches the case (32 chains of reads); the
-    // kernel decides when it holds completions back, so the test runs the flow again until the code ring has done it.
+    // submission there ate the turn's inline budget. The kernel holds a completion back while the ring is busy. When it is was left
+    // to the device, and one that gives its reads back one by one never let sixteen wait at once (30 s, on a CI runner). So the
+    // first of two reads keeps the ring until the other, longer, has ended, then asks for twenty: they leave in the call that
+    // fetches that other one. How long that takes is the device's affair: twice as long each time.
     [LinuxFact]
     public async Task A_code_ring_with_a_deep_flow_submits_while_fetching_and_a_service_ring_never_does()
     {
@@ -143,12 +145,22 @@ public sealed class EngineTests : IAsyncLifetime
         int runs = 0;
         do
         {
+            int microseconds = Math.Min(200 << runs, 20_000);
             await pool.Run(async () =>
             {
-                await Task.WhenAll(Enumerable.Range(0, 32).Select(c => Chain(file, c)));
+                using RingMemory memory = RingMemory.Allocate(512 << 10);
+                Task other = file.ReadAsync(512 << 10, memory.Memory).AsTask();
+                using (await file.ReadAsync(0, 4096))
+                {
+                }
+
+                for (long start = System.Diagnostics.Stopwatch.GetTimestamp(); System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMicroseconds < microseconds;)
+                    Thread.SpinWait(100);
+                await Task.WhenAll(Enumerable.Range(0, 20).Select(c => Chain(file, c)));
+                await other;
                 return true;
             });
-            runs++;
+            runs = Math.Min(runs + 1, 20);
         }
         while (uring && pool.AllRings.Where(r => r.IsCodeRing).Sum(r => r.FetchSubmits) == 0 && clock.Elapsed < Eventually.Guard);
 
@@ -157,7 +169,7 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(0, pool.Rings.Sum(r => r.FetchSubmits));
         if (uring)
             Assert.True(pool.AllRings.Where(r => r.IsCodeRing).Sum(r => r.FetchSubmits) > 0,
-                $"no code ring submitted while fetching in {runs} runs of 32 chains: {string.Join(" | ", pool.AllRings.Where(r => r.IsCodeRing).Select(r => r.DebugState))}");
+                $"no code ring submitted while fetching in {runs} runs or more: {string.Join(" | ", pool.AllRings.Where(r => r.IsCodeRing).Select(r => r.DebugState))}");
     }
 
     // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct

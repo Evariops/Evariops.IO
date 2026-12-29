@@ -30,7 +30,8 @@ when it has bytes to put there, among those the ring lends to all its connection
 - **From Linux 6.12 a 64 KiB buffer is filled by one receive after the other**: small requests lie side by side in a few
   buffers, which stay in the processor's cache. Before, each receive takes a 16 KiB buffer.
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
-  out. When every one is being read, a connection receives into memory of its own rather than wait.
+  out. When every one is being read, a connection receives into a block of its own rather than wait: once it has bytes to receive,
+  and one receive behind the other in the same block for as long as its reader does not follow.
 
 **With thousands of connections, the ring asks for memory ahead.** What the transport and Kestrel keep for a connection has left the
 processor's caches by the time it speaks again, and each line of 64 bytes read from further away takes 0.2 µs, one after the other: a request
@@ -49,7 +50,8 @@ receive anew, and are told the end. A receive pays one comparison for this.
 
 Past `MaxReadBufferSize` bytes that the application has not looked at, the receive is cancelled, and the client waits, as
 the kernel's own buffer fills. It starts again once half of them were looked at. As with a `Pipe`, bytes looked at and
-not consumed do not count: a message larger than the limit is still received whole.
+not consumed do not count: a message larger than the limit is still received whole. A piece counts for 256 bytes at least,
+for each has an object of its own: what a client can make the server hold is about the limit, however small the pieces it sends.
 
 ### Where a request runs
 
@@ -108,6 +110,7 @@ request: with one connection whose requests sleep for 100 ms, on one processor, 
 
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
 rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
+So does one given to that ring in the first 400 µs of the code: until then, nothing tells it from a ring at work.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
 
@@ -221,6 +224,9 @@ A client that still sends when its connection is closed, because its body was to
 Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out
 after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
 a minute. The transport now asks for the reset when it receives bytes after the shutdown, which costs the other connections nothing.
+
+A read that waits as the server completes the reader fails, with an `InvalidOperationException`, and so does any read after that. The
+loop that receives from a WebSocket often waits so when the request returns: it ends, and what follows it runs.
 
 Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
 rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool. What waits for
