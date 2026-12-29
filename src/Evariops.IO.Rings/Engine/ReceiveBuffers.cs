@@ -55,14 +55,19 @@ internal sealed class ReceiveBuffers
     public long Bytes => (long)Volatile.Read(ref _count) * _size;
 
     /// <summary>Ring thread: null when the kernel refuses (its sockets then receive into memory of their own). <paramref name="size"/>: that of a buffer, all of them lent at once; 0, the usual ones.</summary>
-    public static unsafe ReceiveBuffers? Create(UringEngine uring, int size = 0)
+    public static unsafe ReceiveBuffers? Create(UringEngine uring, out string? refusal, int size = 0)
     {
-        nint entries = RawMemory.AlignedAlloc(4096, 4096); // 256 entries of 16 bytes, on a page of its own
-        NativeMemory.Clear((void*)entries, 4096);
+        refusal = null;
+        // 256 entries of 16 bytes, on a page of their own: the kernel asks for one of its pages, of 16 or 64 KiB on some arm64 systems.
+        // Aligned on 4 KiB, they were refused there 3 times in 4, or 15 in 16, and each connection then kept 64 KiB while it waited
+        nuint page = (nuint)Environment.SystemPageSize;
+        nint entries = RawMemory.AlignedAlloc(page, page);
+        NativeMemory.Clear((void*)entries, page);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: true))
             return new ReceiveBuffers(entries, incremental: true, size);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: false))
             return new ReceiveBuffers(entries, incremental: false, size);
+        refusal = Linux.ErrorMessage(Marshal.GetLastPInvokeError());
         RawMemory.AlignedFree(entries);
         return null;
     }

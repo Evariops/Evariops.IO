@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
+using System.Diagnostics.Tracing;
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 using static Evariops.IO.Rings.Kestrel.Tests.Wire;
 
@@ -204,5 +207,50 @@ public class ShortageTests
         }
 
         Same(sent, [.. got]);
+    }
+
+    private sealed class RefusalListener : EventListener
+    {
+        public readonly ConcurrentQueue<(int Pool, int Ring, string Reason)> Refusals = new();
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "Evariops-IO-Rings")
+                EnableEvents(eventSource, EventLevel.Warning);
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (eventData.EventName == "ReceiveBuffersRefused")
+                Refusals.Enqueue(((int)eventData.Payload![0]!, (int)eventData.Payload[1]!, (string)eventData.Payload[2]!));
+        }
+    }
+
+    // The kernel wants these buffers on one of its pages. Where they are larger than 4 KiB it refused most of them, without a word, and was
+    // asked again for each connection
+    [RingsFact]
+    public async Task A_ring_whose_receive_buffers_are_refused_says_so_once_and_serves()
+    {
+        using var listener = new RefusalListener();
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        nint taken = RawMemory.AlignedAlloc((nuint)Environment.SystemPageSize, (nuint)Environment.SystemPageSize);
+        Assert.True(await pool.Run(() => ValueTask.FromResult(RingThread.Current!.Uring!.RegisterReceiveBuffers(taken, 256, incremental: false)))); // their number is taken
+        await using (Served server = await Start(context => context.Response.WriteAsync("ok"), pool: pool))
+        {
+            for (int i = 0; i < 3; i++)
+            {
+                using Socket client = await server.Connect();
+                for (int request = 0; request < 3; request++)
+                {
+                    await client.Get();
+                    Assert.Equal("ok", System.Text.Encoding.ASCII.GetString((await client.Answer()).Body));
+                }
+            }
+
+            Assert.Null(pool.CodeRing(0).ReceiveBuffers);
+        }
+
+        Assert.Equal((pool.Id, 1), Assert.Single(listener.Refusals, r => r.Pool == pool.Id) is var said ? (said.Pool, said.Ring) : default);
+        RawMemory.AlignedFree(taken);
     }
 }

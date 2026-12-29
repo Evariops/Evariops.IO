@@ -470,6 +470,7 @@ Without a listener (dotnet-counters, OpenTelemetry, an `EventListener`), none of
 other channel, and an application can only watch, since nothing repairs a held ring. A test assembly can write the
 events to its output with a few lines:
 
+| `ReceiveBuffersRefused` | Warning | The kernel refused the buffers that the connections of a ring share, and why. [Kestrel's connections](kestrel.md) then receive into memory of their own, 64 KiB each. Once per ring. |
 ```csharp
 sealed class RingEventsToOutput : EventListener
 {

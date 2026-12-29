@@ -119,6 +119,14 @@ internal sealed class RingEvents : EventSource
             WriteEvent(4, pool, ring, reason);
     }
 
+    /// <summary>The kernel refused the buffers that the sockets of a ring share: each connection has 64 KiB of its own from its first bytes on, and more calls. Once per ring.</summary>
+    [Event(6, Level = EventLevel.Warning, Message = "Pool {0}, ring {1}: the kernel refused its receive buffers: {2}. Its connections receive into memory of their own, 64 KiB each.")]
+    public void ReceiveBuffersRefused(int pool, int ring, string reason)
+    {
+        if (IsEnabled(EventLevel.Warning, EventKeywords.All))
+            WriteEvent(6, pool, ring, reason);
+    }
+
     /// <summary>
     /// What holds a ring, in the words of the code: the async method whose state machine the ring resumed (the first link
     /// of an await chain, which is not always the one that blocks), or the method of a delegate.
