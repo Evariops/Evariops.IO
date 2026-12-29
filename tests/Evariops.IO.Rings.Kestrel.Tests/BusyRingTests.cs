@@ -81,7 +81,7 @@ public sealed class BusyRingTests : IDisposable
                     continue;
                 await client.Get("/hold");
                 holding = client.Answer();
-                await Wire.Until(() => held is not null || holding.IsCompleted, "The request does not begin");
+                await Wire.Until(() => held is { IsHeld: true } || holding.IsCompleted, "The request does not begin"); // for less than 400 µs, its ring looks at work, and is given connections
             }
 
             try
