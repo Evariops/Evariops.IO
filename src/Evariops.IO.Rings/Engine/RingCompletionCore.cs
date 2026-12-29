@@ -268,6 +268,12 @@ internal struct RingCompletionCore
         // An awaiter is registered: it only runs when we dispatch it, so the core is still ours until then.
         object? state = _state;
         bool runAsynchronously = RunAsynchronously;
+
+        // Ordinary code that a service ring resumed, and that waits there for an enumerator or a writer: it goes on under the
+        // rules of any ordinary code. As code that lives on the ring, it had no budget, nobody counted what it took, and the
+        // report of a held ring named nobody: a consumer that hashed each block held its neighbours for 17 ms at a time
+        if (ring is null && !runAsynchronously && _scheduler is null && RingThread.Current is { IsCodeRing: false } service)
+            ring = service;
         if (ring is null || runAsynchronously)
         {
             Dispatch(continuation, state, runAsynchronously, carrier);
