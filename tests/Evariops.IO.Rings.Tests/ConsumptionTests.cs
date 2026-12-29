@@ -978,7 +978,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         // The scan grows each time the consumer finds no chunk ready. Whether it did was left to the machine: with one
         // processor the scheduler may run the ring and its worker before the consumer, which then finds the next chunk
         // ready (once in CI the scan stopped at 1 MiB). So the ring is held from the moment it woke the consumer until the
-        // consumer waits again: it publishes nothing meanwhile, the consumer takes what is there and has to wait.
+        // consumer waits again: it publishes nothing meanwhile, the consumer takes what is there and has to wait. Before the
+        // first read too: a consumer slower than the device from the start never waited (once in CI, 512 KiB).
         RingThread ring = pool.Rings[0];
         var lengths = new List<int>();
         long position = 0;
@@ -986,7 +987,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         IAsyncEnumerator<IoBlock> chunks = file.ScanAsync().GetAsyncEnumerator();
         await using (chunks)
         {
-            HeldRing? held = null;
+            HeldRing held = await Hold();
             try
             {
                 while (true)
@@ -994,14 +995,12 @@ public sealed class ConsumptionTests : IAsyncLifetime
                     ValueTask<bool> next = chunks.MoveNextAsync();
                     if (!next.IsCompleted)
                     {
-                        held?.Release();
+                        held.Release();
                         var woken = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                         ValueTaskAwaiter<bool> wait = next.GetAwaiter();
                         wait.UnsafeOnCompleted(woken.SetResult);
                         await woken.Task; // the chunk is not taken yet
-                        held = new HeldRing();
-                        Assert.True(ring.TryPost(held));
-                        await held.Started;
+                        held = await Hold();
                         if (!Take(wait)) // now it is, and the read ahead that asks for waits behind the held ring
                             break;
                     }
@@ -1018,7 +1017,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
             }
             finally
             {
-                held?.Release();
+                held.Release();
             }
         }
 
@@ -1026,6 +1025,14 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.Equal(content.Length, position);
         Assert.Equal(128 << 10, lengths[0]);
         Assert.Equal(4 << 20, lengths.Max()); // a consumer that waits for the device: the chunks grow to the limit
+
+        async Task<HeldRing> Hold()
+        {
+            var next = new HeldRing();
+            Assert.True(ring.TryPost(next));
+            await next.Started;
+            return next;
+        }
     }
 
     /// <summary>The result of a wait that has ended.</summary>
