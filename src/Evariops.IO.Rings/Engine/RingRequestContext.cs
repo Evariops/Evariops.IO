@@ -30,6 +30,8 @@ internal sealed class RingRequestContext : SynchronizationContext
 
     private static readonly Task s_begun = new TaskCompletionSource().Task; // of a request that did not return its task yet
 
+    private volatile RingThread _ring;
+
     // Counts of what is likely, for one connection: the pieces of a request that run side by side may lose one
     private readonly int _returns; // how often its code may come back; 0 for code whose connection is not known
     private int _returned;         // since the connection last had something for it
@@ -41,12 +43,20 @@ internal sealed class RingRequestContext : SynchronizationContext
     /// <param name="ofConnection">Whether it is the context of one connection, or of the code of any.</param>
     public RingRequestContext(RingThread ring, bool ofConnection)
     {
-        Ring = ring;
+        _ring = ring;
         _returns = ofConnection ? Returns : 0;
         SetWaitNotificationRequired();
     }
 
-    public RingThread Ring { get; }
+    /// <summary>Where the connection lives, and its code comes back to: another ring once it moved. Read once for each use.</summary>
+    public RingThread Ring
+    {
+        get => _ring;
+        set => _ring = value;
+    }
+
+    /// <summary>The connection, if it may go to live on another ring.</summary>
+    public IMovesBetweenRings? Connection { get; init; }
 
     // ---- The requests of a connection, one after the other -------------------------------------------------
 
@@ -110,9 +120,10 @@ internal sealed class RingRequestContext : SynchronizationContext
 
     public override void Post(SendOrPostCallback d, object? state)
     {
-        if (Ring.IsCurrent)
-            Ring.RunSoon(d, state, this, request: true);
-        else if (!Ring.MayTakeCode || !Ring.ShouldServeOthers || !MayReturn() || !Ring.TryPost(new Posted(this, d, state)))
+        RingThread ring = Ring;
+        if (ring.IsCurrent)
+            ring.RunSoon(d, state, this, request: true);
+        else if (!ring.MayTakeCode || !ring.ShouldServeOthers || !MayReturn() || !ring.TryPost(new Posted(this, d, state)))
             ThreadPool.UnsafeQueueUserWorkItem(static s => s.d(s.state), (d, state), preferLocal: false);
     }
 
@@ -127,8 +138,8 @@ internal sealed class RingRequestContext : SynchronizationContext
         try
         {
             bool any = !waitAll || waitHandles.Length == 1;
-            return any && Ring.IsCurrent
-                ? Ring.ServeWhileBlocked(waitHandles, millisecondsTimeout)
+            return any && Ring is { IsCurrent: true } ring
+                ? ring.ServeWhileBlocked(waitHandles, millisecondsTimeout)
                 : WaitHelper(waitHandles, waitAll, millisecondsTimeout);
         }
         finally
@@ -173,6 +184,6 @@ internal sealed class RingRequestContext : SynchronizationContext
 
     private sealed class Posted(RingRequestContext context, SendOrPostCallback d, object? state) : RingWorkItem
     {
-        public override void Execute() => context.Ring.RunSoon(d, state, context, request: true);
+        public override void Execute() => RingThread.Current!.RunSoon(d, state, context, request: true); // the ring it was posted to: the connection may live on another since
     }
 }

@@ -198,6 +198,13 @@ internal sealed partial class RingThread
                     continue;
                 }
 
+                if ((_streamCount > 0 || _given is not null) && TakeWhatWaits()) // RingThread.Balance
+                {
+                    if (_engine.Unsubmitted > 0)
+                        Submit(); // its own do not wait behind that
+                    continue;
+                }
+
                 // Where the engine submits in the same call as it sleeps (io_uring), submitting first would
                 // cost a second system call per cycle.
                 if (_engine.Unsubmitted > 0 && !_engine.SleepSubmits)
@@ -472,6 +479,13 @@ internal sealed partial class RingThread
             return;
         }
 
+        bool forOthers = TakesConnections; // RingThread.Balance
+        if (forOthers && !SleepsForOthers())
+        {
+            Volatile.Write(ref _shared.Sleeping, 0);
+            return;
+        }
+
         // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
         bool brief = _handedOver != _shedRunSeen;
         long nanoseconds = brief ? RingEngine.BriefMilliseconds * 1_000_000L : RingEngine.SafetyNanoseconds;
@@ -496,5 +510,8 @@ internal sealed partial class RingThread
             _engine.Sleep(nanoseconds, safety); // an alarm due already: the next turn runs it
 
         Volatile.Write(ref _shared.Sleeping, 0);
+        Slept();
+        if (forOthers)
+            WokeForOthers();
     }
 }

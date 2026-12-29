@@ -9,14 +9,45 @@ sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.R
 
 ## How it works
 
-A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)) from its accept to
-its end; a new one goes to the ring that carries the fewest. The listener is one operation on one ring, that accepts for as
+A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)); a new one goes to the ring
+that carries the fewest, and [stays there](#where-a-connection-lives) as long as that ring can serve it. The listener is one operation on one ring, that accepts for as
 long as the address is bound (a multishot accept).
 
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the
 connection's own, over the memory the kernel fills and sends, and each hands over to the ring with one atomic operation.
 As everywhere in the library, [there is no lock](design.md#no-lock).
+
+### Where a connection lives
+
+A ring serves what it receives, where it is: nothing changes thread, and the caches are warm. But connections are not equally busy. When
+several that compute share a ring, they are served one after the other, whatever the other rings have to do.
+
+So a connection can move, by one rule. **A ring that runs 16 pieces of code in a row without sleeping, for several connections, while another
+ring sleeps, gives that one a connection.** The other serves the request at hand at once, and the connection lives there from then on: what it
+receives next arrives there, and its data with it. When every ring has its share, nothing moves any more.
+
+- **Nothing is timed**, and nothing is remembered of a connection: a ring with more than it can serve does not sleep, whatever its requests
+  are. A piece of code pays for a count.
+- **A ring takes a connection only if it had time**: it woke for one connection last time, or for none. One that has as much to do as the
+  others sleeps for a moment too.
+- **One connection alone never moves**: it would keep any ring as busy.
+- What is under way keeps the connection where it is (a send, a reader that is behind): it is given again if need be.
+- A ring whose code goes to the thread pool ([below](#where-a-request-runs)) neither gives nor takes: it does not lack time.
+
+Eight connections of one ring, whose requests each compute for 100 µs, against the same without the rule:
+
+| Processors for the server | Requests/s | p50 | CPU per request |
+|---|---|---|---|
+| 16 | 9.4K → 64K | 748 → 117 µs | 104 → 106 µs |
+| 4 | 9.4K → 37K | 748 → 214 µs | 104 → 104 µs |
+| 2 | 9.4K → 19K | 747 → 331 µs | 103 → 104 µs |
+
+It takes some twenty moves at the start, then none. Short requests are served as before: on 2, 4 and 16 processors, with 16, 64 and 256
+connections, neither their number, nor the median, nor the CPU changed by more than 3 %.
+
+What it does not do: a request still waits for the piece of code that its ring runs already, however long, and processors that are all at
+work are shared more evenly, not multiplied.
 
 ### Receiving
 
@@ -113,7 +144,7 @@ the only thread of a small container. A connection that has kept its thread for 
 request: with one connection whose requests sleep for 100 ms, on one processor, the others wait for 100 ms at most and not 600.
 
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
-rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
+rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection [moves](#where-a-connection-lives) between two pieces of code only.
 So does one given to that ring in the first 400 µs of the code: until then, nothing tells it from a ring at work.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
@@ -512,6 +543,11 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Idea | Result |
 |---|---|
 | Resuming requests on their ring with the context of the code that lives there (`RingPool.Run`) | A request that blocks on an asynchronous method then waits for the thread it blocks: a deadlock, in code that is correct everywhere else in ASP.NET Core. Hence [a context of their own](#where-a-request-runs), under which the ring goes on. |
+| The application's code always on the thread pool, to share the processors better | 16 processors: 24 % fewer short requests with 16 connections and 31 % with 64. At 100K requests per second, 2.5 processors at work and not 0.8. That is `ResumeOnThreadPool`, for an application that computes a lot. |
+| The application's code on threads of the library, one beside each ring | 28 % fewer short requests with 64 connections, on the same processor as the ring or not. |
+| Two or four rings for each processor, that the kernel shares between them | 11 to 15 % and 29 % fewer short requests with 64 connections; crowded connections: 19K and 37K requests, and not 64K. |
+| Taking what waits on a busy ring without [its connection](#where-a-connection-lives) | 36K requests, and not 64K: what follows still arrives on the busy ring, which sees it once its code returns. |
+| Choosing by the route, or by what a connection carried last | A ring sees bytes: the route is known too late. Behind a proxy a connection carries requests of all kinds, and the same one would run here or there by chance. |
 | Bringing a request back to its ring after each `await` | A response in fifty pieces that come from other threads: 60 to 74 % fewer requests than on the sockets, and 2 to 10 % more with [the rule](#where-a-request-runs). |
 | A number of returns for each request, without the memory of what the last ones of the connection did | The same response: 16 to 18 % fewer requests than on the sockets with one return, 28 % with two, 37 with four. |
 | Never bringing it back | One piece of work elsewhere: 2 % fewer requests than on the sockets, and not 15 % more. 256 requests that wait for a timer: 18 % less CPU, and not 32. |

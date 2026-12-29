@@ -19,7 +19,7 @@ namespace Evariops.IO.Rings.Kestrel;
 /// one atomic exchange, and belongs to whoever holds it.
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed class RingOutput(RingConnection connection, RingThread ring, long limit)
+internal sealed class RingOutput(RingConnection connection, long limit)
     : PipeWriter, IValueTaskSource<FlushResult>, IThreadPoolWorkItem, IRingDeferred
 {
     /// <summary>What is written before a flush leaves by pieces of this size, while its bytes are in the processor's cache.</summary>
@@ -278,7 +278,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         _first = _last = null;
         Block? joined = _joined;
         _joined = null;
-        bool onRing = ring.IsCurrent;
+        bool onRing = connection.Ring.IsCurrent;
 
         // What waits is taken back, to leave with this. On the ring, when the ring is the sender, nobody else looks at it
         Block? waiting = Volatile.Read(ref _waiting);
@@ -372,6 +372,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     /// <summary>The writer's thread, whose chain found no sender: chooses one.</summary>
     private void Send(bool now)
     {
+        RingThread ring = connection.Ring;
         if (ring.IsCurrent)
         {
             if (now)
@@ -381,7 +382,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             return;
         }
 
-        if (!now)
+        if (!now && !connection.IsServedByAnotherRing) // it was given for want of time there: it does not wait for that ring
         {
             long time = Stopwatch.GetTimestamp(), received = connection.BytesReceived;
             bool unasked = received == _receivedThen; // a near peer sends its next request in less than 20 us
@@ -463,12 +464,15 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
         return _burst >= Bursts / 2;
     }
 
+    /// <summary>Ring thread: whether the ring has nothing to send for this connection, now or at the end of the batch.</summary>
+    public bool IsLeftToOthers => !_ringSends && !_deferred;
+
     /// <summary>Ring thread: the ring sends at the end of the batch.</summary>
     public void SendWithBatch()
     {
         _ringSends = true;
         _deferred = true;
-        ring.Defer(this);
+        connection.Ring.Defer(this);
     }
 
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
@@ -483,7 +487,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
         }
 
-        HandOver(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && ring.IsCurrent));
+        HandOver(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent));
         if (_written - Volatile.Read(ref _sent) < (_lends ? 1 : limit) || HasNews)
         {
             _lends = false;
@@ -601,6 +605,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     private void Resume()
     {
+        RingThread ring = connection.Ring;
         if (connection.ServesOnRing && _awaiter.MayRunOn(ring))
         {
             _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
@@ -770,7 +775,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
             SetFlags(connection.Descriptor, flags | O_NONBLOCK);
         long position = block.Position, since = Stopwatch.GetTimestamp();
         nint sent = sendfile(connection.Descriptor, block.Descriptor, (nint)(&position), (nuint)asked);
-        if (ring.IsCurrent)
+        if (connection.Ring is { IsCurrent: true } ring)
             ring.ExcludeSending(since); // a hundred microseconds and more for 1 MiB
         if (sent > 0)
             FromFiles += sent;
@@ -832,7 +837,7 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
 
     private unsafe bool TrySubmit(Block first)
     {
-        UringEngine uring = ring.Uring!;
+        UringEngine uring = connection.Ring.Uring!;
         if (first.IsFile || first.Lent is { IsBack: true })
             return false;
         if (first.Next is null)

@@ -91,7 +91,7 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void LendReceiveBuffers(UringEngine uring)
     {
-        ReceiveBuffers = ReceiveBuffers.Create(uring, out string? refusal, ReceiveBufferSize);
+        ReceiveBuffers = ReceiveBuffers.Create(this, uring, out string? refusal, ReceiveBufferSize);
         if (refusal is null)
             return;
         _receiveBuffersRefused = true;

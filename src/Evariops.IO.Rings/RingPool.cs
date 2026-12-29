@@ -419,6 +419,11 @@ public sealed partial class RingPool : IAsyncDisposable
     /// <summary>The code rings the pool can have (<see cref="CodeRing"/>), besides the spare one (<see cref="TryRunOnSpare"/>).</summary>
     internal int CodeRingCount => _rings.Length;
 
+    /// <summary>The code ring of that number, if it was created and the pool is not disposed.</summary>
+    internal RingThread? CodeRingAt(int index) => Volatile.Read(ref _codeRings[index]);
+
+    internal IdleRings Idle { get; } = new();
+
     private bool _carriesStreams;
 
     /// <summary>

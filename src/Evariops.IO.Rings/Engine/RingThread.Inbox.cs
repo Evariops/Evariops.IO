@@ -183,7 +183,7 @@ internal sealed partial class RingThread
     private static void ThrowStopped() => throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Wake()
+    internal void Wake()
     {
         if (Volatile.Read(ref _shared.Sleeping) == 1)
             WakeSleeping();

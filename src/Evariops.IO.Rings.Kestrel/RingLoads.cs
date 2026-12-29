@@ -61,5 +61,12 @@ internal sealed class RingLoads(RingPool pool)
     /// <summary>Any thread: a connection left its ring.</summary>
     public void Remove(RingThread ring) => Interlocked.Decrement(ref Count(ring));
 
+    /// <summary>A connection went from one ring to live on another.</summary>
+    public void Move(RingThread from, RingThread to)
+    {
+        Interlocked.Decrement(ref Count(from));
+        Interlocked.Increment(ref Count(to));
+    }
+
     private ref int Count(RingThread ring) => ref _counts[(ring.Index - pool.RingCount) * Spacing];
 }
