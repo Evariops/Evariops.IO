@@ -157,7 +157,7 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         set => (_remote, _remoteRead) = (value, true);
     }
 
-    /// <summary>Null once the peer is gone: the kernel no longer knows.</summary>
+    /// <summary>Null once the peer is gone: the kernel no longer knows. The peer's is read as Kestrel takes the connection (<see cref="RingListener"/>).</summary>
     private unsafe IPEndPoint? ReadEndPoint(bool remote)
     {
         if (!TryHold())

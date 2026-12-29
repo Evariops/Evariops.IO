@@ -240,6 +240,12 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     [LoggerMessage(1, LogLevel.Warning, "A connection to {EndPoint} could not be accepted: {Reason}. Trying again in {Milliseconds} ms.")]
     private static partial void Refused(ILogger log, EndPoint endPoint, string reason, double milliseconds);
 
+    /// <summary>A callback of the application on the end of a connection threw. The connection ends all the same.</summary>
+    internal void CallbackFailed(Exception failure) => ClosedCallbackFailed(_log, failure);
+
+    [LoggerMessage(2, LogLevel.Error, "A callback registered on ConnectionClosed threw.")]
+    private static partial void ClosedCallbackFailed(ILogger log, Exception failure);
+
     void IRingStream.RingStopping() => End();
 
     private void End()
@@ -290,17 +296,17 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     /// <summary>The oldest connection not taken yet; or none, for good (true) or for now (false).</summary>
     private bool TryTake(out RingConnection? connection)
     {
-        if (_taken is null && Volatile.Read(ref _box) is RingConnection)
+        while (_taken is null && Volatile.Read(ref _box) is RingConnection top)
         {
-            var top = Interlocked.Exchange(ref _box, null) as RingConnection;
-            if (top is null) // it ended meanwhile, and refused them
-                Interlocked.Exchange(ref _box, s_closed);
+            // Never the mark of the end, put back after: one that a ring accepted in between was neither served nor refused
+            if (Interlocked.CompareExchange(ref _box, null, top) != top)
+                continue; // one more came, or the end, which refused them
             while (top is not null) // in the order they came
             {
                 RingConnection? below = top.Below;
                 top.Below = _taken;
                 _taken = top;
-                top = below;
+                top = below!;
             }
         }
 
@@ -309,6 +315,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             return Volatile.Read(ref _box) == s_closed;
         _taken = connection.Below;
         connection.Below = null;
+        _ = connection.RemoteEndPoint; // the kernel forgets it once the peer is gone, and whoever logs the connection asks later
         return true;
     }
 

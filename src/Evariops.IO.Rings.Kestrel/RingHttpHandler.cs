@@ -29,12 +29,23 @@ public sealed class RingHttpHandler : HttpMessageHandler
     private readonly OfRing?[] _ofRings = new OfRing?[64]; // by the ring's index, modulo; those of several pools may meet there
     private int _disposed;
 
-    /// <summary>The connections of one ring. Added by that ring's thread, never taken away.</summary>
-    private sealed class OfRing(RingThread ring, HttpMessageInvoker connections, OfRing? next)
+    /// <summary>The connections of one ring. Added by that ring's thread, and taken away once it has stopped, by the next ring that comes to its place.</summary>
+    private sealed record OfRing(RingThread Ring, HttpMessageInvoker Connections, OfRing? Next);
+
+    /// <summary>Tests: the rings it has connections for.</summary>
+    internal int RingsKept
     {
-        public readonly RingThread Ring = ring;
-        public readonly HttpMessageInvoker Connections = connections;
-        public OfRing? Next = next;
+        get
+        {
+            int count = 0;
+            foreach (OfRing? first in _ofRings)
+            {
+                for (OfRing? of = first; of is not null; of = of.Next)
+                    count++;
+            }
+
+            return count;
+        }
     }
 
     /// <summary>A handler whose connections live on the rings.</summary>
@@ -105,12 +116,34 @@ public sealed class RingHttpHandler : HttpMessageHandler
                 return of.Connections;
         }
 
-        var added = new OfRing(ring, Make(ring), first);
-        while (Interlocked.CompareExchange(ref place, added, first) is var seen && seen != first)
-            added.Next = first = seen; // of another pool's ring: this one's own thread is here
+        HttpMessageInvoker connections = Make(ring);
+        while (Interlocked.CompareExchange(ref place, new OfRing(ring, connections, Living(first)), first) is var seen && seen != first)
+            first = seen; // of another pool's ring: this one's own thread is here
+        for (; first is not null; first = first.Next)
+        {
+            if (first.Ring.Exited.IsCompleted && !Holds(place, first.Connections))
+                first.Connections.Dispose(); // of a pool that is no more: a handler that outlives many of them kept them all
+        }
+
         if (Volatile.Read(ref _disposed) != 0) // said before the places are looked at (full fences on both sides)
-            added.Connections.Dispose();
-        return added.Connections;
+            connections.Dispose();
+        return connections;
+
+        static OfRing? Living(OfRing? of) =>
+            of is null ? null
+            : of.Ring.Exited.IsCompleted ? Living(of.Next)
+            : Living(of.Next) is var next && next == of.Next ? of : of with { Next = next };
+
+        static bool Holds(OfRing? of, HttpMessageInvoker connections)
+        {
+            for (; of is not null; of = of.Next)
+            {
+                if (of.Connections == connections)
+                    return true;
+            }
+
+            return false;
+        }
     }
 
     /// <summary>For the requests of a ring; or, without one, for all other code.</summary>

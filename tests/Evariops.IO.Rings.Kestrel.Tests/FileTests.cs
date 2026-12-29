@@ -462,16 +462,12 @@ public sealed class FileTests : IDisposable
         await cut.Task.WaitAsync(Guard);
         int got = 0;
         var buffer = new byte[100_000];
-        try
+        var told = await Assert.ThrowsAsync<SocketException>(async () => // an orderly end is that of a whole answer, for a client that does not count
         {
             for (int n; (n = await client.ReceiveAsync(buffer).WaitAsync(Guard)) > 0;)
                 got += n;
-        }
-        catch (SocketException)
-        {
-            // A reset says it as well
-        }
-
+        });
+        Assert.Equal(SocketError.ConnectionReset, told.SocketErrorCode);
         Assert.True(got < 32 << 20, $"{got} bytes of a file that no longer has them");
         await Task.WhenAll(server.Connections.Select(c => c.Ended)).WaitAsync(Guard);
     }

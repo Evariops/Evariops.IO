@@ -78,9 +78,10 @@ internal sealed class Block : IMemoryOwner<byte>
     /// </summary>
     public static Block OfFile(SafeFileHandle file, long position, int length)
     {
+        var block = new Block(file, position, length); // first: without memory for it, the file would stay open for good
         bool held = false;
         file.DangerousAddRef(ref held);
-        return new Block(file, position, length);
+        return block;
     }
 
     /// <summary>
