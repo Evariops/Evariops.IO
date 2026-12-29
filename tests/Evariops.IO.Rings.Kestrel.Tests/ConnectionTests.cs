@@ -586,6 +586,98 @@ public class ConnectionTests
         }
     }
 
+    // The end is written, then the mark of a reader that waits is looked for; that reader leaves its mark, then looks at the end.
+    // The first of the two had no fence between them: both could miss the other, and the read never ended (6 answers of 268,455
+    // read by an HttpClient outside of a request, whose server closes the connection)
+    [RingsFact]
+    public async Task The_end_reaches_a_reader_that_begins_to_wait_at_that_moment()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        RingThread ring = pool.CodeRing(0);
+        var connection = new RingConnection(ring, -1, 1 << 20, 1 << 16, servesOnRing: true);
+        const int Rounds = 300_000, Batch = 1000;
+        var inputs = new RingInput[Batch];
+        using var barrier = new Barrier(2);
+        int round = -1;
+        var ends = new Thread(() =>
+        {
+            for (int batch = 0; batch < Rounds / Batch; batch++)
+            {
+                barrier.SignalAndWait();
+                for (int i = 0; i < Batch; i++)
+                {
+                    while (Volatile.Read(ref round) < i)
+                    {
+                    }
+
+                    inputs[i].End(null);
+                }
+
+                barrier.SignalAndWait();
+            }
+        });
+        ends.Start();
+        var reads = new Task<ReadResult>[Batch];
+        for (int batch = 0; batch < Rounds / Batch; batch++)
+        {
+            for (int i = 0; i < Batch; i++)
+                inputs[i] = new RingInput(connection, ring, 1 << 20);
+            round = -1;
+            barrier.SignalAndWait();
+            for (int i = 0; i < Batch; i++)
+            {
+                Volatile.Write(ref round, i);
+                Thread.SpinWait(i % 8); // the two meet at one of these distances, whatever the machine
+                reads[i] = inputs[i].ReadAsync().AsTask();
+            }
+
+            barrier.SignalAndWait();
+            foreach (ReadResult read in await Task.WhenAll(reads).WaitAsync(Guard))
+                Assert.True(read.IsCompleted);
+        }
+
+        ends.Join();
+    }
+
+    // The loop that receives from a WebSocket waits for a message as the request returns, which completes the reader: it was
+    // never told, and nothing behind its await ever ran
+    [RingsFact]
+    public async Task A_reader_completed_as_it_waits_ends_its_read_and_reads_no_more()
+    {
+        await using Pair pair = await Pair.Make();
+        await pair.Client.Write("abc");
+        ReadResult read = await pair.Input.ReadAsync().AsTask().WaitAsync(Guard);
+        pair.Input.AdvanceTo(read.Buffer.Start, read.Buffer.End);
+        Task<ReadResult> waits = pair.Input.ReadAsync().AsTask();
+        Assert.False(waits.IsCompleted);
+        await pair.Input.CompleteAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => waits.WaitAsync(Guard));
+
+        // As with a pipe: an empty result at once would have a loop run for nothing
+        Assert.Throws<InvalidOperationException>(() => pair.Input.TryRead(out _));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await pair.Input.ReadAsync());
+    }
+
+    // The mark of a read that waits is one object for all the connections: a second read took it for bytes received, and the
+    // bytes of the others came with it
+    [RingsFact]
+    public async Task A_second_read_as_one_waits_is_refused_and_changes_nothing()
+    {
+        await using Pair pair = await Pair.Make(), other = await Pair.Make();
+        Task<ReadResult> waits = pair.Input.ReadAsync().AsTask(), elsewhere = other.Input.ReadAsync().AsTask();
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Throws<InvalidOperationException>(() => pair.Input.TryRead(out _));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await pair.Input.ReadAsync());
+        }
+
+        await other.Client.Write("theirs");
+        Assert.Equal("theirs", Text((await elsewhere.WaitAsync(Guard)).Buffer));
+        Assert.False(waits.IsCompleted);
+        await pair.Client.Write("ours");
+        Assert.Equal("ours", Text((await waits.WaitAsync(Guard)).Buffer));
+    }
+
     // ---- The writer ------------------------------------------------------------------------------------------
 
     [RingsFact]

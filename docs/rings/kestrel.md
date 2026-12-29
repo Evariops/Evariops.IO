@@ -222,6 +222,9 @@ Kestrel's sockets. The kernel sends one by itself when it closes a socket with b
 after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
 a minute. The transport now asks for the reset when it receives bytes after the shutdown, which costs the other connections nothing.
 
+A read that waits as the server completes the reader fails, with an `InvalidOperationException`, and so does any read after that. The
+loop that receives from a WebSocket often waits so when the request returns: it ends, and what follows it runs.
+
 Whoever watches a connection (`ConnectionClosed`), then Kestrel, learns of its end on the ring, like the code of its requests and under the same
 rules: a callback that blocks does not hold the other connections. With `ResumeOnThreadPool`, on the thread pool. What waits for
 `IRingConnectionFeature.Ended` goes on on the thread pool, unless it awaited it in a context of its own: there, without the context of a

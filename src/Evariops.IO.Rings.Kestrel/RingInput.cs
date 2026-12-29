@@ -133,6 +133,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             return;
         _error = error;
         _ended = true;
+        Interlocked.MemoryBarrier(); // against a reader that marks its wait, then looks at the end: one side sees the other
         if (TakeWait())
             Resume();
     }
@@ -189,13 +190,22 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         _tail = segment;
     }
 
-    /// <summary>Takes what was received since the last time.</summary>
+    /// <summary>Takes what was received since the last time. Never the mark of a read that waits: it is no segment, and it is shared by all the connections.</summary>
     private void Take()
     {
-        InputSegment? seen = Volatile.Read(ref _stack);
-        if (seen is null || seen == s_closed)
-            return;
-        InputSegment? top = Interlocked.Exchange(ref _stack, null);
+        InputSegment? top = Volatile.Read(ref _stack);
+        while (top is not null)
+        {
+            if (top is Wait)
+                ThrowMisuse();
+            if (top == s_closed)
+                throw new InvalidOperationException("Reading is not allowed after the reader was completed.");
+            InputSegment? seen = Interlocked.CompareExchange(ref _stack, null, top);
+            if (seen == top)
+                break;
+            top = seen; // more came
+        }
+
         InputSegment? first = null;
         while (top is not null) // in the order they came
         {
@@ -438,6 +448,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         InputSegment? unread = Interlocked.Exchange(ref _stack, s_closed);
         if (unread == s_closed)
             return;
+        bool waits = unread is Wait;
         for (InputSegment? segment = _head; segment is not null;)
         {
             InputSegment? next = segment.Following;
@@ -456,6 +467,8 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         Interlocked.Exchange(ref _examined, long.MaxValue / 2); // it holds nothing back any more
         if (Interlocked.Exchange(ref _paused, 0) != 0)
             connection.ReceiveAgain();
+        if (waits)
+            ResumeOnPool(); // a read that waits fails: whoever awaits it still has its own to put back (the loop of a WebSocket)
     }
 
     [DoesNotReturn]
