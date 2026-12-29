@@ -111,7 +111,7 @@ public sealed class BlockStockTests
     {
         var hands = new ConditionalWeakTable<Block, StrongBox<int>>();
         int shared = 0;
-        await Task.WhenAll(Enumerable.Range(0, 2 * Environment.ProcessorCount).Select(n => Task.Run(() =>
+        await Task.WhenAll(Enumerable.Range(0, 2 * Environment.ProcessorCount).Select(n => Task.Factory.StartNew(() =>
         {
             var random = new Random(n);
             var mine = new Stack<Block>();
@@ -141,7 +141,7 @@ public sealed class BlockStockTests
                 Interlocked.Decrement(ref hands.GetOrCreateValue(block).Value);
                 block.Return();
             }
-        })));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default))); // threads of their own: the tests beside this one need those of the pool
         Assert.Equal(0, shared);
     }
 }
