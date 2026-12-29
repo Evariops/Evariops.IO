@@ -233,6 +233,9 @@ internal abstract class RingEngine : IDisposable
     {
     }
 
+    /// <summary>Ring thread: whether a completion waits to be fetched, without a system call (<see cref="RingPoolOptions.MaxPerformance"/>).</summary>
+    public virtual bool HasCompletions => false;
+
     /// <summary>
     /// Ring thread: registers a file's descriptor with the kernel, so that operations name its place instead (Linux). Its
     /// place, or -1 when the engine does not register files or has no place left.

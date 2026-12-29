@@ -760,6 +760,9 @@ internal sealed partial class UringEngine : RingEngine
         Submitted(r);
     }
 
+    public override unsafe bool HasCompletions =>
+        *_cqHead != Volatile.Read(ref *_cqTail) || (_taskrunFlag && (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0);
+
     protected override void SendWake() => SignalEventFd(_eventFd);
 
     protected override void FreeWake()

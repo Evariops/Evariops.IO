@@ -153,7 +153,7 @@ internal sealed partial class ThreadEngine : RingEngine
         return n;
     }
 
-    private bool HasCompletions => _cancels.Count > 0 || _done is not null || Volatile.Read(ref _doneHead) is not null;
+    public override bool HasCompletions => _cancels.Count > 0 || _done is not null || Volatile.Read(ref _doneHead) is not null;
 
     // ---- Sleeping -------------------------------------------------------------------------------
 

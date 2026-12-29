@@ -149,6 +149,9 @@ internal static class Tuning
     /// </summary>
     public static readonly int InlineDenseOps = (int)Read(nameof(InlineDenseOps), 16);
 
+    /// <summary>How long a ring looks for work at most before it sleeps, with <see cref="RingPoolOptions.MaxPerformance"/>.</summary>
+    public static readonly double LookMicroseconds = Read(nameof(LookMicroseconds), 50);
+
     /// <summary><paramref name="milliseconds"/> in <see cref="Stopwatch"/> ticks.</summary>
     public static long Ticks(double milliseconds) => (long)Math.Round(milliseconds * Stopwatch.Frequency / 1000);
 

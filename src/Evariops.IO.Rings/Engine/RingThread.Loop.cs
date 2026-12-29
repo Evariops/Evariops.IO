@@ -388,18 +388,79 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and never polls for work (a
-    /// ring that waits does not use a processor). The adaptive spin it had on Linux until 6 December (polling for about as
-    /// long as the next event usually took) read 22 % more at 16 callers on the 50 µs test bed, for twice the CPU per read.
+    /// The ring has nothing to do: it sleeps in the kernel until a completion or a wake-up, and does not poll for work (a
+    /// ring that waits does not use a processor), unless it was asked to (<see cref="RingPoolOptions.MaxPerformance"/>, <see cref="LookForWork"/>).
     /// The engine was prepared for the sleep and the completions looked at once more (<see cref="Sleep"/>). With an alarm
     /// armed, the sleep ends at its time at the latest (RingThread.Alarms).
     /// </summary>
     private void WaitForWork(long now)
     {
-        Sleeps++;
         if (_streamCount > 0)
             CountCrowd(); // RingThread.Streams
+        if (_lookTicks == 0)
+        {
+            SleepForWork(now);
+        }
+        else if (!LookForWork(now))
+        {
+            SleepForWork(now);
+            NoteWait(Stopwatch.GetTimestamp() - now);
+        }
+    }
 
+    private readonly long _lookTicks; // how long it looks for work at most before it sleeps (0: it sleeps at once)
+    private const int LooksPerYield = 16;
+    private static readonly long s_interrupted = Stopwatch.Frequency / 100_000; // 10 µs between two looks: the processor went to another thread
+    private const int Looking = 2;    // of _shared.Sleeping, beside 0 (it works) and 1 (it sleeps, and has to be woken)
+    private long _usualWait;          // how long the ring usually waits for work: a moving average, in ticks
+    internal long LookedTicks;        // time spent looking, taken off its CPU time by the regulation
+
+    /// <summary>
+    /// Looks for work for about twice as long as it usually takes to come, <see cref="_lookTicks"/> at most, and not at all where it takes
+    /// longer than that. True when there is some. Whoever posts to it meanwhile makes no system call.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool LookForWork(long start)
+    {
+        if (_usualWait > _lookTicks || _lookedAt.Count > 0)
+            return false;
+        if (_engine.Unsubmitted > 0)
+            Submit();
+        long limit = Math.Min(_lookTicks, _usualWait * 2 + _lookTicks / 8);
+        Volatile.Write(ref _shared.Sleeping, Looking); // whoever posts does not wake it, and does not take it for one that works (ShouldServeOthers)
+        long from = Stopwatch.GetTimestamp(), now = from;
+        bool found;
+        for (int looks = 1; ; looks++)
+        {
+            found = !InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions || (_alarmCount > 0 && NanosecondsToAlarm(now) <= 0);
+            if (found || now - from >= limit)
+                break;
+            if (looks % LooksPerYield == 0)
+                Linux.Yield();
+            else
+                Thread.SpinWait(1);
+            long last = now;
+            now = Stopwatch.GetTimestamp();
+            if (now - last > s_interrupted)
+            {
+                _usualWait = 2 * _lookTicks; // another thread needed this processor: not again before a few short waits
+                break;
+            }
+        }
+
+        Volatile.Write(ref _shared.Sleeping, 0);
+        Volatile.Write(ref LookedTicks, LookedTicks + (now - from));
+        if (found)
+            NoteWait(now - start);
+        return found;
+    }
+
+    // An idle hour counts as a few of the longest: the ring looks again soon after work comes back
+    private void NoteWait(long ticks) => _usualWait += (Math.Min(ticks, _lookTicks * 4) - _usualWait) / 8;
+
+    private void SleepForWork(long now)
+    {
+        Sleeps++;
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
         // reads the inbox behind a full fence. One of the two sees the other.
         Volatile.Write(ref _shared.Sleeping, 1);
