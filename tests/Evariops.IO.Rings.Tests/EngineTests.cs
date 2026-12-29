@@ -163,6 +163,35 @@ public sealed class EngineTests : IAsyncLifetime
     // A device slower than the threshold of a direct call (1 ms) must not hold the ring's thread: the guard turned direct
     // calls off only after a first slow one. The reads a flow sends through the I/O ring before its
     // direct calls start are timed now, and a slow one turns them off first. Here every device is slow (1 µs).
+    // The sockets of a ring share its submission queue with its files. When they had filled it, to the last place, an operation on a
+    // file failed as "Device or resource busy", though the file was fine; with one place less, or one more operation of a socket, it did not
+    [LinuxTheory]
+    [InlineData(255)]
+    [InlineData(256)]
+    [InlineData(257)]
+    public async Task A_full_submission_queue_refuses_nothing(int before)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        if (!pool.TryCarryStreams())
+            return; // the worker threads have no such queue
+        string path = Path.Combine(_dir, "full.bin");
+        await File.WriteAllBytesAsync(path, new byte[8192]);
+        using RingFile file = RingFile.Open(path, pool: pool);
+        using RingMemory memory = RingMemory.Allocate(4096);
+        int read = await pool.Run(async () =>
+        {
+            await file.ReadAsync(0, memory.Memory); // the file is known to the ring: the read below is the only entry it builds
+            await Task.Yield();
+            UringEngine uring = RingThread.Current!.Uring!;
+            uring.Submit();
+            for (int i = 0; i < before; i++)
+                Assert.True(uring.Cancel(int.MaxValue, StreamOp.Receive)); // nothing to cancel: its completion is nobody's
+            ValueTask<int> last = file.ReadAsync(4096, memory.Memory);
+            return await last;
+        }).WaitAsync(Eventually.Guard);
+        Assert.Equal(4096, read);
+    }
+
     [Fact]
     public async Task A_device_slower_than_a_direct_call_allows_gets_no_direct_call_at_all()
     {
