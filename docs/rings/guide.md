@@ -249,7 +249,8 @@ The limits, which the library reports rather than hides (events below):
   code that runs on the rings until a runtime names its continuations.
 
 The requests of ASP.NET Core served by [Evariops.IO.Rings.Kestrel](kestrel.md#where-a-request-runs) are not in this case: the
-ring goes on serving from inside their synchronous waits, for an operation of the same pool too.
+ring goes on serving from inside their synchronous waits, for an operation of the same pool too, or for code that they start with
+`pool.Run`. [One case is left](kestrel.md#where-a-request-runs): code that others had started before.
 
 ### Ordinary code, resumed on the thread pool
 
@@ -281,7 +282,7 @@ are not concerned. The library does not move or interrupt the code, but it says 
 - one that holds it for more than 25 ms is reported once, with the async method or delegate it belongs to, as the event
   `RingCodeHeld` of the event source `Evariops-IO-Rings` (`dotnet-trace`, `dotnet-monitor`, an `EventListener`):
   while it lasts, by the other rings, or when it ends;
-- `pool.Run` places new code on a code ring that is not held at that moment;
+- `pool.Run` places new code on a code ring that is not held, nor blocked by a request, at that moment;
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
 A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a

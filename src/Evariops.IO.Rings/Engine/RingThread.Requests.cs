@@ -39,7 +39,7 @@ internal sealed partial class RingThread
     internal void RunSoon(Delegate code, object? state, RingRequestContext? context, bool request)
     {
         var due = new DueCode { Code = code, State = state, Context = context, Request = request };
-        if (_blocked)
+        if (IsBlocked)
         {
             RunOnPool(due);
             return;
@@ -177,11 +177,11 @@ internal sealed partial class RingThread
     // own that awaits. The ring held for ever then, with all its connections. It does not wait with the code: from inside
     // the wait it goes on receiving, sending, accepting and completing. It runs no code there, which would find itself
     // inside the locks of the code below it: requests go to the thread pool, and code that lives on the ring (RingPool.Run)
-    // waits until the piece returns, as it does for any piece.
+    // waits until the piece returns, as it does for any piece. A body that has not started lives on no ring yet: the spare one
+    // runs it, for the piece that blocks may wait for that very body.
     // The ring's thread is not the application's to block all the same: it is paid for as code that holds the ring, and what
     // follows goes to the thread pool for a hundred times as long.
 
-    private bool _blocked;
     private long _blockedFor; // how long the piece that runs now waited so
     private Attendant? _attendant;
     private RingWorkItem? _asideFirst, _asideLast; // code of the ring's own that waits for the end of the block, in order
@@ -196,10 +196,10 @@ internal sealed partial class RingThread
     private const int BriefMilliseconds = 1;
 
     /// <summary>Ring thread: whether sockets live here, or code that serves one blocks: how a completion resumes its awaiter depends on it (<see cref="RingCompletionCore"/>).</summary>
-    internal bool HostsRequests => _streamCount > 0 || _blocked;
+    internal bool HostsRequests => _streamCount > 0 || IsBlocked;
 
-    /// <summary>Ring thread: whether a piece of code below on this stack waits (<see cref="ServeWhileBlocked"/>).</summary>
-    internal bool IsBlocked => _blocked;
+    /// <summary>Whether a piece of code below on its stack waits (<see cref="ServeWhileBlocked"/>). Exact on the ring's thread, and a hint elsewhere.</summary>
+    internal bool IsBlocked => Volatile.Read(ref _shared.Blocked) != 0;
 
     /// <summary>Ring thread, blocked: code that lives on this ring waits for its turn.</summary>
     internal void SetAside(RingWorkItem item)
@@ -216,6 +216,23 @@ internal sealed partial class RingThread
         }
 
         _asideLast = item;
+    }
+
+    /// <summary>Ring thread, blocked, in a pool that stops: what blocks may wait for a body that no ring will start.</summary>
+    private void RefuseAside()
+    {
+        RingWorkItem? item = _asideFirst;
+        _asideFirst = _asideLast = null;
+        while (item is not null)
+        {
+            RingWorkItem? next = item.NextInInbox;
+            item.NextInInbox = null;
+            if (item.RunsAnywhere)
+                item.Refuse();
+            else
+                SetAside(item);
+            item = next;
+        }
     }
 
     private object? _blocker; // what the piece that waits is, for a report
@@ -251,14 +268,14 @@ internal sealed partial class RingThread
             return outcome;
         if (milliseconds > 0)
             milliseconds -= brief;
-        if (_blocked)
+        if (IsBlocked)
             return RingRequestContext.WaitForAny(handles, milliseconds);
 
         long since = Stopwatch.GetTimestamp();
         long takesCodeAfter = _streamCodeAfter;
         _blocker = _shared.HeldBy;
         Blocks++;
-        _blocked = true;
+        Volatile.Write(ref _shared.Blocked, 1);
         Volatile.Write(ref _streamCodeAfter, long.MaxValue);
         Volatile.Write(ref _shared.HeldSince, 0); // the ring is not held
         while (_dueCount > 0)
@@ -269,7 +286,7 @@ internal sealed partial class RingThread
         }
         finally
         {
-            _blocked = false;
+            Volatile.Write(ref _shared.Blocked, 0);
             Volatile.Write(ref _streamCodeAfter, takesCodeAfter);
             if (_asideFirst is not null)
             {
@@ -348,6 +365,7 @@ internal sealed partial class RingThread
             if (!_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
             {
                 Abandon();
+                RefuseAside();
                 progress = true;
             }
         }
@@ -372,7 +390,15 @@ internal sealed partial class RingThread
 
             RingWorkItem? next = item.NextInInbox;
             item.NextInInbox = null;
-            if (item.RunsCode)
+            if (item.RunsAnywhere && Pool.TryRunOnSpare(item))
+            {
+                any = true;
+            }
+            else if (item.RunsAnywhere && _abandoned)
+            {
+                item.Refuse();
+            }
+            else if (item.RunsCode)
             {
                 SetAside(item);
             }

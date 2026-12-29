@@ -90,7 +90,11 @@ second; without this it served none, for good if the request waited for somethin
   ring's thread does that wait, and looks at its connections in between, every 1 to 16 ms: 440 requests of the others per second. The
   stack says which it is. On .NET 11, a method of the application that calls `Monitor.Wait` or `ManualResetEventSlim.Wait` itself and
   has become hot looks the same, for the compiler has put them into it. A lock, a task, a semaphore and a reader-writer lock do not.
-- Code that lives on the ring (`RingPool.Run`) never runs inside another's: it waits until the piece that blocks returns.
+- Code that lives on the ring (`RingPool.Run`) never runs inside another's: what had begun there waits until the piece that blocks
+  returns. New code begins on another ring. When all of them are blocked, a spare one is created for it, which carries no connection:
+  a request can wait synchronously for `pool.Run`, even on a server of one ring.
+- Two requests can still block each other for good, as two threads can: each waits synchronously for code that began on the other's ring
+  before that ring was blocked. Await such code.
 
 What a ring cannot know of (`Thread.Sleep`, a system call of a driver, a computation) holds it. It times what it runs. A piece of code
 that held it for more than about 400 µs (computing, or blocked, but not preempted: the ring asks the kernel) is charged to its

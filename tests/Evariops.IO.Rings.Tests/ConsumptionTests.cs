@@ -1171,6 +1171,75 @@ public sealed class ConsumptionTests : IAsyncLifetime
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    // A service ring resumes ordinary code within a budget. A flow that a read had brought there, and that went on with a scan,
+    // was taken for code that lives on the ring: no budget, no count, and a neighbour that waited 17 ms for its read
+    [Fact]
+    public async Task Ordinary_code_that_scans_from_a_service_ring_is_under_its_budget_as_any_other()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }.With(ExternalContinuations.Adaptive));
+        using RingFile file = RingFile.Open(NewContentFile(16 << 20), pool: pool);
+        using var token = new CancellationTokenSource(); // no direct call: each read suspends
+        var clock = Stopwatch.StartNew();
+        do // the first time, the ring compiles this code, and does not charge it
+        {
+            (bool started, int onRing, int all) = await Task.Run(async () =>
+            {
+                for (int i = 0; !OnRingThread && clock.Elapsed < Eventually.Guard; i++)
+                {
+                    using IoLease page = await file.ReadAsync(i % 256 * 4096L, 4096, token.Token);
+                }
+
+                bool on = OnRingThread;
+                int inline = 0, blocks = 0;
+                await foreach (IoBlock block in file.ReadManyAsync(Enumerable.Range(0, 100).Select(i => i * 4096L).ToArray(), 4096))
+                {
+                    blocks++;
+                    if (OnRingThread)
+                        inline++;
+                    for (long end = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 500; Stopwatch.GetTimestamp() < end;)
+                    {
+                        // 2 ms of work on each block
+                    }
+                }
+
+                return (on, inline, blocks);
+            }).WaitAsync(Eventually.Guard);
+            Assert.True(started, "no continuation resumed on the ring");
+            Assert.Equal(100, all);
+            Assert.InRange(onRing, 0, 20); // one holds the ring, and the next ones go to the thread pool for a hundred times as long
+        }
+        while (pool.GetStatistics().InlineOverruns == 0 && clock.Elapsed < Eventually.Guard);
+
+        Assert.True(pool.GetStatistics().InlineOverruns > 0, "the ring was held and nobody counted it");
+    }
+
+    // The windows of finished scans are kept in 32 places, a ring looking first at the one of its number. Code rings come after the
+    // service rings: from 17 rings on, one of them looked beyond the last place, once all of them were taken, and the process ended
+    [Theory]
+    [InlineData(20)]
+    [InlineData(40)]
+    public async Task Scans_left_on_every_ring_of_a_large_pool_give_their_windows_back(int rings)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = rings, Depth = 8, Buffers = 0 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        int open = 0;
+        var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await pool.ForEachRing(async _ =>
+        {
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+            {
+                await foreach (IoBlock block in file.ScanAsync())
+                {
+                    if (Interlocked.Increment(ref open) == rings * 4)
+                        all.SetResult();
+                    await all.Task; // every scan has its window, more of them than there are places
+                    break;
+                }
+            }));
+        }).WaitAsync(Eventually.Guard);
+        Assert.Equal(rings * 4, open);
+    }
+
     [Fact]
     public async Task Many_concurrent_scans_and_streams_share_the_pool()
     {

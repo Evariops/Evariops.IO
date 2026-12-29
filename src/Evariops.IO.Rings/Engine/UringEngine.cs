@@ -552,13 +552,16 @@ internal sealed partial class UringEngine : RingEngine
 
     // ---- Building -------------------------------------------------------------------------------
 
-    /// <summary>Fills the next SQE. The tail is published to the kernel only before the next system call.</summary>
+    /// <summary>
+    /// Fills the next SQE, once the queue has room for it. The tail is published to the kernel only before the next system call.
+    /// Whoever calls it counts the entry as not submitted, but only after: what is counted is what the kernel is handed here.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private unsafe int Prep(byte opcode, int fd, ulong address, uint length, ulong offset, uint opFlags, ulong userData, ushort bufIndex = 0, byte sqeFlags = 0)
     {
         uint tail = _sqLocalTail;
-        if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries)
-            return StatusFromErrno(EBUSY); // cannot happen while RingThread bounds what is in flight
+        if (tail - Volatile.Read(ref *_sqHead) >= _sqEntries && !TryMakeRoom())
+            return StatusFromErrno(EBUSY);
         io_uring_sqe* sqe = &_sqes[tail & _sqMask];
         *sqe = default;
         sqe->opcode = opcode;
@@ -572,6 +575,17 @@ internal sealed partial class UringEngine : RingEngine
         sqe->buf_index = bufIndex;
         _sqLocalTail = tail + 1;
         return 0;
+    }
+
+    /// <summary>
+    /// The queue is full: the kernel takes what is in it. RingThread bounds what the files have in flight, not what the sockets of the
+    /// ring do, which share the queue. False when it takes nothing (it is out of memory).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe bool TryMakeRoom()
+    {
+        Submit();
+        return _sqLocalTail - Volatile.Read(ref *_sqHead) < _sqEntries;
     }
 
     /// <summary>
@@ -766,6 +780,13 @@ internal sealed partial class UringEngine : RingEngine
     /// </summary>
     public override unsafe void Sleep(long nanoseconds, bool safety)
     {
+        if (!_wakeArmed)
+        {
+            ArmWake(); // the kernel took nothing when it was armed last: no other thread could wake the ring, for good
+            if (!_wakeArmed)
+                nanoseconds = Math.Min(nanoseconds, 1_000_000);
+        }
+
         kernel_timespec timeout = new() { tv_sec = nanoseconds / 1_000_000_000, tv_nsec = nanoseconds % 1_000_000_000 };
         io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
         int r = Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg));

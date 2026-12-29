@@ -60,15 +60,9 @@ internal sealed partial class UringEngine
     /// <summary>Fills one entry; false when the kernel takes nothing more (it is out of memory).</summary>
     private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0, ulong offset = 0)
     {
-        if (_sqLocalTail - Volatile.Read(ref *_sqHead) >= _sqEntries)
-        {
-            Submit();
-            if (_sqLocalTail - Volatile.Read(ref *_sqHead) >= _sqEntries)
-                return false;
-        }
-
         uint slot = _sqLocalTail & _sqMask;
-        Prep(opcode, fd, address, length, offset, opFlags, userData, 0, sqeFlags); // the buffers' group is 0, the only one
+        if (Prep(opcode, fd, address, length, offset, opFlags, userData, 0, sqeFlags) < 0) // the buffers' group is 0, the only one
+            return false;
         _sqes[slot].ioprio = modifiers;
         _unsubmitted++;
         return true;

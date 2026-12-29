@@ -155,7 +155,7 @@ internal sealed partial class RingThread
     /// </summary>
     private void ExcludeFromCode(long now)
     {
-        if (_codeDepth == 0 || _blocked) // blocked, the piece is not timed (RingThread.ServeWhileBlocked)
+        if (_codeDepth == 0 || IsBlocked) // blocked, the piece is not timed (RingThread.ServeWhileBlocked)
             return;
         _pieceStart = now;
         Volatile.Write(ref _shared.HeldSince, now);
@@ -164,7 +164,7 @@ internal sealed partial class RingThread
     /// <summary>Ring thread: from <paramref name="since"/> on, the kernel worked for the ring (it sent a large piece of a file), not for the code that asked for it.</summary>
     internal void ExcludeSending(long since)
     {
-        if (_codeDepth != 0 && !_blocked)
+        if (_codeDepth != 0 && !IsBlocked)
             _pieceStart += Stopwatch.GetTimestamp() - since;
     }
 
