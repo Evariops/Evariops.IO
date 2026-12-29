@@ -1,0 +1,103 @@
+using System.Runtime.CompilerServices;
+
+namespace Evariops.IO.Rings.Kestrel.Tests;
+
+/// <summary>The memory that waits to be used again (BlockStock): as little as serves, whatever the threads, and none for long.</summary>
+public sealed class BlockStockTests
+{
+    // Each thread that had served once kept a set of its own, 460 KB, for as long as it lived
+    [RingsFact]
+    public void Threads_that_serve_one_after_the_other_use_the_same_blocks()
+    {
+        const int Threads = 100;
+        using var over = new ManualResetEventSlim();
+        var seen = new HashSet<nint>();
+        Thread[] threads = [.. Enumerable.Range(0, Threads).Select(_ => new Thread(() =>
+        {
+            Block block = Block.Rent(Block.Large);
+            lock (seen)
+            {
+                seen.Add(block.Address);
+                block.Return();
+                Monitor.PulseAll(seen);
+            }
+
+            over.Wait(); // it lives on, as a worker of the thread pool does
+        }, 256 * 1024))];
+        foreach (Thread thread in threads)
+        {
+            lock (seen)
+            {
+                thread.Start();
+                Monitor.Wait(seen);
+            }
+        }
+
+        over.Set();
+        Array.ForEach(threads, t => t.Join());
+        Assert.InRange(seen.Count, 1, Threads / 2); // the tests that run beside this one take some
+    }
+
+    [RingsFact]
+    public async Task What_nobody_used_for_a_while_goes_to_the_collector()
+    {
+        WeakReference block = await Task.Run(UsedOnce);
+        bool gone = false;
+        for (int i = 0; i < 100 && !gone; i++) // a thread that rents at that moment has them in its hands
+        {
+            BlockStock.Trim(calm: -1000);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            gone = !block.IsAlive;
+            await Task.Delay(10);
+        }
+
+        Assert.True(gone, "kept for good");
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference UsedOnce()
+        {
+            Block block = Block.Rent(Block.Medium);
+            block.Return();
+            return new WeakReference(block);
+        }
+    }
+
+    [RingsFact]
+    public async Task A_block_is_never_in_two_hands()
+    {
+        var hands = new ConditionalWeakTable<Block, StrongBox<int>>();
+        int shared = 0;
+        await Task.WhenAll(Enumerable.Range(0, 2 * Environment.ProcessorCount).Select(n => Task.Run(() =>
+        {
+            var random = new Random(n);
+            var mine = new Stack<Block>();
+            for (int i = 0; i < 20_000; i++)
+            {
+                if (mine.Count == 0 || (mine.Count < 40 && random.Next(2) == 0))
+                {
+                    Block block = Block.Rent(random.Next(3) switch { 0 => Block.Small, 1 => Block.Medium, _ => Block.Large });
+                    if (Interlocked.Increment(ref hands.GetOrCreateValue(block).Value) != 1)
+                        Interlocked.Increment(ref shared);
+                    mine.Push(block);
+                }
+                else
+                {
+                    Block block = mine.Pop();
+                    Interlocked.Decrement(ref hands.GetOrCreateValue(block).Value);
+                    block.Return();
+                }
+
+                if (i % 5000 == 0)
+                    BlockStock.Trim(calm: -1000);
+            }
+
+            while (mine.TryPop(out Block? block))
+            {
+                Interlocked.Decrement(ref hands.GetOrCreateValue(block).Value);
+                block.Return();
+            }
+        })));
+        Assert.Equal(0, shared);
+    }
+}
