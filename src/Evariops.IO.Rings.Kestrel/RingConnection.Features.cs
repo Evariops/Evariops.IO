@@ -1,23 +1,54 @@
 using System.Buffers;
 using System.Collections;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
+using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
 using static Evariops.IO.Rings.Interop.Linux;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 // What Kestrel and the application find on a connection. The connection is its own collection of features: a handful of
 // them, which it implements, and the few that Kestrel adds, in a small array.
-internal sealed partial class RingConnection : IFeatureCollection, IConnectionIdFeature, IConnectionTransportFeature, IConnectionItemsFeature,
+internal sealed partial class RingConnection : ConnectionContext, IFeatureCollection, IConnectionIdFeature, IConnectionTransportFeature, IConnectionItemsFeature,
     IMemoryPoolFeature, IConnectionLifetimeFeature, IConnectionEndPointFeature, IConnectionSocketFeature, IRingConnectionFeature
 {
     private KeyValuePair<Type, object?>[] _added = []; // null: taken away, though the connection implements it
     private int _addedCount;
     private int _revision;
     private IDictionary<object, object?>? _items;
+
+    private static long s_lastId = DateTime.UtcNow.Ticks;
+    private string? _id;
+
+    /// <summary>The kernel forgets the peer's address once the peer is gone, and whoever logs the connection asks later.</summary>
+    partial void Taken() => _ = RemoteEndPoint;
+
+    partial void Made()
+    {
+        Transport = this;
+        ConnectionClosed = _closed.Token;
+    }
+
+    public override IDuplexPipe Transport { get; set; } = null!; // set as it is made
+
+    public override CancellationToken ConnectionClosed { get; set; }
+
+    [AllowNull]
+    public override string ConnectionId
+    {
+        get => _id ??= Interlocked.Increment(ref s_lastId).ToString("X16", CultureInfo.InvariantCulture);
+        set => _id = value;
+    }
+
+    public override void Abort(ConnectionAbortedException? abortReason) => CutFor(abortReason);
+
+    public override void Abort() => Abort(new ConnectionAbortedException("The connection was aborted by the application."));
+
+    public override ValueTask DisposeAsync() => EndAsync();
 
     public override IFeatureCollection Features => this;
 
@@ -37,7 +68,7 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
     {
         get
         {
-            MemoryPool<byte> pool = _listener?.Memory ?? MemoryPool<byte>.Shared;
+            MemoryPool<byte> pool = _listener?.Host.Memory ?? MemoryPool<byte>.Shared;
             return _records is null ? _records = new RecordMemory(this, pool) : _records.ForRecords ? pool : _records;
         }
     }
@@ -164,26 +195,6 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         set => (_remote, _remoteRead) = (value, true);
     }
 
-    /// <summary>Null once the peer is gone: the kernel no longer knows. The peer's is read as Kestrel takes the connection (<see cref="RingListener"/>).</summary>
-    private unsafe IPEndPoint? ReadEndPoint(bool remote)
-    {
-        if (!TryHold())
-            return null;
-        byte* address = stackalloc byte[128]; // sockaddr_storage
-        int length = 128;
-        int failed = remote ? getpeername(Descriptor, (nint)address, (nint)(&length)) : getsockname(Descriptor, (nint)address, (nint)(&length));
-        DirectionOver();
-        if (failed != 0)
-            return null;
-        int port = (address[2] << 8) | address[3];
-        return *(ushort*)address switch
-        {
-            2 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 4, 4)), port),                               // AF_INET
-            10 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 8, 16), *(uint*)(address + 24)), port), // AF_INET6
-            _ => null,
-        };
-    }
-
     // ---- Its socket ----------------------------------------------------------------------------------------
 
     private Socket? _socket;
@@ -218,7 +229,7 @@ internal sealed partial class RingConnection : IFeatureCollection, IConnectionId
         }
     }
 
-    private void CloseSocket()
+    partial void Closing()
     {
         Interlocked.Exchange(ref _socketClosed, 1);
         Volatile.Read(ref _socket)?.Dispose();

@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// How many connections each ring carries, all addresses together: a new one goes to a ring that has no more than its share, or where there are

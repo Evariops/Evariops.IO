@@ -1,28 +1,23 @@
-using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
-using Microsoft.AspNetCore.Connections;
-using Microsoft.Extensions.Logging;
 using static Evariops.IO.Rings.Interop.Linux;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// An address Kestrel listens on: one operation, on one ring, accepts its connections for as long as it is bound, and others join it on
 /// other rings when they come faster than it sleeps (<see cref="Acceptor"/>). Each goes to live on a ring that carries no more than its share.
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingListener : IConnectionListener, IValueTaskSource<ConnectionContext?>, IThreadPoolWorkItem
+internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>, IThreadPoolWorkItem
 {
-
     // In the place of the accepted connections: Kestrel waits for one; or there will be no more
     private static readonly object s_waiting = new(), s_closed = new();
 
     private readonly RingLoads _loads;
-    private readonly ILogger _log;
     private readonly TaskCompletionSource _unbound = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Those that accept, each in its place once it is there. The first is from the start, and tells the address
@@ -41,12 +36,11 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
     private RingAwaiter _awaiter;
     private short _version;
 
-    public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, MemoryPool<byte> memory, ILogger log)
+    public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, ListenerHost host)
     {
         _loads = loads;
         _options = options;
-        _log = log;
-        Memory = memory;
+        Host = host;
         ServesOnRing = !options.ResumeOnThreadPool;
         MaxReadBufferSize = options.MaxReadBufferSize is { } read and > 0 ? read : long.MaxValue / 4;
         MaxWriteBufferSize = options.MaxWriteBufferSize is { } write and > 0 ? write : long.MaxValue / 4;
@@ -140,7 +134,8 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
     /// <summary>The address of every connection it accepts; null when it listens on all of the machine's.</summary>
     public EndPoint? SharedLocalEndPoint { get; }
 
-    public MemoryPool<byte> Memory { get; }
+    /// <summary>What the server gave the listener: who is told of what goes wrong, for one.</summary>
+    public ListenerHost Host { get; }
 
     public bool ServesOnRing { get; }
 
@@ -315,7 +310,7 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
         /// <summary>Out of descriptors, or of memory: those it has are served, and it goes on accepting a little later.</summary>
         private void AcceptLater(int errno)
         {
-            Refused(_listener._log, _listener.EndPoint, ErrorMessage(errno), s_afterRefusal.TotalMilliseconds);
+            _listener.Host.Refused(_listener.EndPoint, ErrorMessage(errno), s_afterRefusal.TotalMilliseconds);
             RingAlarm.TrySetHere(s_afterRefusal, static s => ((Acceptor)s!).Accept(), this)!.OfTheLibrary = true;
         }
 
@@ -389,15 +384,6 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
         }
     }
 
-    [LoggerMessage(1, LogLevel.Warning, "A connection to {EndPoint} could not be accepted: {Reason}. Trying again in {Milliseconds} ms.")]
-    private static partial void Refused(ILogger log, EndPoint endPoint, string reason, double milliseconds);
-
-    /// <summary>A callback of the application on the end of a connection threw. The connection ends all the same.</summary>
-    internal void CallbackFailed(Exception failure) => ClosedCallbackFailed(_log, failure);
-
-    [LoggerMessage(2, LogLevel.Error, "A callback registered on ConnectionClosed threw.")]
-    private static partial void ClosedCallbackFailed(ILogger log, Exception failure);
-
     /// <summary>No ring accepts any more: Kestrel's loop is told.</summary>
     private void Ended()
     {
@@ -411,7 +397,7 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
 
     // ---- Kestrel's loop --------------------------------------------------------------------------------------
 
-    public ValueTask<ConnectionContext?> AcceptAsync(CancellationToken cancellationToken = default)
+    public ValueTask<TakenConnection?> AcceptAsync(CancellationToken cancellationToken = default)
     {
         if (cancellationToken.CanBeCanceled)
             return AcceptCancellable(cancellationToken);
@@ -419,11 +405,11 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
     }
 
     /// <summary>Kestrel gives no token. For another caller, a cancelled accept leaves the listener as it was only once it ended: it unbinds.</summary>
-    private async ValueTask<ConnectionContext?> AcceptCancellable(CancellationToken cancellationToken)
+    private async ValueTask<TakenConnection?> AcceptCancellable(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static s => ((RingListener)s!).AskEnd(), this);
-        ConnectionContext? connection = await AcceptAsync(CancellationToken.None).ConfigureAwait(false);
+        TakenConnection? connection = await AcceptAsync(CancellationToken.None).ConfigureAwait(false);
         if (connection is null)
             cancellationToken.ThrowIfCancellationRequested();
         return connection;
@@ -451,14 +437,14 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
             return Volatile.Read(ref _box) == s_closed;
         _taken = connection.Below;
         connection.Below = null;
-        _ = connection.RemoteEndPoint; // the kernel forgets it once the peer is gone, and whoever logs the connection asks later
+        connection.IsTaken();
         return true;
     }
 
-    ValueTaskSourceStatus IValueTaskSource<ConnectionContext?>.GetStatus(short token) =>
+    ValueTaskSourceStatus IValueTaskSource<TakenConnection?>.GetStatus(short token) =>
         _taken is not null || Volatile.Read(ref _box) is { } seen && seen != s_waiting ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
 
-    void IValueTaskSource<ConnectionContext?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    void IValueTaskSource<TakenConnection?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
             throw new InvalidOperationException("Concurrent accepts are not supported.");
@@ -467,7 +453,7 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
     }
 
-    ConnectionContext? IValueTaskSource<ConnectionContext?>.GetResult(short token)
+    TakenConnection? IValueTaskSource<TakenConnection?>.GetResult(short token)
     {
         if (token != _version)
             throw new InvalidOperationException("Concurrent accepts are not supported.");
@@ -517,6 +503,6 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
         await UnbindAsync().ConfigureAwait(false);
         while (TryTake(out RingConnection? connection) && connection is not null)
             connection.Refuse();
-        Memory.Dispose(); // Kestrel closes its connections before
+        Host.Dispose(); // the server closes its connections before
     }
 }

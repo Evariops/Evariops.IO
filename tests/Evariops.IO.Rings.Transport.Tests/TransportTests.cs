@@ -1,0 +1,166 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+
+namespace Evariops.IO.Rings.Transport.Tests;
+
+/// <summary>A test of connections on io_uring: skipped where the machine or its container refuses it.</summary>
+public sealed class UringFactAttribute : FactAttribute
+{
+    public UringFactAttribute()
+    {
+        if (!RingTransport.IsAvailable())
+            Skip = "io_uring is not available here.";
+    }
+}
+
+/// <summary>
+/// What a server of one's own sees of the connections. How they receive, send, move and end is tested through Kestrel
+/// (Evariops.IO.Rings.Kestrel.Tests), whose connections are made of the same files.
+/// </summary>
+public sealed class TransportTests
+{
+    private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(20);
+
+    private static IRingListener Listen(RingTransportOptions? options = null) => new RingTransport(options).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+
+    private static async Task<Socket> ConnectAsync(IRingListener listener)
+    {
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        return client;
+    }
+
+    private static async Task<(Socket Client, IRingConnection Server)> PairAsync(IRingListener listener)
+    {
+        Socket client = await ConnectAsync(listener);
+        return (client, (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!);
+    }
+
+    private static async Task<byte[]> ReadToEndAsync(Socket client)
+    {
+        await using var stream = new NetworkStream(client);
+        var all = new MemoryStream();
+        await stream.CopyToAsync(all).WaitAsync(s_guard);
+        return all.ToArray();
+    }
+
+    private static byte[] Bytes(int length)
+    {
+        var bytes = new byte[length];
+        new Random(1).NextBytes(bytes);
+        return bytes;
+    }
+
+    [UringFact]
+    public void It_does_without_ASPNET_Core() =>
+        Assert.DoesNotContain(typeof(RingTransport).Assembly.GetReferencedAssemblies(), static a => a.Name!.StartsWith("Microsoft.", StringComparison.Ordinal) && a.Name != "Microsoft.Win32.Primitives");
+
+    [UringFact]
+    public async Task What_a_client_sends_comes_back_whole_and_so_does_its_end()
+    {
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        Assert.Equal(client.LocalEndPoint, server.RemoteAddress);
+        Assert.Equal(listener.Address, server.LocalAddress);
+        byte[] sent = Bytes(3_000_000);
+        Task echoing = Task.Run(async () =>
+        {
+            while (true)
+            {
+                ReadResult read = await server.Input.ReadAsync();
+                foreach (ReadOnlyMemory<byte> piece in read.Buffer)
+                    server.Output.Write(piece.Span);
+                server.Input.AdvanceTo(read.Buffer.End);
+                await server.Output.FlushAsync();
+                if (read.IsCompleted)
+                    break;
+            }
+
+            await server.DisposeAsync();
+        });
+        Task sending = Task.Run(async () =>
+        {
+            await client.SendAsync(sent);
+            client.Shutdown(SocketShutdown.Send);
+        });
+        byte[] back = await ReadToEndAsync(client);
+        Assert.True(sent.AsSpan().SequenceEqual(back));
+        await Task.WhenAll(echoing, sending).WaitAsync(s_guard);
+        Assert.True(server.Closed.IsCancellationRequested);
+    }
+
+    /// <summary>The server ends its side while its client still sends: the client reads all that was written, whenever it reads it.</summary>
+    [UringFact]
+    public async Task A_client_that_still_sends_gets_what_was_written_before_the_end()
+    {
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        server.Output.Write("refused"u8);
+        await server.Output.FlushAsync();
+        server.EndSending();
+        Task serving = Task.Run(async () =>
+        {
+            while (true)
+            {
+                ReadResult read = await server.Input.ReadAsync();
+                server.Input.AdvanceTo(read.Buffer.End);
+                if (read.IsCompleted)
+                    break;
+            }
+
+            await server.DisposeAsync();
+        });
+        await client.SendAsync(Bytes(8_000_000)).WaitAsync(s_guard); // all of it, before it reads
+        Assert.Equal("refused"u8.ToArray(), await ReadToEndAsync(client));
+        client.Shutdown(SocketShutdown.Send); // its end, which the server reads up to
+        await serving.WaitAsync(s_guard);
+    }
+
+    [UringFact]
+    public async Task A_client_that_resets_its_connection_is_read_as_one_that_closes_it()
+    {
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        ValueTask<ReadResult> reading = server.Input.ReadAsync();
+        client.Close(0);
+        ReadResult read = await reading.AsTask().WaitAsync(s_guard);
+        Assert.True(read.IsCompleted && read.Buffer.IsEmpty);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    [UringFact]
+    public async Task A_connection_that_is_cut_is_reset_and_its_reader_is_told_why()
+    {
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        ValueTask<ReadResult> reading = server.Input.ReadAsync();
+        server.Abort("too slow");
+        OperationCanceledException told = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading.AsTask().WaitAsync(s_guard));
+        Assert.Equal("too slow", told.Message);
+        await Assert.ThrowsAsync<IOException>(() => ReadToEndAsync(client));
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    [UringFact]
+    public async Task An_address_that_is_unbound_gives_no_more_connections_and_is_free()
+    {
+        IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        ValueTask<IRingConnection?> accepting = listener.AcceptAsync();
+        await listener.UnbindAsync().AsTask().WaitAsync(s_guard);
+        Assert.Null(await accepting.AsTask().WaitAsync(s_guard));
+        await Assert.ThrowsAsync<SocketException>(() => ConnectAsync(listener));
+
+        // The connection that was accepted goes on
+        await client.SendAsync("still here"u8.ToArray());
+        Assert.Equal("still here"u8.ToArray(), (await server.Input.ReadAsync().AsTask().WaitAsync(s_guard)).Buffer.ToArray());
+        client.Dispose();
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await listener.DisposeAsync();
+    }
+}

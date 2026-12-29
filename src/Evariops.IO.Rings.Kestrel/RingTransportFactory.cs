@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -48,7 +47,7 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         try
         {
             socket = RingListener.Bind(address, settings, joins: false);
-            var listener = new RingListener(loads, socket, settings, memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);
+            var listener = new RingListener(loads, socket, settings, new ListenerHost(memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log));
             Listens(_log, listener.EndPoint, pool.CodeRingCount);
             return new(listener);
         }

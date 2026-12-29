@@ -10,6 +10,16 @@
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
+  <!-- The transport is that of Evariops.IO.Rings.Transport, from its very files: here its connections are Kestrel's too
+       (RingConnection.Features.cs), there they are nobody's -->
+  <ItemGroup>
+    <Compile Include="../Evariops.IO.Rings.Transport/*.cs" Link="Transport/%(Filename)%(Extension)" />
+    <Using Include="Evariops.IO.Rings.Transport" />
+    <Using Include="Evariops.IO.Rings.Kestrel" />
+    <Using Include="Microsoft.AspNetCore.Connections" />
+    <Using Include="Microsoft.AspNetCore.Connections.ConnectionContext" Alias="TakenConnection" />
+  </ItemGroup>
+
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\Evariops.IO.Rings\Evariops.IO.Rings.csproj" />

@@ -7,11 +7,10 @@ using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
 using Evariops.IO.Rings.Interop;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.Win32.SafeHandles;
 using static Evariops.IO.Rings.Interop.Linux;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// What Kestrel writes to a connection, sent by whoever may: the thread that flushes, or the connection's ring. One writer

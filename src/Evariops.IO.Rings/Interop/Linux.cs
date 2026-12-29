@@ -516,6 +516,7 @@ internal static class Linux
     public const int MSG_WAITALL = 0x100;
     public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
+    public const int SHUT_WR = 1;
     public const int SHUT_RDWR = 2;
 
     [DllImport(Libc, SetLastError = true)]

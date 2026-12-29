@@ -1,0 +1,31 @@
+#nullable enable
+Evariops.IO.Rings.Transport.IRingConnection
+Evariops.IO.Rings.Transport.IRingConnection.Abort(string! reason) -> void
+Evariops.IO.Rings.Transport.IRingConnection.Closed.get -> System.Threading.CancellationToken
+Evariops.IO.Rings.Transport.IRingConnection.EndSending() -> void
+Evariops.IO.Rings.Transport.IRingConnection.LocalAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Transport.IRingConnection.RemoteAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Transport.IRingListener
+Evariops.IO.Rings.Transport.IRingListener.AcceptAsync() -> System.Threading.Tasks.ValueTask<Evariops.IO.Rings.Transport.IRingConnection?>
+Evariops.IO.Rings.Transport.IRingListener.Address.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Transport.IRingListener.UnbindAsync() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.Transport.RingTransport
+Evariops.IO.Rings.Transport.RingTransport.Listen(System.Net.IPEndPoint! address) -> Evariops.IO.Rings.Transport.IRingListener!
+Evariops.IO.Rings.Transport.RingTransport.RingTransport(Evariops.IO.Rings.Transport.RingTransportOptions? options = null) -> void
+Evariops.IO.Rings.Transport.RingTransportOptions
+Evariops.IO.Rings.Transport.RingTransportOptions.Backlog.get -> int
+Evariops.IO.Rings.Transport.RingTransportOptions.Backlog.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.Failed.get -> System.Action<System.Exception!>?
+Evariops.IO.Rings.Transport.RingTransportOptions.Failed.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.get -> long?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.get -> long?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.NoDelay.get -> bool
+Evariops.IO.Rings.Transport.RingTransportOptions.NoDelay.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.Pool.get -> Evariops.IO.Rings.RingPool?
+Evariops.IO.Rings.Transport.RingTransportOptions.Pool.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.get -> bool
+Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.RingTransportOptions() -> void
+static Evariops.IO.Rings.Transport.RingTransport.IsAvailable(Evariops.IO.Rings.RingPool? pool = null) -> bool

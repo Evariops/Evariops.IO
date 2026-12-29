@@ -6,7 +6,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// What a connection received, read by Kestrel where the kernel put it. The ring's thread adds to it; one reader at a time,
