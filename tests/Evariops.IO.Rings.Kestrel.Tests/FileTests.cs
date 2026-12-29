@@ -306,6 +306,48 @@ public sealed class FileTests : IDisposable
         }));
     }
 
+    // As the framework's own SendFileAsync: a peer that leaves is no error of the application, unless it gave a token of its own
+    [RingsTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_peer_that_leaves_while_a_file_is_sent_is_no_error(bool ownToken)
+    {
+        string path = Make(Wire.Bytes(64 << 20)); // more than the sockets hold
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, pool: pool);
+        var ended = new TaskCompletionSource<Exception?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var own = new CancellationTokenSource();
+        await using Served server = await StartFiles(async context =>
+        {
+            context.Response.ContentLength = file.Length;
+            Exception? error = null;
+            try
+            {
+                await context.Response.SendFileAsync(file, cancellationToken: ownToken ? own.Token : default);
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+
+            ended.TrySetResult(error);
+        }, pool: pool);
+        using (Socket client = await server.Connect())
+        {
+            await client.Get("/");
+            Assert.True(await client.ReceiveAsync(new byte[100]) > 0);
+            if (ownToken)
+                await own.CancelAsync();
+            else
+                client.LingerState = new LingerOption(true, 0); // gone at once, with bytes left to send
+            if (ownToken)
+                Assert.IsAssignableFrom<OperationCanceledException>(await ended.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+
+        if (!ownToken)
+            Assert.Null(await ended.Task.WaitAsync(TimeSpan.FromSeconds(20)));
+    }
+
     // HttpContext.Request serves one thread at a time, and an application may read the body of its request while a file leaves, as
     // above. The files looked at the request's method there: one response in some thousands failed for one of the two
     [RingsFact]

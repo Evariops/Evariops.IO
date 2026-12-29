@@ -68,6 +68,7 @@ byte[] large = new byte[16 << 20];
 new Random(1).NextBytes(large);
 string file = Path.Combine(AppContext.BaseDirectory, $"sent-{port}.bin");
 File.WriteAllBytes(file, large.AsSpan(0, 1 << 20));
+var direct = new Lazy<RingFile>(() => RingFile.Open(file, FileMode.Open, FileAccess.Read));
 if (transport.StartsWith("rings", StringComparison.Ordinal))
     app.UseWhen(context => context.Request.Path.Value is { } path && (path.StartsWith("/file/", StringComparison.Ordinal) || path.StartsWith("/bytes/", StringComparison.Ordinal)), large => large.UseRingFiles());
 
@@ -191,6 +192,13 @@ app.Run(async context =>
             {
                 response.ContentLength = length;
                 await response.SendFileAsync(file, 0, length);
+                return;
+            }
+
+            if (path.StartsWith("/direct/", StringComparison.Ordinal) && int.TryParse(path.AsSpan(8), CultureInfo.InvariantCulture, out int piece) && piece <= 1 << 20)
+            {
+                response.ContentLength = piece; // the same file, kept open by the application and read past the system's cache
+                await response.SendFileAsync(direct.Value, 0, piece);
                 return;
             }
 

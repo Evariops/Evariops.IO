@@ -326,25 +326,36 @@ public sealed class ConsumptionTests : IAsyncLifetime
         // test is about the spreading
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
         using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
-        long until = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 3 / 4;
+        var over = new StrongBox<bool>();
 
         // Started on ring 0: every flow issues its first reads there, and resumes there
         var started = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, 8).Select(f => DeepFlow(file, f, until))], started)));
+        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, 8).Select(f => DeepFlow(file, f, over))], started)));
         Task[] flows = await started.Task;
-        await Task.Delay(400);
-        long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
-        long t0 = Stopwatch.GetTimestamp();
-        await Task.WhenAll(flows);
-        long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
-        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to
-        // move: the test needs a device faster than a ring (millions of reads/s on an NVMe drive)
-        if (reads.Sum() / Stopwatch.GetElapsedTime(t0).TotalSeconds < 100_000)
-            return;
 
-        // Spread: at most a fifth of the reads on a ring (seen: 0.15 to 0.22, and 0.36 once under the suite's load);
-        // kept together: half of them or more. A share of reads, not a sequence a test can hold: the bound is between.
-        Assert.True(reads.Max() < reads.Sum() / 2, $"reads by ring: {string.Join(", ", reads)}, spread {pool.Rings.Sum(r => r.Spread)}");
+        // Spread: a tenth of a second in which no ring makes more than a fifth of the reads. It takes 1 to 3 s, one flow at a time,
+        // and stays so. Without the mechanism, the flows drift between two or three rings: never less than 24 % on one in 20 s.
+        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to move:
+        // the test needs a device faster than a ring (hundreds of thousands of reads/s). Without io_uring, worker threads are the limit
+        // and two flows do not saturate a ring: they stay there, and half of the reads is the bound
+        int most = pool.Rings[0].OnThreads ? 2 : 5;
+        bool spread = false;
+        var seen = new List<string>();
+        long t0 = Stopwatch.GetTimestamp();
+        while (!spread && Stopwatch.GetElapsedTime(t0) < TimeSpan.FromSeconds(20))
+        {
+            long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
+            long since = Stopwatch.GetTimestamp();
+            await Task.Delay(100);
+            long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
+            double rate = reads.Sum() / Stopwatch.GetElapsedTime(since).TotalSeconds;
+            spread = rate < 100_000 || reads.Max() <= reads.Sum() / most;
+            seen.Add(string.Join(' ', reads));
+        }
+
+        Volatile.Write(ref over.Value, true);
+        await Task.WhenAll(flows);
+        Assert.True(spread, $"moves {pool.FlowMoves}; reads by ring, the last tenths of a second: {string.Join(" | ", seen.TakeLast(10))}");
     }
 
     private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
@@ -352,7 +363,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         public override void Execute() => started.SetResult(start());
     }
 
-    private static async Task DeepFlow(RingFile file, int flow, long until)
+    private static async Task DeepFlow(RingFile file, int flow, StrongBox<bool> over)
     {
         using RingMemory buffer = RingMemory.Allocate(32 * 4096); // the file is unbuffered: aligned memory
         var inFlight = new Queue<ValueTask<int>>();
@@ -360,7 +371,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         while (true)
         {
             // Read k reuses the slot of read k - 32, already awaited
-            while (inFlight.Count < 32 && Stopwatch.GetTimestamp() < until)
+            while (inFlight.Count < 32 && !Volatile.Read(ref over.Value))
             {
                 inFlight.Enqueue(file.ReadAsync((flow * 128 + k) % 1024 * 4096, buffer.Memory.Slice((int)(k % 32) * 4096, 4096)));
                 k++;

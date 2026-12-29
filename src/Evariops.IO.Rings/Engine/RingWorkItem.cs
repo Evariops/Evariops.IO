@@ -53,34 +53,73 @@ internal interface IPoolCarrier : IThreadPoolWorkItem
 /// <summary>A body given to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: it runs on the ring in its caller's ExecutionContext, as Task.Run runs in its caller's.</summary>
 /// <param name="body">What runs.</param>
 /// <param name="anywhere">Whether another ring may start it than the one it was given to.</param>
-internal sealed class RunItem<T>(Func<ValueTask<T>> body, bool anywhere) : RingWorkItem
+internal abstract class RunItem(Delegate body, bool anywhere) : RingWorkItem
 {
-    private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ExecutionContext? _context = ExecutionContext.Capture();
-
-    public Task<T> Task => _completion.Task;
 
     internal override bool IsApplicationCode => true;
 
     internal override bool RunsAnywhere => anywhere;
 
-    internal override void Refuse() => _completion.TrySetException(new ObjectDisposedException(nameof(RingPool), "The pool was disposed before it could start this code."));
-
     internal override string Describe() => RingEvents.Describe(body) + " (started by RingPool.Run)";
+
+    protected static ObjectDisposedException Refused() => new(nameof(RingPool), "The pool was disposed before it could start this code.");
 
     public override void Execute()
     {
         if (_context is null)
             _ = DriveAsync();
         else
-            ExecutionContext.Run(_context, static s => _ = ((RunItem<T>)s!).DriveAsync(), this);
+            ExecutionContext.Run(_context, static s => _ = ((RunItem)s!).DriveAsync(), this);
     }
 
-    private async Task DriveAsync()
+    /// <summary>Runs the body, and ends the caller's task as it ends.</summary>
+    protected abstract Task DriveAsync();
+}
+
+/// <summary>A body with a result.</summary>
+/// <inheritdoc/>
+internal sealed class RunItem<T>(Func<ValueTask<T>> body, bool anywhere) : RunItem(body, anywhere)
+{
+    private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task<T> Task => _completion.Task;
+
+    internal override void Refuse() => _completion.TrySetException(Refused());
+
+    protected override async Task DriveAsync()
     {
         try
         {
             _completion.TrySetResult(await body());
+        }
+        catch (OperationCanceledException e)
+        {
+            _completion.TrySetCanceled(e.CancellationToken);
+        }
+        catch (Exception e)
+        {
+            _completion.TrySetException(e);
+        }
+    }
+}
+
+/// <summary>A body without one: a type of its own costs less than a second method around the body.</summary>
+/// <inheritdoc/>
+internal sealed class PlainRunItem(Func<ValueTask> body, bool anywhere) : RunItem(body, anywhere)
+{
+    private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Task => _completion.Task;
+
+    internal override void Refuse() => _completion.TrySetException(Refused());
+
+    protected override async Task DriveAsync()
+    {
+        try
+        {
+            await body();
+            _completion.TrySetResult();
         }
         catch (OperationCanceledException e)
         {

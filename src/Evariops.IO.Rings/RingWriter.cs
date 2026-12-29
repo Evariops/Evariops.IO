@@ -126,6 +126,9 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
     }
 
+    /// <summary>Whether the file was extended ahead of the writes (tests).</summary>
+    internal bool ExtendsAhead => _extendedTo > _initialLength;
+
     /// <summary>File offset of the next byte written.</summary>
     public long Position => _position + _filled;
 
@@ -488,7 +491,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private void Issue(int buffer, long offset, int length, int data)
     {
         _file.NoteWrite(offset + data);
-        if (_extendAhead && offset + length > _extendedTo)
+        if (_extendAhead && !_completed && offset + length > _extendedTo) // not for the last write: nothing follows it that the step would serve
             ExtendAhead(offset + length);
         RingThread ring = _rings[_nextRing];
         _nextRing = _nextRing + 1 == _rings.Length ? 0 : _nextRing + 1;

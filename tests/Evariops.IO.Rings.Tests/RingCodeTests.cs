@@ -253,6 +253,34 @@ public sealed class RingCodeTests : IAsyncLifetime
         Assert.True(allocated < 4096, $"{allocated} bytes allocated by 1,000 yields");
     }
 
+    // Its body was wrapped in a second method, to make up a result: 88 bytes more than for a body that has one
+    [Fact]
+    public async Task Code_without_a_result_costs_no_more_to_start_than_code_with_one()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await Task.Factory.StartNew(() =>
+        {
+            Func<ValueTask> plain = static () => default;
+            Func<ValueTask<int>> withResult = static () => new(1);
+            long without = Least(() => pool.Run(plain)), with = Least(() => pool.Run(withResult));
+            Assert.True(without <= with, $"{without} bytes without a result, {with} with one");
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+        static long Least(Func<Task> run) // of the calling thread, which allocates what there is to: the bodies end at once
+        {
+            long least = long.MaxValue;
+            for (int i = 0; i < 200; i++)
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                Task task = run();
+                least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - before);
+                task.GetAwaiter().GetResult();
+            }
+
+            return least;
+        }
+    }
+
     // The pool knows which service rings are held by one bit each, in a 64-bit word: beyond 64 rings a held ring was
     // neither marked nor avoided. Refused, rather than half protected
     [Fact]
