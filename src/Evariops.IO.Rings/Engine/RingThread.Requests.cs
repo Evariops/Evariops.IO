@@ -115,11 +115,11 @@ internal sealed partial class RingThread
 
                 int others = _dueCount;
                 _qualifiedHold = _blockedFor = 0;
-                long since = EnterCode(due.State);
+                OuterPiece outer = EnterCode(due.State);
                 _serving = due.Context;
                 SynchronizationContext.SetSynchronizationContext(due.Request ? due.Context ?? RequestContext : null);
                 due.Run();
-                LeaveCode(since);
+                LeaveCode(outer);
                 if (_qualifiedHold + _blockedFor > 0)
                     ChargeStreamCode();
                 if (follows == 0 || _dueCount != others + 1)
@@ -129,7 +129,6 @@ internal sealed partial class RingThread
         }
 
         _serving = null; // a connection that is over would live on here
-        SynchronizationContext.SetSynchronizationContext(_context);
         return true;
     }
 

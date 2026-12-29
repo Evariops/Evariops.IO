@@ -157,7 +157,7 @@ public sealed class BusyRingTests : IDisposable
 
         public override void Execute()
         {
-            long since = ring.EnterCode(this);
+            RingThread.OuterPiece since = ring.EnterCode(this);
             for (long end = Environment.TickCount64 + 20_000; !until.IsSet && Environment.TickCount64 < end;)
                 Thread.SpinWait(100);
             ring.LeaveCode(since);

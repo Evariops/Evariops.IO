@@ -471,13 +471,13 @@ reset flag, and the synchronization context set and put back. Profiled at 256 ca
 included, and none of the others reaches 0.76 %; under 4 % of an operation in all. Most of the rest is the kernel
 (block layer and io_uring, about 70 %).
 
-**One dependency on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
+**Three dependencies on the runtime's internals.** The reset of the ring thread reads `Thread._mayNeedResetForThreadPool`,
 a private field the runtime raises when code sets a thread's name, priority or background state (the thread pool
 resets its workers the same way, `Thread.ResetThreadPoolThread`). It is read through `UnsafeAccessor`: no reflection
 at run time, and nothing breaks if the field disappears. A runtime without it makes the accessor throw
 `MissingFieldException` once, at startup; the ring then compares the three properties at its regulation instead (every
 64 turns and after each sleep), so a change lasts a few turns at most. A test says which path the runtime takes
-(`RingThread.ReadsThreadChangeFlag`), so a runtime that drops the field is seen in the suite, not in production.
+(`OwnThread.ReadsChangeFlag`), so a runtime that drops the field is seen in the suite, not in production.
 To settle before publication: keep it, or ask .NET for a public way to read the flag.
 
 ## How the code is checked
@@ -488,6 +488,14 @@ To settle before publication: keep it, or ask .NET for a public way to read the 
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
 - **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
+The second is the thread pool's high-priority queue (`ThreadPool.UnsafeQueueHighPriorityWorkItemInternal`), where .NET runs the
+continuations of its own I/O: found once by reflection, and without it the ordinary queue serves
+(`ThreadPoolHighPriority.IsAvailable`), so continuations wait behind the work a busy pool already holds.
+
+The third is the names of the runtime's own waits (`RingRequestContext.WaitMayMove`): when a request blocks its ring, the stack says
+whether the wait is a lock's or a task's, which another thread may do in its place, or a handle of the application's, which may be a
+mutex. A name that changes makes the ring wait itself, in short turns: slower, never wrong.
+
   `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with glibc 2.28, one processor, few threads and
   no io_uring.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns

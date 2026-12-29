@@ -31,7 +31,7 @@ internal sealed partial class RingThread
 
         if (_doubts.Count + _lookedAt.Count > 0)
             LookForHangUps(now); // RingThread.HangUps
-        CheckThread(); // only on a runtime whose flag of thread changes the ring cannot read (RingThread.Resumption)
+        _own.Check(); // only on a runtime whose flag of thread changes the ring cannot read
 
         worked |= !_codeRing && Pool.MaybeRegulate(now, Index); // the routing of ordinary callers: the service rings' business
         worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
@@ -82,7 +82,7 @@ internal sealed partial class RingThread
     private void Loop()
     {
         t_current = this;
-        SynchronizationContext.SetSynchronizationContext(_context);
+        _own = new OwnThread(_context);
         if (OperatingSystem.IsLinux())
             AttachLinuxThread();
         else

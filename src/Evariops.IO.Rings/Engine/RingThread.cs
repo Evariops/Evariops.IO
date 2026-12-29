@@ -32,7 +32,6 @@ internal sealed partial class RingThread
     private readonly RingEngine _engine;
     private readonly RingSynchronizationContext _context;
     private readonly Thread _thread;
-    private readonly string _threadName;
     private readonly int _depth;
     private readonly int _submitBatch;
     private readonly ThreadPriority _priority;
@@ -309,11 +308,10 @@ internal sealed partial class RingThread
             _freeBuffers[_freeBufferCount++] = i;
 
         _context = new RingSynchronizationContext(this);
-        _threadName = codeRing ? $"Evariops.IO ring {index} (code)" : $"Evariops.IO ring {index}";
         _thread = new Thread(Loop) // the default stack: code started with RingPool.Run runs here, as on a thread-pool worker
         {
             IsBackground = true,
-            Name = _threadName,
+            Name = codeRing ? $"Evariops.IO ring {index} (code)" : $"Evariops.IO ring {index}",
             Priority = options.Priority,
         };
     }
