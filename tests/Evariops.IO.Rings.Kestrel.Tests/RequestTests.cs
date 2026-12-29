@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -787,6 +788,49 @@ public class RequestTests
             return true;
         }
     });
+
+    // The code around a connection has no context of a request to tell its ring that it waits: blocked there on bytes that this ring
+    // receives, it held it for good. ResumeOnThreadPool is what the documentation says to such an application
+    [RingsFact]
+    public async Task With_requests_on_the_thread_pool_a_connection_middleware_may_block_on_the_bytes_of_its_connection()
+    {
+        var reads = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocks = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var went = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Served server = await Start(context => context.Response.WriteAsync("ok"), pool: Brief(), transport: t => t.ResumeOnThreadPool = true,
+            listen: l => l.Use(next => async connection =>
+            {
+                PipeReader input = connection.Transport.Input;
+                ValueTask<ReadResult> reading = input.ReadAsync();
+                reads.TrySetResult();
+                ReadResult first = await reading; // the ring resumes it: the byte is sent once it waits
+                bool waits = first.Buffer.FirstSpan[0] == (byte)'1';
+                input.AdvanceTo(first.Buffer.Start, waits ? first.Buffer.End : first.Buffer.Start);
+                if (!waits)
+                {
+                    await next(connection);
+                    return;
+                }
+
+                blocks.SetResult();
+                ReadResult both = input.ReadAsync().AsTask().GetAwaiter().GetResult();
+                went.SetResult(Encoding.ASCII.GetString(both.Buffer));
+                input.AdvanceTo(both.Buffer.End);
+            }));
+        using Socket blocked = await server.Connect();
+        await reads.Task.WaitAsync(Guard);
+        await blocked.Write("1");
+        await blocks.Task.WaitAsync(Guard);
+        for (int i = 0; i < 3; i++) // connections of the only ring, made while it waits
+        {
+            using Socket other = await server.Connect();
+            await other.Get();
+            Assert.Equal("ok", Encoding.ASCII.GetString((await other.Answer()).Body));
+        }
+
+        await blocked.Write("2");
+        Assert.Equal("12", await went.Task.WaitAsync(Guard));
+    }
 
     // Its end took a connection through the thread pool twice more: once for those who watch it, once for the server to forget it
     [RingsTheory]

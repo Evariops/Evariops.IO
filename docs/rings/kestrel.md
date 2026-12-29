@@ -239,6 +239,10 @@ rules: a callback that blocks does not hold the other connections, and one that 
 `IRingConnectionFeature.Ended` goes on on the thread pool, unless it awaited it in a context of its own: there, without the context of a
 request, a wait for something that the ring is to receive would hold the ring for good, for nobody would tell it of the wait.
 
+The same goes for a connection middleware (`listenOptions.Use`), which has no such context either, and does resume on the ring: one
+that blocks on bytes of its connection stops the ring and all its connections. It has to await, or the server to be set with
+`ResumeOnThreadPool`. Giving that code the context of a request was [measured and dropped](#measured-and-dropped).
+
 ### When the thread pool waits
 
 The rings never spend a processor to wait. .NET's thread pool does: a thread that runs out of work looks for more in a loop for a while
