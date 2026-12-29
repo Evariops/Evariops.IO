@@ -20,7 +20,15 @@ public struct RingMethodBuilder
     public static RingMethodBuilder Create() => default;
 
     /// <summary>The method's task: done already if it completed without awaiting.</summary>
-    public RingTask Task => new(_inner.Box is { } box ? new ValueTask(box, box.Version) : _inner.Exception is { } e ? ValueTask.FromException(e) : default);
+    public RingTask Task => new(_inner.Box is { } box ? new ValueTask(box, box.Version) : _inner.Exception is { } e ? EndedOn(e) : default);
+
+    // The runtime's builder tells a cancellation from a failure: a method cancelled before its first await said that it had failed
+    private static ValueTask EndedOn(Exception exception)
+    {
+        var ended = AsyncValueTaskMethodBuilder.Create();
+        ended.SetException(exception);
+        return ended.Task;
+    }
 
     /// <summary>For the compiler.</summary>
     public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine =>
@@ -63,7 +71,14 @@ public struct RingMethodBuilder<TResult>
 
     /// <summary>The method's task: done already if it completed without awaiting.</summary>
     public RingTask<TResult> Task => new(Box is { } box ? new ValueTask<TResult>(box, box.Version)
-        : Exception is { } e ? ValueTask.FromException<TResult>(e) : new ValueTask<TResult>(_result));
+        : Exception is { } e ? EndedOn(e) : new ValueTask<TResult>(_result));
+
+    private static ValueTask<TResult> EndedOn(Exception exception)
+    {
+        var ended = AsyncValueTaskMethodBuilder<TResult>.Create();
+        ended.SetException(exception);
+        return ended.Task;
+    }
 
     /// <summary>For the compiler: the method runs until its first await that is not done, as any async method's does.</summary>
     public void Start<TStateMachine>(ref TStateMachine stateMachine) where TStateMachine : IAsyncStateMachine =>
@@ -245,6 +260,12 @@ internal interface IRingBox
 internal static class RingBoxes
 {
     public static readonly ContextCallback RunStateMachine = static box => ((IRingBox)box!).RunStateMachine();
+
+    /// <summary>
+    /// Whose continuation it is: the box of the method, for one that returns a <see cref="RingTask"/> or a <see cref="RingFlow"/>. An awaiter is
+    /// given its delegate, the same type for all of them: reports named the library, and the method that held a ring held the others too.
+    /// </summary>
+    public static object Of(object state) => state is Action { Target: IRingBox box } ? box : state;
 }
 
 internal sealed class RingMethodBox<TResult, TStateMachine> : RingMethodBox<TResult>, IRingBox where TStateMachine : IAsyncStateMachine

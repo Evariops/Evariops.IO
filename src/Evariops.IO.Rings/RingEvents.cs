@@ -134,9 +134,10 @@ internal sealed class RingEvents : EventSource
     internal static string Describe(object? what) => what switch
     {
         null => "unknown code",
+        Action { Target: IRingBox box } => Describe(box),
         Delegate d => $"{d.Method.DeclaringType?.FullName}.{d.Method.Name}",
         RingWorkItem item => item.Describe(),
-        // The box of an async method that awaited (the runtime's AsyncStateMachineBox<TResult, TStateMachine>)
+        // The box of an async method that awaited (the runtime's AsyncStateMachineBox<TResult, TStateMachine>, the library's RingMethodBox)
         _ when what.GetType().IsGenericType && what.GetType().GetGenericArguments().LastOrDefault() is { } machine
             && typeof(IAsyncStateMachine).IsAssignableFrom(machine) => MethodOf(machine),
         _ => what.GetType().FullName ?? what.GetType().Name,

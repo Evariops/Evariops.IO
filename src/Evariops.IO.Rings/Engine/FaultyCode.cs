@@ -33,7 +33,7 @@ internal sealed class FaultyCode
 
     /// <summary>Ring thread, before an inline continuation: whether its async method is in its backoff.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Holds(object? state, long now) => now < Volatile.Read(ref _until) && state is not null && Lookup(state.GetType(), now);
+    public bool Holds(object? state, long now) => now < Volatile.Read(ref _until) && state is not null && Lookup(RingBoxes.Of(state).GetType(), now);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool Lookup(Type key, long now)
@@ -100,7 +100,7 @@ internal sealed class FaultyCode
     {
         if (state is RingWorkItem item && item.ContinuationState is { } inner)
             state = inner;
-        Type? type = state?.GetType();
+        Type? type = state is null ? null : RingBoxes.Of(state).GetType();
         return type is { IsGenericType: true } && type.GetGenericArguments() is { Length: > 0 } arguments
             && typeof(IAsyncStateMachine).IsAssignableFrom(arguments[^1]) ? type : null;
     }
