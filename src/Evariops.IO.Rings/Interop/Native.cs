@@ -256,6 +256,9 @@ internal static class Native
     [DllImport(Kernel32, ExactSpelling = true)]
     public static extern int CloseHandle(nint handle);
 
+    [DllImport(Kernel32, ExactSpelling = true)]
+    public static extern uint WaitForSingleObject(nint handle, uint milliseconds);
+
     [DllImport(Kernel32, ExactSpelling = true, EntryPoint = "WaitForMultipleObjects")]
     private static extern unsafe uint WaitForMultipleObjectsRaw(uint count, nint* handles, int waitAll, uint milliseconds);
 

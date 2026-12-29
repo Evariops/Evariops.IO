@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings;
 
@@ -52,21 +54,27 @@ internal static class ThreadPoolHighPriority
 /// <para>A continuation handed over belongs to whoever takes it first (RingCompletionCore.RunQueued). So a drainer
 /// starts by taking what the rings of every pool handed over lately and the thread pool never started (each ring
 /// remembers its last ones), and the pool items left behind find nothing when a worker gets to them at last.</para>
-/// <para>A drainer leaves when nothing came for 2 ms (the I/O is idle), or when a probe item queued to the pool
-/// (every 20 ms once one started late) was started within 1 ms (the pool is fine again). While the last probe waits
-/// for a worker, the pool is still starved: the next continuation handed over starts a drainer at once. More drainers come (one
-/// per logical processor at most) while rings still see their continuations wait: heavy or blocking continuations
-/// then run in parallel. Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like
-/// the thread pool.</para>
+/// <para>A drainer with nothing to run sleeps in the kernel, and whoever keeps a continuation wakes it. One that sleeps is
+/// enough: another that finds nothing to run ends. One more comes only when none sleeps and none has got on for 10 ms (they are
+/// blocked, or run code that computes for long), or when one was busy for 60 % of 10 ms, as the rings count it, with batches
+/// of more than 25 µs, for which the next one waits: one drainer alone ran 1.2 million continuations a second of 256 flows, several three times as many. The last one ends after a second without a continuation, or when a probe item queued to the pool was started within
+/// 1 ms: the pool is fine again. It is sent every 20 ms once one started late, and wakes the drainer that sleeps. While the
+/// last probe waits for a worker, the pool is still starved: the next continuation handed over starts a drainer at once.
+/// Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like the thread pool.</para>
+/// <para>Until 29 December they polled, for 2 ms without a continuation, then ended. A read every 5 ms next to a starved
+/// pool took 44 % of a processor and a thread each, and each continuation waited 100 ms once a drainer was blocked: what ran was
+/// counted, and not what was free to run.</para>
 /// <para>A drainer runs callers' code, which may block it, for good if what it waits for is behind it. So what a drainer
 /// took and has not run yet stays where the next one takes it, and when every drainer is blocked (or none can start: the
 /// process is at its limit of threads) what is kept goes back to the thread pool, where the continuations that follow go
 /// too until a drainer comes back: the library is then no worse than a starved pool, and recovers with it.</para>
 /// </remarks>
-internal static class PoolContinuations
+internal static unsafe class PoolContinuations
 {
     private static readonly int s_maxDrainers = Environment.ProcessorCount;
-    private static readonly long s_lingerTicks = Stopwatch.Frequency / 500;  // 2 ms without a continuation: the I/O is idle
+    private static readonly long s_lingerTicks = Stopwatch.Frequency;        // asleep for a second without a continuation: the I/O is idle
+    private static readonly long s_lateTicks = Stopwatch.Frequency / 100;    // no drainer got on for 10 ms: blocked, or as good as
+    private static readonly long s_slowTicks = Stopwatch.Frequency / 40_000; // a batch that takes more than 25 µs keeps the next one waiting for as long
     private static readonly long s_probeTicks = Stopwatch.Frequency / 50;    // after a probe that started late, the next one leaves 20 ms later
     private static readonly long s_promptTicks = Stopwatch.Frequency / 1000; // a probe started within 1 ms: the pool is fine
     private static readonly Probe s_probe = new();
@@ -83,9 +91,21 @@ internal static class PoolContinuations
     private static long s_probeSent;                     // when the probe was queued (0: none is out)
     private static long s_probeLatency = long.MaxValue;  // how long the last probe waited for a worker (MaxValue: no verdict yet)
     private static long s_nextProbe;                     // not before: the last probe started late
+    private static long s_progress;                      // when a drainer last took a continuation (Asleep: one sleeps, or is being woken)
+    private static int s_takeBack;                       // 1: a ring saw what it handed to the pool wait: the drainer that wakes takes it back
 
-    /// <summary>Continuations taken by drainers so far, and drainers started (diagnostics, tests).</summary>
-    internal static long Drained, Captures;
+    // Who sleeps: 1 + its place, or 0. Native: the word of a futex, whose address never moves; never freed (process-wide).
+    // Whoever puts it back to 0 has the right, and the duty, to wake that one.
+    private static readonly int* s_sleeper = (int*)NativeMemory.AllocZeroed(sizeof(int));
+    private static readonly nint[] s_events = new nint[s_maxDrainers]; // Windows: what each place sleeps on
+    private const long Asleep = long.MaxValue;
+    private const double Busy = 0.6; // RingPoolOptions.RingGrowBusy
+
+    /// <summary>Continuations taken by drainers so far, drainers started, and times one went to sleep (diagnostics, tests).</summary>
+    internal static long Drained, Captures, Sleeps;
+
+    /// <summary>Drainers there are, asleep and blocked ones included (tests).</summary>
+    internal static int Drainers => Volatile.Read(ref s_drainers);
 
     /// <summary>Whether continuations are kept for a drainer right now.</summary>
     internal static bool IsCaptive => Volatile.Read(ref s_drainers) > 0;
@@ -116,6 +136,75 @@ internal static class PoolContinuations
             else
                 ThreadPoolHighPriority.Queue(carrier);
         }
+        else if (!Wake() && Stopwatch.GetTimestamp() - Volatile.Read(ref s_progress) > s_lateTicks)
+        {
+            Capture(another: true, stalled: true); // every drainer is held by what it runs
+        }
+    }
+
+    /// <summary>
+    /// Wakes the drainer that sleeps, if there is one. Against a lost wake-up: whoever keeps a continuation (a full fence) then
+    /// reads who sleeps; the drainer says that it sleeps (a full fence) then looks at what is kept. One of the two sees the other.
+    /// </summary>
+    private static bool Wake()
+    {
+        int sleeper = Volatile.Read(ref *s_sleeper);
+        while (sleeper != 0)
+        {
+            int seen = Interlocked.CompareExchange(ref *s_sleeper, 0, sleeper);
+            if (seen == sleeper)
+            {
+                RaceWindow.At(RaceWindow.DrainerWake);
+                if (OperatingSystem.IsWindows())
+                    SetEvent(sleeper);
+                else
+                    Linux.FutexWake((nint)s_sleeper, int.MaxValue); // another may sleep there by now: it looks, and sleeps again
+                return true;
+            }
+
+            sleeper = seen;
+        }
+
+        return false;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)] // the import is bound as its caller is compiled
+    private static void SetEvent(int sleeper) => Native.SetEvent(s_events[sleeper - 1]);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void AwaitEvent(int place, long nanoseconds)
+    {
+        // Signaled by a wake-up that came as it woke by itself: it looks once for nothing
+        _ = Native.WaitForSingleObject(s_events[place], (uint)(nanoseconds / 1_000_000) + 1);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void CreateEvent(int place) => s_events[place] = Native.CreateEventW(0, 0, 0, 0); // kept with the place
+
+    /// <summary>A drainer with nothing to run: sleeps until it is woken, or for that long. False when another one sleeps already: one is enough.</summary>
+    private static bool Sleep(int place, long ticks)
+    {
+        int self = place + 1;
+        if (OperatingSystem.IsWindows() && s_events[place] == 0)
+            CreateEvent(place); // before it says that it sleeps: whoever wakes it signals this
+        Volatile.Write(ref s_progress, Asleep);
+        if (Interlocked.CompareExchange(ref *s_sleeper, self, 0) != 0)
+            return false;
+        RaceWindow.At(RaceWindow.DrainerSleeping);
+        if (Volatile.Read(ref s_head) is null && Volatile.Read(ref s_takeBack) == 0)
+        {
+            Interlocked.Increment(ref Sleeps);
+            long nanoseconds = Math.Max(1, (long)(ticks * (1_000_000_000.0 / Stopwatch.Frequency)));
+            if (OperatingSystem.IsWindows())
+                AwaitEvent(place, nanoseconds);
+            else
+                Linux.FutexWait((nint)s_sleeper, self, nanoseconds);
+        }
+
+        // Woken, or not: it no longer sleeps. Never the mark of another one, which may sleep there by now
+        Interlocked.CompareExchange(ref *s_sleeper, 0, self);
+        Volatile.Write(ref s_progress, Stopwatch.GetTimestamp());
+        return true;
     }
 
     /// <summary>
@@ -149,11 +238,20 @@ internal static class PoolContinuations
     /// <summary>
     /// The thread pool does not start what the rings hand over (a ring found it, or a continuation came while it still
     /// does not): a drainer, if there is none (<paramref name="another"/>: one more, if there is room; they do not keep up).
+    /// The one that sleeps, if there is one, rather than a new one.
     /// </summary>
     /// <param name="another">One more, beside those that run.</param>
-    /// <param name="stalled">A ring asks: nothing of what it handed over has started for a while.</param>
+    /// <param name="stalled">Nothing of what was handed over has started for a while.</param>
     public static void Capture(bool another, bool stalled = false)
     {
+        if (another)
+        {
+            if (stalled)
+                Interlocked.Exchange(ref s_takeBack, 1); // before it is woken; one that starts looks by itself
+            if (Wake())
+                return;
+        }
+
         int drainers = Volatile.Read(ref s_drainers);
         if (stalled && drainers >= s_maxDrainers)
         {
@@ -169,11 +267,12 @@ internal static class PoolContinuations
                 if (drainers == 0)
                     Volatile.Write(ref s_probeLatency, long.MaxValue); // a new episode: no verdict from an older one
                 Interlocked.Increment(ref Captures);
+                Volatile.Write(ref s_progress, Stopwatch.GetTimestamp()); // it gets on from here
                 // The default stack and no ExecutionContext: it runs callers' continuations, as a thread-pool worker does
                 try
                 {
                     RaceWindow.At(RaceWindow.DrainerStarting);
-                    new Thread(Drain) { IsBackground = true, Name = "Evariops.IO continuations" }.UnsafeStart();
+                    new Thread(Drain) { IsBackground = true, Name = ThreadName }.UnsafeStart();
                 }
                 catch (Exception)
                 {
@@ -231,76 +330,130 @@ internal static class PoolContinuations
         int place = 0;
         while (Interlocked.CompareExchange(ref s_places[place], 1, 0) != 0)
             place = (place + 1) % s_places.Length; // one is free, or about to be: there are never more drainers than places
+        var self = new OwnThread(null);
+        TakeBack(self);
 
-        // What the rings handed to the thread pool before one of them saw that it had stopped (the rings of every pool:
-        // the thread pool is the process's): it would wait there for the next thread the pool creates
+        long idle = 0; // since when it has nothing to run
+        long window = Stopwatch.GetTimestamp(), slept = 0, longest = 0; // over 10 ms or more: since when, its sleep, its longest batch
+        while (true)
+        {
+            Serves();
+            if (Volatile.Read(ref s_takeBack) != 0 && Interlocked.Exchange(ref s_takeBack, 0) != 0)
+                TakeBack(self);
+
+            // Looked at before it is taken: an exchange on an empty stack would pull its line away from the rings that push onto it
+            IPoolCarrier? batch = Volatile.Read(ref s_head) is null ? null : Interlocked.Exchange(ref s_head, null);
+            bool ran = batch is not null;
+            if (batch is not null)
+                longest = Math.Max(longest, Run(batch, place, self));
+            else
+                ran = RunRests(place, self);
+
+            long now = Stopwatch.GetTimestamp();
+            if (PoolIsFine(now))
+            {
+                Leave(place, fine: true);
+                return;
+            }
+
+            if (now - window > s_lateTicks)
+            {
+                if (longest > s_slowTicks && slept < (now - window) * (1 - Busy))
+                    Capture(another: true);
+                (window, slept, longest) = (now, 0, 0);
+            }
+
+            if (ran)
+            {
+                idle = 0;
+                continue;
+            }
+
+            if (idle == 0)
+                idle = now;
+            long left = s_lingerTicks - (now - idle);
+            if (Volatile.Read(ref s_probeSent) == 0)
+                left = Math.Min(left, Math.Max(1, Volatile.Read(ref s_nextProbe) - now)); // the pool answered late: asked again then
+            if (now - idle >= s_lingerTicks || !Sleep(place, left))
+            {
+                Leave(place, fine: false);
+                return;
+            }
+
+            slept += Stopwatch.GetTimestamp() - now;
+        }
+    }
+
+    /// <summary>
+    /// What the rings handed to the thread pool before one of them saw that it had stopped (the rings of every pool: the thread
+    /// pool is the process's): it would wait there for the next thread the pool creates.
+    /// </summary>
+    private static void TakeBack(OwnThread self)
+    {
         foreach (RingPool pool in RingMetrics.LivePools)
         {
             foreach (RingThread ring in pool.AllRings)
             {
                 foreach (IPoolCarrier? carrier in ring.RecentlyHandedOver)
-                    carrier?.Execute(); // runs it only if it still waits
-            }
-        }
-
-        // What the drainers before this one took and have not run: they may be blocked
-        for (int i = 0; i < s_rests.Length; i++)
-        {
-            if (TakeRest(i) is { } rest)
-                RunInOrder(rest, place);
-        }
-
-        long dry = 0; // when it last found nothing (0: it just ran something)
-        while (true)
-        {
-            Serves();
-            // Looked at before it is taken: an exchange on an empty stack would pull its line away from the rings
-            // that push onto it, on every round of every drainer
-            IPoolCarrier? batch = Volatile.Read(ref s_head) is null ? null : Interlocked.Exchange(ref s_head, null);
-            if (batch is not null)
-            {
-                if (Run(batch, place) >= Backlog)
-                    Capture(another: true); // that many waited for one thread: they do not keep up
-                dry = 0;
-            }
-
-            long now = Stopwatch.GetTimestamp();
-            if (batch is null && dry == 0)
-                dry = now;
-            bool leave = (batch is null && now - dry > s_lingerTicks) || PoolIsFine(now);
-            if (leave)
-            {
-                bool fine = batch is not null || now - dry <= s_lingerTicks; // it leaves because the pool serves again
-                Volatile.Write(ref s_places[place], 0); // before the count: a drainer counted finds a place
-                int left = Interlocked.Decrement(ref s_drainers);
-                if (left > 0 && fine)
                 {
-                    // The others may be blocked by what they run: kept for them, each continuation waited for a ring to
-                    // find it (100 ms). One that is not takes over again at its next round, and leaves in turn.
-                    Stuck();
+                    if (carrier is null)
+                        continue;
+                    carrier.Execute(); // runs it only if it still waits
+                    self.AfterCode();
                 }
-                else if (left == 0 && Volatile.Read(ref s_head) is not null)
-                {
-                    // Pushed before the count reached 0: nobody else would take them out of the stack. Not run here: this
-                    // thread is no longer counted, and could be blocked by one with the others behind it.
-                    if (StillStarved)
-                        Capture(another: false);
-                    else
-                        GiveBackToPool();
-                }
-
-                return;
             }
-
-            if (batch is null)
-                Thread.SpinWait(32); // waiting for work (the next completion), not for another thread to release anything
         }
     }
 
-    private const int Backlog = 64;
+    /// <summary>What the other drainers took and have not run: they may be blocked. False when there was none.</summary>
+    private static bool RunRests(int place, OwnThread self)
+    {
+        bool ran = false;
+        for (int i = 0; i < s_rests.Length; i++)
+        {
+            if (TakeRest(i) is { } rest)
+            {
+                RunInOrder(rest, place, self);
+                ran = true;
+            }
+        }
 
-    /// <summary>Runs a batch, taken newest first, in the order it was handed over. Returns how many it held.</summary>
-    private static int Run(IPoolCarrier newest, int place)
+        return ran;
+    }
+
+    /// <summary>A drainer ends: the pool is fine again, or there is nothing to run.</summary>
+    private static void Leave(int place, bool fine)
+    {
+        if (!fine && Volatile.Read(ref s_probeSent) == 0)
+            SendProbe(Stopwatch.GetTimestamp()); // whether the pool is still starved, for the next continuation
+        Volatile.Write(ref s_places[place], 0); // before the count: a drainer counted finds a place
+        if (!fine && Volatile.Read(ref *s_sleeper) == 0)
+            Volatile.Write(ref s_progress, 0); // the others are blocked, or busy: the next continuation does not wait to find out
+        int left = Interlocked.Decrement(ref s_drainers);
+        if (left > 0)
+        {
+            // The others may be blocked by what they run: kept for them, each continuation waited for a ring to find it (100 ms).
+            // One that sleeps leaves in turn; one that is not blocked takes over again at its next round, and leaves in turn.
+            if (fine && !Wake())
+                Stuck();
+            else if (!fine && Volatile.Read(ref s_head) is not null)
+                Capture(another: true); // kept as this one left, for a drainer that seemed to get on: one of the two sees the other
+        }
+        else if (Volatile.Read(ref s_head) is not null)
+        {
+            // Pushed before the count reached 0: nobody else would take them out of the stack. Not run here: this
+            // thread is no longer counted, and could be blocked by one with the others behind it.
+            if (StillStarved)
+                Capture(another: false);
+            else
+                GiveBackToPool();
+        }
+    }
+
+    private const string ThreadName = "Evariops.IO continuations";
+
+    /// <summary>Runs a batch, taken newest first, in the order it was handed over. How long it took; 0 if it was one continuation, that kept none waiting.</summary>
+    private static long Run(IPoolCarrier newest, int place, OwnThread self)
     {
         // Reversed in place. Every link stays non-null meanwhile: these carriers are still "in the stack" for Keep.
         IPoolCarrier first = s_bottom;
@@ -314,12 +467,13 @@ internal static class PoolContinuations
         }
 
         Interlocked.Add(ref Drained, count);
-        RunInOrder(first, place);
-        return count;
+        long since = Stopwatch.GetTimestamp();
+        RunInOrder(first, place, self);
+        return count > 1 ? Stopwatch.GetTimestamp() - since : 0;
     }
 
     /// <summary>Runs them one by one, those that follow left in the drainer's place meanwhile: another drainer takes them if this one is blocked.</summary>
-    private static void RunInOrder(IPoolCarrier first, int place)
+    private static void RunInOrder(IPoolCarrier first, int place, OwnThread self)
     {
         while (!ReferenceEquals(first, s_bottom))
         {
@@ -330,7 +484,9 @@ internal static class PoolContinuations
             // still in this processor's store buffer when the carrier was looked at, a hand-over could see it linked and
             // leave it here, and this thread see it empty: nobody ran the continuation.
             Interlocked.Exchange(ref first.NextCaptive, null);
+            Volatile.Write(ref s_progress, Stopwatch.GetTimestamp());
             first.Execute();
+            self.AfterCode();
             Serves();
             if (ReferenceEquals(next, s_bottom) || TakeRest(place) is not { } rest)
                 return;
@@ -364,10 +520,15 @@ internal static class PoolContinuations
             return true;
         if (latency != long.MaxValue && now < Volatile.Read(ref s_nextProbe))
             return false; // the last one started late: the next one leaves a little later
+        SendProbe(now);
+        return false;
+    }
+
+    private static void SendProbe(long now)
+    {
         Volatile.Write(ref s_nextProbe, now + s_probeTicks);
         if (Interlocked.CompareExchange(ref s_probeSent, now, 0) == 0)
             ThreadPoolHighPriority.Queue(s_probe);
-        return false;
     }
 
     private sealed class Probe : IThreadPoolWorkItem
@@ -377,8 +538,13 @@ internal static class PoolContinuations
             long sent = Volatile.Read(ref s_probeSent);
             if (sent == 0)
                 return;
-            Volatile.Write(ref s_probeLatency, Stopwatch.GetTimestamp() - sent);
-            Volatile.Write(ref s_probeSent, 0);
+            long now = Stopwatch.GetTimestamp();
+            Volatile.Write(ref s_probeLatency, now - sent);
+            // Late, it ran on a thread that the pool has just made, and that would run the next one at once before it takes
+            // one of the items that starve the pool: the drainer left on that answer, with everything still blocked
+            Volatile.Write(ref s_nextProbe, now + s_probeTicks);
+            Interlocked.Exchange(ref s_probeSent, 0); // a full fence, before it looks for a drainer that sleeps
+            Wake(); // the pool starts what it is given: the drainer looks how fast, and leaves
         }
     }
 }

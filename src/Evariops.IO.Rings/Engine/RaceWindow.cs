@@ -18,6 +18,8 @@ internal static class RaceWindow
     public const int PoolRingCreated = 12, UringCreating = 13; // failures injected while a pool is built
     public const int WakeTaken = 14;                            // a thread took the right to wake a sleeping ring, before it does
     public const int DrainerStarting = 18;                      // a drainer is about to start (failures injected)
+    public const int DrainerSleeping = 25;                      // a drainer said that it sleeps, and is about to look at what is kept once more
+    public const int DrainerWake = 26;                          // a thread took the right to wake the drainer that sleeps, before it does
     public const int WorkerStarting = 15;                       // a worker of the fallback engine is about to start (failures injected)
     public const int RingStarting = 16;                         // the pool is about to start a ring's thread (failures injected)
     public const int WriterStarting = 20;                       // a first writer has read its file's length, and is about to compare it with the data
