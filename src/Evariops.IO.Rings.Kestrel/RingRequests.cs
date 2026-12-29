@@ -67,8 +67,9 @@ internal sealed class RingRequests : IStartupFilter
     {
         SynchronizationContext? outer = SynchronizationContext.Current;
         // The features of HTTP/1 are what serves the connection: its requests all have the same
+        // That of its connection, which may live on another ring: this one then serves it as a guest, with a context of its own
         RingRequestContext requests = ring.Serving is { } serving && serving.Server == context.Features ? serving : Find(context) ?? ring.RequestContext;
-        SynchronizationContext.SetSynchronizationContext(requests);
+        SynchronizationContext.SetSynchronizationContext(ring.ContextFor(requests));
         Task? request = null;
         requests.Begin();
         try

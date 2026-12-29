@@ -28,19 +28,20 @@ internal enum RingWaiter : byte
 }
 
 /// <summary>
-/// One of Kestrel's connections, or one that a request makes (<see cref="RingDial"/>), on a code ring for life. The ring receives into its buffers for as long as the reader
+/// One of Kestrel's connections, or one that a request makes (<see cref="RingDial"/>), on a code ring: for life, unless that ring has more than it can serve
+/// while another sleeps (<see cref="MoveTo"/>). The ring receives into its buffers for as long as the reader
 /// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
 /// flushes when it is another (<see cref="RingOutput"/>).
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, IRingStream
+internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, IRingStream, IMovesBetweenRings
 {
     private static long s_lastId = DateTime.UtcNow.Ticks;
 
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
 
-    private readonly RingThread _ring;
+    private volatile RingThread _ring; // whoever sees another than before sees what was written before it (Leave for another ring)
     private readonly RingInput _input;
     private readonly RingOutput _output;
     private readonly Asks _asks;
@@ -78,8 +79,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         _ring = ring;
         Descriptor = descriptor;
         ServesOnRing = servesOnRing;
-        _input = new RingInput(this, ring, maxReadBufferSize);
-        _output = new RingOutput(this, ring, maxWriteBufferSize);
+        _input = new RingInput(this, maxReadBufferSize);
+        _output = new RingOutput(this, maxWriteBufferSize);
         _asks = new Asks(this);
         Transport = this;
         ConnectionClosed = _closed.Token;
@@ -101,7 +102,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     /// Where the code of its requests runs (<see cref="RingRequests"/>): made when it is first asked for, by whoever serves the
     /// connection then. One that a request made carries what that request waits for: its ring asks.
     /// </summary>
-    internal RingRequestContext Requests => _requests ??= _listener is null ? _ring.RequestContext : new RingRequestContext(_ring, ofConnection: true);
+    internal RingRequestContext Requests => _requests ??= _listener is null ? _ring.RequestContext : new RingRequestContext(_ring, ofConnection: true) { Connection = this };
 
     /// <summary>Who is about to wait for the connection, on this thread.</summary>
     internal RingWaiter Waiter =>
@@ -117,8 +118,11 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     public PipeWriter Output => _output;
 
-    /// <summary>Where it lives.</summary>
+    /// <summary>Where it lives: it may change between two reads (<see cref="MoveTo"/>).</summary>
     internal RingThread Ring => _ring;
+
+    /// <summary>Whether this thread is a ring that serves it in the place of its own.</summary>
+    internal bool IsServedByAnotherRing => _requests is { } requests && RingThread.Current is { } here && here.Serving == requests && here != _ring;
 
     /// <summary>Why it was cut, or failed; null, it was not.</summary>
     internal Exception? Reason => Volatile.Read(ref _reason);
@@ -171,6 +175,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         Cut = 8,
         Leave = 16,
         Send = 32,
+        Move = 64,
+        Arrive = 128,
     }
 
     /// <summary>One item for whatever is asked: posted by the first who asks, it does all that was asked when it runs.</summary>
@@ -181,6 +187,14 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         public override void Execute()
         {
             var asked = (Asked)Interlocked.Exchange(ref What, 0);
+            if (!connection._ring.IsCurrent)
+            {
+                connection.Ask(asked); // it lives on another ring since this was posted
+                return;
+            }
+
+            if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
+                connection.Start();
             if ((asked & Asked.Start) != 0)
                 connection.Start();
             if ((asked & Asked.Cut) != 0)
@@ -193,6 +207,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
                 connection.Receive();
             if ((asked & Asked.Leave) != 0)
                 connection.Leave();
+            else if ((asked & Asked.Move) != 0) // after all else, which may keep it here
+                connection.Move();
         }
     }
 
@@ -200,11 +216,14 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     {
         if (Interlocked.Or(ref _asks.What, (int)what) != 0)
             return;
-        if (!(wake ? _ring.TryPost(_asks) : _ring.TryPostWithoutWaking(_asks)) && what == Asked.Start)
+        if (wake ? _ring.TryPost(_asks) : _ring.TryPostWithoutWaking(_asks))
+            return;
+        // The ring stopped, and told the connections it knew. This one may have been on its way to it, whoever asks
+        if (((Asked)Volatile.Read(ref _asks.What) & (Asked.Start | Asked.Arrive)) != 0)
             Abandoned();
     }
 
-    /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it, whose alone it is still.</summary>
+    /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it or the ring it left, whose alone it is still.</summary>
     private void Abandoned()
     {
         _reason = new ConnectionAbortedException("The pool of rings was disposed.");
@@ -236,8 +255,60 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         _ = Stream;
         if (_ring.StreamsStopped)
             ((IRingStream)this).RingStopping();
-        else
+        else if (!_input.IsPaused) // it is asked again once the reader has caught up
             Receive();
+    }
+
+    // ---- Going to live on another ring --------------------------------------------------------------------
+    // The ring it leaves decides, on its own thread, once the kernel holds nothing of it there: whatever is under way keeps it, and it is given
+    // again if need be. Whoever still asks something of that ring is sent on to the next (Asks).
+
+    private RingThread? _moveTo; // from who asks for it until the ring answers
+    private bool _moving;        // the receive is being cancelled for that
+
+    public void MoveTo(RingThread ring)
+    {
+        if (_listener is not null && Interlocked.CompareExchange(ref _moveTo, ring, null) is null)
+            Ask(Asked.Move, wake: false);
+    }
+
+    private bool MayMove => _moveTo is { } to && to != _ring && !to.StreamsStopped && !_ring.StreamsStopped && !_ring.IsBlocked // code of it may be waiting there
+        && !_cut && !_noMore && !Volatile.Read(ref _shut) && !_sending && !_awaitsRoom && !_awaitsBytes && _receivesInto is null && _output.IsLeftToOthers;
+
+    private void Move()
+    {
+        if (_moving)
+            return;
+        if (!MayMove)
+        {
+            Volatile.Write(ref _moveTo, null);
+        }
+        else if (_receiving)
+        {
+            _moving = true;
+            _ring.Uring!.Cancel(Stream, StreamOp.Receive); // what comes until then is served here (Received)
+        }
+        else
+        {
+            LeaveForAnother();
+        }
+    }
+
+    private void LeaveForAnother()
+    {
+        RingThread from = _ring, to = _moveTo!;
+        from.RemoveStream(_stream);
+        _stream = -1;
+        _doubted = -1;
+        if (_requests is { } requests)
+            requests.Ring = to;
+        _listener!.Moved(from, to);
+        // Said before the other ring is named: what others ask of it from then on comes after, or with it
+        bool asked = Interlocked.Or(ref _asks.What, (int)Asked.Arrive) != 0;
+        Volatile.Write(ref _moveTo, null);
+        _ring = to;
+        if (!asked && !to.TryPost(_asks)) // otherwise it is on its way already, to this ring, which sends it on
+            Abandoned();
     }
 
     /// <summary>Any thread: the reader has caught up.</summary>
@@ -381,6 +452,18 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         {
             ReceivingOver(); // cut while the kernel held the receive
             return;
+        }
+
+        if (_moving)
+        {
+            _moving = false;
+            if ((result > 0 || result == -ECANCELED) && MayMove)
+            {
+                LeaveForAnother();
+                return;
+            }
+
+            Volatile.Write(ref _moveTo, null);
         }
 
         switch (-result)

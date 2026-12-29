@@ -92,6 +92,13 @@ internal static class Tuning
     /// </summary>
     public static readonly double StreamCreditMilliseconds = Read(nameof(StreamCreditMilliseconds), 10);
 
+    /// <summary>
+    /// The pieces of code a ring runs in a row, without sleeping and for several connections, before it gives one of them to a ring that sleeps
+    /// (RingThread.Balance); <see cref="int.MaxValue"/>: never. A count, not a time. With 64, connections that crowd one ring are served 10 % less in
+    /// their first second, for they take longer to spread, and nothing else changes.
+    /// </summary>
+    public static readonly int GiveAfterPieces = (int)Read(nameof(GiveAfterPieces), 16);
+
     /// <summary>Continuations handed over and not started for this long: the thread pool is stuck, in milliseconds.</summary>
     public static readonly double PoolStallMilliseconds = Read(nameof(PoolStallMilliseconds), 1);
 

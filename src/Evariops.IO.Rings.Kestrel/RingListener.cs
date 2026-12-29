@@ -77,6 +77,9 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     /// <summary>Any thread: a connection ended.</summary>
     public void Left(RingThread ring) => _loads.Remove(ring);
 
+    /// <summary>A connection went to live on another ring.</summary>
+    public void Moved(RingThread from, RingThread to) => _loads.Move(from, to);
+
     // ---- Accepting (the ring's thread) ----------------------------------------------------------------------
 
     private sealed class Request(RingListener listener, bool begin) : RingWorkItem

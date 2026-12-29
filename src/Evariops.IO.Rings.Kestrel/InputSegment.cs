@@ -61,12 +61,12 @@ internal class InputSegment : ReadOnlySequenceSegment<byte>
     public void Append(InputSegment? next) => Next = next;
 
     /// <summary>Its reader keeps it for longer: its bytes, without the <paramref name="read"/> first, move to a block of its own.</summary>
-    public void MoveToOwnBlock(int read, RingThread ring)
+    public void MoveToOwnBlock(int read)
     {
         ReadOnlySpan<byte> left = Memory.Span[read..];
         Block block = Block.Rent(left.Length);
         left.CopyTo(block.FreeSpan);
-        GiveBack(ring);
+        GiveBack();
         Set(block, left.Length, RunningIndex + read, isPiece: false);
     }
 
@@ -82,12 +82,12 @@ internal class InputSegment : ReadOnlySequenceSegment<byte>
         return true;
     }
 
-    private void GiveBack(RingThread ring)
+    private void GiveBack()
     {
         if (_buffers is { } buffers)
         {
             _buffers = null;
-            buffers.GiveBack(_buffer, ring.IsCurrent);
+            buffers.GiveBack(_buffer);
         }
         else if (_block is { } block)
         {
@@ -97,9 +97,9 @@ internal class InputSegment : ReadOnlySequenceSegment<byte>
     }
 
     /// <summary>Any thread: its bytes were read, their memory goes back.</summary>
-    public void Release(RingThread ring)
+    public void Release()
     {
-        GiveBack(ring);
+        GiveBack();
         Memory = default;
         Next = null;
         Below = null;

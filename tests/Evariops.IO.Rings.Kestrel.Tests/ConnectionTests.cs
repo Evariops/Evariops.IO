@@ -620,7 +620,7 @@ public class ConnectionTests
         for (int batch = 0; batch < Rounds / Batch; batch++)
         {
             for (int i = 0; i < Batch; i++)
-                inputs[i] = new RingInput(connection, ring, 1 << 20);
+                inputs[i] = new RingInput(connection, 1 << 20);
             round = -1;
             barrier.SignalAndWait();
             for (int i = 0; i < Batch; i++)

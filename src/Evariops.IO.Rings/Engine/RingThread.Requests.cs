@@ -33,6 +33,12 @@ internal sealed partial class RingThread
     /// <summary>Ring thread: the context of a request that is served here, when its connection is not known.</summary>
     internal RingRequestContext RequestContext => _requestContext ??= new RingRequestContext(this, ofConnection: false);
 
+    /// <summary>
+    /// Ring thread: the context a piece runs with here. Its connection's own names the ring to come back to, and to serve from inside a wait: that of
+    /// a connection which lives on another ring, or just left, would let a wait hold this one.
+    /// </summary>
+    internal RingRequestContext ContextFor(RingRequestContext? connection) => connection is not null && connection.Ring == this ? connection : RequestContext;
+
     /// <summary>Ring thread: the context of the connection whose code runs now, if known. That code may go on with the request of another.</summary>
     internal RingRequestContext? Serving => _serving;
 
@@ -98,11 +104,15 @@ internal sealed partial class RingThread
     /// </summary>
     private bool RunDue()
     {
+        if (_given is not null)
+            SeeToGiven(); // RingThread.Balance
         if (_dueCount == 0)
             return false;
         for (int count = _dueCount; count > 0 && _dueCount > 0; count--)
         {
             DueCode due = TakeDue();
+            if (TakesStreamCode && IsShortOfSleep(due) && Give(due))
+                continue;
             if (_dueCount > 0)
                 LookAheadOfCode();
             for (int follows = MostFollowing; ; follows--)
@@ -117,7 +127,7 @@ internal sealed partial class RingThread
                 _qualifiedHold = _blockedFor = 0;
                 OuterPiece outer = EnterCode(due.State);
                 _serving = due.Context;
-                SynchronizationContext.SetSynchronizationContext(due.Request ? due.Context ?? RequestContext : null);
+                SynchronizationContext.SetSynchronizationContext(due.Request ? ContextFor(due.Context) : null);
                 due.Run();
                 LeaveCode(outer);
                 if (_qualifiedHold + _blockedFor > 0)
@@ -278,6 +288,7 @@ internal sealed partial class RingThread
         Volatile.Write(ref _shared.Blocked, 1);
         Volatile.Write(ref _streamCodeAfter, long.MaxValue);
         Volatile.Write(ref _shared.HeldSince, 0); // the ring is not held
+        TakeBack(); // to the thread pool too, as all that comes due from here on (RunSoon)
         while (_dueCount > 0)
             RunOnPool(TakeDue());
         try

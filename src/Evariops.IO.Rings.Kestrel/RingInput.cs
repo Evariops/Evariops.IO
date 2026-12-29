@@ -14,7 +14,7 @@ namespace Evariops.IO.Rings.Kestrel;
 /// exchange, the reader takes the whole of it with another, and what it took is its own.
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed class RingInput(RingConnection connection, RingThread ring, long limit) : PipeReader, IValueTaskSource<ReadResult>, IThreadPoolWorkItem
+internal sealed class RingInput(RingConnection connection, long limit) : PipeReader, IValueTaskSource<ReadResult>, IThreadPoolWorkItem
 {
     /// <summary>In the place of the stack while the reader waits: whoever takes it out resumes the reader, once.</summary>
     private sealed class Wait(RingInput? input) : InputSegment
@@ -114,7 +114,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
             if (seen == s_closed)
             {
-                segment.Release(ring);
+                segment.Release();
                 return true;
             }
 
@@ -151,6 +151,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     /// <summary>Whoever took the reader's mark: the reader goes on, on the ring when it can.</summary>
     private void Resume()
     {
+        RingThread ring = connection.Ring;
         if (connection.ServesOnRing && _awaiter.MayRunOn(ring) && connection.Requests.Resumes(_waiter == RingWaiter.Request))
         {
             _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
@@ -339,7 +340,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
             else
             {
                 DoneWithBlock(segment);
-                segment.MoveToOwnBlock(segment == _head ? _headIndex : 0, ring);
+                segment.MoveToOwnBlock(segment == _head ? _headIndex : 0);
                 if (segment == _head)
                     _headIndex = 0;
                 kept = segment;
@@ -403,7 +404,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private void Release(InputSegment segment)
     {
         DoneWithBlock(segment);
-        segment.Release(ring);
+        segment.Release();
     }
 
     private void DoneWithBlock(InputSegment segment)
@@ -456,7 +457,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         for (InputSegment? segment = _head; segment is not null;)
         {
             InputSegment? next = segment.Following;
-            segment.Release(ring);
+            segment.Release();
             segment = next;
         }
 
@@ -464,7 +465,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
         while (unread is not (null or Wait))
         {
             InputSegment? below = unread.Below;
-            unread.Release(ring);
+            unread.Release();
             unread = below;
         }
 

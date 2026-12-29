@@ -21,6 +21,7 @@ internal sealed class ReceiveBuffers
     private const int LargeSize = 64 * 1024; // filled by several receives
     private const int SmallSize = 16 * 1024; // one receive each
 
+    private readonly RingThread _ring;
     private readonly unsafe io_uring_buf* _entries;
     private ushort _tail;
     private readonly int _size;
@@ -39,8 +40,9 @@ internal sealed class ReceiveBuffers
     private readonly int[] _read = new int[Entries];                      // the kernel is done with them, not all their readers
     private int _readCount;
 
-    private unsafe ReceiveBuffers(nint entries, bool incremental, int size)
+    private unsafe ReceiveBuffers(RingThread ring, nint entries, bool incremental, int size)
     {
+        _ring = ring;
         _entries = (io_uring_buf*)entries;
         Incremental = incremental;
         _size = size != 0 ? size : incremental ? LargeSize : SmallSize;
@@ -55,7 +57,7 @@ internal sealed class ReceiveBuffers
     public long Bytes => (long)Volatile.Read(ref _count) * _size;
 
     /// <summary>Ring thread: null when the kernel refuses (its sockets then receive into memory of their own). <paramref name="size"/>: that of a buffer, all of them lent at once; 0, the usual ones.</summary>
-    public static unsafe ReceiveBuffers? Create(UringEngine uring, out string? refusal, int size = 0)
+    public static unsafe ReceiveBuffers? Create(RingThread ring, UringEngine uring, out string? refusal, int size = 0)
     {
         refusal = null;
         // 256 entries of 16 bytes, on a page of their own: the kernel asks for one of its pages, of 16 or 64 KiB on some arm64 systems.
@@ -64,9 +66,9 @@ internal sealed class ReceiveBuffers
         nint entries = RawMemory.AlignedAlloc(page, page);
         NativeMemory.Clear((void*)entries, page);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: true))
-            return new ReceiveBuffers(entries, incremental: true, size);
+            return new ReceiveBuffers(ring, entries, incremental: true, size);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: false))
-            return new ReceiveBuffers(entries, incremental: false, size);
+            return new ReceiveBuffers(ring, entries, incremental: false, size);
         refusal = Linux.ErrorMessage(Marshal.GetLastPInvokeError());
         RawMemory.AlignedFree(entries);
         return null;
@@ -96,9 +98,9 @@ internal sealed class ReceiveBuffers
 
     /// <summary>Any thread: a piece of the buffer was read.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void GiveBack(int buffer, bool onRing)
+    public void GiveBack(int buffer)
     {
-        if (onRing)
+        if (_ring.IsCurrent) // not the connection's, which may live on another since it received this
             _back[buffer]++;
         else
             Interlocked.Increment(ref _backElsewhere[buffer]);
