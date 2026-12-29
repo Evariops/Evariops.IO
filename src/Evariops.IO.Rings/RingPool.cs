@@ -1177,7 +1177,8 @@ public sealed class RingPool : IAsyncDisposable
         }
     }
 
-    private int ScanSlotHint => RingThread.Current is { } ring && ring.Pool == this ? ring.Index : 0;
+    /// <summary>Where a ring looks first: code rings come after the service rings, and there may be more rings than slots.</summary>
+    private int ScanSlotHint => RingThread.Current is { } ring && ring.Pool == this ? ring.Index % _scanWindows.Length : 0;
 
     internal ScanWindow RentScanWindow(int chunks)
     {

@@ -1206,6 +1206,33 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(pool.GetStatistics().InlineOverruns > 0, "the ring was held and nobody counted it");
     }
 
+    // The windows of finished scans are kept in 32 places, a ring looking first at the one of its number. Code rings come after the
+    // service rings: from 17 rings on, one of them looked beyond the last place, once all of them were taken, and the process ended
+    [Theory]
+    [InlineData(20)]
+    [InlineData(40)]
+    public async Task Scans_left_on_every_ring_of_a_large_pool_give_their_windows_back(int rings)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = rings, Depth = 8, Buffers = 0 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        int open = 0;
+        var all = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await pool.ForEachRing(async _ =>
+        {
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ =>
+            {
+                await foreach (IoBlock block in file.ScanAsync())
+                {
+                    if (Interlocked.Increment(ref open) == rings * 4)
+                        all.SetResult();
+                    await all.Task; // every scan has its window, more of them than there are places
+                    break;
+                }
+            }));
+        }).WaitAsync(Eventually.Guard);
+        Assert.Equal(rings * 4, open);
+    }
+
     [Fact]
     public async Task Many_concurrent_scans_and_streams_share_the_pool()
     {
