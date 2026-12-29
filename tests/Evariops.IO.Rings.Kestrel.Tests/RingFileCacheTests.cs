@@ -3,6 +3,7 @@ using System.Text;
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
 /// <summary>What it gives is what the disk has, whatever happened to the file (<see cref="RingFileCache"/>).</summary>
+[Collection("Alone")] // they keep processors busy: beside them, the tests of requests that block failed once in seven runs of the suite, on four
 public sealed class RingFileCacheTests : IDisposable
 {
     private readonly string _directory = Directory.CreateTempSubdirectory("ring-file-cache-").FullName;
@@ -123,12 +124,14 @@ public sealed class RingFileCacheTests : IDisposable
         await Settle();
         var cache = new RingFileCache(capacity: 30 * Size);
         using var over = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-        Task replacing = Task.Run(() =>
+        // Threads of their own: the pool's are needed elsewhere
+        static Task Apart(Action code) => Task.Factory.StartNew(code, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        Task replacing = Apart(() =>
         {
             for (byte value = 100; !over.IsCancellationRequested; value = (byte)(value == 200 ? 100 : value + 1))
                 File.Move(NewFile("next", [.. Enumerable.Repeat(value, Size)]), paths[0], overwrite: true);
         });
-        await Task.WhenAll(Enumerable.Range(0, 4).Select(t => Task.Run(() =>
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(t => Apart(() =>
         {
             for (int i = t; !over.IsCancellationRequested; i = (i + 1) % Files)
             {
