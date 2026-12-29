@@ -22,6 +22,22 @@ public class HeldRingTests
     [RingsFact]
     public async Task Code_that_blocks_is_served_by_the_thread_pool_after_its_first_time()
     {
+        // One that blocks and one that serves the other connection. The pool has as many as the machine has processors, and makes one more only
+        // after a while: by itself, on two processors, this test failed each time
+        ThreadPool.GetMinThreads(out int workers, out int others);
+        ThreadPool.SetMinThreads(Math.Max(workers, 4), others);
+        try
+        {
+            await ServeBesideCodeThatBlocks();
+        }
+        finally
+        {
+            ThreadPool.SetMinThreads(workers, others);
+        }
+    }
+
+    private static async Task ServeBesideCodeThatBlocks()
+    {
         await using Served server = await Start(async context =>
         {
             if (context.Request.Path == "/block")
