@@ -229,34 +229,46 @@ internal sealed partial class RingThread
         }
         catch (Exception e)
         {
-            string state = DebugState;
-            try
-            {
-                RingEvents.Log.RingFailed(Pool.Id, Index, state, e); // to a listener of the process; maybe lost outside it
-            }
-            catch (Exception)
-            {
-                // a listener that throws must not replace the exception that stops the process
-            }
-
-            throw new InvalidOperationException($"An exception escaped the thread of Evariops.IO.Rings, pool {Pool.Id}, {state}.", e);
+            throw Failed(e);
         }
         finally
         {
-            DropAlarms(); // a ring that stopped runs none
-            LeaveProcessors(); // RingThread.Placement
-            _attendant?.End(); // RingThread.Requests
-            _engine.Dispose();
-            if (_engine.SlabReleasable)
-                ReceiveBuffers?.Free(); // otherwise the kernel may still read it
-            if (_engine.SlabReleasable && OrphanLentBuffers())
-                _engine.FreeSlab(); // otherwise the last lease given back frees it
-            if (_threadHandle != 0)
-                CloseHandle(_threadHandle);
-            _threadHandle = 0;
-            t_current = null;
-            _exited.TrySetResult();
+            Ended();
         }
+    }
+
+    /// <summary>What ends the process, once the listeners know which ring it was and in what state.</summary>
+    private InvalidOperationException Failed(Exception e)
+    {
+        string state = DebugState;
+        try
+        {
+            RingEvents.Log.RingFailed(Pool.Id, Index, state, e); // to a listener of the process; maybe lost outside it
+        }
+        catch (Exception)
+        {
+            // a listener that throws must not replace the exception that stops the process
+        }
+
+        return new InvalidOperationException($"An exception escaped the thread of Evariops.IO.Rings, pool {Pool.Id}, {state}.", e);
+    }
+
+    /// <summary>The thread's last act: what the ring held goes back.</summary>
+    private void Ended()
+    {
+        DropAlarms(); // a ring that stopped runs none
+        LeaveProcessors(); // RingThread.Placement
+        _attendant?.End(); // RingThread.Requests
+        _engine.Dispose();
+        if (_engine.SlabReleasable)
+            ReceiveBuffers?.Free(); // otherwise the kernel may still read it
+        if (_engine.SlabReleasable && OrphanLentBuffers())
+            _engine.FreeSlab(); // otherwise the last lease given back frees it
+        if (_threadHandle != 0)
+            CloseHandle(_threadHandle);
+        _threadHandle = 0;
+        t_current = null;
+        _exited.TrySetResult();
     }
 
     // Platform calls live in their own methods: the JIT binds a [SuppressGCTransition] import when it compiles the
