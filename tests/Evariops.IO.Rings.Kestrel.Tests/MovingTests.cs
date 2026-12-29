@@ -14,7 +14,10 @@ public sealed class MovingTests
     private static RingThread RingOf(Served server, int connection) => ((RingConnection)server.Connections[connection]).Ring;
 
     /// <summary>Connections, in the order the server has them, that have each been served once.</summary>
-    private static async Task<Socket[]> Connect(Served server, int count)
+    private static Task<Socket[]> Connect(Served server, int count) => Connect(server, 0, count);
+
+    /// <summary>The same, beside those the server had.</summary>
+    private static async Task<Socket[]> Connect(Served server, int before, int count)
     {
         var clients = new Socket[count];
         for (int i = 0; i < count; i++)
@@ -24,7 +27,7 @@ public sealed class MovingTests
             await clients[i].Answer();
         }
 
-        Assert.Equal(count, server.Connections.Length);
+        Assert.Equal(before + count, server.Connections.Length);
         return clients;
     }
 
@@ -74,6 +77,49 @@ public sealed class MovingTests
         finally
         {
             Array.ForEach(clients, c => c.Dispose());
+        }
+    }
+
+    // Two that take turns: as one is given, the other is with its client, and the ring has nothing else to do. It took the connection back at once,
+    // before the one it had woken could look, and gave it again at the same point of the same requests: 16,000 times in 30 seconds, in vain
+    [RingsFact]
+    public async Task What_a_ring_gives_while_it_has_nothing_else_to_do_is_taken()
+    {
+        if (Environment.ProcessorCount < 4)
+            return; // the clients leave no processor to a second ring
+        await using Served server = await Start(context =>
+        {
+            Compute(100);
+            return context.Response.WriteAsync("done");
+        });
+        for (int round = 0; round < 5; round++)
+        {
+            Socket[] clients = await Connect(server, server.Connections.Length, Rings * 2);
+            try
+            {
+                int last = server.Connections.Length - clients.Length;
+                RingThread crowded = RingOf(server, last);
+                int[] busy = [.. Enumerable.Range(0, clients.Length).Where(i => RingOf(server, last + i) == crowded)];
+                Assert.True(busy.Length >= 2);
+                busy = busy[..2];
+                long given = crowded.Given;
+                bool Apart() => RingOf(server, last + busy[0]) != RingOf(server, last + busy[1]);
+                long end = Environment.TickCount64 + (long)Served.Guard.TotalMilliseconds;
+                await Task.WhenAll(busy.Select(i => Task.Run(async () =>
+                {
+                    while (!Apart() && Environment.TickCount64 < end)
+                    {
+                        await clients[i].Get();
+                        await clients[i].Answer();
+                    }
+                })));
+                Assert.True(Apart(), $"Still together.\n{server.Pool.DebugState}");
+                Assert.InRange(crowded.Given - given, 1, 100); // once is enough, unless a send keeps the connection there at that moment
+            }
+            finally
+            {
+                Array.ForEach(clients, c => c.Dispose());
+            }
         }
     }
 

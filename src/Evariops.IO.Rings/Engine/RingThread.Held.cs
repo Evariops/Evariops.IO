@@ -27,13 +27,16 @@ internal sealed partial class RingThread
     private static readonly long s_faultyTicks = Tuning.Ticks(Tuning.FaultyHoldMilliseconds);               // an overrun marks its async method faulty (NoteOverrun)
     private static readonly long s_forgivenTicks = Tuning.Ticks(Tuning.ForgivenCollectionMilliseconds);     // an overrun that met a collection is forgiven below it (NoteOverrun)
 
+    private long _lastStamp;          // ring thread: when the last piece returned, in whichever turn...
+    private long _stampedTurn = long.MinValue / 2; // ... this one
+    private long _wokeAt;             // ring thread: when it last woke, until its next turn
     private long _codeStamp;          // ring thread: when the last piece of this turn returned (0: none yet): the next one starts there
     private long _pieceStart;         // ring thread: when the piece running now started (moved by the library's own slow work, ExcludeFromCode)
     internal long Holds;              // ring thread: pieces of ring code that held this ring longer than s_holdTicks (collections excluded)
     internal long HeldTicks;          // ring thread: the time they held it
     private long _waitUsedUp;         // ring thread, Linux: its wait for a processor (ns) that excused a hold already
-    private TimeSpan _pausedAtRegulate; // ring thread: the collector's total pause time at the last regulation (a few turns ago at most)
-    private TimeSpan _compiledAtRegulate; // ring thread: the time this thread spent compiling, at the last regulation
+    private TimeSpan _pausedAtRegulate; // ring thread: the collector's total pause time, 10 ms ago at most while the ring works
+    private TimeSpan _compiledAtRegulate; // ring thread: the time this thread spent compiling, by then
 
     // ---- What a hold that the clock sees is not: the qualification of an overrun or a hold ----
     // The clock sees how long a piece of code held the ring, not whether the code ran all that time. Three things stop it
@@ -78,10 +81,12 @@ internal sealed partial class RingThread
         return NanosecondsToTicks(now - at);
     }
 
+    private int _schedstat = -1; // Linux: the counters of this thread, open for as long as it lives: read a hundred times a second
+
     /// <summary>Ring thread, Linux: the time it has waited for a processor so far (-1: unknown), kept for whoever looks at this ring.</summary>
     private long SampleWait(out long slices)
     {
-        long waited = Linux.RunDelayNanoseconds(_tid, out long ran, out slices);
+        long waited = _schedstat >= 0 ? Linux.RunDelayNanosecondsOf(_schedstat, out long ran, out slices) : Linux.RunDelayNanoseconds(_tid, out ran, out slices);
         Volatile.Write(ref _shared.WaitedAtSample, waited);
         Volatile.Write(ref _shared.RanAtSample, ran);
         Volatile.Write(ref _shared.SampledAt, Stopwatch.GetTimestamp());
@@ -177,7 +182,8 @@ internal sealed partial class RingThread
         if (!_codeRing || _pieces != 0)
             return;
         long now = Stopwatch.GetTimestamp();
-        _codeStamp = now;
+        _codeStamp = _lastStamp = now;
+        _stampedTurn = Turns;
         Volatile.Write(ref _shared.HeldSince, 0);
         if (now - _pieceStart > s_holdTicks)
             NoteHold(_pieceStart, now);

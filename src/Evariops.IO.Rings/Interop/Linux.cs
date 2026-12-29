@@ -244,9 +244,13 @@ internal static class Linux
         }
     }
 
-    /// <summary><paramref name="arg"/>: the address of an io_uring_getevents_arg (IORING_ENTER_EXT_ARG), or 0.</summary>
+    /// <summary>
+    /// What it took, or -errno. <paramref name="arg"/>: the address of an io_uring_getevents_arg (IORING_ENTER_EXT_ARG), or 0. The error is read only
+    /// when there is one, right after the call: with SetLastError, clearing it before and saving it after took a seventh of the time of a ring
+    /// that wakes for one request.
+    /// </summary>
     public static int io_uring_enter(int fd, uint toSubmit, uint minComplete, uint flags, nint arg, nuint argSize) =>
-        (int)syscall(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, arg, (long)argSize);
+        (int)SyscallIgnoringErrno(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, arg, (long)argSize) is var result and >= 0 ? result : -Marshal.GetLastSystemError();
 
     /// <summary>An io_uring_register call whose argument is an array of <paramref name="args"/>.Length entries (none: a null argument).</summary>
     public static int io_uring_register<T>(int fd, uint opcode, Span<T> args) where T : unmanaged
@@ -272,7 +276,7 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     private static extern long syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
-    // The same entry points for the calls whose errno nobody reads (futex, a wake-up written to an eventfd): without
+    // The same entry points for the calls whose errno nobody reads (futex, a wake-up written to an eventfd), or only when they fail: without
     // SetLastError the stub does not clear errno before the call nor save it after.
     [DllImport(Libc, EntryPoint = "syscall")]
     private static extern long SyscallIgnoringErrno(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -587,7 +591,22 @@ internal static class Linux
     {
         ran = slices = -1;
         Span<byte> text = stackalloc byte[96];
-        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/schedstat\0"u8, text)];
+        return ParseRunDelay(text[..ReadOfThread(tid, "/schedstat\0"u8, text)], out ran, out slices);
+    }
+
+    /// <summary>The same, of the thread that opened <paramref name="schedstat"/> (<see cref="OpenSchedstat"/>): one system call, and not three.</summary>
+    public static unsafe long RunDelayNanosecondsOf(int schedstat, out long ran, out long slices)
+    {
+        byte* text = stackalloc byte[96];
+        return ParseRunDelay(new ReadOnlySpan<byte>(text, (int)Math.Max(0, pread(schedstat, (nint)text, 96, 0))), out ran, out slices);
+    }
+
+    /// <summary>The counters of the calling thread, to be read again and again; negative when there are none.</summary>
+    public static int OpenSchedstat() => open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC, 0);
+
+    private static long ParseRunDelay(ReadOnlySpan<byte> fields, out long ran, out long slices)
+    {
+        ran = slices = -1;
         if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long run, out int parsed) || fields.Length <= parsed + 1)
             return -1;
         fields = fields[(parsed + 1)..];

@@ -34,6 +34,10 @@ receives next arrives there, and its data with it. When every ring has its share
 - **One connection alone never moves**: it would keep any ring as busy.
 - What is under way keeps the connection where it is (a send, a reader that is behind): it is given again if need be.
 - A ring whose code goes to the thread pool ([below](#where-a-request-runs)) neither gives nor takes: it does not lack time.
+- **It costs the same with four rings and with a hundred.** A ring that wakes, serves and sleeps touches nothing but its own memory. Only one that
+  is short of sleep looks at the others, once for 16 pieces of code.
+- **What is given is taken.** The ring that is called looks before it runs anything else, and the one that gave sleeps meanwhile if it has nothing
+  else to do. Should the first not be able to take it, it calls the next, the giver among them.
 
 Eight connections of one ring, whose requests each compute for 100 µs, against the same without the rule:
 

@@ -205,12 +205,12 @@ internal sealed partial class UringEngine : RingEngine
         transient = false;
         // The two other calls, on no ring: EBADF when they are allowed. A profile that lets only the first one through (three
         // names to add by hand) built rings that failed on their thread, which ended the process.
-        return Forbidden(io_uring_enter(-1, 0, 0, 0, 0, 0)) || Forbidden(io_uring_register(-1, 0, Span<int>.Empty))
+        return Forbidden(-io_uring_enter(-1, 0, 0, 0, 0, 0)) || (io_uring_register(-1, 0, Span<int>.Empty) < 0 && Forbidden(Marshal.GetLastPInvokeError()))
             ? "a seccomp profile allows io_uring_setup but not io_uring_enter and io_uring_register: allow the three"
             : null;
     }
 
-    private static bool Forbidden(int result) => result < 0 && Marshal.GetLastPInvokeError() is EPERM or EACCES or ENOSYS;
+    private static bool Forbidden(int errno) => errno is EPERM or EACCES or ENOSYS;
 
     /// <summary>Which of the usual suspects disables io_uring: the sysctl, or (when it allows it) a seccomp profile.</summary>
     private static string DisabledBy()
@@ -644,8 +644,7 @@ internal sealed partial class UringEngine : RingEngine
     {
         Volatile.Write(ref *_sqTail, _sqLocalTail); // release: the kernel reads the entries only after it sees the tail
         KernelCalls++;
-        int r = io_uring_enter(_enterFd, toSubmit, minComplete, flags | _enterFlags, arg, argSize);
-        return r >= 0 ? r : -Marshal.GetLastPInvokeError();
+        return io_uring_enter(_enterFd, toSubmit, minComplete, flags | _enterFlags, arg, argSize);
     }
 
     private unsafe void Submitted(int r)
