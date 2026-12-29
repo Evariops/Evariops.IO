@@ -32,6 +32,27 @@ public sealed class RingWriterTests : IAsyncLifetime
         return path;
     }
 
+    // A small new file was extended by 64 MiB before its only write, then cut: 40 to 60 us of the 450 it takes
+    [LinuxFact]
+    public async Task A_file_is_not_extended_ahead_of_its_last_write()
+    {
+        foreach ((int length, bool ahead) in new[] { (5_000, false), (3 << 20, true) })
+        {
+            string path = NewPath();
+            byte[] content = Content(length);
+            using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, pool: _pool))
+            {
+                await using RingWriter writer = file.CreateWriter();
+                await writer.WriteAsync(content);
+                await writer.CompleteAsync(flushToDisk: true);
+                Assert.Equal(ahead, writer.ExtendsAhead);
+                Assert.Equal(length, file.Length);
+            }
+
+            Assert.Equal(content, File.ReadAllBytes(path));
+        }
+    }
+
     // The first of two writers to complete cut the file at its own end, or at the length the file had when it started: what
     // the other one had written beyond was lost (2 MiB left of 132), and both completions succeeded.
     [Theory]
