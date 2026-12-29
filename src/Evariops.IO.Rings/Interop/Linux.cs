@@ -313,6 +313,7 @@ internal static class Linux
     public const int EPERM = 1;
     public const int ENOENT = 2;
     public const int EINTR = 4;
+    public const int EIO = 5;
     public const int EAGAIN = 11;
     public const int ENOMEM = 12;
     public const int EACCES = 13;
@@ -320,6 +321,7 @@ internal static class Linux
     public const int EINVAL = 22;
     public const int ENFILE = 23;
     public const int EMFILE = 24;
+    public const int ENOSPC = 28;
     public const int EPIPE = 32;
     public const int ENOSYS = 38;
     public const int ENODATA = 61;
@@ -334,6 +336,7 @@ internal static class Linux
     public const int ECONNREFUSED = 111;
     public const int EHOSTUNREACH = 113;
     public const int EALREADY = 114;
+    public const int EDQUOT = 122;
     public const int ECANCELED = 125;
 
     /// <summary>

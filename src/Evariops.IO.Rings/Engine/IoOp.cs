@@ -270,7 +270,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public Exception ToException() =>
         Canceled ? new OperationCanceledException(CancellationToken)
         : Result == StatusPoolDisposed ? new ObjectDisposedException(nameof(RingPool), "The pool was disposed before the operation completed.")
-        : new IoRingException(Result, Offset);
+        : new IoRingException(Result, Offset, lost: (Kind == OpKind.Flush || WriteThrough) && File?.LostStatus == Result);
 
     /// <summary>Clears the operation before it goes back to a pool.</summary>
     public void Reset()

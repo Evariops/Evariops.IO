@@ -477,6 +477,72 @@ public sealed class EngineTests : IAsyncLifetime
         await pool.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
     }
 
+    // Linux tells a flush once that the page cache lost writes. On a disk with 24 MiB left, 64 MiB were written, the first two flushes
+    // failed, the third succeeded: whoever tried a commit again was told that it was durable
+    [LinuxTheory]
+    [InlineData(OpKind.Flush, false, true, Interop.Linux.ENOSPC, true)]
+    [InlineData(OpKind.Flush, false, false, Interop.Linux.EIO, true)]
+    [InlineData(OpKind.Write, true, true, Interop.Linux.EIO, true)] // it flushes its own range, and hears of the others'
+    [InlineData(OpKind.Write, true, false, Interop.Linux.EIO, false)] // nothing in the page cache: its own bytes, its own error
+    [InlineData(OpKind.Write, false, true, Interop.Linux.ENOSPC, false)]
+    [InlineData(OpKind.Flush, false, true, Interop.Linux.ENOMEM, false)] // it never began
+    [InlineData(OpKind.Flush, false, true, Interop.Linux.ECANCELED, false)]
+    public async Task What_makes_a_file_durable_fails_for_good_once_it_has_failed(object kind, bool writeThrough, bool buffered, int errno, bool forGood)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        string path = Path.Combine(_dir, Guid.NewGuid().ToString("N"));
+        using RingMemory memory = RingMemory.Allocate(4096);
+        using RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, buffered: buffered, pool: pool);
+        Assert.Equal(4096, await file.WriteAsync(0, memory.Memory));
+        await file.FlushAsync();
+        file.NoteFailure((OpKind)kind, writeThrough, Interop.Linux.StatusFromErrno(errno));
+
+        for (int i = 0; i < 3; i++)
+        {
+            Exception? flushed = await Record.ExceptionAsync(() => file.FlushAsync().AsTask());
+            Exception? through = await Record.ExceptionAsync(() => file.WriteAsync(0, memory.Memory, writeThrough: true).AsTask());
+            Exception? shared = await Record.ExceptionAsync(() => Task.WhenAll(Enumerable.Range(0, 8).Select(_ => file.FlushAsync().AsTask())));
+            foreach (Exception? said in new[] { flushed, through, shared })
+            {
+                if (!forGood)
+                {
+                    Assert.Null(said);
+                    continue;
+                }
+
+                Assert.Equal(Interop.Linux.StatusFromErrno(errno), Assert.IsType<IoRingException>(said).HResult);
+                Assert.Contains("Open the file again", said.Message, StringComparison.Ordinal);
+            }
+        }
+
+        // What promises nothing goes on, and so does the file once it is opened again
+        Assert.Equal(4096, await file.WriteAsync(4096, memory.Memory));
+        Assert.Equal(4096, await file.ReadAsync(4096, memory.Memory));
+        using RingFile again = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, buffered: buffered, pool: pool);
+        await again.FlushAsync();
+        await again.WriteAsync(0, memory.Memory, writeThrough: true);
+    }
+
+    [LinuxTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_flush_that_the_system_fails_is_remembered(bool ringCode)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open("/dev/full", access: FileAccess.Write, buffered: true, pool: pool); // it cannot be flushed
+        async ValueTask Flush()
+        {
+            for (int i = 0; i < 20; i++) // on a ring, the last ones are direct calls
+            {
+                var refused = await Assert.ThrowsAsync<IoRingException>(() => file.FlushAsync().AsTask());
+                Assert.Equal(Interop.Linux.StatusFromErrno(Interop.Linux.EINVAL), refused.HResult);
+                Assert.Equal(refused.HResult, file.LostStatus);
+            }
+        }
+
+        await (ringCode ? pool.Run(Flush) : Flush().AsTask()).WaitAsync(Eventually.Guard);
+    }
+
     [Fact]
     public async Task Flushes_are_not_shared_when_switched_off_or_cancellable()
     {

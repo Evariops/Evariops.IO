@@ -100,6 +100,12 @@ object once the file is used a lot: writes through a single one serialize in the
 - `RingWriter.CompleteAsync(flushToDisk: true)` makes the output durable; without it, the data reaches the device
   but not necessarily its stable storage. A writer that failed to write stays failed: each later call throws the same
   error. `GetSpan(sizeHint)` gives at least `sizeHint` bytes or throws.
+- **A flush that fails is final.** Writes that had completed may be lost, and the system says so only once: tried again, the flush
+  succeeds and the data is not there. Every later flush and write-through write of that `RingFile` fails with the same error. Open the
+  file again, and write again what you wrote since the last flush that succeeded. A write-through write of a file opened with
+  `buffered: true` that fails for want of space or for an error of the device counts as such a flush.
+- One case is left: of two flushes, or a flush and a write-through write, that run at the same time, the system tells only one of the
+  loss. The other may succeed. Do not take a commit for durable before those issued before it are.
 
 ### Durable writes on Linux
 
@@ -464,13 +470,13 @@ The event source `Evariops-IO-Rings` (collect it with `dotnet-trace collect --pr
 | `OrdinaryCodeHeld` | Warning | A service ring was held for 25 ms or more: while it lasts (another ring sees it) and when the code returns. What held it: your code resumed on the ring (`ResumeMode.Ring`), named both times, with a hint when it issued operations on the ring it holds (a synchronous wait for one of them never ends); a direct call of the ring (a device that does not answer); or no code of yours (the library's own work). |
 | `OrdinaryCodeOverran` | Informational | Every overrun of your code on a ring (more than 400 µs), with its method and length: what `ordinary_code.overruns` counts, named. Nothing is written without a listener at that level. |
 | `MemoryRegistrationRefused` | Warning | The first registration of memory a pool's rings could not make, and why, in terms an operator can act on. |
+| `ReceiveBuffersRefused` | Warning | The kernel refused the buffers that the connections of a ring share, and why. [Kestrel's connections](kestrel.md) then receive into memory of their own, 64 KiB each. Once per ring. |
 | `RingFailed` | Critical | An exception escaped a ring's thread: the process ends (see [Ring code](#ring-code)). |
 
 Without a listener (dotnet-counters, OpenTelemetry, an `EventListener`), none of this is seen: the library has no
 other channel, and an application can only watch, since nothing repairs a held ring. A test assembly can write the
 events to its output with a few lines:
 
-| `ReceiveBuffersRefused` | Warning | The kernel refused the buffers that the connections of a ring share, and why. [Kestrel's connections](kestrel.md) then receive into memory of their own, 64 KiB each. Once per ring. |
 ```csharp
 sealed class RingEventsToOutput : EventListener
 {

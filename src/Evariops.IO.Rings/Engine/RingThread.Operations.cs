@@ -107,6 +107,8 @@ internal sealed partial class RingThread
             _cancelsWanted--;
         }
 
+        if (status < 0 && op.Kind is not (OpKind.Read or OpKind.ReadScatter))
+            op.File!.NoteFailure(op.Kind, op.WriteThrough, status); // before anybody hears of it
         if (op.FlushLeader)
             FlushLeaderDone(op, status);
         op.Complete(status, bytes);
@@ -248,6 +250,12 @@ internal sealed partial class RingThread
         if (_abandoned) // code that lives on this ring and goes on issuing operations kept a stopped pool alive
         {
             Finish(op, IoOp.StatusPoolDisposed, 0);
+            return Outcome.Started;
+        }
+
+        if ((op.Kind == OpKind.Flush || op.WriteThrough) && op.File!.LostStatus is < 0 and int lost)
+        {
+            Finish(op, lost, 0); // the system would say that all is well (RingFile.NoteFailure)
             return Outcome.Started;
         }
 
