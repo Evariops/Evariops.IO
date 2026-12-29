@@ -338,7 +338,16 @@ public class HttpCallTests
             await gateway.OnRing();
         }
 
-        await Until(() => gateway.Made == 0, "The connections stay on the ring once their server closed them");
+        // On a slow machine the thread pool may have served the last call, over a connection apart: that of the ring then waits, open, for
+        // the ring's next call, which closes it
+        long start = Stopwatch.GetTimestamp();
+        while (gateway.Made > 0)
+        {
+            Assert.True(Stopwatch.GetElapsedTime(start) < Guard, "The connections stay on the ring once their server closed them");
+            await Task.Delay(5);
+            await gateway.OnRing();
+            await gateway.Ask("/last");
+        }
     }
 
     // HttpClient gives a call up by closing its connection from another thread, under the read that waits
