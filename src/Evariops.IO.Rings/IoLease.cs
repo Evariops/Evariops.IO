@@ -124,10 +124,25 @@ public sealed class RingMemory : MemoryManager<byte>
     }
 
     /// <inheritdoc/>
-    public override Span<byte> GetSpan() => RawMemory.Span(_address, _length);
+    public override Span<byte> GetSpan() => RawMemory.Span(Address, _length);
 
     /// <inheritdoc/>
-    public override MemoryHandle Pin(int elementIndex = 0) => RawMemory.Pin(_address + elementIndex);
+    public override MemoryHandle Pin(int elementIndex = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)elementIndex, (uint)_length, nameof(elementIndex));
+        return RawMemory.Pin(Address + elementIndex);
+    }
+
+    // Once it is freed: an exception, where an access at address 0 or a little beyond stopped the process
+    private nint Address
+    {
+        get
+        {
+            nint address = Volatile.Read(ref _address);
+            ObjectDisposedException.ThrowIf(address == 0, this);
+            return address;
+        }
+    }
 
     /// <inheritdoc/>
     public override void Unpin()
@@ -150,10 +165,10 @@ public sealed class RingMemory : MemoryManager<byte>
             }
         }
 
-        if (_address != 0)
+        nint address = Interlocked.Exchange(ref _address, 0); // once, whoever else disposes it now
+        if (address != 0)
         {
-            RawMemory.AlignedFree(_address);
-            _address = 0;
+            RawMemory.AlignedFree(address);
             Interlocked.Add(ref s_liveBytes, -_length);
         }
     }

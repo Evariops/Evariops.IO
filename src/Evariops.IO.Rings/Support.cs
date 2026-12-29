@@ -26,12 +26,17 @@ public sealed class RingOverloadedException : IOException
 public sealed class IoRingException : IOException
 {
     /// <summary>Creates the exception for an operation at <paramref name="offset"/> that failed with <paramref name="hresult"/>.</summary>
-    internal IoRingException(int hresult, long offset)
-        : base(Describe(hresult, offset))
+    /// <param name="hresult">The error.</param>
+    /// <param name="offset">Where, or -1.</param>
+    /// <param name="lost">Whether the file may have lost writes that had completed, and makes nothing durable any more (<see cref="RingFile.FlushAsync(CancellationToken)"/>).</param>
+    internal IoRingException(int hresult, long offset, bool lost = false)
+        : base(Describe(hresult, offset) + (lost ? LostWrites : ""))
     {
         HResult = hresult;
         Offset = offset;
     }
+
+    private const string LostWrites = " What was written to this file since its last flush that succeeded may be lost, and the system says so only once: nothing makes this RingFile durable any more. Open the file again and write that data again.";
 
     /// <summary>File offset of the failed operation, or -1 for ring-level failures.</summary>
     public long Offset { get; }

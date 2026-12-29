@@ -18,8 +18,9 @@ namespace Evariops.IO.Rings.Analyzers;
 /// <remarks>
 /// The rules follow the operations of Evariops.IO.Rings itself: a call into the library, possibly wrapped
 /// (<c>AsTask</c>, <c>ConfigureAwait</c>, <c>Task.WhenAll</c>) or kept in a local variable, and a <c>RingTask</c>,
-/// whatever method returned it. They do not follow the consumer's other methods. Reading the result of a task that the method has awaited or tested for
-/// completion is not a blocking wait, and is not reported.
+/// whatever method returned it. They do not follow the consumer's other methods. Reading the result of a task that the
+/// method has awaited or tested for completion, or in the continuation given to that task, is not a blocking wait, and is
+/// not reported.
 /// </remarks>
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
@@ -75,6 +76,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
             INamedTypeSymbol? ringStream = start.Compilation.GetTypeByMetadataName("Evariops.IO.Rings.RingStream");
             start.RegisterOperationAction(operation => AnalyzeInvocation(operation, ringStream), OperationKind.Invocation);
             start.RegisterOperationAction(AnalyzeResult, OperationKind.PropertyReference);
+            start.RegisterOperationAction(AnalyzeLock, OperationKind.Lock);
             if (ringStream is not null)
                 start.RegisterOperationAction(operation => AnalyzeUsing(operation, ringStream), OperationKind.Using, OperationKind.UsingDeclaration);
         });
@@ -133,6 +135,13 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
     // EVA1003: a blocking call in code that lives on a ring
     // =============================================================================================
 
+    private static void AnalyzeLock(OperationAnalysisContext context)
+    {
+        var statement = (ILockOperation)context.Operation;
+        if (InRingCode(statement, context.CancellationToken))
+            context.ReportDiagnostic(Diagnostic.Create(s_blockingRingCode, statement.LockedValue.Syntax.GetLocation(), "lock"));
+    }
+
     /// <summary>Calls that block the calling thread: a sleep, a wait, a synchronous system call of the BCL.</summary>
     private static bool BlocksTheThread(IInvocationOperation invocation, CancellationToken cancellationToken)
     {
@@ -142,13 +151,18 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         string? ns = type.ContainingNamespace?.ToDisplayString();
         switch (ns)
         {
+            case "System.Threading" when OnlyTries(invocation):
+                return false;
             case "System.Threading":
                 return type.Name switch
                 {
                     "Thread" => name is "Sleep" or "Join",
                     "WaitHandle" or "EventWaitHandle" or "ManualResetEvent" or "AutoResetEvent" or "Mutex" or "Semaphore" => name is "WaitOne" or "WaitAll" or "WaitAny" or "SignalAndWait",
                     "ManualResetEventSlim" or "SemaphoreSlim" or "CountdownEvent" => name == "Wait",
-                    "Monitor" => name is "Enter" or "Wait" || (name == "TryEnter" && method.Parameters.Any(p => p.Type.SpecialType == SpecialType.System_Int32 || p.Type.Name == "TimeSpan")),
+                    "Monitor" => name is "Enter" or "Wait" || (name == "TryEnter" && HasTimeout(method)),
+                    "Lock" => name is "Enter" or "EnterScope" || (name == "TryEnter" && HasTimeout(method)),
+                    "ReaderWriterLockSlim" => name is "EnterReadLock" or "EnterWriteLock" or "EnterUpgradeableReadLock"
+                        or "TryEnterReadLock" or "TryEnterWriteLock" or "TryEnterUpgradeableReadLock",
                     "Barrier" => name == "SignalAndWait",
                     "SpinWait" => name == "SpinUntil",
                     _ => false,
@@ -168,12 +182,29 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                     "File" => name.StartsWith("ReadAll", StringComparison.Ordinal) || name.StartsWith("WriteAll", StringComparison.Ordinal)
                         || name.StartsWith("AppendAll", StringComparison.Ordinal) || name is "Copy" or "Move" or "Replace" or "Delete",
                     "RandomAccess" => name is "Read" or "Write",
-                    _ => IsStream(type) && name is "Read" or "ReadByte" or "ReadExactly" or "ReadAtLeast" or "Write" or "WriteByte" or "CopyTo" or "Flush",
+                    _ => IsStream(type) && name is "Read" or "ReadByte" or "ReadExactly" or "ReadAtLeast" or "Write" or "WriteByte" or "CopyTo" or "Flush"
+                        && !StaysInMemory(invocation),
                 };
             default:
                 return false;
         }
     }
+
+    private static bool HasTimeout(IMethodSymbol method) => method.Parameters.Any(IsTimeout);
+
+    private static bool IsTimeout(IParameterSymbol parameter) => parameter.Type.SpecialType == SpecialType.System_Int32 || parameter.Type.Name == "TimeSpan";
+
+    /// <summary>A timeout of zero, written there: the call takes what is free, or says no at once.</summary>
+    private static bool OnlyTries(IInvocationOperation invocation) => invocation.Arguments.Any(argument =>
+        argument.Parameter is { } parameter && IsTimeout(parameter)
+        && (argument.Value.ConstantValue is { HasValue: true, Value: 0 } || argument.Value is IFieldReferenceOperation { Field: { Name: "Zero", ContainingType.Name: "TimeSpan" } }));
+
+    /// <summary>A stream over memory blocks nobody; a copy blocks if its destination does.</summary>
+    private static bool StaysInMemory(IInvocationOperation invocation) =>
+        IsMemoryStream(invocation.Instance)
+        && (invocation.TargetMethod.Name != "CopyTo" || invocation.Arguments.Any(argument => IsMemoryStream(argument.Value)));
+
+    private static bool IsMemoryStream(IOperation? stream) => IsType(Unconverted(stream)?.Type, "System.IO", "MemoryStream");
 
     private static bool IsStream(ITypeSymbol? type)
     {
@@ -204,7 +235,8 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
             };
         }
 
-        return current is ILocalReferenceOperation local && CompletionObserved(Root(site), local.Local, cancellationToken);
+        return current is ILocalReferenceOperation local
+            && (CompletionObserved(Root(site), local.Local, cancellationToken) || InContinuationOf(local.Local, site, cancellationToken));
     }
 
     /// <summary>
@@ -287,7 +319,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                     return false;
                 case ILocalReferenceOperation local:
                     root ??= Root(site);
-                    if (CompletionObserved(root, local.Local, cancellationToken))
+                    if (CompletionObserved(root, local.Local, cancellationToken) || InContinuationOf(local.Local, site, cancellationToken))
                         return false;
                     current = InitializerOf(root, local.Local, cancellationToken);
                     continue;
@@ -347,6 +379,66 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="site"/> is in the continuation of the task or awaiter in <paramref name="local"/>, or of a
+    /// combination of tasks that holds it (<c>t.ContinueWith(_ => t.Result)</c>, <c>awaiter.OnCompleted(() => awaiter.GetResult())</c>):
+    /// it runs once that task has completed.
+    /// </summary>
+    private static bool InContinuationOf(ILocalSymbol local, IOperation site, CancellationToken cancellationToken)
+    {
+        IOperation root = Root(site);
+        for (IOperation? current = site.Parent; current is not null; current = current.Parent)
+        {
+            switch (current)
+            {
+                case IAnonymousFunctionOperation lambda when GivenAsContinuation(lambda.Parent, local, root, cancellationToken):
+                    return true;
+                case ILocalFunctionOperation function when root.Descendants().Any(operation => operation is IMethodReferenceOperation reference
+                    && SymbolEqualityComparer.Default.Equals(reference.Method, function.Symbol) && GivenAsContinuation(reference.Parent, local, root, cancellationToken)):
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool GivenAsContinuation(IOperation? function, ILocalSymbol local, IOperation root, CancellationToken cancellationToken)
+    {
+        while (function is IDelegateCreationOperation or IConversionOperation)
+            function = function.Parent;
+        if (function is not IArgumentOperation { Parent: IInvocationOperation invocation })
+            return false;
+        return invocation.TargetMethod.Name switch
+        {
+            "ContinueWith" or "OnCompleted" or "UnsafeOnCompleted" => invocation.Instance is { } before && EndsAfter(before, local, root, cancellationToken),
+            "ContinueWhenAll" => invocation.Arguments.Any(argument => AnyElement(argument.Value, element => EndsAfter(element, local, root, cancellationToken))),
+            _ => false,
+        };
+    }
+
+    /// <summary>Whether <paramref name="task"/>, once completed, says that the task in <paramref name="local"/> has: the same one, in another shape, or combined with others.</summary>
+    private static bool EndsAfter(IOperation? task, ILocalSymbol local, IOperation root, CancellationToken cancellationToken, int depth = 0)
+    {
+        if (depth >= 8)
+            return false;
+        switch (task)
+        {
+            case IConversionOperation conversion:
+                return EndsAfter(conversion.Operand, local, root, cancellationToken, depth + 1);
+            case IParenthesizedOperation parenthesized:
+                return EndsAfter(parenthesized.Operand, local, root, cancellationToken, depth + 1);
+            case ILocalReferenceOperation reference:
+                return SymbolEqualityComparer.Default.Equals(reference.Local, local)
+                    || EndsAfter(InitializerOf(root, reference.Local, cancellationToken), local, root, cancellationToken, depth + 1);
+            case IInvocationOperation { Instance: { } instance } wrapper when IsWrapper(wrapper.TargetMethod):
+                return EndsAfter(instance, local, root, cancellationToken, depth + 1);
+            case IInvocationOperation all when IsWhenAll(all.TargetMethod):
+                return all.Arguments.Any(argument => AnyElement(argument.Value, element => EndsAfter(element, local, root, cancellationToken, depth + 1)));
+            default:
+                return false;
+        }
     }
 
     /// <summary>The variable that <paramref name="reference"/> goes into, as it is, wrapped or combined.</summary>

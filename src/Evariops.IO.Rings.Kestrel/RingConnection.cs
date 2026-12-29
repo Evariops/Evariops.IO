@@ -467,9 +467,9 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         {
             _closed.Cancel();
         }
-        catch (AggregateException)
+        catch (AggregateException e)
         {
-            // a callback of the application threw: its own affair, the connection still ends
+            _listener?.CallbackFailed(e); // the application's own affair: the connection still ends
         }
 
         ReceivingOver();
@@ -519,9 +519,9 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     /// </summary>
     public void SendingOver()
     {
-        if (Volatile.Read(ref _reason) is ConnectionAbortedException)
+        if (Volatile.Read(ref _reason) is not (null or ConnectionResetException))
         {
-            ResetAtClose(); // what the peer got is not the whole of it: it must see that
+            ResetAtClose(); // aborted, or a file became shorter: what the peer got is not the whole of it, and it must see that
         }
         else
         {

@@ -46,8 +46,10 @@ object once the file is used a lot: writes through a single one serialize in the
 - `await pool.DisposeAsync()` lets the operations in flight end, for a second at most. After that, those still in
   the kernel are cancelled and those still waiting in a ring fail, both with `ObjectDisposedException`: a device
   that does not answer cannot hold the disposal. An operation issued on a disposed pool or file throws
-  `ObjectDisposedException`.
+  `ObjectDisposedException`. Another call to `DisposeAsync` ends with the first.
 - `file.Dispose()` closes the file's handles once its operations have ended. Operations issued after it throw.
+  Do not leave it to the garbage collector: it closes the handles of a forgotten file, but on Linux the rings that read or
+  wrote it a lot still hold it, and once deleted it keeps its disk space until its pool is disposed.
 - A cancelled token ends an operation still waiting in its ring at once, and cancels one in the kernel if its
   transfer has not started; one that has started completes with its result. The same holds on every platform and
   engine.
@@ -100,12 +102,19 @@ object once the file is used a lot: writes through a single one serialize in the
 - `RingWriter.CompleteAsync(flushToDisk: true)` makes the output durable; without it, the data reaches the device
   but not necessarily its stable storage. A writer that failed to write stays failed: each later call throws the same
   error. `GetSpan(sizeHint)` gives at least `sizeHint` bytes or throws.
+- **A flush that fails is final.** Writes that had completed may be lost, and the system says so only once: tried again, the flush
+  succeeds and the data is not there. Every later flush and write-through write of that `RingFile` fails with the same error. Open the
+  file again, and write again what you wrote since the last flush that succeeded. A write-through write of a file opened with
+  `buffered: true` that fails for want of space or for an error of the device counts as such a flush.
+- One case is left: of two flushes, or a flush and a write-through write, that run at the same time, the system tells only one of the
+  loss. The other may succeed. Do not take a commit for durable before those issued before it are.
 
 ### Durable writes on Linux
 
 - Prepare a log once with `file.TrySetValidLength(size)`: the range becomes written, zeroed extents. A write-through
   write below that length is then a single FUA write, with no flush and no kernel worker thread: 1.5 to 1.8 times
-  the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents.
+  the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents. Nothing else may make
+  the file longer during the call: what another write appends meanwhile is written over with zeros.
 - `RingWriter` extends a growing file ahead of its writes and sets the exact length in `CompleteAsync`: a write
   that extends a file cannot be issued without blocking. After a crash before `CompleteAsync`, the file may end
   with zeros. Complete the writer before you close its file: closed first, the file keeps those zeros, and
@@ -286,12 +295,12 @@ are not concerned. The library does not move or interrupt the code, but it says 
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
 A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a
-`RingAlarm`: `RingAlarm.TrySet(after, action, state)` sets it on the calling thread's ring, where its action runs at
-its time unless `Cancel` (or `Dispose`) came first, from any thread; null off a ring. It costs the alarm and its place in
-the ring's heap: no task, no cancellation source, no lock, nothing for the thread pool, no timer thread to wake. A
-`Task.Delay` cancelled from a ring costs all of these, its cancellation thrown on the thread pool. An alarm cancelled
-from another thread stays in the ring's heap until its time (a ring asleep then wakes for nothing); one of a ring that
-stops never runs.
+`RingAlarm`: `RingAlarm.TrySet(after, action, state)` sets it on the ring the calling code lives on, where its action runs at
+its time unless `Cancel` (or `Dispose`) came first, from any thread. Ordinary code gets null, wherever it was resumed: arm a
+timer of .NET there. It costs the alarm and its place in the ring's heap: no task, no cancellation source, no lock, nothing
+for the thread pool, no timer thread to wake. A `Task.Delay` cancelled from a ring costs all of these, its cancellation
+thrown on the thread pool. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
+then wakes for nothing); one of a ring that stops never runs.
 
 The async methods that ring code calls return a `RingTask` (or `RingTask<T>`) when their caller awaits them, and a
 `RingFlow` when it starts them and leaves them: `async RingTask<int> ReadRecordAsync(...)`. Their builder takes each
@@ -380,9 +389,9 @@ The package includes an analyzer that reports these at compile time:
 
 | Rule | Severity | Reports |
 |---|---|---|
-| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted` is fine. |
+| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
 | `EVA1002` | Error | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
-| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. |
+| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
 
 `EVA1001` and `EVA1002` follow Evariops.IO.Rings's own operations, not your methods that wrap them; `EVA1003` looks at
 the code given to `pool.Run`, not at the methods it calls. To change a severity, set for instance
@@ -464,6 +473,7 @@ The event source `Evariops-IO-Rings` (collect it with `dotnet-trace collect --pr
 | `OrdinaryCodeHeld` | Warning | A service ring was held for 25 ms or more: while it lasts (another ring sees it) and when the code returns. What held it: your code resumed on the ring (`ResumeMode.Ring`), named both times, with a hint when it issued operations on the ring it holds (a synchronous wait for one of them never ends); a direct call of the ring (a device that does not answer); or no code of yours (the library's own work). |
 | `OrdinaryCodeOverran` | Informational | Every overrun of your code on a ring (more than 400 µs), with its method and length: what `ordinary_code.overruns` counts, named. Nothing is written without a listener at that level. |
 | `MemoryRegistrationRefused` | Warning | The first registration of memory a pool's rings could not make, and why, in terms an operator can act on. |
+| `ReceiveBuffersRefused` | Warning | The kernel refused the buffers that the connections of a ring share, and why. [Kestrel's connections](kestrel.md) then receive into memory of their own, 64 KiB each. Once per ring. |
 | `RingFailed` | Critical | An exception escaped a ring's thread: the process ends (see [Ring code](#ring-code)). |
 
 Without a listener (dotnet-counters, OpenTelemetry, an `EventListener`), none of this is seen: the library has no

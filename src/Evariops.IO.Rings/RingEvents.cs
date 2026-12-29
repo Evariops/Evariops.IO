@@ -119,6 +119,14 @@ internal sealed class RingEvents : EventSource
             WriteEvent(4, pool, ring, reason);
     }
 
+    /// <summary>The kernel refused the buffers that the sockets of a ring share: each connection has 64 KiB of its own from its first bytes on, and more calls. Once per ring.</summary>
+    [Event(6, Level = EventLevel.Warning, Message = "Pool {0}, ring {1}: the kernel refused its receive buffers: {2}. Its connections receive into memory of their own, 64 KiB each.")]
+    public void ReceiveBuffersRefused(int pool, int ring, string reason)
+    {
+        if (IsEnabled(EventLevel.Warning, EventKeywords.All))
+            WriteEvent(6, pool, ring, reason);
+    }
+
     /// <summary>
     /// What holds a ring, in the words of the code: the async method whose state machine the ring resumed (the first link
     /// of an await chain, which is not always the one that blocks), or the method of a delegate.
@@ -126,9 +134,10 @@ internal sealed class RingEvents : EventSource
     internal static string Describe(object? what) => what switch
     {
         null => "unknown code",
+        Action { Target: IRingBox box } => Describe(box),
         Delegate d => $"{d.Method.DeclaringType?.FullName}.{d.Method.Name}",
         RingWorkItem item => item.Describe(),
-        // The box of an async method that awaited (the runtime's AsyncStateMachineBox<TResult, TStateMachine>)
+        // The box of an async method that awaited (the runtime's AsyncStateMachineBox<TResult, TStateMachine>, the library's RingMethodBox)
         _ when what.GetType().IsGenericType && what.GetType().GetGenericArguments().LastOrDefault() is { } machine
             && typeof(IAsyncStateMachine).IsAssignableFrom(machine) => MethodOf(machine),
         _ => what.GetType().FullName ?? what.GetType().Name,

@@ -53,6 +53,7 @@ internal sealed partial class RingThread
     private int _freeStreamCount;
     private int _streamCount;
     private bool _streamsStopped;    // the ring stops, and told its streams
+    private bool _receiveBuffersRefused;
 
     private IRingDeferred[] _deferred = new IRingDeferred[64];
     private int _deferredCount;
@@ -82,15 +83,28 @@ internal sealed partial class RingThread
         Volatile.Write(ref _streamCount, _streamCount + 1);
         var uring = (UringEngine)_engine;
         uring.CarriesStreams = true;
-        ReceiveBuffers ??= ReceiveBuffers.Create(uring, ReceiveBufferSize);
+        if (ReceiveBuffers is null && !_receiveBuffersRefused)
+            LendReceiveBuffers(uring);
         return id;
+    }
+
+    /// <summary>For the first of its sockets. A kernel that refuses is asked once: the answer would be the same for each connection.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void LendReceiveBuffers(UringEngine uring)
+    {
+        ReceiveBuffers = ReceiveBuffers.Create(uring, out string? refusal, ReceiveBufferSize);
+        if (refusal is null)
+            return;
+        _receiveBuffersRefused = true;
+        RingEvents.Log.ReceiveBuffersRefused(Pool.Id, Index, refusal);
     }
 
     private void GrowStreams()
     {
         int count = _streams.Length, larger = Math.Max(64, count * 2);
+        var free = new int[larger]; // every place is taken: the stack is empty. Before the places: both grow, or none
         Array.Resize(ref _streams, larger);
-        _freeStreams = new int[larger]; // every place is taken: the stack is empty
+        _freeStreams = free;
         for (int i = larger - 1; i >= count; i--)
             _freeStreams[_freeStreamCount++] = i;
     }

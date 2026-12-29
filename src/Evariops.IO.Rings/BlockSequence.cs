@@ -601,6 +601,21 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             _grown = true;
     }
 
+    // Without memory for one more operation, what was taken for it goes back
+    private IoOp RentOp(int slot)
+    {
+        try
+        {
+            return _ring.RentOp();
+        }
+        catch
+        {
+            _file.ReleaseUse(_ring.Index);
+            _scanWindow!.Return(slot);
+            throw;
+        }
+    }
+
     private void Refill()
     {
         while (_outstanding < _depth && HasMoreRequests)
@@ -616,7 +631,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
                 _file.ThrowDisposed();
             }
 
-            IoOp op = _ring.RentOp();
+            IoOp op = RentOp(slot);
             op.Bind(_file, OpKind.Read, 0, 0);
             op.UseSlot = _ring.Index;
             op.Target = this;

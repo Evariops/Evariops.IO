@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace Evariops.IO.Rings;
 
@@ -268,7 +269,7 @@ internal sealed partial class RingThread
             return outcome;
         if (milliseconds > 0)
             milliseconds -= brief;
-        if (IsBlocked)
+        if (IsBlocked || _broken is not null)
             return RingRequestContext.WaitForAny(handles, milliseconds);
 
         long since = Stopwatch.GetTimestamp();
@@ -311,14 +312,26 @@ internal sealed partial class RingThread
         if ((_attendant ??= Attendant.TryStart(this)) is not { } attendant)
             return null;
         attendant.Ask(handles, milliseconds);
-        while (!attendant.HasAnswered)
+        try
         {
-            if (!ServeOnce() && !attendant.HasAnswered)
-                Sleep();
+            while (!attendant.HasAnswered)
+            {
+                if (!ServeOnce() && !attendant.HasAnswered)
+                    Sleep();
+            }
+        }
+        catch (Exception e)
+        {
+            _broken = ExceptionDispatchInfo.Capture(e);
+            throw;
         }
 
         return attendant.Outcome;
     }
+
+    // The library failed inside a wait of the application's code, which the exception goes up through: that code may catch it, and the
+    // ring went on in a doubtful state. Once the code returns, the loop throws it again, and stops the process as it does for its own
+    private ExceptionDispatchInfo? _broken;
 
     /// <summary>
     /// This thread must do the wait itself: it looks at the ring in between, more and more rarely while nothing comes. The
@@ -328,14 +341,28 @@ internal sealed partial class RingThread
     {
         BlocksInTurns++;
         long deadline = milliseconds < 0 ? long.MaxValue : Stopwatch.GetTimestamp() + milliseconds * (Stopwatch.Frequency / 1000);
-        for (int turn = 1; ; turn = ServeOnce() ? 1 : Math.Min(turn * 2, 16))
+        for (int turn = 1; ; turn = LookAtTheRing() ? 1 : Math.Min(turn * 2, 16))
         {
-            if (_engine.Unsubmitted > 0)
-                Submit();
             int left = deadline == long.MaxValue ? turn : (int)Math.Clamp((deadline - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency + 1, 0, turn);
             int outcome = RingRequestContext.WaitForAny(handles, left);
             if (outcome != RingRequestContext.TimedOut || Stopwatch.GetTimestamp() >= deadline)
                 return outcome;
+        }
+    }
+
+    private bool LookAtTheRing()
+    {
+        try
+        {
+            bool progress = ServeOnce();
+            if (_engine.Unsubmitted > 0)
+                Submit(); // nothing else does before the next look
+            return progress;
+        }
+        catch (Exception e)
+        {
+            _broken = ExceptionDispatchInfo.Capture(e);
+            throw;
         }
     }
 

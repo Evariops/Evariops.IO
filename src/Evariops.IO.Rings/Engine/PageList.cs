@@ -31,8 +31,9 @@ internal sealed class PageList
         if (_segments.Length < pages.Length * stride)
         {
             int capacity = Math.Max(16, (int)BitOperations.RoundUpToPowerOf2((uint)pages.Length));
+            var pins = new MemoryHandle[capacity]; // both, or none: without memory for the second, they no longer go together
             _segments = GC.AllocateUninitializedArray<ulong>(capacity * stride, pinned: true);
-            _pins = new MemoryHandle[capacity];
+            _pins = pins;
         }
 
         ulong[] segments = _segments;

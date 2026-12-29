@@ -75,4 +75,33 @@ public sealed class FaultyCodeTests
 
         static async Task<int> OtherMethod(Recording source) => await source.Task * 3;
     }
+
+    private static async RingTask<int> AwaitsOnARing(Recording source) => await source.Task + 1;
+
+    private static async RingFlow FlowsOnARing(Recording source) => _ = await source.Task;
+
+    // An awaiter is given the delegate of the method's box, of one type for all of them: reports named the library, and a method that
+    // had held a ring was not followed to the others
+    [Fact]
+    public async Task A_method_of_ring_code_has_a_key_and_a_name_of_its_own()
+    {
+        Recording task = new(), flow = new();
+        RingTask<int> method = AwaitsOnARing(task);
+        _ = FlowsOnARing(flow);
+        Type? key = FaultyCode.KeyOf(task.State), other = FaultyCode.KeyOf(flow.State);
+        Assert.NotNull(key);
+        Assert.NotNull(other);
+        Assert.NotEqual(key, other);
+        Assert.Contains($"{nameof(FaultyCodeTests)}.{nameof(AwaitsOnARing)}", RingEvents.Describe(task.State), StringComparison.Ordinal);
+        Assert.Contains($"{nameof(FaultyCodeTests)}.{nameof(FlowsOnARing)}", RingEvents.Describe(flow.State), StringComparison.Ordinal);
+
+        var faulty = new FaultyCode();
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        Assert.True(faulty.TryAdd(task.State, now, now + 1000));
+        Assert.True(faulty.Holds(task.State, now));
+        Assert.False(faulty.Holds(flow.State, now));
+        task.Complete();
+        flow.Complete();
+        Assert.Equal(2, await method);
+    }
 }

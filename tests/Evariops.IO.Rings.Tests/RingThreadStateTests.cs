@@ -177,4 +177,30 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         Assert.False(before);
         Assert.False(after);
     }
+
+    // The slice of a ring is asked for with the normal policy: it took the ring out of the one its operator had chosen (chrt -b)
+    [LinuxFact]
+    public void A_thread_keeps_the_scheduling_policy_its_operator_chose()
+    {
+        const int Batch = 3;
+        (int Set, int Slice, int After, int Alone) seen = default;
+        var thread = new Thread(() =>
+        {
+            int tid = Interop.Linux.gettid(), priority = 0;
+            seen.Alone = Interop.Linux.SetFairSlice(tid, 200_000, 0);
+            seen.Set = sched_setscheduler(0, Batch, ref priority);
+            seen.Slice = Interop.Linux.SetFairSlice(tid, 200_000, 0);
+            seen.After = sched_getscheduler(0);
+        });
+        thread.Start();
+        thread.Join();
+        Assert.Equal(0, seen.Alone); // under the normal one, it has its slice
+        Assert.Equal((0, -Interop.Linux.EPERM, Batch), (seen.Set, seen.Slice, seen.After));
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern int sched_setscheduler(int pid, int policy, ref int priority);
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern int sched_getscheduler(int pid);
 }

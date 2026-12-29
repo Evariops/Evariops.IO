@@ -283,9 +283,12 @@ public sealed class RingFile : IDisposable
     /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
     public void SetLength(long length)
     {
+        long end = Volatile.Read(ref _dataEnd);
         RandomAccess.SetLength(Handle, length);
-        Interlocked.Exchange(ref _dataEnd, length);
+        bool alone = Interlocked.CompareExchange(ref _dataEnd, length, end) == end;
         _dataEndKnown = true;
+        if (!alone)
+            RaiseDataEnd(length); // a write went beyond meanwhile: its bytes are not to be cut
     }
 
     // Where the data ends, for the writers of this file. A writer that extended the file ahead of its writes (Linux), or
@@ -462,6 +465,8 @@ public sealed class RingFile : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (mode is < FileMode.CreateNew or > FileMode.Truncate)
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Append is not supported: ring I/O is positional.");
+        if (!access.HasFlag(FileAccess.Write) && mode is FileMode.CreateNew or FileMode.Create or FileMode.Truncate) // as .NET does: the system would empty the file
+            throw new ArgumentException($"A file opened with {mode} is opened for writing: access is {access}.", nameof(access));
 
         string fullPath = System.IO.Path.GetFullPath(path);
         if (OperatingSystem.IsLinux())
@@ -763,10 +768,27 @@ public sealed class RingFile : IDisposable
     /// </summary>
     /// <remarks>
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.
+    /// <para>Nothing else may make the file longer meanwhile: the new range begins at the length the file has when the call begins, and
+    /// what another write appended since is written over with zeros.</para>
     /// </remarks>
     public bool TrySetValidLength(long length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
+        bool held = false;
+        try
+        {
+            Handle.DangerousAddRef(ref held); // closed meanwhile, its descriptor could be another file's by the time the zeros go out
+            return SetValidLength(length);
+        }
+        finally
+        {
+            if (held)
+                Handle.DangerousRelease();
+        }
+    }
+
+    private bool SetValidLength(long length)
+    {
         if (OperatingSystem.IsLinux())
         {
             if (!SetWrittenLengthLinux(length))
@@ -924,6 +946,29 @@ public sealed class RingFile : IDisposable
         return new ValueTask<int>(op, Start(ring, op, onRing));
     }
 
+    // What makes the writes of this file durable has failed: the error, for good (0: never). Linux says once per open file that it
+    // could not write back what the page cache held, and drops it: on a disk with 24 MiB left, the first two flushes of 64 MiB failed
+    // and the third one succeeded. Whoever retried a commit was told that it was durable.
+    private int _lostStatus;
+
+    /// <summary>What makes the writes of this file durable has failed: with this error (0: never).</summary>
+    internal int LostStatus => Volatile.Read(ref _lostStatus);
+
+    /// <summary>
+    /// Ring thread: an operation other than a read failed. A flush, or in the page cache a write-through write, may have been told of
+    /// writes lost before it: no later one can claim that they are durable.
+    /// </summary>
+    internal void NoteFailure(OpKind kind, bool writeThrough, int status)
+    {
+        if (kind == OpKind.Flush ? !NeverStarted(status) : writeThrough && !Unbuffered && IsWriteBack(status))
+            Interlocked.CompareExchange(ref _lostStatus, status, 0);
+
+        static bool NeverStarted(int status) => status is HRESULT_OPERATION_ABORTED or IoOp.StatusPoolDisposed
+            || (Linux.IsErrnoStatus(status) && (status & 0xFFFF) is Linux.EAGAIN or Linux.EBUSY or Linux.ENOMEM);
+
+        static bool IsWriteBack(int status) => Linux.IsErrnoStatus(status) && (status & 0xFFFF) is Linux.EIO or Linux.ENOSPC or Linux.EDQUOT;
+    }
+
     /// <summary>
     /// The flush of <see cref="FlushAsync(CancellationToken)"/>: data and the metadata needed to read it back, at least.
     /// Linux: fdatasync (write + flush commits on XFS against fsync: +4 to +8 % throughput, 8 to 10 % less CPU, p99
@@ -940,6 +985,9 @@ public sealed class RingFile : IDisposable
     /// <remarks>
     /// For durable commits on Linux, prefer a write with <c>writeThrough: true</c> into a range made ready by
     /// <see cref="TrySetValidLength"/>: one FUA write instead of a write plus a flush that the kernel runs on a worker thread.
+    /// <para>A flush that fails is final: writes that had completed may be lost, and the system says so only once. Every later flush and
+    /// write-through write of this <see cref="RingFile"/> fails with the same error. Open the file again, and write again what was
+    /// written since the last flush that succeeded.</para>
     /// </remarks>
     /// <param name="cancellationToken">Cancels the flush if it has not started.</param>
     public ValueTask FlushAsync(CancellationToken cancellationToken = default) => FlushAsync(DefaultFlush, cancellationToken);

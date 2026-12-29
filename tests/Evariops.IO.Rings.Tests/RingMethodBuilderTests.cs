@@ -311,4 +311,35 @@ public sealed class RingMethodBuilderTests
             throw new InvalidOperationException($"{s_flowSum} flows ended");
         Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 detached flows whose boxes the thread had kept");
     });
+
+    private static async RingTask CancelledAtOnce(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await Task.Yield();
+    }
+
+    private static async RingTask<int> CancelledAtOnceWithResult(CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        await Task.Yield();
+        return 1;
+    }
+
+    // It said that it had failed: whoever tells a cancellation from a failure by the task's state logged an error
+    [Fact]
+    public async Task A_method_cancelled_before_its_first_await_is_cancelled()
+    {
+        var token = new CancellationToken(canceled: true);
+        RingTask task = CancelledAtOnce(token);
+        Assert.Equal((true, true, false), (task.IsCompleted, task.IsCanceled, task.IsFaulted));
+        Assert.Equal(token, (await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task)).CancellationToken);
+
+        RingTask<int> withResult = CancelledAtOnceWithResult(token);
+        Assert.Equal((true, true, false), (withResult.IsCompleted, withResult.IsCanceled, withResult.IsFaulted));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await withResult);
+
+        RingTask failed = Throws(null);
+        Assert.Equal((true, false, true), (failed.IsCompleted, failed.IsCanceled, failed.IsFaulted));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await failed);
+    }
 }

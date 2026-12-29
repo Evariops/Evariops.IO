@@ -66,7 +66,11 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private int _current = -1;
     private int _filled;
     private long _position;
+    private CancellationToken _waitToken; // of the wait for a buffer, when it has one
+    private int _cancelled;
     private bool _completed;
+    private int _ended;       // its last write is over, and the file cut: nothing uses its buffers any more
+    private int _disposed;
     private bool _flushed;
     private bool _reported;   // its caller has seen the failure: disposing does not throw it again
     private Exception? _failure; // the completion failed otherwise than by a write (its last sector, its flush)
@@ -169,7 +173,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
     /// <summary>
     /// Back-pressure: completes once a spare buffer is free, so the next <see cref="GetSpan"/> succeeds
-    /// whatever its size hint. Synchronous (no allocation, no wait) while the device keeps up.
+    /// whatever its size hint. Synchronous (no allocation, no wait) while the device keeps up. A cancelled wait leaves the writer
+    /// as it was: what was given to it is written.
     /// </summary>
     public ValueTask FlushAsync(CancellationToken cancellationToken = default)
     {
@@ -177,7 +182,29 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         ThrowIfFailed();
         if (HasFreeBuffer)
             return default;
-        return Wait(WaitBuffer);
+        return cancellationToken.CanBeCanceled ? WaitCancellable(cancellationToken) : Wait(WaitBuffer);
+    }
+
+    [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask WaitCancellable(CancellationToken cancellationToken)
+    {
+        _waitToken = cancellationToken;
+        ValueTask wait = Wait(WaitBuffer);
+        try
+        {
+            using (cancellationToken.UnsafeRegister(static s => ((RingWriter)s!).CancelWait(), this)) // over before the next wait begins
+                await wait;
+        }
+        finally
+        {
+            Volatile.Write(ref _cancelled, 0);
+        }
+    }
+
+    private void CancelWait()
+    {
+        Interlocked.Exchange(ref _cancelled, 1); // before the wait is read: a ring that gives back a wake-up taken for nothing reads it after
+        WakeProducer();
     }
 
     /// <summary>Copies <paramref name="data"/> into the stream, waiting for buffers as needed.</summary>
@@ -239,6 +266,10 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             {
                 _failure ??= e; // the file keeps zeros after its data: every call says so, as for a write that failed
             }
+
+            Interlocked.Exchange(ref _ended, 1);
+            if (Volatile.Read(ref _disposed) != 0)
+                FreeIfIdle(); // disposed meanwhile, by another caller, which found writes in flight and left its buffers to nobody
         }
 
         ThrowIfFailed();
@@ -359,7 +390,9 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
         finally
         {
-            FreeIfIdle();
+            Interlocked.Exchange(ref _disposed, 1);
+            if (Volatile.Read(ref _ended) != 0)
+                FreeIfIdle();
         }
     }
 
@@ -508,7 +541,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     }
 
     /// <summary>
-    /// A ring thread, after it gave a buffer back (both writes above are full fences before the wait is read; the
+    /// A ring thread, after it gave a buffer back, or any thread, once the wait is cancelled (both writes above are full fences before the wait is read; the
     /// producer publishes its wait before it looks at the buffers and at _inFlight again). The wake-up is decided
     /// once it is owned: whoever turns _waiting back to 0 holds the producer parked, so what it reads then is exact.
     /// A view taken before is not: the producer may have taken the buffer this completion gave back, and be waiting
@@ -519,7 +552,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         while (true)
         {
             int waiting = Volatile.Read(ref _waiting);
-            if (waiting == 0 || !Ready(waiting))
+            bool cancelled = waiting == WaitBuffer && Volatile.Read(ref _cancelled) != 0;
+            if (waiting == 0 || !(cancelled || Ready(waiting)))
                 return;
             RaceWindow.At(RaceWindow.WriterWake);
             if (Interlocked.CompareExchange(ref _waiting, 0, waiting) != waiting)
@@ -528,6 +562,12 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             {
                 _core.SetResult(_carrier);
                 RaceWindow.At(RaceWindow.WriterWoken);
+                return;
+            }
+
+            if (cancelled)
+            {
+                _core.SetException(new OperationCanceledException(_waitToken), _carrier);
                 return;
             }
 

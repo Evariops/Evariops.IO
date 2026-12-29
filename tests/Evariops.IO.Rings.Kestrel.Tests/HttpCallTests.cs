@@ -741,4 +741,28 @@ public class HttpCallTests
         if (!byThePool)
             await Until(() => ring.StreamCount == 0, "An attempt stays on the ring");
     }
+
+    // A handler of the application's life, called from the requests of servers that come and go, kept the connections of all their rings
+    [RingsFact]
+    public async Task A_handler_forgets_the_rings_that_stopped()
+    {
+        using var handler = new RingHttpHandler();
+        using var http = new HttpClient(handler, disposeHandler: false);
+        await using Served back = await Served.Start(context => context.Response.WriteAsync("ok"));
+        for (int i = 0; i < 4; i++)
+        {
+            await using Served front = await Served.Start(async context => await context.Response.WriteAsync(
+                (RingThread.Current is null ? "pool" : "ring") + await http.GetStringAsync(back.Url)), pool: new RingPool(new RingPoolOptions { Rings = 1, InlineBackoffFactor = 2 }));
+            using Socket client = await front.Connect();
+            long start = Stopwatch.GetTimestamp();
+            for (string from = ""; from != "ringok";)
+            {
+                Assert.True(Stopwatch.GetElapsedTime(start) < Guard, "The ring never serves");
+                await client.Get();
+                from = Encoding.ASCII.GetString((await client.Answer()).Body);
+            }
+
+            Assert.Equal(1, handler.RingsKept);
+        }
+    }
 }

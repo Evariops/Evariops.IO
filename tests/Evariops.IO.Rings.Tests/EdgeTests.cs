@@ -650,6 +650,56 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // DisposeAsync waited for every operation in flight, and nothing cancelled them: one read on a device that does not
     // answer held it for ever. It now waits a second, then cancels what is in flight and fails what waits.
+    // The second one returned at once: its caller deleted the files of a pool that still wrote them
+    [Fact]
+    public async Task Whoever_disposes_a_pool_waits_for_its_end()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using var until = new ManualResetEventSlim();
+        var holds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task code = pool.Run(() =>
+        {
+            holds.SetResult();
+#pragma warning disable EVA1003 // what it is about: the ring is held
+            until.Wait();
+#pragma warning restore EVA1003
+            return ValueTask.CompletedTask;
+        });
+        await holds.Task.WaitAsync(Eventually.Guard);
+        Task first = pool.DisposeAsync().AsTask(), second = pool.DisposeAsync().AsTask();
+        await Task.Delay(50);
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        until.Set();
+        await Task.WhenAll(first, second, code).WaitAsync(Eventually.Guard);
+        await pool.DisposeAsync(); // and later, at once
+    }
+
+    // Until its end it was given to whoever asked: a file opened then was bound to a pool that refused it, for good
+    [Fact]
+    public async Task The_shared_pool_that_stops_is_given_to_nobody()
+    {
+        RingPool stopping = RingPool.Shared;
+        using var until = new ManualResetEventSlim();
+        var holds = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task code = stopping.Run(() =>
+        {
+            holds.SetResult();
+#pragma warning disable EVA1003 // what it is about: the ring is held
+            until.Wait();
+#pragma warning restore EVA1003
+            return ValueTask.CompletedTask;
+        });
+        await holds.Task.WaitAsync(Eventually.Guard);
+        Task stopped = stopping.DisposeAsync().AsTask();
+        RingPool next = RingPool.Shared;
+        until.Set();
+        await Task.WhenAll(stopped, code).WaitAsync(Eventually.Guard);
+        Assert.NotSame(stopping, next);
+        Assert.Same(next, RingPool.Shared);
+        Assert.Equal(1, await next.Run(() => ValueTask.FromResult(1)));
+    }
+
     // A file opened on the shared pool asked for it at each use. Once RingPool.Shared was disposed, that was another pool,
     // and the file used there the places it had in the tables of the first one's rings: it read the bytes of the file that
     // held them (1,696 reads of 2,560), or ended the process when it closed.

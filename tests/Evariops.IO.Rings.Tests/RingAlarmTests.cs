@@ -139,4 +139,32 @@ public sealed class RingAlarmTests
         Assert.Equal(6, rings.Count);
         Assert.All(rings, r => Assert.Same(ring, r));
     }
+
+    // Resumed on a ring that serves everybody, ordinary code could set one, and hold that ring with it. Resumed on the thread pool,
+    // where the same await sends it under load, it could not
+    [Fact]
+    public async Task Ordinary_code_sets_no_alarm_wherever_it_was_resumed()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }.With(ExternalContinuations.Inline));
+        string path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, new byte[4096]);
+            using RingFile file = RingFile.Open(path, buffered: true, pool: pool);
+            using var token = new CancellationTokenSource();
+            using RingMemory memory = RingMemory.Allocate(4096);
+            (bool resumedOnRing, RingAlarm? alarm) = await Task.Run(async () =>
+            {
+                for (int i = 0; i < 1000 && RingThread.Current is null; i++)
+                    await file.ReadAsync(0, memory.Memory, token.Token);
+                return (RingThread.Current is not null, RingAlarm.TrySet(TimeSpan.Zero, _ => { }));
+            }).WaitAsync(Guard);
+            Assert.True(resumedOnRing);
+            Assert.Null(alarm);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
 using Xunit;
+using Microsoft.AspNetCore.Connections;
+using Microsoft.AspNetCore.Http;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
@@ -98,5 +100,32 @@ public sealed class HangUpTests
             There.Dispose();
             Here.Dispose();
         }
+    }
+
+    // Whoever logs a connection at its end found no address, and an application whose callback threw heard nothing of it
+    [RingsFact]
+    public async Task At_its_end_a_connection_still_has_its_peers_address_and_a_callback_that_throws_is_logged()
+    {
+        var address = new TaskCompletionSource<EndPoint?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using Served server = await Start(context => context.Response.WriteAsync("ok"), listen: l => l.Use(next => async connection =>
+        {
+            connection.ConnectionClosed.Register(() => throw new InvalidOperationException("the application's own"));
+            await next(connection);
+            while (!connection.ConnectionClosed.IsCancellationRequested)
+                await Task.Delay(1);
+            address.SetResult(connection.RemoteEndPoint);
+        }));
+        IPEndPoint local;
+        using (Socket client = await server.Connect())
+        {
+            local = (IPEndPoint)client.LocalEndPoint!;
+            await client.Get();
+            await client.Answer();
+            client.LingerState = new LingerOption(true, 0); // gone at once: the kernel knows nothing of it any more
+        }
+
+        IPEndPoint peer = Assert.IsType<IPEndPoint>(await address.Task.WaitAsync(Guard));
+        Assert.Equal((local.Address.MapToIPv6(), local.Port), (peer.Address.MapToIPv6(), peer.Port));
+        await Wire.Until(() => server.Log.ToString().Contains("the application's own", StringComparison.Ordinal), "The callback's exception was not logged");
     }
 }

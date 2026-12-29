@@ -224,4 +224,77 @@ public sealed class RingWriterTests : IAsyncLifetime
         Assert.Throws<ObjectDisposedException>(() => file.CreateWriter());
         Assert.Equal(before, _pool.NativeBytes);
     }
+
+    private sealed class Held(ManualResetEventSlim until) : RingWorkItem
+    {
+        public override void Execute() => until.Wait();
+    }
+
+    // The token was looked at before the wait only: behind a device that does not answer, the caller waited with it
+    [Fact]
+    public async Task A_wait_for_a_buffer_is_cancelled_and_the_writer_goes_on()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        string path = NewPath();
+        byte[] content = Content(5 * 4096);
+        using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, pool: pool))
+        await using (RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096))
+        {
+            using var until = new ManualResetEventSlim();
+            pool.Rings[0].Post(new Held(until)); // nothing is written meanwhile
+            await writer.WriteAsync(content.AsMemory(0, 2 * 4096));
+            for (int i = 0; i < 3; i++) // each wait has its own
+            {
+                using var giveUp = new CancellationTokenSource(20);
+                OperationCanceledException given = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.FlushAsync(giveUp.Token));
+                Assert.Equal(giveUp.Token, given.CancellationToken);
+            }
+
+            ValueTask waits = writer.FlushAsync();
+            Assert.False(waits.IsCompleted); // the tokens of before say nothing to this one
+            until.Set();
+            await waits.AsTask().WaitAsync(Eventually.Guard);
+            using var kept = new CancellationTokenSource();
+            await writer.WriteAsync(content.AsMemory(2 * 4096), kept.Token);
+            await writer.CompleteAsync();
+        }
+
+        Assert.Equal(content, await File.ReadAllBytesAsync(path));
+    }
+
+    // The writes that end and the token that cancels race for each wait: it ends once, one way or the other
+    [Fact]
+    public async Task Waits_cancelled_as_buffers_come_back_lose_nothing()
+    {
+        string path = NewPath();
+        byte[] content = Content(4096);
+        const int Rounds = 3000;
+        int cancelled = 0;
+        using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, pool: _pool))
+        await using (RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096))
+        {
+            for (int i = 0; i < Rounds; i++)
+            {
+                using var giveUp = new CancellationTokenSource();
+                Task cancel = Task.Run(giveUp.Cancel);
+                try
+                {
+                    await writer.FlushAsync(giveUp.Token).AsTask().WaitAsync(Eventually.Guard);
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled++;
+                }
+
+                await cancel;
+                await writer.FlushAsync().AsTask().WaitAsync(Eventually.Guard);
+                await writer.WriteAsync(content);
+            }
+
+            await writer.CompleteAsync();
+        }
+
+        Assert.Equal((long)Rounds * 4096, new FileInfo(path).Length);
+        Assert.InRange(cancelled, 0, Rounds);
+    }
 }

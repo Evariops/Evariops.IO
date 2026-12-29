@@ -70,7 +70,11 @@ a few milliseconds once in a while (10 ms per second at most) stays on the ring.
 **One wait does not end**: a loop that only spins or sleeps (`SpinWait`, `Thread.Sleep`) until another piece of the *same request*,
 started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`.
 
-An application that blocks in most of its requests, or whose code you do not control, should say so:
+**The code around a connection is not helped so**: a connection middleware (`listenOptions.Use(...)`) that waits synchronously for
+bytes of its connection waits for its own ring, which stops for good, with every connection it serves. Await there.
+
+An application that does so, that blocks in most of its requests, or whose code you do not control, should say so. All its code
+then runs on the thread pool:
 
 ```csharp
 builder.WebHost.UseRings(rings => rings.ResumeOnThreadPool = true);

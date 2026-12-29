@@ -904,4 +904,36 @@ public sealed class RingFileTests : IAsyncLifetime
         Assert.Equal(2, filled);
         await writer.DisposeAsync();
     }
+
+    // .NET refuses it. The system does what it is asked: it empties the file, for a caller that wanted to read it
+    [Theory]
+    [InlineData(FileMode.Create)]
+    [InlineData(FileMode.Truncate)]
+    [InlineData(FileMode.CreateNew)]
+    public void A_file_opened_to_be_read_is_neither_emptied_nor_created(FileMode mode)
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, new byte[4096]);
+            Assert.Throws<ArgumentException>(() => RingFile.Open(path, mode, pool: _pool));
+            Assert.Equal(4096, new FileInfo(path).Length);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Memory_that_was_freed_is_refused_and_is_freed_once()
+    {
+        for (int round = 0; round < 200; round++)
+        {
+            RingMemory memory = RingMemory.Allocate(4096);
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(((IDisposable)memory).Dispose))); // freed twice, the allocator ends the process
+            Assert.Throws<ObjectDisposedException>(() => _ = memory.GetSpan().Length); // writing there ended it too
+            Assert.Throws<ObjectDisposedException>(() => _ = memory.Pin());
+        }
+    }
 }

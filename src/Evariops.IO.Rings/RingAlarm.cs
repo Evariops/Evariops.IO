@@ -41,10 +41,16 @@ public sealed class RingAlarm : IDisposable
     private static readonly double s_ticksPerTimeSpanTick = (double)Stopwatch.Frequency / TimeSpan.TicksPerSecond;
 
     /// <summary>
-    /// Sets an alarm on the ring of the calling thread: <paramref name="action"/> runs there with <paramref name="state"/> once
-    /// <paramref name="after"/> has passed. Null when the calling thread is not a ring's: the caller arms a timer of its own.
+    /// Sets an alarm on the ring where the calling code lives (<see cref="RingPool.Run(Func{ValueTask})"/>, a request that a ring serves):
+    /// <paramref name="action"/> runs there with <paramref name="state"/> once <paramref name="after"/> has passed. Null anywhere
+    /// else, for the caller to arm a timer of its own. Ordinary code gets null always, on whatever thread it was resumed: a ring
+    /// that serves everybody runs no code that it cannot hand over.
     /// </summary>
-    public static RingAlarm? TrySet(TimeSpan after, Action<object?> action, object? state = null)
+    public static RingAlarm? TrySet(TimeSpan after, Action<object?> action, object? state = null) =>
+        RingThread.Current is { IsCodeRing: false } ? null : TrySetHere(after, action, state);
+
+    /// <summary>As <see cref="TrySet"/>, for the library: on any ring.</summary>
+    internal static RingAlarm? TrySetHere(TimeSpan after, Action<object?> action, object? state)
     {
         ArgumentNullException.ThrowIfNull(action);
         ArgumentOutOfRangeException.ThrowIfLessThan(after, TimeSpan.Zero);
