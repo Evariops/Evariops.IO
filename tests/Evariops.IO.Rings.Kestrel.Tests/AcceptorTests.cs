@@ -10,12 +10,12 @@ namespace Evariops.IO.Rings.Kestrel.Tests;
 [Collection("Alone")]
 public sealed class AcceptorTests
 {
-    private static async Task<(RingPool Pool, RingListener Listener, IPEndPoint At)> Listen(int rings, IPAddress? address = null)
+    private static async Task<(RingPool Pool, RingListener Listener, IPEndPoint At)> Listen(int rings)
     {
         var pool = new RingPool(new RingPoolOptions { Rings = rings });
         var options = new RingTransportOptions { Pool = pool };
         var factory = new RingTransportFactory(Microsoft.Extensions.Options.Options.Create(options), new Memories(), NullLoggerFactory.Instance);
-        var listener = (RingListener)await factory.BindAsync(new IPEndPoint(address ?? IPAddress.Loopback, 0));
+        var listener = (RingListener)await factory.BindAsync(new IPEndPoint(IPAddress.Loopback, 0));
         return (pool, listener, new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)listener.EndPoint).Port));
     }
 
@@ -24,49 +24,61 @@ public sealed class AcceptorTests
         public System.Buffers.MemoryPool<byte> Create(MemoryPoolOptions? options = null) => System.Buffers.MemoryPool<byte>.Shared;
     }
 
-    private static async Task<List<ConnectionContext>> AcceptAll(RingListener listener)
+    /// <summary>
+    /// A listener whose first clients are in the socket's queue before any ring accepts: the first one finds them all at once and accepts them
+    /// without a sleep, however slow the machine is. Clients that rush in while it accepts may be slower than it, and it then sleeps.
+    /// </summary>
+    private static async Task<(RingPool Pool, RingListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null)
     {
-        var accepted = new List<ConnectionContext>();
-        while (await listener.AcceptAsync() is { } connection)
-            accepted.Add(connection);
-        return accepted;
+        var pool = new RingPool(new RingPoolOptions { Rings = rings });
+        Assert.True(pool.TryCarryStreams());
+        var options = new RingTransportOptions { Pool = pool };
+        Assert.True(clients <= options.Backlog);
+        Socket socket = RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false);
+        var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
+        Socket[] waiting = await Connect(at, clients);
+        return (pool, new RingListener(new RingLoads(pool), socket, options, System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance), at, waiting);
     }
 
-    // Connections that wait in the socket's queue while the ring is held come at once then: it accepts them without a sleep
+    private static async Task<Socket[]> Connect(IPEndPoint at, int count)
+    {
+        Socket[] clients = [.. Enumerable.Range(0, count).Select(_ => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))];
+        await Task.WhenAll(clients.Select(c => c.ConnectAsync(at))).WaitAsync(Served.Guard);
+        return clients;
+    }
+
+    private static async Task AcceptAll(RingListener listener, List<ConnectionContext> accepted)
+    {
+        while (await listener.AcceptAsync() is { } connection)
+            accepted.Add(connection);
+    }
+
     [RingsTheory]
     [InlineData(false)]
     [InlineData(true)] // [::], where IPv4 comes too
     public async Task Others_accept_too_once_connections_rush_in(bool any)
     {
-        const int Clients = 400;
-        (RingPool pool, RingListener listener, IPEndPoint at) = await Listen(rings: 16, any ? IPAddress.IPv6Any : null);
-        Task<List<ConnectionContext>> accepting = AcceptAll(listener);
-        Assert.Equal(1, listener.AcceptorCount);
-        var clients = new List<Socket>();
-        for (long end = Environment.TickCount64 + 20_000; listener.AcceptorCount < 4 && Environment.TickCount64 < end;)
-        {
-            Socket[] wave = [.. Enumerable.Range(0, Clients).Select(_ => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))];
-            await Task.WhenAll(wave.Select(c => c.ConnectAsync(at))).WaitAsync(Served.Guard);
-            clients.AddRange(wave);
-        }
-
+        const int Clients = 400; // 64 for each ring that joins
+        (RingPool pool, RingListener listener, IPEndPoint at, Socket[] first) = await ListenToARush(rings: 16, Clients, any ? IPAddress.IPv6Any : null);
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
         Assert.Equal(4, listener.AcceptorCount); // one for four rings, and no more
 
-        // Whichever of them has it, each connection is accepted once, and none is left when the address is given up
-        Socket[] after = [.. Enumerable.Range(0, Clients).Select(_ => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))];
-        await Task.WhenAll(after.Select(c => c.ConnectAsync(at))).WaitAsync(Served.Guard);
-        clients.AddRange(after);
-        await Task.Delay(200);
+        // Whichever of them has it, each connection is accepted once
+        Socket[] after = await Connect(at, Clients);
+        await Wire.Until(() => accepted.Count == 2 * Clients, "Not every connection is accepted by the rings that share the address");
         await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
-        List<ConnectionContext> accepted = await accepting.WaitAsync(Served.Guard);
-        Assert.Equal(clients.Count, accepted.Count);
+        await accepting.WaitAsync(Served.Guard);
+        Assert.Equal(2 * Clients, accepted.Count);
         await Assert.ThrowsAnyAsync<SocketException>(async () =>
         {
             using var late = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             await late.ConnectAsync(at);
         });
 
-        clients.ForEach(c => c.Dispose());
+        foreach (Socket client in first.Concat(after))
+            client.Dispose();
         foreach (ConnectionContext connection in accepted)
             await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
         await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
@@ -77,7 +89,8 @@ public sealed class AcceptorTests
     [RingsFact]
     public async Task An_address_in_use_is_refused()
     {
-        (RingPool pool, RingListener listener, IPEndPoint at) = await Listen(rings: 2);
+        (RingPool pool, RingListener listener, IPEndPoint at) = await Listen(rings: 8);
+        Assert.Equal(1, listener.AcceptorCount); // the others join when connections rush in, and not before
         var second = new RingTransportFactory(Microsoft.Extensions.Options.Options.Create(new RingTransportOptions { Pool = pool }), new Memories(), NullLoggerFactory.Instance);
         await Assert.ThrowsAsync<AddressInUseException>(async () => await second.BindAsync(at));
         using (var plain = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
@@ -90,23 +103,19 @@ public sealed class AcceptorTests
     [RingsFact]
     public async Task A_pool_that_is_disposed_ends_all_of_them()
     {
-        (RingPool pool, RingListener listener, IPEndPoint at) = await Listen(rings: 8);
-        Task<List<ConnectionContext>> accepting = AcceptAll(listener);
-        var clients = new List<Socket>();
-        for (long end = Environment.TickCount64 + 20_000; listener.AcceptorCount < 2 && Environment.TickCount64 < end;)
-        {
-            Socket[] wave = [.. Enumerable.Range(0, 400).Select(_ => new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))];
-            await Task.WhenAll(wave.Select(c => c.ConnectAsync(at))).WaitAsync(Served.Guard);
-            clients.AddRange(wave);
-        }
-
+        const int Clients = 100;
+        (RingPool pool, RingListener listener, _, Socket[] clients) = await ListenToARush(rings: 8, Clients);
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
         Assert.Equal(2, listener.AcceptorCount);
         Task disposing = pool.DisposeAsync().AsTask();
-        foreach (ConnectionContext connection in await accepting.WaitAsync(Served.Guard))
+        await accepting.WaitAsync(Served.Guard);
+        foreach (ConnectionContext connection in accepted)
             await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
         await disposing.WaitAsync(Served.Guard);
         await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
-        clients.ForEach(c => c.Dispose());
+        Array.ForEach(clients, c => c.Dispose());
     }
 
     [RingsFact]
