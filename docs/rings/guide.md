@@ -389,9 +389,9 @@ The package includes an analyzer that reports these at compile time:
 
 | Rule | Severity | Reports |
 |---|---|---|
-| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted` is fine. |
+| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
 | `EVA1002` | Error | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
-| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. |
+| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
 
 `EVA1001` and `EVA1002` follow Evariops.IO.Rings's own operations, not your methods that wrap them; `EVA1003` looks at
 the code given to `pool.Run`, not at the methods it calls. To change a severity, set for instance

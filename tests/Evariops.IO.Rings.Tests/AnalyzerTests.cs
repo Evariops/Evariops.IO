@@ -30,6 +30,10 @@ public class AnalyzerTests
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); Task both = Task.WhenAll(a, Task.Delay(1)); int n = a.Result;", "Result")]
     [InlineData("pool.Run(async () => { await file.FlushAsync(); }).Wait();", "Wait")]
     [InlineData("stream.DisposeAsync().AsTask().GetAwaiter().GetResult();", "GetResult")]
+    // the continuation of a task says nothing of another one, nor does that of the first of several to end
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); await b.ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.WhenAny(a, Task.Delay(1)).ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.Run(() => a.Result);", "Result")]
     // ring code's own methods: a RingTask is the library's, blocking on it holds a ring as well
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).GetAwaiter().GetResult();", "GetResult")]
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).AsValueTask().Result;", "Result")]
@@ -54,6 +58,14 @@ public class AnalyzerTests
     [InlineData("var pending = file.ReadAsync(0, memory).AsTask(); if (pending.IsCompleted) { int n = pending.GetAwaiter().GetResult(); }")]
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = await Read(file, memory);")]
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); var pending = Read(file, memory); int n = pending.IsCompleted ? pending.GetAwaiter().GetResult() : await pending;")]
+    // a continuation runs once its task has completed
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await a.ContinueWith(_ => a.Result, TaskScheduler.Default);")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await a.ContinueWith(done => done.Result, TaskScheduler.Default);")]
+    [InlineData("var a = file.ReadAsync(0, memory); var task = a.AsTask(); _ = task.ContinueWith(_ => { if (task.IsFaulted) return 0; return a.Result; }, TaskScheduler.Default);")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); _ = Task.WhenAll(a, b).ContinueWith(_ => a.Result + b.Result, TaskScheduler.Default);")]
+    [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); _ = Task.Factory.ContinueWhenAll(new[] { a, b }, _ => a.Result + b.Result);")]
+    [InlineData("var awaiter = file.ReadAsync(0, memory).GetAwaiter(); awaiter.OnCompleted(() => { int n = awaiter.GetResult(); });")]
+    [InlineData("var awaiter = file.ReadAsync(0, memory).ConfigureAwait(false).GetAwaiter(); awaiter.UnsafeOnCompleted(Done); void Done() { int n = awaiter.GetResult(); }")]
     // tasks that are not operations of the library
     [InlineData("int n = Task.Run(() => 1).Result;")]
     [InlineData("var foreign = Task.FromResult(1); foreign.Wait(); int n = foreign.GetAwaiter().GetResult();")]
@@ -92,6 +104,14 @@ public class AnalyzerTests
     [InlineData("await pool.Run(async () => { Task.Delay(1).GetAwaiter().GetResult(); await file.FlushAsync(); });", "GetResult")]
     [InlineData("await pool.Run(async () => { byte[] data = File.ReadAllBytes(\"x\"); await file.FlushAsync(); });", "ReadAllBytes")]
     [InlineData("using var gate = new System.Threading.ManualResetEventSlim(); await pool.Run(async () => { gate.Wait(); await file.FlushAsync(); });", "Wait")]
+    [InlineData("var gate = new object(); await pool.Run(async () => { lock (gate) { } await file.FlushAsync(); });", "lock")]
+    [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { lock (gate) { } await file.FlushAsync(); });", "lock")]
+    [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { gate.Enter(); gate.Exit(); await file.FlushAsync(); });", "Enter")]
+    [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { using (gate.EnterScope()) { } await file.FlushAsync(); });", "EnterScope")]
+    [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { if (gate.TryEnter(100)) gate.Exit(); await file.FlushAsync(); });", "TryEnter")]
+    [InlineData("var gate = new System.Threading.ReaderWriterLockSlim(); await pool.Run(async () => { gate.EnterReadLock(); gate.ExitReadLock(); await file.FlushAsync(); });", "EnterReadLock")]
+    [InlineData("var gate = new System.Threading.ReaderWriterLockSlim(); await pool.Run(async () => { if (gate.TryEnterWriteLock(100)) gate.ExitWriteLock(); await file.FlushAsync(); });", "TryEnterWriteLock")]
+    [InlineData("await pool.Run(async () => { using var copy = new MemoryStream(); using FileStream target = File.Create(\"x\"); copy.CopyTo(target); await file.FlushAsync(); });", "CopyTo")]
     [InlineData("async ValueTask Body() { await file.FlushAsync(); System.Threading.Thread.Sleep(1); } await pool.Run(Body);", "Sleep")]
     [InlineData("async ValueTask Body() { await file.FlushAsync(); System.Threading.Thread.Sleep(1); } await pool.Run(() => Body());", "Sleep")]
     public async Task A_blocking_call_in_code_that_lives_on_a_ring_is_reported(string statements, string member)
@@ -108,6 +128,12 @@ public class AnalyzerTests
     [InlineData("await pool.Run(async () => { _ = Task.Run(() => System.Threading.Thread.Sleep(10)); await file.FlushAsync(); });")] // runs elsewhere
     [InlineData("await pool.Run(async () => { var pending = Task.Run(() => 1); await pending; int n = pending.Result; });")] // awaited first
     [InlineData("async ValueTask Elsewhere() { System.Threading.Thread.Sleep(1); await Task.Yield(); } await Elsewhere();")] // not given to Run
+    [InlineData("var gate = new object(); lock (gate) { } await pool.Run(async () => { await file.FlushAsync(); });")] // outside the ring code
+    // what takes a lock only if it is free, and a stream over memory, block nobody
+    [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { if (gate.TryEnter()) gate.Exit(); await file.FlushAsync(); });")]
+    [InlineData("var gate = new System.Threading.SemaphoreSlim(1); await pool.Run(async () => { if (gate.Wait(0)) gate.Release(); await file.FlushAsync(); });")]
+    [InlineData("var gate = new System.Threading.ReaderWriterLockSlim(); await pool.Run(async () => { if (gate.TryEnterReadLock(TimeSpan.Zero)) gate.ExitReadLock(); await file.FlushAsync(); });")]
+    [InlineData("await pool.Run(async () => { using var copy = new MemoryStream(); copy.Write(new byte[16]); copy.WriteByte(1); copy.ReadExactly(new byte[0]); copy.CopyTo(new MemoryStream()); await file.FlushAsync(); });")]
     public async Task Code_that_does_not_block_a_ring_is_not_reported(string statements) =>
         Assert.Empty(await Analyze(statements));
 
