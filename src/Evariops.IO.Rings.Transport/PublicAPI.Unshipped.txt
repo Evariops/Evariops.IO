@@ -24,6 +24,8 @@ Evariops.IO.Rings.Transport.RingDatagramPath.RingDatagramPath(System.Net.SocketA
 Evariops.IO.Rings.Transport.RingDatagramPort
 Evariops.IO.Rings.Transport.RingDatagramPort.Rent() -> Evariops.IO.Rings.Transport.RingDatagrams!
 Evariops.IO.Rings.Transport.RingDatagramPort.Send(Evariops.IO.Rings.Transport.RingDatagrams! datagrams, int length, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to) -> void
+Evariops.IO.Rings.Transport.RingDatagramPort.State.get -> object?
+Evariops.IO.Rings.Transport.RingDatagramPort.State.set -> void
 Evariops.IO.Rings.Transport.RingDatagrams
 Evariops.IO.Rings.Transport.RingDatagrams.Dispose() -> void
 Evariops.IO.Rings.Transport.RingDatagrams.Memory.get -> System.Memory<byte>

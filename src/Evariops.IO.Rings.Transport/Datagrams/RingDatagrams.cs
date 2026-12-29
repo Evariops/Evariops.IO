@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -11,7 +12,7 @@ namespace Evariops.IO.Rings.Transport;
 /// from there on.
 /// </summary>
 [SupportedOSPlatform("linux")]
-public sealed class RingDatagrams : IDisposable, IRingStream
+public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
 {
     // struct msghdr, struct iovec, the client's address, and what else the kernel is told: from which address, and of which size each is
     private const int VectorAt = 56, NameAt = VectorAt + 16, ControlAt = NameAt + 32, ControlLength = 64, Head = 256;
@@ -123,6 +124,6 @@ public sealed class RingDatagrams : IDisposable, IRingStream
         // Its port sees to it
     }
 
-    /// <summary>Gives the room back, if nothing is to be sent after all.</summary>
+    /// <summary>Gives the room back, if nothing is to be sent after all. Not once it was sent: it may be another's by then.</summary>
     public void Dispose() => _port.Return(this);
 }

@@ -44,6 +44,9 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         Unsafe.As<byte, MsgHdr>(ref _message[0]) = new MsgHdr { msg_namelen = DatagramBuffers.NameLength, msg_controllen = DatagramBuffers.ControlLength };
     }
 
+    /// <summary>What the receiver keeps of this port, for the next time that something comes to it.</summary>
+    public object? State { get; set; }
+
     // ---- Its socket ------------------------------------------------------------------------------------------
 
     /// <summary>

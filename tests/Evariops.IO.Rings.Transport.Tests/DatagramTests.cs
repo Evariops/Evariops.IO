@@ -269,6 +269,7 @@ public sealed class DatagramTests
 
         // Each client has its port, and they are shared
         Assert.All(receiver.Came.GroupBy(static c => c.From.RemoteAddress), static g => Assert.Single(g.Select(static c => c.Port).Distinct()));
+        Assert.All(receiver.Came, static c => Assert.Null(c.Port.State)); // which is the receiver's
         Assert.InRange(receiver.Came.Select(static c => c.Port).Distinct().Count(), Environment.ProcessorCount > 2 ? 2 : 1, Clients);
     }
 
