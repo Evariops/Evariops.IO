@@ -303,6 +303,7 @@ internal sealed partial class RingThread
 
         if (_handedOver != _shedRunSeen)
             ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
+        ForgetHandedOver();
         Regulate(t1);
     }
 

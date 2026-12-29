@@ -1301,6 +1301,25 @@ public sealed class EdgeTests : IAsyncLifetime
         await pool.DisposeAsync();
     }
 
+    // The ring remembers what it last handed to the thread pool, for a drainer to take back: it kept those 64 operations' last
+    // awaiters, and all they refer to, until others took their places
+    [Fact]
+    public async Task A_ring_forgets_what_the_thread_pool_has_started()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
+        using RingFile file = RingFile.Open(NewBlockFile(8), FileMode.Open, FileAccess.Read, pool: pool);
+        RingThread ring = pool.Rings[0];
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            for (int i = 0; i < 50; i++)
+            {
+                using IoLease lease = await file.ReadAsync(i % 8 * 4096L, 4096);
+            }
+        })));
+        Assert.True(pool.GetStatistics().HandedOverContinuations > 0, "nothing was handed over: nothing tested");
+        Assert.True(await Eventually.Until(() => ring.RecentlyHandedOver.All(c => c is null)), "it still holds some");
+    }
+
     // An operation that completed between the await's look and the registration of its continuation: the awaiting thread
     // itself handed the continuation over, to the thread pool. No ring counted it, so none could see that the pool started
     // nothing, and no drainer knew it: from a thread outside the pool, it waited for the pool's next new thread.

@@ -137,6 +137,20 @@ internal sealed partial class RingThread
         _handedOver++;
     }
 
+    /// <summary>
+    /// Ring thread, awake after a sleep: all that it handed over has started, and a drainer would find nothing to take back. What it remembers
+    /// kept alive what those operations, scans and writers belonged to, until 64 others came.
+    /// </summary>
+    private void ForgetHandedOver()
+    {
+        if (_forgotten == _handedOver || Volatile.Read(ref _shared.ShedRun) != _handedOver)
+            return;
+        Array.Clear(RecentlyHandedOver, 0, (int)Math.Min(RecentlyHandedOver.Length, _handedOver));
+        _forgotten = _handedOver;
+    }
+
+    private long _forgotten; // _handedOver when what it remembers was last cleared
+
     /// <summary>Thread pool: a continuation handed over by this ring starts running.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void NoteStarted() => Interlocked.Increment(ref _shared.ShedRun);
