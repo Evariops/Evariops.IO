@@ -230,10 +230,7 @@ public sealed partial class RingPool : IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(body);
         var item = new RunItem<T>(body, anywhere: true);
-        // Not on the ring of the request that calls: it may be about to wait synchronously for the body, whose awaits would then
-        // resume on the very thread that it blocks
-        RingThread? caller = RingThread.Current;
-        NextCodeRing(besides: caller is { HostsRequests: true } ? caller : null).Post(item);
+        RunOnCodeRing(item);
         return item.Task;
     }
 
@@ -241,11 +238,17 @@ public sealed partial class RingPool : IAsyncDisposable
     public Task Run(Func<ValueTask> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        return Run<bool>(async () =>
-        {
-            await body();
-            return true;
-        });
+        var item = new PlainRunItem(body, anywhere: true);
+        RunOnCodeRing(item);
+        return item.Task;
+    }
+
+    private void RunOnCodeRing(RunItem item)
+    {
+        // Not on the ring of the request that calls: it may be about to wait synchronously for the body, whose awaits would then
+        // resume on the very thread that it blocks
+        RingThread? caller = RingThread.Current;
+        NextCodeRing(besides: caller is { HostsRequests: true } ? caller : null).Post(item);
     }
 
     /// <summary>Runs one body per code ring, concurrently, each on its own ring (index = the code ring's number).</summary>
@@ -256,11 +259,7 @@ public sealed partial class RingPool : IAsyncDisposable
         for (int i = 0; i < tasks.Length; i++)
         {
             int index = i;
-            var item = new RunItem<bool>(async () =>
-            {
-                await body(index);
-                return true;
-            }, anywhere: false);
+            var item = new PlainRunItem(() => body(index), anywhere: false);
             CodeRing(i).Post(item);
             tasks[i] = item.Task;
         }
