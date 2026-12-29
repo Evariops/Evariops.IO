@@ -96,6 +96,33 @@ public sealed class MaxPerformanceTests : IAsyncLifetime
         Assert.Equal(looked, Looked(pool));
     }
 
+    // The regulation takes it off the CPU time of the ring: counted while other threads had the processor, a busy ring seemed to have time left
+    [LinuxFact]
+    public async Task The_time_it_looks_is_time_it_had_a_processor()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Resume = ResumeMode.ThreadPool, MaxPerformance = true });
+        bool over = false;
+        Thread[] others = [.. Enumerable.Range(0, 2 * Environment.ProcessorCount).Select(_ => new Thread(() =>
+        {
+            while (!Volatile.Read(ref over))
+                Thread.SpinWait(100);
+        }))];
+        Array.ForEach(others, t => t.Start());
+        try
+        {
+            for (long end = Environment.TickCount64 + 1000; Environment.TickCount64 < end;)
+                Work(pool, 10);
+        }
+        finally
+        {
+            Volatile.Write(ref over, true);
+            Array.ForEach(others, t => t.Join());
+        }
+
+        double looked = Looked(pool) * 1e3 / System.Diagnostics.Stopwatch.Frequency, ran = pool.Rings[0].CycleTime / 1e6;
+        Assert.True(looked <= ran, $"it looked for {looked:F1} ms, and ran for {ran:F1} ms");
+    }
+
     // Marked as awake while it looks, it is not woken by who posts to it: it has to see what comes by itself, whatever it is
     [LinuxFact]
     public async Task Nothing_is_left_waiting_by_a_ring_that_looks()

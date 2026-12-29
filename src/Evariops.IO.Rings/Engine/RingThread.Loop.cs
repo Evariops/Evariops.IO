@@ -444,6 +444,7 @@ internal sealed partial class RingThread
             if (now - last > s_interrupted)
             {
                 _usualWait = 2 * _lookTicks; // another thread needed this processor: not again before a few short waits
+                now = last;                  // and what it ran for is not this ring's: LookedTicks is taken off its CPU time
                 break;
             }
         }
