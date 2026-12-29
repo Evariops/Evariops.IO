@@ -48,6 +48,8 @@ object once the file is used a lot: writes through a single one serialize in the
   that does not answer cannot hold the disposal. An operation issued on a disposed pool or file throws
   `ObjectDisposedException`. Another call to `DisposeAsync` ends with the first.
 - `file.Dispose()` closes the file's handles once its operations have ended. Operations issued after it throw.
+  Do not leave it to the garbage collector: it closes the handles of a forgotten file, but on Linux the rings that read or
+  wrote it a lot still hold it, and once deleted it keeps its disk space until its pool is disposed.
 - A cancelled token ends an operation still waiting in its ring at once, and cancels one in the kernel if its
   transfer has not started; one that has started completes with its result. The same holds on every platform and
   engine.
@@ -111,7 +113,8 @@ object once the file is used a lot: writes through a single one serialize in the
 
 - Prepare a log once with `file.TrySetValidLength(size)`: the range becomes written, zeroed extents. A write-through
   write below that length is then a single FUA write, with no flush and no kernel worker thread: 1.5 to 1.8 times
-  the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents.
+  the commits of a write followed by `FlushAsync`, and 2.7 times those into preallocated (unwritten) extents. Nothing else may make
+  the file longer during the call: what another write appends meanwhile is written over with zeros.
 - `RingWriter` extends a growing file ahead of its writes and sets the exact length in `CompleteAsync`: a write
   that extends a file cannot be issued without blocking. After a crash before `CompleteAsync`, the file may end
   with zeros. Complete the writer before you close its file: closed first, the file keeps those zeros, and

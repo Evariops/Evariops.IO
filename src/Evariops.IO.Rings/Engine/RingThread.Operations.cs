@@ -89,7 +89,7 @@ internal sealed partial class RingThread
     {
         if (ReferenceEquals(op, _soloProbe))
             SoloProbeDone(status);
-        if (bytes != op.Length && bytes > 0 && status >= 0 && op.Kind is OpKind.Write or OpKind.WriteGather)
+        if (bytes != op.Length && status >= 0 && op.Kind is OpKind.Write or OpKind.WriteGather)
         {
             WriteRest(op, bytes);
             return;
@@ -124,7 +124,7 @@ internal sealed partial class RingThread
     {
         if (!op.Advance(bytes))
         {
-            Finish(op, unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, 0); // less than a page of a gather (Windows)
+            Finish(op, unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, 0); // nothing at all, or less than a page of a gather (Windows)
             return;
         }
 

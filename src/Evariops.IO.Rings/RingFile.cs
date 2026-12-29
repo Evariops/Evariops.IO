@@ -283,9 +283,12 @@ public sealed class RingFile : IDisposable
     /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
     public void SetLength(long length)
     {
+        long end = Volatile.Read(ref _dataEnd);
         RandomAccess.SetLength(Handle, length);
-        Interlocked.Exchange(ref _dataEnd, length);
+        bool alone = Interlocked.CompareExchange(ref _dataEnd, length, end) == end;
         _dataEndKnown = true;
+        if (!alone)
+            RaiseDataEnd(length); // a write went beyond meanwhile: its bytes are not to be cut
     }
 
     // Where the data ends, for the writers of this file. A writer that extended the file ahead of its writes (Linux), or
@@ -462,6 +465,8 @@ public sealed class RingFile : IDisposable
         ArgumentException.ThrowIfNullOrEmpty(path);
         if (mode is < FileMode.CreateNew or > FileMode.Truncate)
             throw new ArgumentOutOfRangeException(nameof(mode), mode, "Append is not supported: ring I/O is positional.");
+        if (!access.HasFlag(FileAccess.Write) && mode is FileMode.CreateNew or FileMode.Create or FileMode.Truncate) // as .NET does: the system would empty the file
+            throw new ArgumentException($"A file opened with {mode} is opened for writing: access is {access}.", nameof(access));
 
         string fullPath = System.IO.Path.GetFullPath(path);
         if (OperatingSystem.IsLinux())
@@ -763,10 +768,27 @@ public sealed class RingFile : IDisposable
     /// </summary>
     /// <remarks>
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.
+    /// <para>Nothing else may make the file longer meanwhile: the new range begins at the length the file has when the call begins, and
+    /// what another write appended since is written over with zeros.</para>
     /// </remarks>
     public bool TrySetValidLength(long length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
+        bool held = false;
+        try
+        {
+            Handle.DangerousAddRef(ref held); // closed meanwhile, its descriptor could be another file's by the time the zeros go out
+            return SetValidLength(length);
+        }
+        finally
+        {
+            if (held)
+                Handle.DangerousRelease();
+        }
+    }
+
+    private bool SetValidLength(long length)
+    {
         if (OperatingSystem.IsLinux())
         {
             if (!SetWrittenLengthLinux(length))
