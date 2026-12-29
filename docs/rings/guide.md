@@ -46,7 +46,7 @@ object once the file is used a lot: writes through a single one serialize in the
 - `await pool.DisposeAsync()` lets the operations in flight end, for a second at most. After that, those still in
   the kernel are cancelled and those still waiting in a ring fail, both with `ObjectDisposedException`: a device
   that does not answer cannot hold the disposal. An operation issued on a disposed pool or file throws
-  `ObjectDisposedException`.
+  `ObjectDisposedException`. Another call to `DisposeAsync` ends with the first.
 - `file.Dispose()` closes the file's handles once its operations have ended. Operations issued after it throw.
 - A cancelled token ends an operation still waiting in its ring at once, and cancels one in the kernel if its
   transfer has not started; one that has started completes with its result. The same holds on every platform and

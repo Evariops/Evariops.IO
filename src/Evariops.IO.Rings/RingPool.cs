@@ -1392,11 +1392,33 @@ public sealed class RingPool : IAsyncDisposable
         }
     }
 
-    /// <summary>Stops the rings once their pending work has completed. Leases must be disposed before.</summary>
-    public async ValueTask DisposeAsync()
+    private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Stops the rings once their pending work has completed. Leases must be disposed before. Called again, it ends when the first call does, and as it does.</summary>
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            _ = StopAsync();
+        return new ValueTask(_stopped.Task);
+    }
+
+    private async Task StopAsync()
+    {
+        try
+        {
+            await StopRingsAsync().ConfigureAwait(false);
+            _stopped.SetResult();
+        }
+        catch (Exception e)
+        {
+            _stopped.SetException(e);
+        }
+    }
+
+    private async Task StopRingsAsync()
+    {
+        if (s_shared == this) // first: a file opened from now on is another pool's, not one that would refuse it for good
+            Interlocked.CompareExchange(ref s_shared, null, this);
         RingMetrics.Unregister(this);
         var rings = new List<RingThread>(_rings);
         for (int i = 0; i < _codeRings.Length; i++)
@@ -1418,14 +1440,10 @@ public sealed class RingPool : IAsyncDisposable
         // never returning (a test suite that hung on it needed a dump to find why). Nothing can end that code: its ring's
         // thread stays blocked, with its engine.
         Task exited = Task.WhenAll(rings.Select(r => r.Exited));
-        long start = Stopwatch.GetTimestamp();
-        while (!exited.IsCompleted && Stopwatch.GetElapsedTime(start) < HeldRingDisposeLimit)
-            await Task.WhenAny(exited, Task.Delay(100)).ConfigureAwait(false);
+        await exited.WaitAsync(HeldRingDisposeLimit).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
-        if (s_shared == this)
-            Interlocked.CompareExchange(ref s_shared, null, this);
         if (!exited.IsCompleted)
             throw new InvalidOperationException(DescribeRingsThatDidNotStop(rings));
     }
