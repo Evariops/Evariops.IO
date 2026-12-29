@@ -1,0 +1,9 @@
+<Project>
+
+  <!-- The documentation file of a project that is not a package only serves IDE0005 (Directory.Build.props): its comments
+       are for whoever reads the code, and nothing has to have one. After the project's own properties: IsPackable is theirs. -->
+  <PropertyGroup Condition="'$(IsPackable)' != 'true'">
+    <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
+  </PropertyGroup>
+
+</Project>

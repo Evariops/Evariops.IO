@@ -1,4 +1,3 @@
-using System.Net;
 using System.Runtime.Versioning;
 
 namespace Evariops.IO.Rings.Kestrel;

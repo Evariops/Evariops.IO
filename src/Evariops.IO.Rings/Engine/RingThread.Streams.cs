@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings;
 

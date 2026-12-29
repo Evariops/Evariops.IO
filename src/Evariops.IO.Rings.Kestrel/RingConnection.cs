@@ -1,16 +1,8 @@
-using System.Buffers;
-using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO.Pipelines;
-using System.Net;
-using System.Net.Sockets;
-using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
-using Evariops.IO.Rings.Interop;
 using Microsoft.AspNetCore.Connections;
-using Microsoft.AspNetCore.Connections.Features;
-using Microsoft.AspNetCore.Http.Features;
 using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Kestrel;

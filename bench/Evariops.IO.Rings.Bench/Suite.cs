@@ -5,7 +5,6 @@ using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
-using Evariops.IO.Rings.Interop;
 using Microsoft.Win32.SafeHandles;
 
 namespace Evariops.IO.Rings.Bench;

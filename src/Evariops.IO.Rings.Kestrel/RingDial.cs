@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Evariops.IO.Rings.Interop;
 using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Kestrel;

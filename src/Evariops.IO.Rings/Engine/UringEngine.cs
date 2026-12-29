@@ -40,9 +40,9 @@ internal sealed partial class UringEngine : RingEngine
     private bool _attached;
 
     private nint _rings;
-    private nuint _ringsSize;
+    private readonly nuint _ringsSize;
     private unsafe io_uring_sqe* _sqes;
-    private nuint _sqesSize;
+    private readonly nuint _sqesSize;
     private readonly unsafe uint* _sqHead;
     private readonly unsafe uint* _sqTail;
     private readonly unsafe uint* _sqFlags;

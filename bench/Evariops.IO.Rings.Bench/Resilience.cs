@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using Microsoft.Win32.SafeHandles;
-
 namespace Evariops.IO.Rings.Bench;
 
 internal static partial class Quick

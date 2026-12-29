@@ -473,7 +473,9 @@ internal static partial class Quick
 
     /// <summary>EVARIOPS_IO_RINGS_BENCH_SHIFT=bytes: an allocation of that size right before each pool (layout modes).</summary>
     private static readonly int s_shift = int.TryParse(Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_BENCH_SHIFT"), out int shift) ? shift : 0;
+#pragma warning disable IDE0052 // never read: it only has to stay where it is
     private static byte[]? s_shiftObject;
+#pragma warning restore IDE0052
 
     /// <summary>
     /// EVARIOPS_IO_RINGS_BENCH_RAW_DEVICE=/dev/name:GiB: the random reads go to that block device instead of the data

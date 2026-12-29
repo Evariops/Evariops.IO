@@ -1,5 +1,3 @@
-using Evariops.IO.Rings;
-
 namespace Evariops.IO.Rings.Bench;
 
 // The tests of CrystalDiskMark (SEQ1M Q8T1, RND4K Q32T1, RND4K Q1T1, mix 70/30), written with the library: one flow
