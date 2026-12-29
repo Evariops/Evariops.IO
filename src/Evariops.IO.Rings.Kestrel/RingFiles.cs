@@ -29,44 +29,53 @@ namespace Evariops.IO.Rings.Kestrel
         /// <summary>What is read at once: a block of the connection (Block.Large).</summary>
         private const int ReadSize = 64 * 1024;
 
-        /// <summary>Sends that part of <paramref name="source"/>, and disposes it.</summary>
-        public static async Task Send(HttpContext context, IHttpResponseBodyFeature body, Source source, long offset, long count, CancellationToken cancellationToken)
+        /// <summary>
+        /// Sends that part of <paramref name="source"/>, and disposes it. <paramref name="untilAborted"/>: the token is the end of
+        /// the request, and as with the framework's own, a peer that leaves is no error of the application.
+        /// </summary>
+        public static async Task Send(HttpContext context, IHttpResponseBodyFeature body, Source source, long offset, long count, CancellationToken cancellationToken, bool untilAborted = false)
         {
             using Source used = source;
-            await body.StartAsync(cancellationToken); // the memory of the response is the connection's from there on
-            // The server's own object: HttpContext.Request keeps what it found for one thread, and the application may read
-            // the body of the request from another meanwhile. One of the two then found nothing, now and then
-            IHttpRequestFeature request = context.Features.GetRequiredFeature<IHttpRequestFeature>();
-            if (count == 0 || HttpMethods.IsHead(request.Method))
-                return;
-
-            PipeWriter writer = body.Writer;
-            RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context, request) : null;
-            while (count > 0)
+            try
             {
-                int length = 0;
-                if (output is not null && OperatingSystem.IsLinux() && count >= WorthSending)
-                    length = SystemCache.HeldFrom(source.Handle, ref source.Identity, offset, (int)Math.Min(count, Piece));
-                if (length >= WorthSending && OperatingSystem.IsLinux())
-                {
-                    if (!output!.TryWriteFile(writer, source.Handle, offset, length))
-                    {
-                        output = null;
-                        continue;
-                    }
-                }
-                else
-                {
-                    length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), count, cancellationToken);
-                }
+                await body.StartAsync(cancellationToken); // the memory of the response is the connection's from there on
+                // The server's own object: HttpContext.Request keeps what it found for one thread, and the application may read
+                // the body of the request from another meanwhile. One of the two then found nothing, now and then
+                IHttpRequestFeature request = context.Features.GetRequiredFeature<IHttpRequestFeature>();
+                if (count == 0 || HttpMethods.IsHead(request.Method))
+                    return;
 
-                offset += length;
-                count -= length;
-                if (OperatingSystem.IsLinux())
-                    source.ReadAhead(offset, count);
-                FlushResult flushed = await writer.FlushAsync(cancellationToken);
-                if (flushed.IsCompleted)
-                    return; // the peer is gone
+                PipeWriter writer = body.Writer;
+                RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context, request) : null;
+                while (count > 0)
+                {
+                    int length = 0;
+                    if (output is not null && OperatingSystem.IsLinux() && count >= WorthSending)
+                        length = SystemCache.HeldFrom(source.Handle, ref source.Identity, offset, (int)Math.Min(count, Piece));
+                    if (length >= WorthSending && OperatingSystem.IsLinux())
+                    {
+                        if (!output!.TryWriteFile(writer, source.Handle, offset, length))
+                        {
+                            output = null;
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), count, cancellationToken);
+                    }
+
+                    offset += length;
+                    count -= length;
+                    if (OperatingSystem.IsLinux())
+                        source.ReadAhead(offset, count);
+                    FlushResult flushed = await writer.FlushAsync(cancellationToken);
+                    if (flushed.IsCompleted)
+                        return; // the peer is gone
+                }
+            }
+            catch (OperationCanceledException) when (untilAborted)
+            {
             }
         }
 
@@ -102,10 +111,10 @@ namespace Evariops.IO.Rings.Kestrel
                     source.StartReadingAhead(offset + length, left - length);
             }
 
-            return Wait(writer, source, memory, offset, length, isLast: length == left, cancellationToken);
+            return Wait(writer, source, memory, offset, length, isLast: length == left, cancellationToken).AsValueTask();
         }
 
-        private static async ValueTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, bool isLast, CancellationToken cancellationToken)
+        private static async RingTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, bool isLast, CancellationToken cancellationToken)
         {
             RingFile file = source.File;
             int alignment = file.Alignment;
@@ -310,20 +319,8 @@ namespace Microsoft.AspNetCore.Http
                 ArgumentOutOfRangeException.ThrowIfGreaterThan(offset, file.Length);
             HttpContext context = response.HttpContext;
             IHttpResponseBodyFeature body = context.Features.GetRequiredFeature<IHttpResponseBodyFeature>();
-            Task sent = RingFiles.Send(context, body, new Source(file), offset, count ?? file.Length - offset, cancellationToken.CanBeCanceled ? cancellationToken : context.RequestAborted);
-            return cancellationToken.CanBeCanceled || sent.IsCompletedSuccessfully ? sent : UntilAborted(sent);
-        }
-
-        /// <summary>As the framework's own: a peer that leaves is no error of the application.</summary>
-        private static async Task UntilAborted(Task sent)
-        {
-            try
-            {
-                await sent;
-            }
-            catch (OperationCanceledException)
-            {
-            }
+            bool untilAborted = !cancellationToken.CanBeCanceled;
+            return RingFiles.Send(context, body, new Source(file), offset, count ?? file.Length - offset, untilAborted ? context.RequestAborted : cancellationToken, untilAborted);
         }
     }
 }
