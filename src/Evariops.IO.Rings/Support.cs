@@ -256,14 +256,7 @@ internal static class RawMemory
         unsafe { return (nint)NativeMemory.AllocZeroed(size); }
     }
 
-    /// <summary>Room for <paramref name="count"/> structures, not cleared.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static nint Alloc<T>(int count) where T : unmanaged
-    {
-        unsafe { return (nint)NativeMemory.Alloc((nuint)count, (nuint)sizeof(T)); }
-    }
-
-    /// <summary>Frees memory from <see cref="AllocZeroed"/> or <see cref="Alloc{T}"/>; 0 is ignored.</summary>
+    /// <summary>Frees memory from <see cref="AllocZeroed"/>; 0 is ignored.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void Free(nint address)
     {
@@ -280,19 +273,6 @@ internal static class RawMemory
     public static Span<byte> Span(nint address, int length)
     {
         unsafe { return new Span<byte>((void*)address, length); }
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ReadOnlySpan<byte> ReadOnlySpan(nint address, int length)
-    {
-        unsafe { return new ReadOnlySpan<byte>((void*)address, length); }
-    }
-
-    /// <summary><paramref name="count"/> structures at <paramref name="address"/>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static Span<T> Span<T>(nint address, int count) where T : unmanaged
-    {
-        unsafe { return new Span<T>((void*)address, count); }
     }
 
     /// <summary>The address a pin holds.</summary>

@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
-using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings;
 
@@ -229,13 +228,6 @@ internal sealed partial class RingThread
     /// piece holds it: that one may wait for this very code in a way that nobody is told of (a loop on Thread.Sleep).
     /// </summary>
     internal bool MayTakeCode => Volatile.Read(ref _streamCodeAfter) is var after && (after == 0 || Stopwatch.GetTimestamp() >= after) && !IsHeld;
-
-    /// <summary>Ring thread, after <see cref="TakesStreamCode"/> said yes: the code that waited for a stream goes on here, once the batch is handled.</summary>
-    /// <param name="continuation">That code.</param>
-    /// <param name="state">What it asked for.</param>
-    /// <param name="context">Of the stream, for the requests that begin there.</param>
-    /// <param name="request">Whether it goes on with that context: a request, but not its server.</param>
-    internal void RunStreamCode(Action<object?> continuation, object? state, RingRequestContext? context, bool request) => RunSoon(continuation, state, context, request);
 
     private static readonly long s_soon = Stopwatch.Frequency / 20_000; // 50 us
     private const int Crowded = 3 * 16;

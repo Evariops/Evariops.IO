@@ -1,7 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using Xunit;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 

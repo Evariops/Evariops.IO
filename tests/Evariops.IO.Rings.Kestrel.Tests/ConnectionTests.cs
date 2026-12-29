@@ -9,7 +9,6 @@ using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http.Features;
-using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.DependencyInjection;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 using static Evariops.IO.Rings.Kestrel.Tests.Wire;
@@ -969,7 +968,7 @@ public class ConnectionTests
             ring.Post(this);
         }
 
-        public override void Execute() => ring.RunStreamCode(static s => ((Action)s!)(), _go, null, request: false);
+        public override void Execute() => ring.RunSoon((Action<object?>)(static s => ((Action)s!)()), _go, null, request: false);
     }
 
     [RingsFact]

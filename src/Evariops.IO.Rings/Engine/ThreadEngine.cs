@@ -77,7 +77,7 @@ internal sealed partial class ThreadEngine : RingEngine
             OpKind.Write => (Kind.Write, MemoryOf(op), op.Length),
             OpKind.ReadScatter => (Kind.ReadV, op.Address, op.Segments),
             OpKind.WriteGather => (Kind.WriteV, op.Address, op.Segments),
-            _ => ((FlushMode)op.FlushMode switch { FlushMode.NoSync => Kind.SyncRange, FlushMode.Full => Kind.FSync, _ => Kind.FDataSync }, 0, 0),
+            _ => ((FlushMode)op.FlushMode == FlushMode.Full ? Kind.FSync : Kind.FDataSync, 0, 0),
         };
         w.Fd = (int)file;
         w.Offset = op.Offset;

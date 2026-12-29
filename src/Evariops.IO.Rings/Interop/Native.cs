@@ -92,7 +92,6 @@ internal static class Native
     private const string Kernel32 = "kernel32.dll";
 
     public const int S_OK = 0;
-    public const uint INFINITE = 0xFFFFFFFF;
 
     public const int IORING_REF_RAW = 0;
     public const int IORING_REF_REGISTERED = 1;
@@ -109,7 +108,6 @@ internal static class Native
     public const uint FILE_FLAG_NO_BUFFERING = 0x20000000;
     public const uint FILE_ATTRIBUTE_NORMAL = 0x80;
     public const int FileStorageInfo = 16;
-    public const int FileAllocationInfo = 5;
 
     // ---- I/O ring -------------------------------------------------------------------------------
 
@@ -234,10 +232,6 @@ internal static class Native
     public static extern uint GetFileType(SafeFileHandle handle);
 
     public const uint FILE_TYPE_DISK = 1;
-
-    /// <summary>FILE_ALLOCATION_INFO: one 64-bit size.</summary>
-    [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
-    public static extern int SetFileInformationByHandle(SafeFileHandle handle, int fileInformationClass, in long info, uint size);
 
     [DllImport(Kernel32, ExactSpelling = true, SetLastError = true)]
     public static extern int SetFileValidData(SafeFileHandle handle, long validDataLength);

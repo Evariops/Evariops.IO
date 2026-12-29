@@ -39,7 +39,7 @@ internal sealed partial class RingThread
     /// Ring thread, handing a continuation over: whether a penalty sends it (the ring's backoff after an overrun or a debt,
     /// or its async method's after a block) rather than the turn's budget. Such a flow keeps its ring (RingPool.RingForCaller).
     /// </summary>
-    internal bool InPenalty(object? state) => _inlineStamp < _noInlineUntil || (_faultyByMethod && Pool.Faulty.Holds(state, _inlineStamp));
+    internal bool InPenalty(object? state) => _inlineStamp < _noInlineUntil || Pool.Faulty.Holds(state, _inlineStamp);
 
     /// <summary>
     /// Ring thread, after <see cref="TryBeginInline"/> said yes: whether the continuation's async method is in its backoff
@@ -48,7 +48,7 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsFaulty(object? state)
     {
-        if (!_faultyByMethod || !Pool.Faulty.Holds(state, _inlineStamp))
+        if (!Pool.Faulty.Holds(state, _inlineStamp))
             return false;
         FaultyHandOffs++;
         return true;
@@ -227,17 +227,17 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// A continuation longer than the budget: an overrun beyond <see cref="_overrunTicks"/>; below, on a ring where others
-    /// wait behind it, a debt: no inlining on this ring for <see cref="RingPoolOptions.InlineDebtFactor"/> times the excess.
+    /// wait behind it, a debt: no inlining on this ring for <see cref="Tuning.InlineDebtFactor"/> times the excess.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteLong(long now, long burst, object? state)
     {
         if (burst > _overrunTicks)
             NoteOverrun(now, burst, state);
-        else if (_debtFactor > 0 && _engine.InFlight + _engine.Unsubmitted > _denseOps)
+        else if (_engine.InFlight + _engine.Unsubmitted > Tuning.InlineDenseOps)
         {
             InlineDebts++;
-            _noInlineUntil = Math.Max(_noInlineUntil, now + (burst - _inlineBudget) * _debtFactor);
+            _noInlineUntil = Math.Max(_noInlineUntil, now + (burst - _inlineBudget) * Tuning.InlineDebtFactor);
         }
     }
 
@@ -315,7 +315,7 @@ internal sealed partial class RingThread
         // of 1 to 6 ms, up to 11 ms, in the method every caller shares: handed over everywhere, 256 callers on a fast
         // device read 3.5M blocks per second instead of 10M.
         long until = now + burst * _inlineBackoff;
-        if (!_faultyByMethod || burst < s_faultyTicks || !Pool.Faulty.TryAdd(state, now, until))
+        if (burst < s_faultyTicks || !Pool.Faulty.TryAdd(state, now, until))
             _noInlineUntil = until;
 
         // Held for long: said with the code's name now that it returned, and the ring is routed to again

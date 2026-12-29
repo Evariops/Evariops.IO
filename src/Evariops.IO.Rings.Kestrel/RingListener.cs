@@ -2,10 +2,8 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.ExceptionServices;
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
-using Evariops.IO.Rings.Interop;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.Logging;
 using static Evariops.IO.Rings.Interop.Linux;
@@ -172,9 +170,6 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     private static readonly TimeSpan s_standsInEvery = TimeSpan.FromMilliseconds(10);
     private int _stoodIn;
 
-    /// <summary>The connections that another ring accepted (tests).</summary>
-    internal long AcceptedForIt;
-
     void IWatched.Watch(long now)
     {
         if (_ring.IsStuck(now) && Interlocked.Exchange(ref _stoodIn, 1) == 0)
@@ -214,10 +209,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             int flags = GetFlags(_descriptor);
             SetFlags(_descriptor, flags | O_NONBLOCK);
             while (accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
-            {
-                AcceptedForIt++;
                 Accepted(accepted);
-            }
 
             SetFlags(_descriptor, flags);
             return true;

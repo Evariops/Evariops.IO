@@ -110,13 +110,7 @@ internal sealed class IoRingEngine : RingEngine
     /// </summary>
     private unsafe void RegisterSlab()
     {
-        long bytes = (long)BufferCount * BufferSize;
-        if (bytes > uint.MaxValue)
-        {
-            CountRefused(bytes, "a slab over 4 GiB cannot be registered as one buffer");
-            return;
-        }
-
+        long bytes = (long)BufferCount * BufferSize; // 2 GiB at most (RingPoolOptions.Validated)
         IORING_BUFFER_INFO slab = new() { Address = Buffer(0), Length = (uint)bytes };
         int built = BuildIoRingRegisterBuffers(_handle, 1, &slab, RegisterUserData);
         if (built < 0)

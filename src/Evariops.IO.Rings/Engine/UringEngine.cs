@@ -25,24 +25,24 @@ internal sealed partial class UringEngine : RingEngine
     private const ulong WakeUserData = 0xFFFF_FFFD;         // above any in-flight id, below the streams' (StreamBase)
     private const ulong EngineCancelUserData = 0xFFFF_FFFC; // cancels the wake-up request when the ring closes
 
+    private const uint IoWorkers = 16; // io-wq workers a ring may have for requests the kernel cannot issue without blocking (fsync...)
+
     private int _fd = -1;
     private int _enterFd = -1;   // the ring's descriptor, or its index once registered with this thread
     private uint _enterFlags;    // IORING_ENTER_REGISTERED_RING once registered
     private bool _ringRegistered;
     private readonly int _eventFd = -1;
     private readonly uint _setupFlags;
-    private readonly uint _features;
     private readonly bool _taskrunFlag;   // the kernel tells us (IORING_SQ_TASKRUN) when completions wait for a system call
-    private readonly int _ioWorkers;
     private readonly bool _registerBuffers;
     private int _buffersPerChunk;         // slab buffers per registered region; 0 while the slab is not registered
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
     private bool _attached;
 
     private nint _rings;
-    private nuint _ringsSize;
+    private readonly nuint _ringsSize;
     private unsafe io_uring_sqe* _sqes;
-    private nuint _sqesSize;
+    private readonly nuint _sqesSize;
     private readonly unsafe uint* _sqHead;
     private readonly unsafe uint* _sqTail;
     private readonly unsafe uint* _sqFlags;
@@ -104,11 +104,8 @@ internal sealed partial class UringEngine : RingEngine
             throw new ArgumentOutOfRangeException(nameof(submissionQueueSize), submissionQueueSize, $"The kernel's submission queues hold at most {p.sq_entries} entries.");
         }
 
-        _features = p.features;
         _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
-        _ioWorkers = options.IoWorkersPerRing;
         _registerBuffers = options.RegisteredBuffers;
-        _lazySlab = options.LazySlab;
         try
         {
             if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
@@ -297,11 +294,8 @@ internal sealed partial class UringEngine : RingEngine
         }
 
         // Each ring thread has its own io-wq: bound the workers a burst of punted requests (fsync) can create.
-        if (_ioWorkers > 0)
-        {
-            Span<uint> limits = stackalloc uint[2] { (uint)_ioWorkers, 0 };
-            io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits);
-        }
+        Span<uint> limits = stackalloc uint[2] { IoWorkers, 0 };
+        io_uring_register(_fd, IORING_REGISTER_IOWQ_MAX_WORKERS, limits);
 
         if (_registerBuffers)
         {
@@ -396,54 +390,29 @@ internal sealed partial class UringEngine : RingEngine
     /// Ring thread (SINGLE_ISSUER: the submitter registers): one table of registered buffers, the slab first, in regions of
     /// at most 1 GiB made of whole buffers, then <see cref="CallerSlots"/> empty places for caller memory
     /// (<see cref="RegisterCallerBuffer"/>). Pages are pinned once instead of for every operation that reads or writes
-    /// into them (with O_DIRECT, about a quarter of the kernel's work on a 4 KiB read). The slab refused (locked memory,
-    /// RLIMIT_MEMLOCK without CAP_IPC_LOCK): the table holds the places alone, and the ring reads into its buffers as before.
+    /// into them (with O_DIRECT, about a quarter of the kernel's work on a 4 KiB read).
     /// </summary>
     private void RegisterBuffers()
     {
         int perChunk = BufferCount > 0 ? (int)Math.Min(BufferCount, MaxRegisteredRegion / BufferSize) : 0;
         int chunks = perChunk > 0 ? (BufferCount + perChunk - 1) / perChunk : 0;
-        var table = new IoVec[chunks + CallerSlots]; // the places after the slab: empty entries (null base, length 0)
+        var regions = new IoVec[chunks];
         for (int c = 0; c < chunks; c++)
         {
             int first = c * perChunk;
             int count = Math.Min(perChunk, BufferCount - first);
-            table[c] = new IoVec { iov_base = Buffer(first), iov_len = (nuint)count * (nuint)BufferSize };
+            regions[c] = new IoVec { iov_base = Buffer(first), iov_len = (nuint)count * (nuint)BufferSize };
         }
 
-        int slabRegions = chunks;
-        long slabBytes = (long)BufferCount * BufferSize;
-        if (_lazySlab && chunks > 0)
-        {
-            // The slab's places stay empty until the ring lends its first buffer (RegisterSlabNow): an application that
-            // never leases (it reads into its own memory) pins no slab, and keeps its locked memory for its own blocks
-            _slabTable = table[..chunks];
-            _slabPerChunk = perChunk;
-            for (int c = 0; c < chunks; c++)
-                table[c] = default;
-            if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
-                return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
-            _slabPending = true;
-            InitCallerSlots(chunks);
-            return;
-        }
-
-        if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan()) != 0)
-        {
-            int errno = Marshal.GetLastPInvokeError();
-            slabRegions = 0;
-            if (chunks > 0)
-                CountRefused(slabBytes, $"the ring's buffers: {RegistrationFailure(errno)}");
-            if (chunks == 0 || io_uring_register(_fd, IORING_REGISTER_BUFFERS, table.AsSpan(chunks)) != 0)
-                return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
-        }
-        else if (chunks > 0)
-        {
-            CountSlabRegistered(slabBytes);
-        }
-
-        _buffersPerChunk = slabRegions > 0 ? perChunk : 0;
-        InitCallerSlots(slabRegions);
+        // The slab's places stay empty (null base, length 0) until the ring lends its first buffer (RegisterSlabNow): an
+        // application that never leases (it reads into its own memory) pins no slab, and keeps its locked memory for its
+        // own blocks, whose places come after the slab's
+        if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, new IoVec[chunks + CallerSlots].AsSpan()) != 0)
+            return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
+        _slabTable = regions;
+        _slabPerChunk = perChunk;
+        _slabPending = chunks > 0;
+        InitCallerSlots(chunks);
     }
 
     /// <summary>The places of caller memory, after the <paramref name="slabRegions"/> places of the slab.</summary>
@@ -457,7 +426,6 @@ internal sealed partial class UringEngine : RingEngine
         _callerFree = free;
     }
 
-    private readonly bool _lazySlab;
     private bool _slabPending;     // the slab's places are empty until the first lent buffer (RegisterSlabNow)
     private IoVec[]? _slabTable;   // the slab's regions, to register then
     private int _slabPerChunk;
@@ -629,7 +597,6 @@ internal sealed partial class UringEngine : RingEngine
             OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             _ => (FlushMode)op.FlushMode switch
             {
-                FlushMode.NoSync => Prep(IORING_OP_SYNC_FILE_RANGE, fd, 0, 0, 0, SYNC_FILE_RANGE_WRITE, userData, 0, fixedFile),
                 FlushMode.Full => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, 0, userData, 0, fixedFile),
                 _ => Prep(IORING_OP_FSYNC, fd, 0, 0, 0, IORING_FSYNC_DATASYNC, userData, 0, fixedFile),
             },
@@ -710,6 +677,13 @@ internal sealed partial class UringEngine : RingEngine
     }
 
     /// <summary>
+    /// Whether a code ring submits in the call that fetches its held-back completions: a batch that pays for its call
+    /// (<see cref="Tuning.FetchSubmitBatch"/>), once the device holds no more of its operations than wait to be submitted.
+    /// </summary>
+    internal static bool SubmitsWhenFetching(int unsubmitted, int inFlight) =>
+        unsubmitted >= Tuning.FetchSubmitBatch && unsubmitted >= inFlight - unsubmitted;
+
+    /// <summary>
     /// User mode: reads the queue's tail once and publishes its head once. One system call when the queue is empty
     /// and the kernel holds completions back for this thread (DEFER_TASKRUN). On a service ring that call does not
     /// submit what was built: it runs between the continuations of a turn, and a submission there (tens of µs for a few
@@ -717,15 +691,6 @@ internal sealed partial class UringEngine : RingEngine
     /// On a code ring it does (<see cref="RingEngine.SubmitWhenFetching"/>): otherwise, while the completions of a deep
     /// flow kept coming, what their continuations issued waited for the turn to end and the device ran dry.
     /// </summary>
-    private static readonly int FetchSubmitBatch = Tuning.FetchSubmitBatch; // 16
-
-    /// <summary>
-    /// Whether a code ring submits in the call that fetches its held-back completions: a batch that pays for its call
-    /// (<see cref="FetchSubmitBatch"/>), once the device holds no more of its operations than wait to be submitted.
-    /// </summary>
-    internal static bool SubmitsWhenFetching(int unsubmitted, int inFlight) =>
-        unsubmitted >= FetchSubmitBatch && unsubmitted >= inFlight - unsubmitted;
-
     public override unsafe int TryPopMany(Span<RingCompletion> completions)
     {
         uint head = *_cqHead;

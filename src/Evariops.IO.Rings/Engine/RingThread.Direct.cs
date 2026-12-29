@@ -138,7 +138,7 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// pread / pwritev2 (RWF_DSYNC for a write-through write: the Linux FUA) / fsync, fdatasync or sync_file_range
+    /// pread / pwritev2 (RWF_DSYNC for a write-through write: the Linux FUA) / fsync or fdatasync
     /// (a flush: io_uring would hand it to a worker thread) on a descriptor of the file.
     /// </summary>
     private static (int Status, int Bytes) DirectLinux(OpKind kind, int fd, nint memory, long offset, int length, bool writeThrough, int flushMode)
@@ -153,7 +153,6 @@ internal sealed partial class RingThread
             result = (FlushMode)flushMode switch
             {
                 FlushMode.Full => Linux.fsync(fd),
-                FlushMode.NoSync => Linux.sync_file_range(fd, 0, 0, Linux.SYNC_FILE_RANGE_WRITE),
                 _ => Linux.fdatasync(fd),
             };
             if (result >= 0)

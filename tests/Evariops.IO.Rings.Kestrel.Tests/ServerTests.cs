@@ -11,7 +11,6 @@ using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
-using Microsoft.AspNetCore.Server.Kestrel.Https;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 using static Evariops.IO.Rings.Kestrel.Tests.Wire;
 

@@ -12,6 +12,7 @@ namespace Evariops.IO.Rings.Bench;
 internal static unsafe class IocpBaseline
 {
     private const int ErrorIoPending = 997;
+    private const uint Infinite = 0xFFFFFFFF;
     private const byte FileSkipCompletionPortOnSuccess = 1;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -95,7 +96,7 @@ internal static unsafe class IocpBaseline
                 if (outstanding == 0)
                     break;
                 uint removed;
-                if (GetQueuedCompletionStatusEx(port, entries, 64, &removed, Native.INFINITE, 0) == 0)
+                if (GetQueuedCompletionStatusEx(port, entries, 64, &removed, Infinite, 0) == 0)
                     throw new IOException($"GQCS failed: {Marshal.GetLastPInvokeError()}");
                 for (uint k = 0; k < removed; k++)
                 {

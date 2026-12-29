@@ -38,7 +38,7 @@ internal static class Soak
         Directory.CreateDirectory(soakDir);
         string[] paths = Enumerable.Range(0, FileCount).Select(f => Path.Combine(soakDir, $"soak-{f}.bin")).ToArray();
         for (int f = 0; f < FileCount; f++)
-            WriteInitial(paths[f], f);
+            WriteInitial(paths[f]);
 
         var ringPool = new RingPool(new RingPoolOptions { Rings = 8 });
         var threadPoolPool = new RingPool(new RingPoolOptions { Rings = 4, Resume = ResumeMode.ThreadPool });
@@ -172,7 +172,7 @@ internal static class Soak
         return true;
     }
 
-    private static void WriteInitial(string path, int file)
+    private static void WriteInitial(string path)
     {
         byte[] all = new byte[BlocksPerFile * Block];
         for (int b = 0; b < BlocksPerFile; b++)

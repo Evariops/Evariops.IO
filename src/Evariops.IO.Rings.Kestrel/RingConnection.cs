@@ -1,16 +1,8 @@
-using System.Buffers;
-using System.Collections;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO.Pipelines;
-using System.Net;
-using System.Net.Sockets;
-using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
-using Evariops.IO.Rings.Interop;
 using Microsoft.AspNetCore.Connections;
-using Microsoft.AspNetCore.Connections.Features;
-using Microsoft.AspNetCore.Http.Features;
 using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Kestrel;
@@ -456,7 +448,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private void Follows(Action<object?> code, bool isApplication)
     {
         if (ServesOnRing && _ring.IsCurrent && _ring.TakesStreamCode)
-            _ring.RunStreamCode(code, this, _requests, request: isApplication);
+            _ring.RunSoon(code, this, _requests, request: isApplication);
         else
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(code, this, preferLocal: false);
     }

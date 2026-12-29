@@ -11,3 +11,13 @@ indent_size = 4
 
 [*.{csproj,props,targets,slnx,config,xml,json,yml,yaml}]
 indent_size = 2
+
+[*.cs]
+# Dead code fails the build: an unused using, a field never reassigned that is not readonly, a private member never used
+# or never read, a parameter never used.
+dotnet_diagnostic.IDE0005.severity = warning
+dotnet_diagnostic.IDE0044.severity = warning
+dotnet_diagnostic.IDE0051.severity = warning
+dotnet_diagnostic.IDE0052.severity = warning
+dotnet_diagnostic.IDE0060.severity = warning
+dotnet_code_quality_unused_parameters = non_public

@@ -8,7 +8,7 @@ namespace Evariops.IO.Rings;
 // consumers) and a process-wide set of threads that block in the system calls.
 internal sealed partial class ThreadEngine
 {
-    private enum Kind : byte { Read, Write, ReadV, WriteV, FSync, FDataSync, SyncRange }
+    private enum Kind : byte { Read, Write, ReadV, WriteV, FSync, FDataSync }
 
     private const int Queued = 0, Running = 1, Cancelled = 2;
 
@@ -38,8 +38,7 @@ internal sealed partial class ThreadEngine
                     Kind.ReadV => preadv(Fd, Address, Length, Offset),
                     Kind.WriteV => pwritev2(Fd, Address, Length, Offset, DSync ? (int)RWF_DSYNC : 0),
                     Kind.FSync => fsync(Fd),
-                    Kind.FDataSync => fdatasync(Fd),
-                    _ => sync_file_range(Fd, 0, 0, SYNC_FILE_RANGE_WRITE),
+                    _ => fdatasync(Fd),
                 };
             }
             while (r < 0 && Marshal.GetLastPInvokeError() == EINTR);
@@ -47,7 +46,7 @@ internal sealed partial class ThreadEngine
             if (r < 0)
                 engine.Complete(this, StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
             else
-                engine.Complete(this, 0, Kind is Kind.FSync or Kind.FDataSync or Kind.SyncRange ? 0 : (int)r);
+                engine.Complete(this, 0, Kind is Kind.FSync or Kind.FDataSync ? 0 : (int)r);
         }
 
         /// <summary>The ring cancelled it before a worker took it: it completes, cancelled, without its system call.</summary>

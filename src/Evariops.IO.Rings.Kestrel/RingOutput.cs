@@ -756,9 +756,9 @@ internal sealed class RingOutput(RingConnection connection, RingThread ring, lon
     }
 
     /// <summary>
-    /// The pages of the file go to the socket as they are. This call has no flag for not waiting, and the socket blocks (a
-    /// receive of the ring would not wait otherwise): it does not, for that long. A receive that meets this is told so, and waits for bytes
-    /// its other way (RingConnection.OnReceived).
+    /// The pages of the file go to the socket as they are. This call has no flag for not waiting, and the socket is a
+    /// blocking one, without which a receive of the ring would not wait: it is made non-blocking for the time of the call.
+    /// A receive submitted meanwhile ends with EAGAIN, and waits for bytes its other way (RingConnection, AwaitBytes).
     /// </summary>
     private unsafe nint SendFile(Block block, long asked)
     {
