@@ -9,9 +9,14 @@ sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.R
 
 ## How it works
 
-A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)); a new one goes to the ring
-that carries the fewest, and [stays there](#where-a-connection-lives) as long as that ring can serve it. The listener is one operation on one ring, that accepts for as
-long as the address is bound (a multishot accept).
+A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)); a new one goes to a ring that
+carries no more than its share, and [stays there](#where-a-connection-lives) as long as that ring can serve it. The listener is one operation on one ring, that
+accepts for as long as the address is bound (a multishot accept).
+
+One ring that accepts for all the others ends up with more to do than they have: at 180,000 connections a second it worked 82 % of the time, and the
+fifteen others 57 %. So a ring that accepts 64 connections in a row without sleeping has another one listen on the address beside it (`SO_REUSEPORT`), one for
+four rings at most: a server that its clients do not rush keeps one, and the kernel deals the connections out between those there are. The first
+binds the address as if it were alone, so that one in use is refused as ever.
 
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the

@@ -1,11 +1,12 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
 namespace Evariops.IO.Rings.Kestrel;
 
 /// <summary>
-/// How many connections each ring carries, all addresses together: a new one goes where there are fewest, among the rings
-/// that no code holds at that moment.
+/// How many connections each ring carries, all addresses together: a new one goes to a ring that has no more than its share, or where there are
+/// fewest, among the rings that no code holds at that moment.
 /// </summary>
 [SupportedOSPlatform("linux")]
 internal sealed class RingLoads(RingPool pool)
@@ -13,6 +14,14 @@ internal sealed class RingLoads(RingPool pool)
     private readonly int[] _counts = new int[pool.CodeRingCount * Spacing];
     private readonly RingThread?[] _rings = new RingThread?[pool.CodeRingCount]; // those that were given one
     private int _next;
+    private Total _total; // the connections of all the rings
+
+    /// <summary>On a line of its own: whoever opens or closes a connection writes it.</summary>
+    [StructLayout(LayoutKind.Explicit, Size = 192)]
+    private struct Total
+    {
+        [FieldOffset(64)] public int Value;
+    }
 
     private const int Spacing = 16; // a cache line each
 
@@ -30,6 +39,7 @@ internal sealed class RingLoads(RingPool pool)
         // one to stand in for the other when code holds it (RingListener.StandIn)
         int first = (int)((uint)(accepting.Index - pool.RingCount + rings + Interlocked.Increment(ref _next)) % (uint)rings), best = first;
         int fewest = int.MaxValue;
+        int share = (Interlocked.Increment(ref _total.Value) - 1) / rings; // one ring at least has no more than that, and the first that has not will do
         for (int i = 0; i < rings; i++)
         {
             int at = first + i < rings ? first + i : first + i - rings;
@@ -41,6 +51,8 @@ internal sealed class RingLoads(RingPool pool)
                 count += made.IsStuck(Stopwatch.GetTimestamp()) ? int.MaxValue / 2 : int.MaxValue / 4;
             if (count < fewest)
                 (fewest, best) = (count, at);
+            if (count <= share)
+                break;
         }
 
         RingThread ring;
@@ -59,7 +71,11 @@ internal sealed class RingLoads(RingPool pool)
     }
 
     /// <summary>Any thread: a connection left its ring.</summary>
-    public void Remove(RingThread ring) => Interlocked.Decrement(ref Count(ring));
+    public void Remove(RingThread ring)
+    {
+        Interlocked.Decrement(ref Count(ring));
+        Interlocked.Decrement(ref _total.Value);
+    }
 
     /// <summary>A connection went from one ring to live on another.</summary>
     public void Move(RingThread from, RingThread to)
