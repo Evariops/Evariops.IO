@@ -55,6 +55,7 @@ public class ShortageTests
             await client.ConnectAsync(_listeners[^1].EndPoint);
             ConnectionContext server = (await _listeners[^1].AcceptAsync().AsTask().WaitAsync(Guard))!;
             _servers.Add(server);
+            await Task.Yield(); // an accept goes on on its ring, and the tests wait in loops for what that ring receives
             return (client, server);
         }
 
