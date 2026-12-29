@@ -42,9 +42,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
 
     // Kestrel's loop
     private RingConnection? _taken; // the oldest first
-    private Action<object?>? _continuation;
-    private object? _state;
-    private ExecutionContext? _context;
+    private RingAwaiter _awaiter;
     private short _version;
 
     public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, MemoryPool<byte> memory, ILogger log)
@@ -324,11 +322,9 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
 
     void IValueTaskSource<ConnectionContext?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
-        if (token != _version || _continuation is not null)
+        if (token != _version || _awaiter.IsSet)
             throw new InvalidOperationException("Concurrent accepts are not supported.");
-        _state = state;
-        _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
-        _continuation = continuation;
+        _awaiter.Set(continuation, state, flags);
         if (Interlocked.CompareExchange(ref _box, s_waiting, null) is not null)
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
     }
@@ -345,29 +341,16 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     /// <summary>Kestrel's loop goes on, here when it can (it hands the connection to the thread pool, and comes back): not on a ring that stands in for this one.</summary>
     private void Resume()
     {
-        if (_context is null && ServesOnRing && _ring.IsCurrent && _ring.TakesStreamCode)
+        if (ServesOnRing && _awaiter.MayRunOn(_ring))
         {
-            Action<object?> continuation = _continuation!;
-            object? state = _state;
-            _continuation = null;
-            _state = null;
-            _ring.RunStreamCode(continuation, state, null, request: false);
+            _awaiter.RunOn(_ring, null, request: false);
             return;
         }
 
         System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
     }
 
-    void IThreadPoolWorkItem.Execute()
-    {
-        Action<object?> continuation = _continuation!;
-        object? state = _state;
-        ExecutionContext? context = _context;
-        _continuation = null;
-        _state = null;
-        _context = null;
-        Resumption.Run(continuation, state, context);
-    }
+    void IThreadPoolWorkItem.Execute() => _awaiter.RunOnPool();
 
     // ---- The end ----------------------------------------------------------------------------------------------
 

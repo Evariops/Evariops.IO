@@ -60,9 +60,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     private int _cancelled;             // CancelPendingRead
 
     // The wait
-    private Action<object?>? _continuation;
-    private object? _state;
-    private ExecutionContext? _context;
+    private RingAwaiter _awaiter;
     private RingWaiter _waiter;         // who the reader is
     private CancellationToken _token;
     private CancellationTokenRegistration _registration;
@@ -153,13 +151,9 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
     /// <summary>Whoever took the reader's mark: the reader goes on, on the ring when it can.</summary>
     private void Resume()
     {
-        if (_context is null && connection.ServesOnRing && ring.IsCurrent && ring.TakesStreamCode && connection.Requests.Resumes(_waiter == RingWaiter.Request))
+        if (connection.ServesOnRing && _awaiter.MayRunOn(ring) && connection.Requests.Resumes(_waiter == RingWaiter.Request))
         {
-            Action<object?> continuation = _continuation!;
-            object? state = _state;
-            _continuation = null;
-            _state = null;
-            ring.RunStreamCode(continuation, state, connection.Requests, request: _waiter == RingWaiter.LostRequest);
+            _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
             return;
         }
 
@@ -168,18 +162,7 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
     private void ResumeOnPool() => System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
 
-    void IThreadPoolWorkItem.Execute()
-    {
-        Action<object?> continuation = _continuation!;
-        object? state = _state;
-        ExecutionContext? context = _context;
-        _continuation = null;
-        _state = null;
-        _context = null;
-        PoolTurn.Begin();
-        Resumption.Run(continuation, state, context);
-        PoolTurn.End();
-    }
+    void IThreadPoolWorkItem.Execute() => _awaiter.RunOnPool();
 
     // ---- The reader's side ----------------------------------------------------------------------------
 
@@ -280,13 +263,11 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
     void IValueTaskSource<ReadResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
-        if (token != _version || _continuation is not null)
+        if (token != _version || _awaiter.IsSet)
             ThrowMisuse();
         if (_tail is { Borrows: true })
             KeepOwnCopy();
-        _state = state;
-        _context = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0 ? ExecutionContext.Capture() : null;
-        _continuation = continuation;
+        _awaiter.Set(continuation, state, flags);
         _waiter = connection.Waiter;
         Wait wait = s_waiting;
         if (_token.CanBeCanceled)
@@ -496,23 +477,4 @@ internal sealed class RingInput(RingConnection connection, RingThread ring, long
 
     [DoesNotReturn]
     private static void ThrowMisuse() => throw new InvalidOperationException("Concurrent reads or writes are not supported.");
-}
-
-internal static class Resumption
-{
-    /// <summary>Runs an awaiter's continuation, in the context it flows if it flows one.</summary>
-    public static void Run(Action<object?> continuation, object? state, ExecutionContext? context)
-    {
-        if (context is null)
-        {
-            continuation(state);
-            return;
-        }
-
-        ExecutionContext.Run(context, static s =>
-        {
-            var (continuation, state) = ((Action<object?>, object?))s!;
-            continuation(state);
-        }, (continuation, state));
-    }
 }
