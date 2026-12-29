@@ -39,15 +39,12 @@ internal sealed partial class RingThread
     // Adaptive resumption: inline continuations of awaiters that are not bound to this ring
     private readonly int _inlineBackoff;   // an overrun of d suspends inlining for 100 d: at most ~1 % of the ring's time (RingPoolOptions.InlineBackoffFactor)
     private readonly long _inlineBudget;   // Stopwatch ticks per turn
-    private readonly bool _faultyByMethod; // the backoff after an overrun is the async method's, on every ring (FaultyCode)
     private readonly long _overrunTicks;   // a continuation is an overrun beyond 4 budgets (a preemption or a DPC is not one; Tuning.OverrunFactor)
-    private readonly int _debtFactor;      // a continuation over the budget suspends inlining this many times its excess (0: no)
-    private readonly int _denseOps;        // ... on a ring with more operations than this in flight or to submit
     private readonly long _poolStallTicks; // handed-over continuations not started for this long: the thread pool is stuck
     private long _inlineStamp;             // last timestamp taken in this turn (0: none yet)
     private long _inlineTurnStart;
     private long _noInlineUntil;
-    private int _collectionsObserved;      // the same, when this ring last thought the thread pool had stopped
+    private int _collectionsObserved;      // GC.CollectionCount(0), when this ring last thought the thread pool had stopped
     private long _handedOver;              // continuations this thread handed to the thread pool (every kind)
     private long _captureStamp;            // when this ring last asked for a drainer
     private long _shedRunSeen;
@@ -266,11 +263,8 @@ internal sealed partial class RingThread
         _submitBatch = options.SubmitBatch > 0 ? Math.Min(options.SubmitBatch, _depth) : Math.Max(1, _depth / 2);
         ExternalMode = options.ExternalContinuations;
         _inlineBudget = Math.Max(1, (long)(options.InlineBudget.TotalSeconds * Stopwatch.Frequency));
-        _faultyByMethod = options.HandOffFaultyCode;
         _overrunTicks = (long)(_inlineBudget * Tuning.OverrunFactor);
-        _debtFactor = options.InlineDebtFactor;
         _inlineBackoff = options.InlineBackoffFactor;
-        _denseOps = options.InlineDenseOps;
         _poolStallTicks = Tuning.Ticks(Tuning.PoolStallMilliseconds); // 1 ms
         _shared.WaitedAtSample = -1;
         _shared.SampledWait = -1;
@@ -290,7 +284,7 @@ internal sealed partial class RingThread
         _ops = new IoOp[_opsCap];
 
         _engine = RingEngine.Create(_depth + CancelReserve, options, threadsReason, streams);
-        _engine.SubmitWhenFetching = codeRing && options.SubmitWhileReaping; // a code ring's own code is all that waits behind it
+        _engine.SubmitWhenFetching = codeRing; // a code ring's own code is all that waits behind it
         _view.Slab = (nint)_engine.Buffer(0);
         _view.BufferSize = _engine.BufferSize;
         _returnedWords = (options.Buffers + 63) / 64;

@@ -99,7 +99,7 @@ internal static unsafe class PoolContinuations
     private static readonly int* s_sleeper = (int*)NativeMemory.AllocZeroed(sizeof(int));
     private static readonly nint[] s_events = new nint[s_maxDrainers]; // Windows: what each place sleeps on
     private const long Asleep = long.MaxValue;
-    private const double Busy = 0.6; // RingPoolOptions.RingGrowBusy
+    private const double Busy = 0.6; // as Tuning.GrowBusy for the rings
 
     /// <summary>Continuations taken by drainers so far, drainers started, and times one went to sleep (diagnostics, tests).</summary>
     internal static long Drained, Captures, Sleeps;

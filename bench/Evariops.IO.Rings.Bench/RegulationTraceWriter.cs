@@ -43,7 +43,7 @@ internal sealed class RegulationTraceWriter : IRegulationTrace, IDisposable
     /// <summary>Attaches a pool of the case: its regulations are written from now on.</summary>
     public void Attach(RingPool pool)
     {
-        Write($$"""{"t":{{Elapsed(Stopwatch.GetTimestamp())}},"mark":"pool","rings":{{pool.RingCount}},"settings":{{JsonSerializer.Serialize(pool.RegulationSettings)}}}""");
+        Write($$"""{"t":{{Elapsed(Stopwatch.GetTimestamp())}},"mark":"pool","rings":{{pool.RingCount}},"settings":{{JsonSerializer.Serialize(RegulationSettings.From(pool.Options))}}}""");
         lock (_lock)
             _pools.Add(pool);
         pool.RegulationTrace = this;

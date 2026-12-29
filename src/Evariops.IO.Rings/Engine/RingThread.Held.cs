@@ -216,7 +216,7 @@ internal sealed partial class RingThread
             return;
         }
 
-        _qualifiedHold = held; // what a stream's code pays for (RunStreamCode)
+        _qualifiedHold = held; // what a stream's code pays for (RunSoon)
         Volatile.Write(ref Holds, Holds + 1);
         Volatile.Write(ref HeldTicks, HeldTicks + held);
         if (held > ReportTicks)
@@ -237,9 +237,6 @@ internal sealed partial class RingThread
 
     /// <summary>Whether it has held this code ring for so long that others do what can be done elsewhere (any thread: approximate).</summary>
     internal bool IsStuck(long now) => Volatile.Read(ref _shared.HeldSince) is var since && since != 0 && now - since > BypassTicks;
-
-    /// <summary>When the piece of ring code running now started, or 0 (any thread).</summary>
-    internal long HeldSince => Volatile.Read(ref _shared.HeldSince);
 
     /// <summary>Code ring: the piece of ring code it runs now, or null (any thread: approximate).</summary>
     internal object? HeldByNow => Volatile.Read(ref _shared.HeldSince) != 0 ? Volatile.Read(ref _shared.HeldBy) : null;

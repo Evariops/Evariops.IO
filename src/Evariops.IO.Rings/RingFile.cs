@@ -10,7 +10,7 @@ using static Evariops.IO.Rings.Interop.Native;
 
 namespace Evariops.IO.Rings;
 
-/// <summary>What a flush persists: the FILE_FLUSH_MODE of the Windows I/O ring, mapped to fsync, fdatasync or sync_file_range on Linux.</summary>
+/// <summary>What a flush persists: the FILE_FLUSH_MODE of the Windows I/O ring, mapped to fsync or fdatasync on Linux.</summary>
 internal enum FlushMode
 {
     /// <summary>Data and metadata, like FlushFileBuffers (Linux: fsync).</summary>
@@ -21,9 +21,6 @@ internal enum FlushMode
 
     /// <summary>Data and the minimal metadata needed to read it back (Linux: fdatasync).</summary>
     MinimalMetadata = 2,
-
-    /// <summary>Writes the file system's dirty data without waiting for the device cache: not durable.</summary>
-    NoSync = 3,
 }
 
 /// <summary>
@@ -732,33 +729,6 @@ public sealed class RingFile : IDisposable
     // =============================================================================================
 
     /// <summary>
-    /// Reserves disk space for <paramref name="bytes"/> without moving the end of file, so the file system can
-    /// allocate few, large extents up front.
-    /// </summary>
-    /// <remarks>
-    /// Linux: the reserved extents are "unwritten" until written once, and a write-through write into them waits
-    /// for the file system to convert them (measured: 2.7 times slower commits than on written extents). For a log
-    /// or any file of durable writes, use <see cref="TrySetValidLength"/>, which leaves written extents.
-    /// </remarks>
-    internal void Preallocate(long bytes)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
-        if (OperatingSystem.IsLinux())
-        {
-            if (bytes > 0 && Linux.fallocate((int)Handle.DangerousGetHandle(), Linux.FALLOC_FL_KEEP_SIZE, 0, bytes) != 0)
-            {
-                int errno = Marshal.GetLastPInvokeError();
-                throw new IOException($"Preallocate failed for '{Path}': {Linux.ErrorMessage(errno)}", Linux.StatusFromErrno(errno));
-            }
-
-            return;
-        }
-
-        if (SetFileInformationByHandle(Handle, FileAllocationInfo, in bytes, sizeof(long)) == 0)
-            ThrowLastError("Preallocate");
-    }
-
-    /// <summary>
     /// Extends the file to <paramref name="length"/> and makes that range ordinary written data, so writing it is
     /// no longer a file extension. Windows: marks it as valid data (no zero-fill); needs SeManageVolumePrivilege
     /// (an elevated administrator), returns false when it is not available. Linux: the new range is written with
@@ -865,12 +835,6 @@ public sealed class RingFile : IDisposable
         {
             CloseHandle(token);
         }
-    }
-
-    private void ThrowLastError(string operation)
-    {
-        int error = Marshal.GetLastPInvokeError();
-        throw new IOException($"{operation} failed for '{Path}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
     }
 
     // =============================================================================================

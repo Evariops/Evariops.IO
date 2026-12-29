@@ -33,7 +33,7 @@ internal struct RingAwaiter
         object? state = _state;
         _continuation = null;
         _state = null;
-        ring.RunStreamCode(continuation, state, requests, request);
+        ring.RunSoon(continuation, state, requests, request);
     }
 
     /// <summary>A thread of the pool: it goes on here, in the context it flows if it flows one, and the turn of its connection begins.</summary>

@@ -456,7 +456,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private void Follows(Action<object?> code, bool isApplication)
     {
         if (ServesOnRing && _ring.IsCurrent && _ring.TakesStreamCode)
-            _ring.RunStreamCode(code, this, _requests, request: isApplication);
+            _ring.RunSoon(code, this, _requests, request: isApplication);
         else
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(code, this, preferLocal: false);
     }

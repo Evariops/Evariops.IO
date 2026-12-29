@@ -281,7 +281,8 @@ calls. The engine's `Inline` (everything inline, no protection) remains internal
 ### Rule 3: ring code is admitted by declaration, and answers for itself
 
 **Admission.** Code lives on a ring because it said so: it was started with `pool.Run`. Later, a method may say
-so by its return type (see [Order of work](#order-of-work)). Nothing else ever resumes on a ring's thread.
+so by its return type (see [Order of work](#order-of-work)). What a service
+ring resumes inline is not ring code: it borrows the thread while it is short, without the ring's context (rule 2).
 
 **What it gets.** Its awaits resume inline on its ring's thread; its operations are built straight into the ring
 and submitted in the same turn; a single operation on an idle ring runs as a direct call. No hop, no wake-up, no

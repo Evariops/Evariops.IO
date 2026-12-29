@@ -45,9 +45,11 @@ internal static unsafe class Cpu
         return (c1 - c0) / Stopwatch.GetElapsedTime(t0).TotalSeconds;
     }
 
+    private const int ProcessCpuClock = 2; // CLOCK_PROCESS_CPUTIME_ID
+
     public static ulong ProcessCycles() =>
         OperatingSystem.IsLinux()
-            ? (ulong)Linux.ClockNanoseconds(Linux.CLOCK_PROCESS_CPUTIME_ID) // every thread, io_uring workers included
+            ? (ulong)Linux.ClockNanoseconds(ProcessCpuClock) // every thread, io_uring workers included
             : WindowsProcessCycles();
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -286,7 +288,7 @@ internal static unsafe class Fingerprint
             ["os"] = Environment.OSVersion.Version.ToString(),
             ["dotnet"] = Environment.Version.ToString(),
             ["runtime"] = RuntimeLabel,
-            ["ioring"] = RingPool.Platform,
+            ["ioring"] = RingEngine.PlatformDescription,
             ["hvci"] = Try(() => Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity", "Enabled", "?")?.ToString() ?? "?"),
             ["powerScheme"] = Try(PowerScheme),
         };

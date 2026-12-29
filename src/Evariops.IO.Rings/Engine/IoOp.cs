@@ -198,7 +198,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     // operation (event, version, thread, in-flight id).
     internal static readonly bool TraceResets = Environment.GetEnvironmentVariable("EVARIOPS_IO_RINGS_TRACE_OPS") == "1";
 
-    internal enum Ev : byte { Rent = 1, Post, Execute, Start, Complete, OnCompleted, GetResult, Recycle, Pending }
+    internal enum Ev : byte { Rent = 1, Post, Execute, Start, Complete, OnCompleted, GetResult, Recycle }
 
 
     /// <summary>

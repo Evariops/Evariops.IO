@@ -201,7 +201,6 @@ internal static class Linux
     public const byte IORING_OP_READ_FIXED = 4;
     public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
-    public const byte IORING_OP_SYNC_FILE_RANGE = 8;
     public const byte IORING_OP_SENDMSG = 9;
     public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
@@ -220,7 +219,6 @@ internal static class Linux
     public const uint POLLOUT = 4;
 
     public const uint IORING_FSYNC_DATASYNC = 1;
-    public const uint SYNC_FILE_RANGE_WRITE = 2;
     public const uint RWF_DSYNC = 2;
     public const int RWF_NOWAIT = 8;
 
@@ -359,7 +357,6 @@ internal static class Linux
     public const int O_CREAT = 0x40;
     public const int O_EXCL = 0x80;
     public const int O_TRUNC = 0x200;
-    public const int O_DSYNC = 0x1000;
     public const int O_CLOEXEC = 0x80000;
     public const int O_NONBLOCK = 0x800;
     public const int O_NOATIME = 0x40000; // the same on x64 and arm64
@@ -368,7 +365,6 @@ internal static class Linux
 
     public const int POSIX_FADV_WILLNEED = 3;
     public const int POSIX_FADV_DONTNEED = 4;
-    public const int FALLOC_FL_KEEP_SIZE = 1;
     public const int FALLOC_FL_WRITE_ZEROES = 0x80; // Linux 6.17 (ext4), 7.3 (XFS): written, zeroed extents
 
     [DllImport(Libc, SetLastError = true)]
@@ -411,9 +407,6 @@ internal static class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int fsync(int fd);
-
-    [DllImport(Libc, SetLastError = true)]
-    public static extern int sync_file_range(int fd, long offset, long nbytes, uint flags);
 
     /// <summary><paramref name="iov"/>: the address of <paramref name="count"/> <see cref="IoVec"/>.</summary>
     [DllImport(Libc, SetLastError = true)]
@@ -720,8 +713,6 @@ internal static class Linux
 
     [DllImport(Libc)]
     public static extern int clock_gettime(int clock, out kernel_timespec time);
-
-    public const int CLOCK_PROCESS_CPUTIME_ID = 2;
 
     /// <summary>The CPU-time clock of any thread of this process (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)).</summary>
     public static int ThreadCpuClock(int tid) => (~tid << 3) | 4 | 2;

@@ -37,22 +37,11 @@ public readonly struct IoLease : IDisposable
 /// <summary>One block of <see cref="RingFile.ScanAsync(long, long)"/> or <see cref="RingFile.ReadManyAsync"/>, borrowed until the enumeration moves on.</summary>
 public readonly struct IoBlock
 {
-    private readonly RingThread? _ring;
-    private readonly int _buffer;
-    private readonly NativeMemoryManager? _chunk; // a chunk of a scan window, instead of a ring buffer
+    private readonly NativeMemoryManager? _chunk; // of the sequence's window
 
     internal IoBlock(NativeMemoryManager chunk, int index, long offset, int length)
     {
         _chunk = chunk;
-        Index = index;
-        Offset = offset;
-        Length = length;
-    }
-
-    internal IoBlock(RingThread ring, int buffer, int index, long offset, int length)
-    {
-        _ring = ring;
-        _buffer = buffer;
         Index = index;
         Offset = offset;
         Length = length;
@@ -68,16 +57,10 @@ public readonly struct IoBlock
     public int Length { get; }
 
     /// <summary>The block's bytes, valid until the enumeration moves on.</summary>
-    public ReadOnlySpan<byte> Span =>
-        _chunk is not null ? _chunk.GetSpan()[..Length]
-        : _ring is null ? default
-        : RawMemory.ReadOnlySpan(_ring.BufferAddress(_buffer), Length);
+    public ReadOnlySpan<byte> Span => _chunk is null ? default : _chunk.GetSpan()[..Length];
 
     /// <summary>The block's bytes as memory, valid until the enumeration moves on.</summary>
-    public ReadOnlyMemory<byte> Memory =>
-        _chunk is not null ? _chunk.Memory[..Length]
-        : _ring is null ? default
-        : _ring.BufferMemory(_buffer)[..Length];
+    public ReadOnlyMemory<byte> Memory => _chunk is null ? default : _chunk.Memory[..Length];
 }
 
 /// <summary>

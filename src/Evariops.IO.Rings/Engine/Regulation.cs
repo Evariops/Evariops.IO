@@ -16,7 +16,7 @@ internal sealed record RegulationSettings
     /// <summary>Operations in flight or waiting per active ring (<see cref="RingPoolOptions.RingFlows"/>).</summary>
     public required int RingFlows { get; init; }
 
-    /// <summary>Mean busy share of the active rings above which they grow (<see cref="RingPoolOptions.RingGrowBusy"/>).</summary>
+    /// <summary>Mean busy share of the active rings above which they grow (<see cref="Tuning.GrowBusy"/>).</summary>
     public required double GrowBusy { get; init; }
 
     /// <summary>
@@ -40,19 +40,16 @@ internal sealed record RegulationSettings
     /// <summary>Rings taken away per period at most.</summary>
     public required int ShrinkRings { get; init; }
 
-    /// <summary>Share of the gap between the active rings and the target taken away per period, if more than <see cref="ShrinkRings"/> (0: none).</summary>
-    public required double ShrinkGapShare { get; init; }
-
     /// <summary>Wait share from which the processors count as contended (<see cref="RingPoolOptions.RingContendedWait"/>).</summary>
     public required double ContendedWait { get; init; }
 
-    /// <summary>Mean wait per slice, in nanoseconds, from which they count as contended (<see cref="RingPoolOptions.RingContendedSliceWait"/>).</summary>
+    /// <summary>Mean wait per slice, in nanoseconds, from which they count as contended (<see cref="Tuning.ContendedSliceMicroseconds"/>).</summary>
     public required double ContendedSliceWait { get; init; }
 
     /// <summary>How long every ring stays active after the last contended period, in <see cref="Stopwatch"/> ticks.</summary>
     public required long ContentionHold { get; init; }
 
-    /// <summary>Busy share from which a ring shared by several flows hands one over (<see cref="RingPoolOptions.RingSpreadBusy"/>; 0: never).</summary>
+    /// <summary>Busy share from which a ring shared by several flows hands one over (<see cref="Tuning.SpreadBusy"/>; 0: never).</summary>
     public required double SpreadBusy { get; init; }
 
     /// <summary>Flow switches in a period from which a saturated ring counts as shared by several flows.</summary>
@@ -66,17 +63,16 @@ internal sealed record RegulationSettings
     {
         Rings = options.Rings,
         RingFlows = options.RingFlows,
-        GrowBusy = options.RingGrowBusy,
+        GrowBusy = Tuning.GrowBusy,
         ContendedWait = options.RingContendedWait,
-        ContendedSliceWait = options.RingContendedSliceWait.Ticks * 100.0,
-        SpreadBusy = options.RingSpreadBusy,
+        ContendedSliceWait = Tuning.ContendedSliceMicroseconds * 1000,
+        SpreadBusy = Tuning.SpreadBusy,
         ShrinkMargin = Tuning.ShrinkMargin,
         GrowFactor = Tuning.GrowFactor,
         ShedCompletions = Tuning.ShedCompletions,
         ShedShare = Tuning.ShedShare,
         Smoothing = Tuning.Smoothing,
         ShrinkRings = Tuning.ShrinkRings,
-        ShrinkGapShare = Tuning.ShrinkGapShare,
         ContentionHold = Tuning.Ticks(Tuning.ContentionHoldMilliseconds),
         SpreadSwitches = Tuning.SpreadSwitches,
         SpreadTargetBusy = Tuning.SpreadTargetBusy,
@@ -205,8 +201,7 @@ internal static class Regulation
             return target;
 
         // Fewer rings, only if the others would stay well below saturation
-        int step = Math.Max(settings.ShrinkRings, (int)Math.Ceiling((active - target) * settings.ShrinkGapShare));
-        int fewer = Math.Max(target, active - step);
+        int fewer = Math.Max(target, active - settings.ShrinkRings);
         return busy / fewer < settings.GrowBusy * settings.ShrinkMargin ? fewer : active;
     }
 
@@ -228,7 +223,7 @@ internal static class Regulation
         {
             for (int i = 0; i < active; i++)
             {
-                if (shares[i] >= settings.SpreadTargetBusy || (i < 64 && (sample.Held & (1L << i)) != 0))
+                if (shares[i] >= settings.SpreadTargetBusy || (sample.Held & (1L << i)) != 0)
                     continue;
                 int j = targets++;
                 for (; j > 0 && shares[idlest[j - 1]] > shares[i]; j--)

@@ -969,7 +969,7 @@ public class ConnectionTests
             ring.Post(this);
         }
 
-        public override void Execute() => ring.RunStreamCode(static s => ((Action)s!)(), _go, null, request: false);
+        public override void Execute() => ring.RunSoon((Action<object?>)(static s => ((Action)s!)()), _go, null, request: false);
     }
 
     [RingsFact]

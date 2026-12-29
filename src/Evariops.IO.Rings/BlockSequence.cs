@@ -153,9 +153,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             if (op is null)
                 return default;
             int length = _scan ? (int)Math.Min(op.Bytes, _end - op.Offset) : op.Bytes;
-            return op.Slot >= 0 && _scanWindow is { } window
-                ? new IoBlock(window.Manager(op.Slot), op.Tag, op.Offset, length)
-                : new IoBlock(_ring, op.Buffer, op.Tag, op.Offset, length);
+            return new IoBlock(_scanWindow!.Manager(op.Slot), op.Tag, op.Offset, length);
         }
     }
 
@@ -185,7 +183,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     public ValueTask DisposeAsync() => _mode == Mode.Pump ? PumpDispose() : DirectDispose();
 
     // =============================================================================================
-    // Direct mode: everything on the ring thread
+    // Direct mode: everything on the ring thread. A consumer that has left it is brought back first (HopItem, DisposeItem)
     // =============================================================================================
 
     private ValueTask<bool> DirectMoveNext()
@@ -558,9 +556,6 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
     private void Retire(IoOp op)
     {
-        if (op.Buffer >= 0)
-            _ring.ReleaseBuffer(op.Buffer);
-        op.Buffer = -1;
         if (op.Slot >= 0)
         {
             _scanWindow?.Return(op.Slot);

@@ -185,12 +185,6 @@ internal struct RingCompletionCore
         Signal(null, carrier);
     }
 
-    public void SetException(Exception error, RingThread ring, IPoolCarrier carrier)
-    {
-        _error = error;
-        Signal(ring, carrier);
-    }
-
     /// <summary>
     /// Hands the continuation to the thread pool through the carrier. A ring thread counts what it hands over, and
     /// each start is counted back to it: that is how a ring sees that the pool no longer starts anything

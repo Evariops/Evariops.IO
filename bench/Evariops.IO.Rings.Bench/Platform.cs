@@ -21,6 +21,8 @@ internal static class Handles
 {
     public const FileOptions NoBuffering = (FileOptions)0x20000000;
 
+    private const int O_DSYNC = 0x1000;
+
     /// <summary>
     /// <see cref="File.OpenHandle"/>, except that NoBuffering means O_DIRECT on Linux: .NET ignores that flag
     /// there, so the .NET baselines would read the page cache. RandomAccess then calls pread/pwrite on such a
@@ -45,12 +47,42 @@ internal static class Handles
             _ => 0,
         };
         if ((options & FileOptions.WriteThrough) != 0)
-            flags |= Linux.O_DSYNC;
+            flags |= O_DSYNC;
         int fd = Linux.open(path, flags, 0x1B6);
         if (fd < 0)
             throw new IOException($"Cannot open {path}: {Linux.ErrorMessage(Marshal.GetLastPInvokeError())}");
         return new SafeFileHandle(fd, ownsHandle: true);
     }
+}
+
+/// <summary>Disk space reserved ahead of the writes, to measure what it is worth against written extents.</summary>
+internal static class Reserved
+{
+    private const int FALLOC_FL_KEEP_SIZE = 1;
+    private const int FileAllocationInfo = 5;
+
+    /// <summary>
+    /// Reserves disk space for <paramref name="bytes"/> without moving the end of file, so the file system can
+    /// allocate few, large extents up front.
+    /// </summary>
+    /// <remarks>
+    /// Linux: the reserved extents are "unwritten" until written once, and a write-through write into them waits
+    /// for the file system to convert them (measured: 2.7 times slower commits than on written extents). For a log
+    /// or any file of durable writes, use <see cref="RingFile.TrySetValidLength"/>, which leaves written extents.
+    /// </remarks>
+    public static void Preallocate(this RingFile file, long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        bool reserved = OperatingSystem.IsLinux()
+            ? bytes == 0 || Linux.fallocate((int)file.Handle.DangerousGetHandle(), FALLOC_FL_KEEP_SIZE, 0, bytes) == 0
+            : SetFileInformationByHandle(file.Handle, FileAllocationInfo, in bytes, sizeof(long)) != 0;
+        if (!reserved)
+            throw new IOException($"Preallocate failed for '{file.Path}': {Marshal.GetLastPInvokeErrorMessage()}");
+    }
+
+    /// <summary>FILE_ALLOCATION_INFO: one 64-bit size.</summary>
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern int SetFileInformationByHandle(SafeFileHandle handle, int fileInformationClass, in long info, uint size);
 }
 
 /// <summary>Linux CPU accounting from /proc/stat (USER_HZ ticks: 10 ms, summed over every CPU).</summary>
