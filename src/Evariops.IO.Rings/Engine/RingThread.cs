@@ -100,6 +100,7 @@ internal sealed partial class RingThread
         [FieldOffset(96)] public long IdleTicks;       // time spent waiting for work (sleeping, or in a direct call)
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
+        [FieldOffset(120)] public int Offers;          // 1 while it sleeps and would take a connection from another ring, 2 once it was called for one, 0 awake (RingThread.Balance)
         [FieldOffset(116)] public int Crowd;           // completions of sockets per wake-up lately, in 16ths (RingThread.Streams)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes

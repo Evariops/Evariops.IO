@@ -52,6 +52,7 @@ public sealed partial class RingPool : IAsyncDisposable
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
         _codeRings = new RingThread?[Options.Rings + 1];
+        Idle = new IdleRings(this);
         _scanWindows = new ScanWindow?[Math.Max(32, Options.Rings)];
         _watchTurns = new long[_rings.Length];
         _watchSince = new long[_rings.Length];
@@ -422,7 +423,7 @@ public sealed partial class RingPool : IAsyncDisposable
     /// <summary>The code ring of that number, if it was created and the pool is not disposed.</summary>
     internal RingThread? CodeRingAt(int index) => Volatile.Read(ref _codeRings[index]);
 
-    internal IdleRings Idle { get; } = new();
+    internal IdleRings Idle { get; }
 
     private bool _carriesStreams;
 

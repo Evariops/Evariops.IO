@@ -9,9 +9,14 @@ sockets (epoll), and where it does not win. [Its README](../../src/Evariops.IO.R
 
 ## How it works
 
-A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)); a new one goes to the ring
-that carries the fewest, and [stays there](#where-a-connection-lives) as long as that ring can serve it. The listener is one operation on one ring, that accepts for as
-long as the address is bound (a multishot accept).
+A connection lives on one *code ring* of a `RingPool` ([the rings that host code](design.md#the-pieces)); a new one goes to a ring that
+carries no more than its share, and [stays there](#where-a-connection-lives) as long as that ring can serve it. The listener is one operation on one ring, that
+accepts for as long as the address is bound (a multishot accept).
+
+One ring that accepts for all the others ends up with more to do than they have: at 180,000 connections a second it worked 82 % of the time, and the
+fifteen others 57 %. So a ring that accepts 64 connections in a row without sleeping has another one listen on the address beside it (`SO_REUSEPORT`), one for
+four rings at most: a server that its clients do not rush keeps one, and the kernel deals the connections out between those there are. The first
+binds the address as if it were alone, so that one in use is refused as ever.
 
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the
@@ -34,6 +39,10 @@ receives next arrives there, and its data with it. When every ring has its share
 - **One connection alone never moves**: it would keep any ring as busy.
 - What is under way keeps the connection where it is (a send, a reader that is behind): it is given again if need be.
 - A ring whose code goes to the thread pool ([below](#where-a-request-runs)) neither gives nor takes: it does not lack time.
+- **It costs the same with four rings and with a hundred.** A ring that wakes, serves and sleeps touches nothing but its own memory. Only one that
+  is short of sleep looks at the others, once for 16 pieces of code.
+- **What is given is taken.** The ring that is called looks before it runs anything else, and the one that gave sleeps meanwhile if it has nothing
+  else to do. Should the first not be able to take it, it calls the next, the giver among them.
 
 Eight connections of one ring, whose requests each compute for 100 µs, against the same without the rule:
 
@@ -210,6 +219,22 @@ response, by the same rules.
 A file that becomes shorter while it is sent leaves a response that is not whole: the connection is reset. Closed in order, it
 told a client that does not count the bytes that it had them all.
 
+### Small files that are sent again and again
+
+`RingFileCache` keeps the contents of files in memory once they were read, 64 MiB of them by default, and none larger than 1 MiB. It is for code that
+answers by itself, not a middleware:
+
+```csharp
+var files = new RingFileCache();
+if (files.TryRead("/srv/www/app.css"u8, out ReadOnlyMemory<byte> contents))
+    ...
+```
+
+They follow the disk: on each call the kernel is asked whether the file is still the one that was read (its inode, its size, the times of its last
+change), one system call instead of the five that open it, measure it, read it and close it. A file that was replaced, written to or removed is
+never given as it was, and one that changed less than a tenth of a second ago is read again: the times of a file move by steps, and two changes
+within one look the same. What it gives is never changed: a response may be sent from it meanwhile.
+
 ### Large pieces of memory
 
 With `UseRingFiles` too, a piece of 128 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
@@ -257,6 +282,10 @@ connections the same way, then stops its rings.
 A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
 followed by an orderly end.
+
+Kestrel expects a read to throw when the client resets the connection. A protocol of one's own, on the connections of Kestrel, may see no difference
+between that and a client that closes: with `EndsOnReset`, of `IRingConnectionFeature`, the read is over and throws nothing. In a small server of ours,
+whose connections lasted ten requests, those exceptions took 14 % of the time spent outside the kernel.
 
 A client that still sends when its connection is closed, because its body was too large for instance (413), is told by a reset, as with
 Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out

@@ -60,6 +60,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private bool _noMore;         // nothing more is to be received
     private bool _cut;
     private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
+    private bool _wasReset;       // by its peer: written by the ring, a hint for the sender
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
     // The last block received into, if it has room, held for the next receive: that hold belongs to whoever takes the block out of here,
@@ -504,6 +505,16 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
 
     private void ReceivingFailed(int errno)
     {
+        if (errno is ECONNRESET or EPIPE)
+        {
+            Volatile.Write(ref _wasReset, true);
+            if (EndsOnReset)
+            {
+                EndReceiving(null);
+                return;
+            }
+        }
+
         var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
         EndReceiving(errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure);
     }
@@ -601,7 +612,8 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         else
         {
             Volatile.Write(ref _shut, true);
-            _ = shutdown(Descriptor, SHUT_RDWR); // refused once the peer reset it: over already
+            if (!Volatile.Read(ref _wasReset))
+                _ = shutdown(Descriptor, SHUT_RDWR); // refused once the peer reset it: over already
         }
 
         DirectionOver();

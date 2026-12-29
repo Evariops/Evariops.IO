@@ -44,26 +44,21 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
             throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.Backend}.");
         RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool), null) ?? _loads!;
 
-        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+        Socket? socket = null;
         try
         {
-            if (address.Address.Equals(IPAddress.IPv6Any))
-                socket.DualMode = true; // as Kestrel's sockets: "any" is any
-            socket.NoDelay = settings.NoDelay; // the connections it accepts are born with it
-            socket.Bind(address);
-            socket.Listen(settings.Backlog);
+            socket = RingListener.Bind(address, settings, joins: false);
             var listener = new RingListener(loads, socket, settings, memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);
             Listens(_log, listener.EndPoint, pool.CodeRingCount);
             return new(listener);
         }
         catch (SocketException e) when (e.SocketErrorCode == SocketError.AddressAlreadyInUse)
         {
-            socket.Dispose();
             throw new AddressInUseException(e.Message, e);
         }
         catch
         {
-            socket.Dispose();
+            socket?.Dispose();
             throw;
         }
     }

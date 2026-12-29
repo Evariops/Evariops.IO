@@ -20,6 +20,13 @@ namespace Evariops.IO.Rings.Kestrel
         /// thread pool, or with the context it awaited it in; never on the connection's ring without one.
         /// </summary>
         Task Ended { get; }
+
+        /// <summary>
+        /// Whether a peer that resets the connection ends it for whoever reads it as one that closes it does: its read is over, and throws nothing.
+        /// False, the default: the read throws a <see cref="Microsoft.AspNetCore.Connections.ConnectionResetException"/>, as Kestrel expects of a
+        /// transport. For a protocol of one's own, to which both are the same end: an exception for each connection is a cost where they are short.
+        /// </summary>
+        bool EndsOnReset { get; set; }
     }
 
     /// <summary>The settings of Kestrel's connections on the rings (<see cref="Microsoft.AspNetCore.Hosting.RingWebHostBuilderExtensions.UseRings"/>).</summary>

@@ -19,8 +19,15 @@ internal sealed partial class RingThread
     {
         // The collector's pauses from now on are ones that an inline continuation or a piece of ring code may have sat
         // through: taken off their time (RingThread.NoteOverrun, RingThread.Held)
-        _pausedAtRegulate = GC.GetTotalPauseDuration();
-        _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true); // and the compilations on this thread
+        // As often as the wait for a processor, and not at each wake: what happened since then may excuse a hold that it did not sit through,
+        // which errs towards not charging, as ever (NotTheCodes)
+        if (now >= _nextBaseline)
+        {
+            _nextBaseline = now + s_baselineTicks;
+            _pausedAtRegulate = GC.GetTotalPauseDuration();
+            _compiledAtRegulate = System.Runtime.JitInfo.GetCompilationTime(currentThread: true); // and the compilations on this thread
+        }
+
         bool worked = false;
         if (OperatingSystem.IsLinux() && now >= _nextContentionSample)
         {
@@ -37,6 +44,9 @@ internal sealed partial class RingThread
         worked |= Pool.WatchCodeRings(now); // a held ring is reported while it lasts (RingThread.Held, RingPool.WatchServiceRing)
         return worked;
     }
+
+    private static readonly long s_baselineTicks = Tuning.Ticks(Tuning.ContentionSampleMilliseconds); // 10 ms
+    private long _nextBaseline;
 
     private static readonly long s_contentionSampleTicks = Tuning.Ticks(Tuning.ContentionSampleMilliseconds); // 10 ms
 
@@ -168,7 +178,8 @@ internal sealed partial class RingThread
                 if ((++Turns & 63) == 0)
                     Regulate(Stopwatch.GetTimestamp()); // a ring that never sleeps still lets the pool adapt
                 _inlineStamp = 0; // a new turn: a new inline budget
-                _codeStamp = 0;   // and the next piece of ring code reads the clock (it may follow a submission, a sleep)
+                _codeStamp = _wokeAt; // and the next piece of ring code reads the clock (it may follow a submission), unless the ring has just woken
+                _wokeAt = 0;
                 bool progress = DrainInbox();
                 _broken?.Throw(); // RingThread.Requests
                 progress |= DrainReturnedBuffers();
@@ -198,7 +209,7 @@ internal sealed partial class RingThread
                     continue;
                 }
 
-                if ((_streamCount > 0 || _given is not null) && TakeWhatWaits()) // RingThread.Balance
+                if (_given is not null && TakeBackUnlessCalledFor()) // RingThread.Balance
                 {
                     if (_engine.Unsubmitted > 0)
                         Submit(); // its own do not wait behind that
@@ -267,6 +278,9 @@ internal sealed partial class RingThread
         LeaveProcessors(); // RingThread.Placement
         _attendant?.End(); // RingThread.Requests
         _engine.Dispose();
+        if (_schedstat >= 0)
+            _ = Linux.close(_schedstat);
+        _schedstat = -1;
         if (_engine.SlabReleasable)
             ReceiveBuffers?.Free(); // otherwise the kernel may still read it
         if (_engine.SlabReleasable && OrphanLentBuffers())
@@ -290,6 +304,7 @@ internal sealed partial class RingThread
     private void AttachLinuxThread()
     {
         _tid = Linux.gettid();
+        _schedstat = Linux.OpenSchedstat();
         SampleWait(out _); // what a hold is qualified against (RingThread.Held)
 
         // .NET does not apply Thread.Priority on Linux; a nice value per thread is the counterpart. Going below
@@ -376,7 +391,8 @@ internal sealed partial class RingThread
         }
         else
         {
-            long t0 = Stopwatch.GetTimestamp();
+            // The end of the last piece, if it ran in this turn or the one before: a ring that wakes for one request reads the clock once less
+            long t0 = Turns - _stampedTurn <= 1 ? _lastStamp : Stopwatch.GetTimestamp();
             Volatile.Write(ref _shared.IdleSince, t0);
             WaitForWork(t0);
             t1 = Stopwatch.GetTimestamp();
@@ -391,7 +407,8 @@ internal sealed partial class RingThread
         if (_handedOver != _shedRunSeen)
             ObservePool(t1); // continuations are with the pool: a ring that only sleeps would never see that it stopped
         ForgetHandedOver();
-        Regulate(t1);
+        if (!Regulate(t1))
+            _wokeAt = t1; // nothing took time since: the first piece starts there
     }
 
     /// <summary>
@@ -470,19 +487,14 @@ internal sealed partial class RingThread
     {
         Sleeps++;
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
-        // reads the inbox behind a full fence. One of the two sees the other.
+        // reads the inbox behind a full fence. One of the two sees the other. The same for whoever has something to give (RingThread.Balance).
+        OfferItself();
         Volatile.Write(ref _shared.Sleeping, 1);
         Interlocked.MemoryBarrier();
-        if (!InboxEmpty || !ReturnedBuffersEmpty)
+        if (!InboxEmpty || !ReturnedBuffersEmpty || IsCalled)
         {
             Volatile.Write(ref _shared.Sleeping, 0);
-            return;
-        }
-
-        bool forOthers = TakesConnections; // RingThread.Balance
-        if (forOthers && !SleepsForOthers())
-        {
-            Volatile.Write(ref _shared.Sleeping, 0);
+            AnswerCalls();
             return;
         }
 
@@ -511,7 +523,6 @@ internal sealed partial class RingThread
 
         Volatile.Write(ref _shared.Sleeping, 0);
         Slept();
-        if (forOthers)
-            WokeForOthers();
+        AnswerCalls();
     }
 }

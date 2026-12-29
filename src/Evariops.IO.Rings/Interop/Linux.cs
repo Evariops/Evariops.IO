@@ -85,6 +85,10 @@ internal struct statx_t
     [FieldOffset(28)] public ushort stx_mode;
     [FieldOffset(32)] public ulong stx_ino;
     [FieldOffset(40)] public ulong stx_size;
+    [FieldOffset(96)] public long stx_ctime_sec;
+    [FieldOffset(104)] public uint stx_ctime_nsec;
+    [FieldOffset(112)] public long stx_mtime_sec;
+    [FieldOffset(120)] public uint stx_mtime_nsec;
     [FieldOffset(136)] public uint stx_dev_major;
     [FieldOffset(140)] public uint stx_dev_minor;
     [FieldOffset(152)] public uint stx_dio_mem_align;
@@ -244,9 +248,13 @@ internal static class Linux
         }
     }
 
-    /// <summary><paramref name="arg"/>: the address of an io_uring_getevents_arg (IORING_ENTER_EXT_ARG), or 0.</summary>
+    /// <summary>
+    /// What it took, or -errno. <paramref name="arg"/>: the address of an io_uring_getevents_arg (IORING_ENTER_EXT_ARG), or 0. The error is read only
+    /// when there is one, right after the call: with SetLastError, clearing it before and saving it after took a seventh of the time of a ring
+    /// that wakes for one request.
+    /// </summary>
     public static int io_uring_enter(int fd, uint toSubmit, uint minComplete, uint flags, nint arg, nuint argSize) =>
-        (int)syscall(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, arg, (long)argSize);
+        (int)SyscallIgnoringErrno(SYS_io_uring_enter, fd, toSubmit, minComplete, flags, arg, (long)argSize) is var result and >= 0 ? result : -Marshal.GetLastSystemError();
 
     /// <summary>An io_uring_register call whose argument is an array of <paramref name="args"/>.Length entries (none: a null argument).</summary>
     public static int io_uring_register<T>(int fd, uint opcode, Span<T> args) where T : unmanaged
@@ -272,7 +280,7 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     private static extern long syscall(long number, long a1, long a2, long a3, long a4, long a5, long a6);
 
-    // The same entry points for the calls whose errno nobody reads (futex, a wake-up written to an eventfd): without
+    // The same entry points for the calls whose errno nobody reads (futex, a wake-up written to an eventfd), or only when they fail: without
     // SetLastError the stub does not clear errno before the call nor save it after.
     [DllImport(Libc, EntryPoint = "syscall")]
     private static extern long SyscallIgnoringErrno(long number, long a1, long a2, long a3, long a4, long a5, long a6);
@@ -418,16 +426,42 @@ internal static class Linux
     public const int AT_EMPTY_PATH = 0x1000;
     public const uint STATX_DIOALIGN = 0x2000;
     public const uint STATX_TYPE = 0x1;
+    public const uint STATX_MTIME = 0x40;
+    public const uint STATX_CTIME = 0x80;
     public const uint STATX_INO = 0x100;
     public const uint STATX_SIZE = 0x200;
 
     /// <summary>The length of an open file, or -1 for what is not one (a directory, a pipe, a device).</summary>
     public static long FileLength(int fd)
     {
-        const int S_IFMT = 0xF000, S_IFREG = 0x8000;
         statx_t stat = default;
-        return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_SIZE, ref stat) == 0 && (stat.stx_mode & S_IFMT) == S_IFREG ? (long)stat.stx_size : -1;
+        return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_SIZE, ref stat) == 0 && IsRegularFile(stat) ? (long)stat.stx_size : -1;
     }
+
+    public static bool IsRegularFile(in statx_t stat)
+    {
+        const int S_IFMT = 0xF000, S_IFREG = 0x8000;
+        return (stat.stx_mode & S_IFMT) == S_IFREG;
+    }
+
+    private const uint Identity = STATX_TYPE | STATX_INO | STATX_SIZE | STATX_MTIME | STATX_CTIME;
+
+    /// <summary>What a path names now, links followed. Its text ends with a 0. False when it names nothing, or cannot be looked at.</summary>
+    public static unsafe bool TryStat(byte* path, statx_t* stat)
+    {
+        const int AT_FDCWD = -100;
+        return StatxUtf8(AT_FDCWD, path, 0, Identity, stat) == 0;
+    }
+
+    /// <summary>The same, of an open file.</summary>
+    public static unsafe bool TryStat(int fd, statx_t* stat)
+    {
+        byte none = 0;
+        return StatxUtf8(fd, &none, AT_EMPTY_PATH, Identity, stat) == 0;
+    }
+
+    [DllImport(Libc, EntryPoint = "statx")]
+    private static extern unsafe int StatxUtf8(int dirfd, byte* path, int flags, uint mask, statx_t* buffer);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int statx(int dirfd, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags, uint mask, ref statx_t buffer);
@@ -585,9 +619,23 @@ internal static class Linux
     /// </summary>
     public static long RunDelayNanoseconds(int tid, out long ran, out long slices)
     {
-        ran = slices = -1;
         Span<byte> text = stackalloc byte[96];
-        ReadOnlySpan<byte> fields = text[..ReadOfThread(tid, "/schedstat\0"u8, text)];
+        return ParseRunDelay(text[..ReadOfThread(tid, "/schedstat\0"u8, text)], out ran, out slices);
+    }
+
+    /// <summary>The same, of the thread that opened <paramref name="schedstat"/> (<see cref="OpenSchedstat"/>): one system call, and not three.</summary>
+    public static unsafe long RunDelayNanosecondsOf(int schedstat, out long ran, out long slices)
+    {
+        byte* text = stackalloc byte[96];
+        return ParseRunDelay(new ReadOnlySpan<byte>(text, (int)Math.Max(0, pread(schedstat, (nint)text, 96, 0))), out ran, out slices);
+    }
+
+    /// <summary>The counters of the calling thread, to be read again and again; negative when there are none.</summary>
+    public static int OpenSchedstat() => open("/proc/thread-self/schedstat", O_RDONLY | O_CLOEXEC, 0);
+
+    private static long ParseRunDelay(ReadOnlySpan<byte> fields, out long ran, out long slices)
+    {
+        ran = slices = -1;
         if (!System.Buffers.Text.Utf8Parser.TryParse(fields, out long run, out int parsed) || fields.Length <= parsed + 1)
             return -1;
         fields = fields[(parsed + 1)..];
