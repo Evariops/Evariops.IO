@@ -23,7 +23,7 @@ namespace Evariops.IO.Rings.Kestrel.Tests;
 public class ConnectionTests
 {
     /// <summary>One accepted connection, and its client.</summary>
-    private sealed class Pair : IAsyncDisposable
+    internal sealed class Pair : IAsyncDisposable
     {
         public required RingPool Pool;
         public required IConnectionListener Listener;

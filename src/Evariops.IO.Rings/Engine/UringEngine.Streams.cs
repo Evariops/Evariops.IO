@@ -28,9 +28,9 @@ internal sealed partial class UringEngine
     public bool ReceiveAlways(int fd, int stream) =>
         PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT);
 
-    /// <summary>Receives once, into memory of the stream's own.</summary>
+    /// <summary>Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>).</summary>
     public bool Receive(int fd, int stream, nint address, int length) =>
-        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive), IORING_RECVSEND_POLL_FIRST);
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive));
 
     /// <summary>Sends the whole of a buffer: one completion, once all of it left or the stream failed.</summary>
     public bool Send(int fd, int stream, nint address, int length) =>
