@@ -295,12 +295,12 @@ are not concerned. The library does not move or interrupt the code, but it says 
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
 A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a
-`RingAlarm`: `RingAlarm.TrySet(after, action, state)` sets it on the calling thread's ring, where its action runs at
-its time unless `Cancel` (or `Dispose`) came first, from any thread; null off a ring. It costs the alarm and its place in
-the ring's heap: no task, no cancellation source, no lock, nothing for the thread pool, no timer thread to wake. A
-`Task.Delay` cancelled from a ring costs all of these, its cancellation thrown on the thread pool. An alarm cancelled
-from another thread stays in the ring's heap until its time (a ring asleep then wakes for nothing); one of a ring that
-stops never runs.
+`RingAlarm`: `RingAlarm.TrySet(after, action, state)` sets it on the ring the calling code lives on, where its action runs at
+its time unless `Cancel` (or `Dispose`) came first, from any thread. Ordinary code gets null, wherever it was resumed: arm a
+timer of .NET there. It costs the alarm and its place in the ring's heap: no task, no cancellation source, no lock, nothing
+for the thread pool, no timer thread to wake. A `Task.Delay` cancelled from a ring costs all of these, its cancellation
+thrown on the thread pool. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
+then wakes for nothing); one of a ring that stops never runs.
 
 The async methods that ring code calls return a `RingTask` (or `RingTask<T>`) when their caller awaits them, and a
 `RingFlow` when it starts them and leaves them: `async RingTask<int> ReadRecordAsync(...)`. Their builder takes each

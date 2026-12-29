@@ -191,7 +191,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
             return;
         }
 
-        if (RingAlarm.TrySet(s_standsInEvery, static s => ((RingListener)s!).StandIn(), this) is { } next)
+        if (RingAlarm.TrySetHere(s_standsInEvery, static s => ((RingListener)s!).StandIn(), this) is { } next)
             next.OfTheLibrary = true;
     }
 
@@ -234,7 +234,7 @@ internal sealed partial class RingListener : IConnectionListener, IRingStream, I
     private void AcceptLater(int errno)
     {
         Refused(_log, EndPoint, ErrorMessage(errno), s_afterRefusal.TotalMilliseconds);
-        RingAlarm.TrySet(s_afterRefusal, static s => ((RingListener)s!).Accept(), this)!.OfTheLibrary = true;
+        RingAlarm.TrySetHere(s_afterRefusal, static s => ((RingListener)s!).Accept(), this)!.OfTheLibrary = true;
     }
 
     [LoggerMessage(1, LogLevel.Warning, "A connection to {EndPoint} could not be accepted: {Reason}. Trying again in {Milliseconds} ms.")]
