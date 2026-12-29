@@ -39,7 +39,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 
 - **`RingPool`**: the executor. One dedicated thread per ring, one I/O ring per thread, for life. *Service rings*
   (by default one per logical processor, up to 32) carry the operations of ordinary code; *code rings* host the code
-  started with `pool.Run` and carry only its operations, created when `Run` first needs them, up to as many.
+  started with `pool.Run` and carry only its operations, created when `Run` first needs them, up to as many, and a spare
+  one when requests of a server block them all ([kestrel.md](kestrel.md#where-a-request-runs)).
 - **A ring's turn**: take the work posted by other threads, reap completions and resume their awaiters, submit
   everything built during the turn in one system call, then sleep if there is nothing left to do.
 - **Operations** are pooled `IValueTaskSource` objects. A steady stream of awaits allocates nothing; tests check it.
@@ -172,7 +173,7 @@ delegate it belongs to (event source `Evariops-IO-Rings`), while it lasts or whe
 looks at the ring reports it: the other rings at their regulation, every 10 ms (an idle ring passes there at least
 once a second), a thread that posts to it, the disposal of the pool. The library's own work inside a piece (opening a
 ring's handle of a file, a direct call that completed) and the collector's pauses are not counted. `pool.Run` places
-new code on a code ring that is not held.
+new code on a code ring that is not held, nor blocked by a request.
 
 Before the code rings, ordinary code resumed on the ring that completed it while the ring had time for it (100 µs per
 turn), and a continuation longer than 400 µs suspended that for 100 times its duration. That mode stays as an internal

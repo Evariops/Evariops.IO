@@ -608,8 +608,8 @@ public class RequestTests
         }
     });
 
-    // Code that lives on the ring (RingPool.Run) never runs inside another's: it waits until the request returns, as it does
-    // for any piece of code, then goes on in the order it came
+    // Code that lives on a ring never runs inside another's. What had begun on this one goes on once the request returns, in the
+    // order it came; what begins meanwhile begins on the pool's spare ring, where nobody blocks: the request may be waiting for it
     [RingsFact]
     public Task Code_of_the_ring_waits_for_the_end_of_the_request_that_blocks() => Retry(async () =>
     {
@@ -628,31 +628,94 @@ public class RequestTests
         using (quick)
         using (blocked)
         {
+            RingThread held = RingOf(server);
+            var order = new List<int>();
+            int begun = 0;
+            TaskCompletionSource[] gates = [.. Enumerable.Range(0, 20).Select(_ => new TaskCompletionSource())];
+            Task[] lives = [.. gates.Select((gate, i) => server.Pool.Run(async () =>
+            {
+                Interlocked.Increment(ref begun);
+                await gate.Task;
+                Assert.False(Volatile.Read(ref inside));
+                Assert.Same(held, RingThread.Current);
+                order.Add(i); // one at a time: the ring's thread
+            }))];
+            await Wire.Until(() => Volatile.Read(ref begun) == lives.Length, "The code never began");
             await blocked.Get("/block");
-            await Wire.Until(() => onRing == false || RingOf(server).IsBlocked, "The request never blocked");
+            await Wire.Until(() => onRing == false || held.IsBlocked, "The request never blocked");
             if (onRing == false)
             {
                 released.Release();
+                foreach (TaskCompletionSource gate in gates)
+                    gate.SetResult();
+                await Task.WhenAll(lives).WaitAsync(Guard);
                 return false;
             }
 
-            var order = new List<int>();
-            Task[] code = [.. Enumerable.Range(0, 20).Select(i => server.Pool.Run(async () =>
+            foreach (TaskCompletionSource gate in gates)
+                gate.SetResult();
+            RingThread?[] ran = await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => server.Pool.Run(async () =>
             {
-                Assert.False(Volatile.Read(ref inside));
                 await Task.Yield();
-                Assert.False(Volatile.Read(ref inside));
-                order.Add(i); // one at a time: the ring's thread
-            }))];
+                return RingThread.Current;
+            }))).WaitAsync(Guard);
+            Assert.All(ran, r => Assert.True(r is not null && r != held));
             for (int i = 0; i < 50; i++)
                 await Ask(quick);
-            Assert.All(code, c => Assert.False(c.IsCompleted));
+            Assert.True(held.IsBlocked);
+            Assert.All(lives, l => Assert.False(l.IsCompleted));
             released.Release();
-            await Task.WhenAll(code).WaitAsync(Guard);
+            await Task.WhenAll(lives).WaitAsync(Guard);
             Assert.Equal(Enumerable.Range(0, 20), order);
             await blocked.Answer();
             return true;
         }
+    });
+
+    // A body that a request waits for synchronously, on a ring that the request blocks: given to that ring by the round robin, it waited
+    // for the request to end, and the request for it. No ring is free here: each has a request that blocks
+    [RingsTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public Task Requests_that_wait_for_code_of_the_pool_get_it_even_if_they_block_every_ring(int rings) => Retry(async () =>
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = rings, InlineBackoffFactor = 4 });
+        int inside = 0;
+        bool together = false;
+        await using Served server = await Start(async context =>
+        {
+            if (context.Request.Path != "/block")
+            {
+                await context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+                return;
+            }
+
+            if (Interlocked.Increment(ref inside) == rings)
+                Volatile.Write(ref together, true);
+            SpinWait.SpinUntil(() => Volatile.Read(ref together), 1000);
+            string? where = pool.Run(async () =>
+            {
+                await Task.Yield(); // it lives somewhere, and comes back there
+                return RingThread.Current is null ? null : "code";
+            }).GetAwaiter().GetResult();
+            await context.Response.WriteAsync(where ?? "lost");
+        }, pool: pool);
+        Socket[] clients = new Socket[rings];
+        for (int i = 0; i < rings; i++)
+        {
+            clients[i] = await server.Connect(); // one on each ring: a connection goes to the one that has fewest
+            await OnRing(clients[i]);
+        }
+
+        foreach (Socket client in clients)
+            await client.Get("/block");
+        foreach (Socket client in clients)
+        {
+            Assert.Equal("code", Encoding.ASCII.GetString((await client.Answer()).Body));
+            client.Dispose();
+        }
+
+        return Volatile.Read(ref together) && pool.CodeRings.Sum(r => r.Blocks) >= rings; // otherwise one of them was not on its ring: again
     });
 
     // Blocking has a price, for the ring and for whoever it serves: what follows runs on the thread pool for a while, as after
@@ -680,7 +743,8 @@ public class RequestTests
         }
     });
 
-    // A pool disposed while a request blocks on one of its rings: its connections end, and the ring leaves once the request does
+    // A pool disposed while a request blocks on one of its rings: its connections end, and the ring leaves once the request does. If
+    // the request waits for a body that no ring will start any more, it hears of it, or neither would ever end
     [RingsFact]
     public Task A_pool_is_disposed_while_a_request_blocks() => Retry(async () =>
     {
@@ -704,7 +768,11 @@ public class RequestTests
                 return false;
             }
 
+            RingThread held = RingOf(server);
             Task disposed = server.Pool.DisposeAsync().AsTask();
+            var late = new RunItem<bool>(() => new(true), anywhere: true);
+            Assert.True(held.TryPost(late)); // as one that came just before, with no spare ring to run it
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => late.Task.WaitAsync(Guard));
             try
             {
                 await quick.Get();

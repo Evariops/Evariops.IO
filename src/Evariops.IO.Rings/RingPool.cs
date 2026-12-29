@@ -521,7 +521,7 @@ public sealed class RingPool : IAsyncDisposable
         _nextRing.Value = -1;
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
-        _codeRings = new RingThread?[Options.Rings];
+        _codeRings = new RingThread?[Options.Rings + 1];
         _scanWindows = new ScanWindow?[Math.Max(32, Options.Rings)];
         _watchTurns = new long[_rings.Length];
         _watchSince = new long[_rings.Length];
@@ -638,7 +638,7 @@ public sealed class RingPool : IAsyncDisposable
     public int RingCount => _rings.Length;
 
     /// <summary>Indexes a ring can have: service rings from 0, code rings from <see cref="RingCount"/> (tables per ring).</summary>
-    internal int RingSlots => _rings.Length * 2;
+    internal int RingSlots => _rings.Length + _codeRings.Length;
 
     /// <summary>The ring of index <paramref name="slot"/> (<see cref="RingThread.Index"/>), or null for a code ring not created.</summary>
     internal RingThread? RingAtSlot(int slot) =>
@@ -686,8 +686,11 @@ public sealed class RingPool : IAsyncDisposable
     public Task<T> Run<T>(Func<ValueTask<T>> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var item = new RunItem<T>(body);
-        NextCodeRing().Post(item);
+        var item = new RunItem<T>(body, anywhere: true);
+        // Not on the ring of the request that calls: it may be about to wait synchronously for the body, whose awaits would then
+        // resume on the very thread that it blocks
+        RingThread? caller = RingThread.Current;
+        NextCodeRing(besides: caller is { HostsRequests: true } ? caller : null).Post(item);
         return item.Task;
     }
 
@@ -706,15 +709,15 @@ public sealed class RingPool : IAsyncDisposable
     internal Task ForEachRing(Func<int, ValueTask> body)
     {
         ArgumentNullException.ThrowIfNull(body);
-        var tasks = new Task[_codeRings.Length];
-        for (int i = 0; i < _codeRings.Length; i++)
+        var tasks = new Task[CodeRingCount];
+        for (int i = 0; i < tasks.Length; i++)
         {
             int index = i;
             var item = new RunItem<bool>(async () =>
             {
                 await body(index);
                 return true;
-            });
+            }, anywhere: false);
             CodeRing(i).Post(item);
             tasks[i] = item.Task;
         }
@@ -724,21 +727,40 @@ public sealed class RingPool : IAsyncDisposable
 
     /// <summary>
     /// The next code ring, round robin (created the first time it is needed), passing over the rings that their code holds
-    /// now: new code does not wait behind it. If every one is held, the next one all the same.
+    /// or blocks now, and over <paramref name="besides"/>: new code does not wait behind it. If there is no other, the next one all the same.
     /// </summary>
-    internal RingThread NextCodeRing()
+    internal RingThread NextCodeRing(RingThread? besides = null)
     {
-        int count = _codeRings.Length;
+        int count = CodeRingCount;
         int first = (int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)count);
         RingThread ring = CodeRing(first);
-        for (int k = 1; k < count && ring.IsHeld; k++)
+        for (int k = 1; k < count && !StartsCode(ring); k++)
         {
             RingThread other = CodeRing((first + k) % count);
-            if (!other.IsHeld)
+            if (StartsCode(other))
                 return other;
         }
 
         return ring;
+
+        bool StartsCode(RingThread one) => one != besides && !one.IsHeld && !one.IsBlocked;
+    }
+
+    /// <summary>
+    /// Thread of a code ring that a request blocks: a body that has not started runs on the spare ring, for the request may be waiting for that
+    /// very body. That ring carries no connection, and <see cref="Run{T}(Func{ValueTask{T}})"/> never chooses it: no request ever blocks it, however
+    /// many rings are blocked. Created the first time. False when it cannot be: the pool stops, or the process has no thread left.
+    /// </summary>
+    internal bool TryRunOnSpare(RingWorkItem body)
+    {
+        try
+        {
+            return CodeRing(CodeRingCount).TryPost(body);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     // The watch of the code rings (RingThread.Held): one ring at a time looks at them, once per period
@@ -941,8 +963,8 @@ public sealed class RingPool : IAsyncDisposable
         return ring;
     }
 
-    /// <summary>The code rings the pool can have (<see cref="CodeRing"/>).</summary>
-    internal int CodeRingCount => _codeRings.Length;
+    /// <summary>The code rings the pool can have (<see cref="CodeRing"/>), besides the spare one (<see cref="TryRunOnSpare"/>).</summary>
+    internal int CodeRingCount => _rings.Length;
 
     private bool _carriesStreams;
 

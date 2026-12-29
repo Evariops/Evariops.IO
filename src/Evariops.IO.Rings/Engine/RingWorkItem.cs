@@ -14,6 +14,14 @@ internal abstract class RingWorkItem
     /// <summary>Whether running it can run code of the application, timed there or not: it waits while a piece of code blocks (RingThread.ServeWhileBlocked).</summary>
     internal virtual bool RunsCode => IsApplicationCode;
 
+    /// <summary>Whether any code ring may run it: a body that has not started lives on none yet (<see cref="RingPool.TryRunOnSpare"/>).</summary>
+    internal virtual bool RunsAnywhere => false;
+
+    /// <summary>No ring will run it: the pool stops.</summary>
+    internal virtual void Refuse()
+    {
+    }
+
     /// <summary>The code it runs, for a report (RingEvents).</summary>
     internal virtual string Describe() => GetType().Name;
 
@@ -43,7 +51,9 @@ internal interface IPoolCarrier : IThreadPoolWorkItem
 }
 
 /// <summary>A body given to <see cref="RingPool.Run{T}(Func{ValueTask{T}})"/>: it runs on the ring in its caller's ExecutionContext, as Task.Run runs in its caller's.</summary>
-internal sealed class RunItem<T>(Func<ValueTask<T>> body) : RingWorkItem
+/// <param name="body">What runs.</param>
+/// <param name="anywhere">Whether another ring may start it than the one it was given to.</param>
+internal sealed class RunItem<T>(Func<ValueTask<T>> body, bool anywhere) : RingWorkItem
 {
     private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ExecutionContext? _context = ExecutionContext.Capture();
@@ -51,6 +61,10 @@ internal sealed class RunItem<T>(Func<ValueTask<T>> body) : RingWorkItem
     public Task<T> Task => _completion.Task;
 
     internal override bool IsApplicationCode => true;
+
+    internal override bool RunsAnywhere => anywhere;
+
+    internal override void Refuse() => _completion.TrySetException(new ObjectDisposedException(nameof(RingPool), "The pool was disposed before it could start this code."));
 
     internal override string Describe() => RingEvents.Describe(body) + " (started by RingPool.Run)";
 
