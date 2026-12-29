@@ -126,6 +126,21 @@ internal struct io_uring_buf_reg
     public ulong resv0, resv1, resv2;
 }
 
+/// <summary>struct io_uring_recvmsg_out, 16 bytes: what a receive of messages that stays armed puts before the name, the control and the bytes, in the buffer it took.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct io_uring_recvmsg_out
+{
+    public uint namelen, controllen, payloadlen, flags;
+}
+
+/// <summary>struct cmsghdr, 16 bytes; its data lies behind it.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct CMsgHdr
+{
+    public nuint cmsg_len;
+    public int cmsg_level, cmsg_type;
+}
+
 /// <summary>struct io_uring_buf, one buffer lent to the kernel, 16 bytes; the tail of their ring is the last field of its first entry.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct io_uring_buf
@@ -206,6 +221,7 @@ internal static class Linux
     public const byte IORING_OP_WRITE_FIXED = 5;
     public const byte IORING_OP_POLL_ADD = 6;
     public const byte IORING_OP_SENDMSG = 9;
+    public const byte IORING_OP_RECVMSG = 10;
     public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_CONNECT = 16;
@@ -237,6 +253,7 @@ internal static class Linux
     public const uint IORING_REGISTER_RING_FDS = 20;
     public const uint IORING_UNREGISTER_RING_FDS = 21;
     public const uint IORING_REGISTER_PBUF_RING = 22;
+    public const uint IORING_UNREGISTER_PBUF_RING = 23;
     public const ushort IOU_PBUF_RING_INC = 2; // Linux 6.12: a buffer is filled by several receives, one after the other
 
     public static int io_uring_setup(uint entries, ref io_uring_params p)
@@ -337,6 +354,8 @@ internal static class Linux
     public const int ENETUNREACH = 101;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
+    public const int EMSGSIZE = 90;
+    public const int ENOTCONN = 107;
     public const int ENOBUFS = 105;
     public const int ETIMEDOUT = 110;
     public const int ECONNREFUSED = 111;
@@ -510,6 +529,12 @@ internal static class Linux
     public const int SOCK_CLOEXEC = 0x80000;
     public const int SOL_SOCKET = 1;
     public const int SO_LINGER = 13;
+    public const int IPPROTO_IP = 0;
+    public const int IP_PKTINFO = 8;
+    public const int IPPROTO_IPV6 = 41;
+    public const int IPV6_PKTINFO = 50;
+    public const int SOL_UDP = 17;
+    public const int UDP_SEGMENT = 103;
     public const int IPPROTO_TCP = 6;
     public const int TCP_NODELAY = 1;
     public const int MSG_DONTWAIT = 0x40;

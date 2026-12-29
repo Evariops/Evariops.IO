@@ -5,8 +5,8 @@
     <IsPackable>true</IsPackable>
     <IsAotCompatible>true</IsAotCompatible>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Description>Connections of TCP on io_uring (Linux) for a server of one's own: accepted, received and sent by the rings of Evariops.IO.Rings, as pipes, without ASP.NET Core.</Description>
-    <PackageTags>io_uring;tcp;server;transport;sockets;linux;performance</PackageTags>
+    <Description>Connections of TCP and datagrams of UDP on io_uring (Linux) for a server of one's own: accepted, received and sent by the rings of Evariops.IO.Rings, without ASP.NET Core.</Description>
+    <PackageTags>io_uring;tcp;udp;server;transport;sockets;linux;performance</PackageTags>
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
@@ -14,6 +14,10 @@
     <ProjectReference Include="..\Evariops.IO.Rings\Evariops.IO.Rings.csproj" />
     <!-- What the loop of a server takes: here a connection of this library, in Evariops.IO.Rings.Kestrel, which compiles the files beside this one, one of Kestrel -->
     <Using Include="Evariops.IO.Rings.Transport.IRingConnection" Alias="TakenConnection" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Transport.Tests" />
   </ItemGroup>
 
   <ItemGroup>

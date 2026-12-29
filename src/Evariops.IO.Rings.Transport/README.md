@@ -1,7 +1,7 @@
 # Evariops.IO.Rings.Transport
 
-Connections of TCP on io_uring, for a server of one's own: accepted, received and sent by the rings of
-[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md), and given as pipes. They are those of
+Connections of TCP and datagrams of UDP on io_uring, for a server of one's own: accepted, received and sent by the rings of
+[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md), the connections given as pipes. These are those of
 [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md), made of the same files, without
 Kestrel nor ASP.NET Core.
 
@@ -38,5 +38,30 @@ static async Task Echo(IRingConnection connection)
   connection would be reset, and the client could lose the response.
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
+
+## Datagrams
+
+```csharp
+await using IRingDatagramEndpoint endpoint = new RingTransport().Bind(new IPEndPoint(IPAddress.Any, 8443), new Echo());
+
+sealed class Echo : IRingDatagramReceiver
+{
+    public void Receive(RingDatagramPort port, Span<byte> datagrams, int size, in RingDatagramPath from)
+    {
+        RingDatagrams answer = port.Rent();
+        datagrams.CopyTo(answer.Memory.Span);
+        port.Send(answer, datagrams.Length, size, from);
+    }
+
+    public void EndReceive(RingDatagramPort port) { }
+}
+```
+
+- **Each ring has a port of its own at the address**, and the kernel shares the clients among them: what one sends always comes to the same ring.
+- **Several datagrams travel as one**, both ways, where the kernel can (`UDP_SEGMENT`, `UDP_GRO`): they lie one behind the other, each of `size` bytes but for the
+  last. Where it cannot, they leave one by one.
+- **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
+- **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once.
+- **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 
 Requirements: Linux 6.1 or later, .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.

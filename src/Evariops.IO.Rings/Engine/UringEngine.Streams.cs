@@ -39,6 +39,23 @@ internal sealed partial class UringEngine
     public bool SendMessage(int fd, int stream, nint message) =>
         PrepStream(IORING_OP_SENDMSG, fd, (ulong)message, 1, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
 
+    /// <summary>Sends datagrams: one completion, once they left or did not. <paramref name="message"/>, a <see cref="MsgHdr"/>, stays where it is until then.</summary>
+    public bool SendDatagrams(int fd, int stream, nint message) =>
+        PrepStream(IORING_OP_SENDMSG, fd, (ulong)message, 1, MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
+
+    /// <summary>
+    /// Receives messages until the socket fails or the buffers of <paramref name="group"/> run out, one completion each time. <paramref name="message"/>, a <see cref="MsgHdr"/> that
+    /// stays where it is, says how much room each buffer keeps for the name and the control (Linux 6.0).
+    /// </summary>
+    public unsafe bool ReceiveMessagesAlways(int fd, int stream, nint message, ushort group)
+    {
+        uint slot = _sqLocalTail & _sqMask;
+        if (!PrepStream(IORING_OP_RECVMSG, fd, (ulong)message, 1, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT))
+            return false;
+        _sqes[slot].buf_index = group; // the same place
+        return true;
+    }
+
     /// <summary>One completion, once the socket takes bytes again.</summary>
     public bool AwaitRoom(int fd, int stream) => PrepStream(IORING_OP_POLL_ADD, fd, 0, 0, POLLOUT, StreamData(stream, StreamOp.Room));
 
@@ -99,10 +116,22 @@ internal sealed partial class UringEngine
     /// Lends the ring of buffers at <paramref name="address"/> to the kernel (the ring's receives choose from it).
     /// <paramref name="incremental"/>: a buffer is filled by several receives (Linux 6.12). False when the kernel refuses.
     /// </summary>
-    public bool RegisterReceiveBuffers(nint address, int entries, bool incremental)
+    public bool RegisterReceiveBuffers(nint address, int entries, bool incremental, ushort group = 0)
     {
-        io_uring_buf_reg registration = new() { ring_addr = (ulong)address, ring_entries = (uint)entries, flags = incremental ? IOU_PBUF_RING_INC : (ushort)0 };
+        io_uring_buf_reg registration = new() { ring_addr = (ulong)address, ring_entries = (uint)entries, bgid = group, flags = incremental ? IOU_PBUF_RING_INC : (ushort)0 };
         return io_uring_register(_fd, IORING_REGISTER_PBUF_RING, new Span<io_uring_buf_reg>(ref registration)) == 0;
+    }
+
+    private ushort _groups; // those of the ports of UDP, each of which has its own: 0 is that of the connections
+
+    /// <summary>A group of buffers that is nobody's.</summary>
+    public ushort NextGroup() => ++_groups == 0 ? ++_groups : _groups;
+
+    /// <summary>The kernel holds the buffers of <paramref name="group"/> no more.</summary>
+    public void UnregisterReceiveBuffers(ushort group)
+    {
+        io_uring_buf_reg registration = new() { bgid = group };
+        io_uring_register(_fd, IORING_UNREGISTER_PBUF_RING, new Span<io_uring_buf_reg>(ref registration));
     }
 
     private void FreeStreams()

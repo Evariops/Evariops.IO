@@ -47,6 +47,17 @@ public sealed class RingTransport
             throw;
         }
     }
+
+    /// <summary>Receives datagrams at an address of UDP: each ring that runs code has a port there, and the kernel shares the clients among them. IPv6's "any" address takes IPv4 too.</summary>
+    /// <param name="address">The address. Port 0 takes a free one, that <see cref="IRingDatagramEndpoint.Address"/> tells.</param>
+    /// <param name="receiver">Who takes them, on the rings.</param>
+    /// <exception cref="SocketException">The address cannot be received from: another has it, for one.</exception>
+    public IRingDatagramEndpoint Bind(IPEndPoint address, IRingDatagramReceiver receiver)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        ArgumentNullException.ThrowIfNull(receiver);
+        return new RingDatagramEndpoint(_loads.Pool, address, receiver, new ListenerHost(_options.Failed));
+    }
 }
 
 /// <summary>An address that is listened to.</summary>

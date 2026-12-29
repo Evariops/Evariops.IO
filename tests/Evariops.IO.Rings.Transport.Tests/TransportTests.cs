@@ -15,6 +15,16 @@ public sealed class UringFactAttribute : FactAttribute
     }
 }
 
+/// <summary>The same, of a test that has several cases.</summary>
+public sealed class UringTheoryAttribute : TheoryAttribute
+{
+    public UringTheoryAttribute()
+    {
+        if (!RingTransport.IsAvailable())
+            Skip = "io_uring is not available here.";
+    }
+}
+
 /// <summary>
 /// What a server of one's own sees of the connections. How they receive, send, move and end is tested through Kestrel
 /// (Evariops.IO.Rings.Kestrel.Tests), whose connections are made of the same files.
