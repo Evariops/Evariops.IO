@@ -308,6 +308,7 @@ internal sealed partial class RingThread
 
             // The code is charged with the time it held the ring, not with the time the ring served
             long now = Stopwatch.GetTimestamp();
+            _wokeAt = 0; // the ring slept inside the wait: the next piece does not start there, before the rest of this one
             _blockedFor += now - since;
             _pieceStart += now - since;
             _shared.HeldBy = _blocker;
