@@ -110,6 +110,7 @@ request: with one connection whose requests sleep for 100 ms, on one processor, 
 
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
 rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection does not move.
+So does one given to that ring in the first 400 µs of the code: until then, nothing tells it from a ring at work.
 
 A file read through the same `RingPool` completes on the ring that serves the request, which goes on there.
 
