@@ -16,7 +16,7 @@ internal static class Sizes
     public static int StreamGiB { get; set; } = 8;
 }
 
-/// <summary>What differs between Windows and Linux in the benchmark itself.</summary>
+/// <summary>What differs between Windows, Linux and macOS in the benchmark itself.</summary>
 internal static class Handles
 {
     public const FileOptions NoBuffering = (FileOptions)0x20000000;
@@ -24,12 +24,20 @@ internal static class Handles
     private const int O_DSYNC = 0x1000;
 
     /// <summary>
-    /// <see cref="File.OpenHandle"/>, except that NoBuffering means O_DIRECT on Linux: .NET ignores that flag
-    /// there, so the .NET baselines would read the page cache. RandomAccess then calls pread/pwrite on such a
+    /// <see cref="File.OpenHandle"/>, except that NoBuffering means O_DIRECT on Linux and F_NOCACHE on macOS: .NET ignores
+    /// that flag there, so the .NET baselines would read the page cache. RandomAccess then calls pread/pwrite on such a
     /// handle (on the thread pool for the async methods, as for every Linux file in .NET).
     /// </summary>
     public static SafeFileHandle Open(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options)
     {
+        if (OperatingSystem.IsMacOS() && (options & NoBuffering) != 0)
+        {
+            SafeFileHandle handle = File.OpenHandle(path, mode, access, share, options & ~NoBuffering);
+            if (!MacOS.BypassCache((int)handle.DangerousGetHandle()))
+                throw new IOException($"{path} cannot bypass the cache: {Marshal.GetLastPInvokeErrorMessage()}");
+            return handle;
+        }
+
         if (!OperatingSystem.IsLinux() || (options & NoBuffering) == 0)
             return File.OpenHandle(path, mode, access, share, options);
 
@@ -75,6 +83,7 @@ internal static class Reserved
         ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         bool reserved = OperatingSystem.IsLinux()
             ? bytes == 0 || Linux.fallocate((int)file.Handle.DangerousGetHandle(), FALLOC_FL_KEEP_SIZE, 0, bytes) == 0
+            : OperatingSystem.IsMacOS() ? bytes == 0 || MacBench.Reserve((int)file.Handle.DangerousGetHandle(), bytes)
             : SetFileInformationByHandle(file.Handle, FileAllocationInfo, in bytes, sizeof(long)) != 0;
         if (!reserved)
             throw new IOException($"Preallocate failed for '{file.Path}': {Marshal.GetLastPInvokeErrorMessage()}");
@@ -83,6 +92,81 @@ internal static class Reserved
     /// <summary>FILE_ALLOCATION_INFO: one 64-bit size.</summary>
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int SetFileInformationByHandle(SafeFileHandle handle, int fileInformationClass, in long info, uint size);
+}
+
+/// <summary>macOS: the calls only the benchmark makes. The library's own, and why fcntl has so many parameters, are in Interop/MacOS.cs.</summary>
+internal static unsafe class MacBench
+{
+    private const string LibSystem = "/usr/lib/libSystem.B.dylib";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Store // fstore_t
+    {
+        public uint Flags;
+        public int From;
+        public long Offset, Length, Allocated;
+    }
+
+    [DllImport(LibSystem, SetLastError = true)]
+    private static extern int fcntl(int fd, int command, nint r2, nint r3, nint r4, nint r5, nint r6, nint r7, Store* store);
+
+    /// <summary>Reserves disk space after what the file has, without moving its end.</summary>
+    public static bool Reserve(int fd, long bytes)
+    {
+        const int F_PREALLOCATE = 42, F_PEOFPOSMODE = 3;
+        const uint F_ALLOCATEALL = 4;
+        Store store = new() { Flags = F_ALLOCATEALL, From = F_PEOFPOSMODE, Length = bytes };
+        return fcntl(fd, F_PREALLOCATE, 0, 0, 0, 0, 0, 0, &store) != -1;
+    }
+
+    [DllImport(LibSystem, SetLastError = true)]
+    private static extern int msync(nint address, nuint length, int flags);
+
+    /// <summary>Drops the pages of a file from the system's cache, once they are written back: what a mapping invalidates.</summary>
+    public static void PurgeCache(string path)
+    {
+        const int MS_INVALIDATE = 2, MS_SYNC = 0x10;
+        long length = File.Exists(path) ? new FileInfo(path).Length : 0;
+        if (length == 0)
+            return;
+        using SafeFileHandle file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        nint mapped = Linux.mmap(0, (nuint)length, Linux.PROT_READ, Linux.MAP_SHARED, (int)file.DangerousGetHandle(), 0); // the same call, and these flags too
+        if (mapped == Linux.MAP_FAILED)
+            throw new IOException($"Cannot map {path} to purge it: {Marshal.GetLastPInvokeErrorMessage()}");
+        bool purged = msync(mapped, (nuint)length, MS_SYNC | MS_INVALIDATE) == 0;
+        string reason = Marshal.GetLastPInvokeErrorMessage();
+        _ = Linux.munmap(mapped, (nuint)length);
+        if (!purged)
+            throw new IOException($"Cannot purge {path}: {reason}");
+    }
+
+    [DllImport(LibSystem)]
+    private static extern int sysctlbyname([MarshalAs(UnmanagedType.LPUTF8Str)] string name, byte* value, nuint* length, nint newValue, nuint newLength);
+
+    public static string CpuModel()
+    {
+        byte* text = stackalloc byte[128];
+        nuint length = 127;
+        text[127] = 0;
+        return sysctlbyname("machdep.cpu.brand_string", text, &length, 0, 0) == 0 ? Marshal.PtrToStringUTF8((nint)text) ?? "?" : "?";
+    }
+
+    [DllImport(LibSystem)]
+    private static extern uint mach_host_self();
+
+    [DllImport(LibSystem)]
+    private static extern int host_statistics(uint host, int flavor, uint* info, uint* count);
+
+    private static readonly uint s_host = mach_host_self(); // each call takes a reference
+
+    /// <summary>Busy seconds of the whole machine since boot, summed over its processors (ticks of 10 ms).</summary>
+    public static double BusySeconds()
+    {
+        const int HOST_CPU_LOAD_INFO = 3;
+        uint* ticks = stackalloc uint[4]; // user, system, idle, nice
+        uint count = 4;
+        return host_statistics(s_host, HOST_CPU_LOAD_INFO, ticks, &count) == 0 ? ((double)ticks[0] + ticks[1] + ticks[3]) / 100 : 0;
+    }
 }
 
 /// <summary>Linux CPU accounting from /proc/stat (USER_HZ ticks: 10 ms, summed over every CPU).</summary>

@@ -318,8 +318,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
     [Fact]
     public async Task Deep_flows_gathered_on_one_ring_spread_over_the_others_when_they_saturate_it()
     {
-        if (!OperatingSystem.IsLinux())
-            return; // the adaptive rings are Linux's
+        if (OperatingSystem.IsWindows())
+            return; // no adaptive rings there
         if (Environment.ProcessorCount < 8)
             return; // 8 rings on fewer processors saturate the processors, not a ring: none has room to take flows
         // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the

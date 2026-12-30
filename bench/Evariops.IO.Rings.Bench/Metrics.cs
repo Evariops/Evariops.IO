@@ -22,8 +22,8 @@ internal static unsafe class Cpu
     {
         get
         {
-            if (OperatingSystem.IsLinux())
-                return 1e9; // Linux counts process CPU time in nanoseconds
+            if (!OperatingSystem.IsWindows())
+                return 1e9; // Linux and macOS count process CPU time in nanoseconds
             if (s_cyclesPerSecond == 0)
                 s_cyclesPerSecond = MeasureCycleRate();
             return s_cyclesPerSecond;
@@ -45,10 +45,10 @@ internal static unsafe class Cpu
         return (c1 - c0) / Stopwatch.GetElapsedTime(t0).TotalSeconds;
     }
 
-    private const int ProcessCpuClock = 2; // CLOCK_PROCESS_CPUTIME_ID
+    private static int ProcessCpuClock => OperatingSystem.IsMacOS() ? 12 : 2; // CLOCK_PROCESS_CPUTIME_ID
 
     public static ulong ProcessCycles() =>
-        OperatingSystem.IsLinux()
+        !OperatingSystem.IsWindows()
             ? (ulong)Linux.ClockNanoseconds(ProcessCpuClock) // every thread, io_uring workers included
             : WindowsProcessCycles();
 
@@ -65,6 +65,8 @@ internal static unsafe class Cpu
     {
         if (OperatingSystem.IsLinux())
             return ProcStat.Read().Interrupts;
+        if (OperatingSystem.IsMacOS())
+            return 0; // not told apart
         int n = Environment.ProcessorCount;
         var info = stackalloc SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION[n];
         uint returned;
@@ -80,6 +82,8 @@ internal static unsafe class Cpu
     {
         if (OperatingSystem.IsLinux())
             return ProcStat.Read().Busy;
+        if (OperatingSystem.IsMacOS())
+            return MacBench.BusySeconds();
         long idle, kernel, user;
         return BenchNative.GetSystemTimes(&idle, &kernel, &user) != 0 ? (kernel + user - idle) / 1e7 : 0;
     }
@@ -270,12 +274,12 @@ internal static unsafe class Fingerprint
 #endif
 
     /// <summary>Short runtime tag for file names and comparisons: net10, net11, net11-rtasync.</summary>
-    public static string RuntimeLabel => $"net{Environment.Version.Major}{(RuntimeAsync ? "-rtasync" : "")}{(OperatingSystem.IsLinux() ? "-linux" : "")}";
+    public static string RuntimeLabel => $"net{Environment.Version.Major}{(RuntimeAsync ? "-rtasync" : "")}{(OperatingSystem.IsLinux() ? "-linux" : OperatingSystem.IsMacOS() ? "-macos" : "")}";
 
     public static string RuntimeDescription => $".NET {Environment.Version}{(RuntimeAsync ? " with runtime async (library and benchmark compiled with runtime-async=on)" : "")}";
 
     public static Dictionary<string, string> Collect(string? path) =>
-        OperatingSystem.IsWindows() ? CollectWindows(path) : CollectLinux(path);
+        OperatingSystem.IsWindows() ? CollectWindows(path) : OperatingSystem.IsMacOS() ? CollectMacOS(path) : CollectLinux(path);
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static Dictionary<string, string> CollectWindows(string? path)
@@ -300,6 +304,30 @@ internal static unsafe class Fingerprint
             info["bypassIo"] = Try(() => BypassIo(path));
             info["extents"] = Try(() => Extents(path).ToString());
             info["fileSystem"] = Try(() => new DriveInfo(Path.GetPathRoot(path)!).DriveFormat);
+        }
+
+        return info;
+    }
+
+    private static Dictionary<string, string> CollectMacOS(string? path)
+    {
+        var info = new Dictionary<string, string>
+        {
+            ["cpu"] = Try(MacBench.CpuModel),
+            ["logicalCpus"] = Environment.ProcessorCount.ToString(),
+            ["physicalCores"] = CpuTopology.PhysicalCores.Length.ToString(),
+            ["os"] = $"macOS {Environment.OSVersion.Version}",
+            ["dotnet"] = Environment.Version.ToString(),
+            ["runtime"] = RuntimeLabel,
+            ["ioring"] = RingEngine.PlatformDescription,
+        };
+
+        if (path is not null && File.Exists(path))
+        {
+            info["file"] = path;
+            info["fileSystem"] = Try(() => DriveInfo.GetDrives().Where(d => Path.GetFullPath(path).StartsWith(d.Name, StringComparison.Ordinal)).MaxBy(d => d.Name.Length)?.DriveFormat ?? "?");
+            info["bitlocker"] = "n/a";
+            info["bypassIo"] = "n/a";
         }
 
         return info;

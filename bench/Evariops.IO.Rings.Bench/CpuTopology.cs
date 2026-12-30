@@ -7,7 +7,9 @@ internal static class CpuTopology
 {
     private static ulong[]? s_cores;
 
-    public static ulong[] PhysicalCores => s_cores ??= OperatingSystem.IsLinux() ? QueryLinux() : Query();
+    public static ulong[] PhysicalCores => s_cores ??= OperatingSystem.IsLinux() ? QueryLinux()
+        : OperatingSystem.IsMacOS() ? [.. Enumerable.Range(0, Math.Min(Environment.ProcessorCount, 64)).Select(i => 1UL << i)] // Apple silicon: one thread per core
+        : Query();
 
     private static ulong[] Query()
     {

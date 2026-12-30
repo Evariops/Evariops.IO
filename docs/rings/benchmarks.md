@@ -92,7 +92,7 @@ p50 and p99, CPU and latencies compared only with ways that serve as many operat
 
 Before the cases, `quick` measures the machine's idle load for two seconds and names the processes that use CPU:
 a busy machine makes every number unreliable. Then each case prints its throughput and its CPU per operation, split
-into the benchmark process and the machine's interrupt and DPC time (Windows: an exact cycle count). Integration
+into the benchmark process and the machine's interrupt and DPC time (Windows: an exact cycle count; macOS does not tell the interrupts apart, and shows 0). Integration
 cases also print the pool's counters per operation: kernel calls, sleeps, wake-ups, direct calls, active rings. A
 watchdog dumps the state of the rings if a case stalls.
 

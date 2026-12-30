@@ -18,6 +18,7 @@ namespace Evariops.IO.Rings.Kestrel
     /// </summary>
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows10.0.26100")]
+    [SupportedOSPlatform("macos14.4")]
     internal static class RingFiles
     {
         /// <summary>From there on the kernel's calls to send pages cost less than to copy them (32 KiB: 7 % more; 64 KiB: 21 % less).</summary>
@@ -156,6 +157,7 @@ namespace Evariops.IO.Rings.Kestrel
     /// <summary>A file to send: one that the application keeps open, or one opened for a response and closed after it.</summary>
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows10.0.26100")]
+    [SupportedOSPlatform("macos14.4")]
     internal sealed class Source : IDisposable
     {
         private readonly RingPool? _pool;
@@ -296,6 +298,7 @@ namespace Microsoft.AspNetCore.Http
     /// <summary>Files of a ring as responses.</summary>
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows10.0.26100")]
+    [SupportedOSPlatform("macos14.4")]
     public static class RingFileHttpResponseExtensions
     {
         /// <summary>

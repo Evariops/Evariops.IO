@@ -222,7 +222,7 @@ public sealed class EngineTests : IAsyncLifetime
 
     // ---- Every ring reads the file that was opened, even after the path names another one -------
 
-    [LinuxFact]
+    [UnixFact]
     public async Task Rings_read_the_opened_file_after_its_path_is_replaced()
     {
         string path = NewContentFile(1 << 20, seed: 1);
@@ -244,8 +244,8 @@ public sealed class EngineTests : IAsyncLifetime
 
     // ---- Written extents for durable writes ------------------------------------------------------
 
-    [LinuxFact]
-    public async Task Valid_length_on_Linux_writes_zeros_and_takes_write_through_writes()
+    [UnixFact]
+    public async Task Valid_length_writes_zeros_and_takes_write_through_writes()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
         using RingFile file = RingFile.Open(NewPath(), FileMode.Create, FileAccess.ReadWrite, pool: pool);
@@ -293,7 +293,7 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(data, File.ReadAllBytes(path));
     }
 
-    [LinuxFact]
+    [UnixFact]
     public async Task Writer_into_a_longer_file_keeps_its_length()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096 });
@@ -306,7 +306,7 @@ public sealed class EngineTests : IAsyncLifetime
 
     // ---- The fallback engine ---------------------------------------------------------------------
 
-    [LinuxFact]
+    [UnixFact]
     public async Task Fallback_engine_serves_every_operation()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = 16, Buffers = 8, BufferSize = 64 * 1024, LinuxBackend = LinuxBackend.Threads });
@@ -348,7 +348,7 @@ public sealed class EngineTests : IAsyncLifetime
 
     // ---- Light load is served by fewer rings, correctly ------------------------------------------
 
-    [LinuxFact]
+    [UnixFact]
     public async Task Light_load_is_routed_to_fewer_rings()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
@@ -505,7 +505,7 @@ public sealed class EngineTests : IAsyncLifetime
 
     // Linux tells a flush once that the page cache lost writes. On a disk with 24 MiB left, 64 MiB were written, the first two flushes
     // failed, the third succeeded: whoever tried a commit again was told that it was durable
-    [LinuxTheory]
+    [UnixTheory]
     [InlineData(OpKind.Flush, false, true, Interop.Linux.ENOSPC, true)]
     [InlineData(OpKind.Flush, false, false, Interop.Linux.EIO, true)]
     [InlineData(OpKind.Write, true, true, Interop.Linux.EIO, true)] // it flushes its own range, and hears of the others'
@@ -521,7 +521,14 @@ public sealed class EngineTests : IAsyncLifetime
         using RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, buffered: buffered, pool: pool);
         Assert.Equal(4096, await file.WriteAsync(0, memory.Memory));
         await file.FlushAsync();
-        file.NoteFailure((OpKind)kind, writeThrough, Interop.Linux.StatusFromErrno(errno));
+        if (OperatingSystem.IsMacOS())
+        {
+            errno = errno == Interop.Linux.ECANCELED ? Interop.MacOS.ECANCELED : errno;
+            forGood |= writeThrough; // whatever the file, it flushes the drive's cache, and hears of the others' (Posix.Write)
+        }
+
+        int status = Interop.Posix.StatusFromErrno(errno);
+        file.NoteFailure((OpKind)kind, writeThrough, status);
 
         for (int i = 0; i < 3; i++)
         {
@@ -536,7 +543,7 @@ public sealed class EngineTests : IAsyncLifetime
                     continue;
                 }
 
-                Assert.Equal(Interop.Linux.StatusFromErrno(errno), Assert.IsType<IoRingException>(said).HResult);
+                Assert.Equal(status, Assert.IsType<IoRingException>(said).HResult);
                 Assert.Contains("Open the file again", said.Message, StringComparison.Ordinal);
             }
         }
@@ -736,7 +743,7 @@ public sealed class EngineTests : IAsyncLifetime
     // A worker between two items takes the next one itself. The ring used to start a thread (on its own thread, with
     // the allocations that go with it) whenever no worker was waiting at that very moment: for a caller that waits for
     // each result, that is when the only worker is on its way back from the previous one.
-    [LinuxFact]
+    [UnixFact]
     public async Task Fallback_engine_starts_no_thread_for_a_caller_that_waits_for_each_operation()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 4, BufferSize = 4096, DirectIo = false, LinuxBackend = LinuxBackend.Threads });

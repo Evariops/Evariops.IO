@@ -160,7 +160,7 @@ internal static unsafe class PoolContinuations
                 if (OperatingSystem.IsWindows())
                     SetEvent(sleeper);
                 else
-                    Linux.FutexWake((nint)s_sleeper, int.MaxValue); // another may sleep there by now: it looks, and sleeps again
+                    Posix.FutexWake((nint)s_sleeper, int.MaxValue); // another may sleep there by now: it looks, and sleeps again
                 return true;
             }
 
@@ -200,7 +200,7 @@ internal static unsafe class PoolContinuations
             if (OperatingSystem.IsWindows())
                 AwaitEvent(place, nanoseconds);
             else
-                Linux.FutexWait((nint)s_sleeper, self, nanoseconds);
+                Posix.FutexWait((nint)s_sleeper, self, nanoseconds);
         }
 
         // Woken, or not: it no longer sleeps. Never the mark of another one, which may sleep there by now

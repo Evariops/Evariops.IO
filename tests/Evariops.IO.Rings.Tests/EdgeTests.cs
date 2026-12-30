@@ -221,7 +221,7 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // The writer extended its file through the descriptor alone. Closed meanwhile, its number was another file's: that one
     // grew by 64 MiB.
-    [LinuxFact]
+    [UnixFact]
     public async Task A_writer_whose_file_was_closed_extends_no_other_file()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096 });
@@ -1041,7 +1041,7 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // Every ring had its thread from the start, whatever the load: 32 on 32 processors, next to those of a server whose
     // connections never used one
-    [LinuxFact]
+    [UnixFact]
     public async Task Rings_get_their_threads_as_the_load_comes()
     {
         int slabs = RingEngine.LiveSlabs;
@@ -1074,7 +1074,7 @@ public sealed class EdgeTests : IAsyncLifetime
     }
 
     // The threads that a pool cannot have are no reason to stop: those it has serve
-    [LinuxFact]
+    [UnixFact]
     public async Task A_pool_that_cannot_have_more_threads_serves_with_those_it_has()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
@@ -1120,7 +1120,7 @@ public sealed class EdgeTests : IAsyncLifetime
     }
 
     // Every ring that takes callers held at once, by code that waits for one of them: the ring that takes none sees it
-    [LinuxFact]
+    [UnixFact]
     public async Task When_every_ring_that_serves_is_held_another_one_takes_the_callers()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 16, Buffers = 8, BufferSize = 4096 });
@@ -1847,7 +1847,7 @@ public sealed class EdgeTests : IAsyncLifetime
     // The threads that block in the system calls of the fallback engine never ended: after a peak, up to 512 of them
     // stayed for the life of the process. Idle for a while (20 s, as the thread pool's workers), a worker ends; the next
     // operation starts one again.
-    [LinuxFact]
+    [UnixFact]
     public async Task The_workers_of_the_fallback_engine_end_when_idle()
     {
         TimeSpan before = ThreadEngine.WorkerIdleTimeout;
@@ -1873,7 +1873,7 @@ public sealed class EdgeTests : IAsyncLifetime
     // A worker that could not be started (the process at its limit of threads: the pids limit of a container) stayed
     // counted as a free worker: the items queued next counted on a thread that did not exist, and once the real workers
     // had ended, nothing ever started one again. The failure also went up to the ring thread, and ended the process.
-    [LinuxFact]
+    [UnixFact]
     public async Task A_worker_that_could_not_start_is_not_counted()
     {
         TimeSpan before = ThreadEngine.WorkerIdleTimeout;
@@ -1925,7 +1925,7 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // With no worker left and no thread to be had (the pids limit of a container), the failure was thrown on the ring's
     // thread and ended the process. The ring makes the calls itself then, one after the other.
-    [LinuxFact]
+    [UnixFact]
     public async Task Without_a_thread_to_be_had_the_fallback_engine_works_on_its_ring()
     {
         TimeSpan before = ThreadEngine.WorkerIdleTimeout;
@@ -1972,7 +1972,7 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // A ring that makes the calls itself counts as a worker meanwhile. An item queued by another ring as it stopped, which
     // had counted on it, was taken by nobody: its read never completed, unless another came.
-    [LinuxFact]
+    [UnixFact]
     public async Task Without_a_thread_to_be_had_a_ring_leaves_nothing_another_ring_queued()
     {
         TimeSpan before = ThreadEngine.WorkerIdleTimeout;
@@ -2055,7 +2055,7 @@ public sealed class EdgeTests : IAsyncLifetime
 
     // The fallback engine never cancelled: a cancellation completed at once with "already running", and the operation
     // ran anyway, even when no worker had taken it yet. Like io_uring now: what has not started is cancelled.
-    [LinuxFact]
+    [UnixFact]
     public async Task The_fallback_engine_cancels_an_operation_no_worker_has_taken()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 8, Buffers = 2, BufferSize = 4096, LinuxBackend = LinuxBackend.Threads });
@@ -2090,7 +2090,7 @@ public sealed class EdgeTests : IAsyncLifetime
     // gave its id to the next operation, while it still held its place in the queue: cancelled faster than the workers
     // took them (a busy machine with two CPUs), the queue overflowed and the next operation overwrote one nobody had
     // taken. That one never completed, nor did the disposal of its pool (a test run hung on CI, 13 December).
-    [LinuxFact]
+    [UnixFact]
     public async Task Cancelled_operations_never_push_another_out_of_the_fallback_queue()
     {
         const int Depth = 24; // the queue: 32 places (the ids and the reserve of cancellations, up to a power of two)

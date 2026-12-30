@@ -376,7 +376,7 @@ internal static class Soak
     /// <summary>A device that never answers (a pipe nobody writes to): its reads, cancelled, must end within 5 s.</summary>
     private static async Task HungDevice(string dir, RingPool pool)
     {
-        if (OperatingSystem.IsLinux() && !pool.Backend.StartsWith("io_uring", StringComparison.Ordinal))
+        if (!OperatingSystem.IsWindows() && !pool.Backend.StartsWith("io_uring", StringComparison.Ordinal))
             return; // the worker-thread engine's pread fails on a pipe
         try
         {

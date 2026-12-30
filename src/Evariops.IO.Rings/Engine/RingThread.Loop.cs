@@ -163,6 +163,8 @@ internal sealed partial class RingThread
         _own = new OwnThread(_context);
         if (OperatingSystem.IsLinux())
             AttachLinuxThread();
+        else if (OperatingSystem.IsMacOS())
+            AttachMacThread();
         else
             AttachWindowsThread();
 
@@ -288,17 +290,26 @@ internal sealed partial class RingThread
         if (_threadHandle != 0)
             CloseHandle(_threadHandle);
         _threadHandle = 0;
+        if (OperatingSystem.IsMacOS())
+            Volatile.Write(ref _tid, 0); // the system gives the name of a thread that ended to another one
         t_current = null;
         _exited.TrySetResult();
     }
 
     // Platform calls live in their own methods: the JIT binds a [SuppressGCTransition] import when it compiles the
-    // calling method, even in a branch that never runs, and kernel32 does not exist on Linux.
+    // calling method, even in a branch that never runs, and kernel32 exists on Windows only.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AttachWindowsThread()
     {
         _threadHandle = OpenOwnThreadHandle();
     }
+
+    /// <summary>
+    /// Its CPU time is all it needs. No priority: .NET applies none there, and the classes of service macOS has instead would
+    /// have to be measured first.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AttachMacThread() => Volatile.Write(ref _tid, MacOS.CurrentThread());
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AttachLinuxThread()

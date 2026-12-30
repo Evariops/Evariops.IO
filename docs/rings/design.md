@@ -14,7 +14,7 @@ kept up to date: the current figures are in [performance.md](performance.md), fo
 - [Single flows: direct calls](#single-flows-direct-calls)
 - [Scans, writers and logs](#scans-writers-and-logs)
 - [Lifetime, cancellation and failures](#lifetime-cancellation-and-failures)
-- [Windows](#windows) · [Linux](#linux) · sockets: [kestrel.md](kestrel.md)
+- [Windows](#windows) · [Linux](#linux) · [macOS](#macos-a-compatibility-mode) · sockets: [kestrel.md](kestrel.md)
 - [Defaults](#defaults) · [Measured and dropped](#measured-and-dropped)
 - [How the code is checked](#how-the-code-is-checked)
 
@@ -339,7 +339,7 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   twice as many when the active rings are saturated, every ring while the ring threads wait for processors; adjusted
   every 20 ms), so that each active ring has something to batch. A ring that waits sleeps (see [below](#sleeping-or-looking-for-work)). 16 callers:
   the same throughput as with every ring, at a fifth of the CPU. On Windows light load is already served by direct
-  calls, and this brought nothing, so it is on for Linux only.
+  calls, and this brought nothing, so it is off there.
 - **Registered buffers**: each ring registers a table with the kernel when it starts: places for its slab, filled when
   it lends its first buffer (an application that reads only into its own memory pins no slab, and keeps the
   locked-memory limit for its own blocks), then 1,024 places for caller memory. A `RingMemory` takes a place on a ring the first time one of its operations starts there once it has been used
@@ -365,6 +365,24 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   512), and end after 20 s idle. A pool whose rings cannot all have io_uring (the locked-memory limit reached on the
   way) runs every ring on worker threads, rather than letting the slowest ring set the pace of the round robin. A
   refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again.
+
+## macOS: a compatibility mode
+
+macOS is not a target. It has no I/O ring, and the library does not imitate one: the rings run on the worker threads that
+serve Linux without io_uring, so that a program built on the library can be developed and tested on a Mac as it is. Nothing
+is tuned for it, CI does not run on it, and its performance is not an aim. Apple silicon only, from macOS 14.4. What
+differs from Linux is in `Interop/MacOS.cs`, and `Interop/Posix.cs` chooses between the two:
+
+- **Variadic calls**: Apple silicon passes the variadic arguments of `open` and `fcntl` on the stack, not in registers as
+  Linux and x64 do. Bound as on Linux, `open` gave a new file whatever permissions the stack held.
+- **Without the cache**: `F_NOCACHE` on the descriptor stands for `O_DIRECT`. It asks for no alignment; the library keeps
+  its own (4,096 bytes), so that code written on a Mac does not fail elsewhere.
+- **Durability**: `fsync` leaves the data in the drive's cache (20 µs, against 3 ms for a flush that empties it, on an M4
+  Pro). Flushes are `F_FULLFSYNC`. There is no `RWF_DSYNC`: a write-through write is a write and that flush, on a worker thread,
+  never on the ring's own. Flushes of a file issued while one runs share the next one, as on Windows.
+- **Waiting**: `os_sync_wait_on_address`, the public counterpart of the futex, exists from macOS 14.4: hence that version.
+- **Errors**: some `errno` values have other numbers than Linux's (`EAGAIN`, `ECANCELED`, `EDQUOT`).
+- **Kestrel** keeps its own sockets, as on Windows.
 
 ## Sleeping or looking for work
 
