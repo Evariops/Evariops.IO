@@ -275,7 +275,7 @@ public sealed class DatagramTests
         Assert.Equal(0, one.Available + other.Available); // what wrote nothing sent nothing
     }
 
-    /// <summary>What a rush needed is kept for a while, some of it, and no longer.</summary>
+    /// <summary>What a rush needed is kept for a while, and no longer.</summary>
     [UringTheory]
     [InlineData(true)]
     [InlineData(false)]
@@ -308,12 +308,13 @@ public sealed class DatagramTests
             await ReceiveAsync(client);
         Assert.True(over.Wait(s_guard));
         RingDatagramPort port = receiver.Came.First().Port;
-        await WaitAsync(() => port.RoomsKept == (onRing ? 64 : 1));
-        long later = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency * 100;
-        port.LetGo(later); // the rush was since the last look: they were needed
-        Assert.InRange(port.RoomsKept, 1, 64);
-        port.LetGo(later * 2);
-        Assert.Equal(0, port.RoomsKept);
+        await WaitAsync(() => port.RoomsKept == (onRing ? Rush : 1));
+        int streams = port.StreamsOfRing;
+        await port.LetGoAsync().WaitAsync(s_guard); // the rush was since the last look: its rooms were needed. A thread that sends by itself has one, made again if need be
+        int kept = onRing ? Rush : 0;
+        Assert.Equal((kept, streams), (port.RoomsKept, port.StreamsOfRing));
+        await port.LetGoAsync().WaitAsync(s_guard);
+        Assert.Equal((0, streams - kept), (port.RoomsKept, port.StreamsOfRing));
     }
 
     [UringFact]

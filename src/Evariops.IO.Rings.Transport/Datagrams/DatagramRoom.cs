@@ -33,10 +33,10 @@ internal sealed class DatagramRoom : IRingStream
     /// <summary>Where the bytes go: 64 KiB. Those of the last client are there still.</summary>
     public Span<byte> Bytes => _memory.AsSpan(Head);
 
-    /// <summary>Its place among the streams of the ring, while the kernel has it.</summary>
+    /// <summary>Its place among the streams of the ring, once it was sent from there.</summary>
     public int Stream { get; set; } = -1;
 
-    /// <summary>Its place among those of its port that the kernel has.</summary>
+    /// <summary>Its place among those of its port that have one there.</summary>
     public int Place { get; set; }
 
     /// <summary>Where it goes, for as long as the ring has it.</summary>

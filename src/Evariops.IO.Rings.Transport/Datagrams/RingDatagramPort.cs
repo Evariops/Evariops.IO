@@ -17,8 +17,6 @@ namespace Evariops.IO.Rings.Transport;
 [SupportedOSPlatform("linux")]
 public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 {
-    private const int MostKept = 64; // rooms that wait to be written to, once a rush is over
-
     private static readonly TimeSpan s_afterFailure = TimeSpan.FromMilliseconds(100);
 
     private readonly RingThread _ring;
@@ -34,7 +32,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     // The ring's thread
     private int _stream;
     private DatagramBuffers? _buffers;
-    private readonly List<DatagramRoom> _leaving = []; // those that the kernel has
+    private readonly List<DatagramRoom> _onRing = []; // the rooms that have a place among its streams: for as long as they are kept, and not at each datagram (200 instructions)
+    private int _leaving, _mostLeaving;               // of those, the kernel has; the most at once, since the last look
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
 
     internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
@@ -257,39 +256,68 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         set => _sendsTogether = value;
     }
 
-    private DatagramRoom Rent()
-    {
-        _rented++; // by several threads, which may lose one: it only tells how many rooms are worth keeping (Watch)
-        return _rooms.TryDequeue(out DatagramRoom? room) ? room : new DatagramRoom(this);
-    }
+    private DatagramRoom Rent() => _rooms.TryDequeue(out DatagramRoom? room) ? room : new DatagramRoom(this);
 
-    internal void Return(DatagramRoom room)
-    {
-        if (_rooms.Count < MostKept)
-            _rooms.Enqueue(room);
-    }
+    internal void Return(DatagramRoom room) => _rooms.Enqueue(room);
 
     // ---- The rooms that nobody needs any more ----
+    // As many are kept as leave at once. A fixed number (64) had a port with more than that on their way make 64 KiB anew for each datagram
 
     private static readonly long s_trimEvery = Stopwatch.Frequency * 10;
-    private int _rented; // since the last look
     private long _nextTrim = Stopwatch.GetTimestamp() + s_trimEvery;
 
-    void IWatched.Watch(long now) => LetGo(now);
+    private sealed class Trim(RingDatagramPort port) : RingWorkItem
+    {
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>One ring at a time: of the rooms kept, those that the last ten seconds did not need go to the collector.</summary>
-    internal void LetGo(long now)
+        public override void Execute()
+        {
+            port.LetGo();
+            Done.TrySetResult();
+        }
+    }
+
+    /// <summary>One ring at a time.</summary>
+    void IWatched.Watch(long now)
     {
         if (now < _nextTrim)
             return;
         _nextTrim = now + s_trimEvery;
-        for (int over = _rooms.Count - Interlocked.Exchange(ref _rented, 0); over > 0 && _rooms.TryDequeue(out _); over--)
-        {
-        }
+        if (!_rooms.IsEmpty)
+            _ = LetGoAsync();
+    }
+
+    /// <summary>Any thread: has its ring look at the rooms.</summary>
+    internal Task LetGoAsync()
+    {
+        var trim = new Trim(this);
+        return _ring.TryPost(trim) ? trim.Done.Task : Task.CompletedTask;
+    }
+
+    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector. A thread that sends by itself makes its one again.</summary>
+    private void LetGo()
+    {
+        for (int over = _rooms.Count + _leaving - _mostLeaving; over > 0 && _rooms.TryDequeue(out DatagramRoom? room); over--)
+            Forget(room);
+        _mostLeaving = _leaving;
+    }
+
+    /// <summary>Ring thread: a room that is kept no more gives its place back.</summary>
+    private void Forget(DatagramRoom room)
+    {
+        if (room.Stream < 0 || _isOver) // which gave them all back
+            return;
+        _ring.RemoveStream(room.Stream);
+        DatagramRoom last = _onRing[^1];
+        (_onRing[room.Place], last.Place) = (last, room.Place);
+        _onRing.RemoveAt(_onRing.Count - 1);
     }
 
     /// <summary>The rooms kept for the next datagrams (tests).</summary>
     internal int RoomsKept => _rooms.Count;
+
+    /// <summary>The places taken among the streams of its ring, by it and by others (tests).</summary>
+    internal int StreamsOfRing => _ring.StreamCount;
 
     /// <inheritdoc cref="Send(ReadOnlySpan{byte}, int, in RingDatagramPath, RingDatagramMark)"/>
     public void Send(ReadOnlySpan<byte> datagrams, int size, in RingDatagramPath to) => Send(datagrams, size, to, RingDatagramMark.None);
@@ -435,31 +463,23 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
             return;
         }
 
-        room.Stream = _ring.AddStream(room);
-        room.Place = _leaving.Count;
-        _leaving.Add(room);
-        if (!_ring.Uring!.SendDatagrams(_descriptor, room.Stream, room.Message))
+        if (room.Stream < 0)
         {
-            Left(room);
-            Return(room);
+            room.Stream = _ring.AddStream(room);
+            room.Place = _onRing.Count;
+            _onRing.Add(room);
         }
-    }
 
-    /// <summary>Ring thread: the kernel has the room no more.</summary>
-    private void Left(DatagramRoom room)
-    {
-        DatagramRoom last = _leaving[^1];
-        _leaving[room.Place] = last;
-        last.Place = room.Place;
-        _leaving.RemoveAt(_leaving.Count - 1);
-        _ring.RemoveStream(room.Stream);
-        room.Stream = -1;
+        if (!_ring.Uring!.SendDatagrams(_descriptor, room.Stream, room.Message))
+            Return(room);
+        else if (++_leaving > _mostLeaving)
+            _mostLeaving = _leaving;
     }
 
     /// <summary>Ring thread: the kernel has done with it.</summary>
     internal void Sent(DatagramRoom room, int result)
     {
-        Left(room);
+        _leaving--;
         if (IsNotTogether(-result, room))
             SendEach(room, room.Path);
         Return(room);
@@ -486,7 +506,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         End();
         if (_isOver)
             return;
-        foreach (DatagramRoom one in _leaving) // the ring waits for nobody's room
+        foreach (DatagramRoom one in _onRing) // the ring waits for nobody's room
             _ring.Uring!.Cancel(one.Stream, StreamOp.Send);
     }
 
@@ -502,10 +522,12 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 
     private void EndWhenAllLeft()
     {
-        if (_isReceiving || _leaving.Count > 0 || _isOver)
+        if (_isReceiving || _leaving > 0 || _isOver)
             return;
         _isOver = true;
         _ring.Pool.RemoveWatched(this);
+        foreach (DatagramRoom one in _onRing)
+            _ring.RemoveStream(one.Stream);
         _ring.RemoveStream(_stream);
         _buffers?.Free();
         _socket.Dispose();
