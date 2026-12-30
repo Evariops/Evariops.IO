@@ -116,7 +116,7 @@ public sealed class BusyRingTests : IDisposable
         RingThread stuck = pool.CodeRing(0), works = pool.CodeRing(1), accepting = another.CodeRing(0); // one that carries no connection
         var loads = new RingLoads(pool);
         for (int i = 0; i < 200; i++)
-            loads.Add(accepting);
+            loads.Add(accepting, listening: works);
         for (int i = 0; i < 90; i++)
             loads.Remove(stuck); // it has fewer
         using var over = new ManualResetEventSlim();
@@ -131,7 +131,7 @@ public sealed class BusyRingTests : IDisposable
                 var holding = new Holding(works, piece);
                 works.Post(holding);
                 SpinWait.SpinUntil(() => works.IsHeld);
-                RingThread chosen = loads.Add(accepting);
+                RingThread chosen = loads.Add(accepting, listening: works);
                 bool worked = works.IsHeld && !works.IsStuck(Stopwatch.GetTimestamp());
                 piece.Set();
                 await holding.Over.WaitAsync(TimeSpan.FromSeconds(10)); // it reads the event no more

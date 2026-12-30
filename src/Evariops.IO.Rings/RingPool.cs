@@ -290,6 +290,28 @@ public sealed partial class RingPool : IAsyncDisposable
     }
 
     /// <summary>
+    /// The next code ring for a socket, once <see cref="TryCarryStreams"/> said yes: as <see cref="NextCodeRing"/>, among those that run on
+    /// io_uring. If their code holds or blocks them all, one of them all the same.
+    /// </summary>
+    internal RingThread NextStreamRing()
+    {
+        int count = CodeRingCount;
+        int first = (int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)count);
+        RingThread? held = null;
+        for (int k = 0; k < count; k++)
+        {
+            RingThread ring = CodeRing((first + k) % count);
+            if (ring.OnThreads)
+                continue;
+            if (!ring.IsHeld && !ring.IsBlocked)
+                return ring;
+            held ??= ring;
+        }
+
+        return held ?? throw new InvalidOperationException("No code ring of the pool runs on io_uring: none carries a socket.");
+    }
+
+    /// <summary>
     /// Thread of a code ring that a request blocks: a body that has not started runs on the spare ring, for the request may be waiting for that
     /// very body. That ring carries no connection, and <see cref="Run{T}(Func{ValueTask{T}})"/> never chooses it: no request ever blocks it, however
     /// many rings are blocked. Created the first time. False when it cannot be: the pool stops, or the process has no thread left.
@@ -431,13 +453,30 @@ public sealed partial class RingPool : IAsyncDisposable
     /// Any thread: sockets are about to live on the pool's code rings, which are made for them from now on (a ring made
     /// before carries them too, its queues are only shorter). False when the pool does not run on io_uring.
     /// </summary>
+    /// <remarks>
+    /// Each code ring asks for its io_uring when it is created, and may be refused one that the service rings had (the locked-memory
+    /// limit): it then runs on worker threads, and carries no socket. True says that one carries them, which is created for that if need be;
+    /// the others may not (<see cref="RingThread.OnThreads"/>). It said yes for the service rings alone, and the first socket given to a
+    /// ring on worker threads ended the process.
+    /// </remarks>
     internal bool TryCarryStreams()
     {
         if (!OperatingSystem.IsLinux() || _threadsReason is not null)
             return false;
         Volatile.Write(ref _carriesStreams, true);
-        return true;
+        for (int i = 0; i < CodeRingCount; i++)
+        {
+            if (CodeRingAt(i) is not { } made)
+                return !CodeRing(i).OnThreads; // refused now, the next ones would be too
+            if (!made.OnThreads)
+                return true;
+        }
+
+        return false;
     }
+
+    /// <summary>What runs in the place of io_uring, when <see cref="TryCarryStreams"/> says no: of the code ring that was refused, when the others were not.</summary>
+    internal string BackendWithoutStreams => _threadsReason is null && CodeRings.FirstOrDefault(r => r.OnThreads) is { } refused ? refused.Backend : Backend;
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");

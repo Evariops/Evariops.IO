@@ -365,6 +365,9 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   512), and end after 20 s idle. A pool whose rings cannot all have io_uring (the locked-memory limit reached on the
   way) runs every ring on worker threads, rather than letting the slowest ring set the pace of the round robin. A
   refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again.
+  A code ring is created later, when it is first needed, and may be refused what the others had: that one alone runs on worker
+  threads. It carries no socket, which only io_uring can. Kestrel's connections go to the rings that carry them, and to its own
+  sockets when the first code ring is refused. The log says so in both cases.
 
 ## macOS: a compatibility mode
 

@@ -22,7 +22,7 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         if (pool.TryCarryStreams())
             return true;
         if (Interlocked.Exchange(ref _saidWhy, 1) == 0)
-            NotOnRings(_log, pool.Backend);
+            NotOnRings(_log, pool.BackendWithoutStreams);
         return false;
     }
 
@@ -41,8 +41,8 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         RingTransportOptions settings = options.Value;
         RingPool pool = settings.Pool ?? RingPool.Shared;
         if (!pool.TryCarryStreams())
-            throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.Backend}.");
-        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool), null) ?? _loads!;
+            throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.BackendWithoutStreams}.");
+        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool, _log), null) ?? _loads!;
 
         Socket? socket = null;
         try
