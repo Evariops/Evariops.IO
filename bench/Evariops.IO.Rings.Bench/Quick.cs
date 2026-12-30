@@ -509,7 +509,7 @@ internal static partial class Quick
     private static Setup AsyncNul(RingPoolOptions options)
     {
         RingPool pool = NewPool(options);
-        RingFile nul = RingFile.Open(OperatingSystem.IsLinux() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, pool: pool);
+        RingFile nul = RingFile.Open(!OperatingSystem.IsWindows() ? "/dev/null" : @"\\.\NUL", FileMode.Open, FileAccess.Write, FileShare.ReadWrite, buffered: true, pool: pool);
         return new Setup(() =>
         {
             long n = Harness.WaitFor(pool.Run(async () =>

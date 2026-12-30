@@ -154,7 +154,7 @@ public sealed class RingHttpHandler : HttpMessageHandler
         if (handler.UseCookies)
             handler.CookieContainer = _ordinary.CookieContainer; // a cookie got on one ring is sent from the others
         handler.ConnectCallback = async (context, cancellationToken) => new RingStream(
-            await RingDial.Connect(ring ?? Apart.Rings!.NextCodeRing(), context.DnsEndPoint, servesOnRing: ring is not null, cancellationToken).ConfigureAwait(false));
+            await RingDial.Connect(ring ?? Apart.Rings!.NextStreamRing(), context.DnsEndPoint, servesOnRing: ring is not null, cancellationToken).ConfigureAwait(false));
         return new HttpMessageInvoker(handler);
     }
 

@@ -54,6 +54,12 @@ internal static class TestData
             return;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            MacBench.PurgeCache(path);
+            return;
+        }
+
         using var handle = Native.CreateFileW(path, Native.GENERIC_READ, 7, 0, 3, Native.FILE_FLAG_NO_BUFFERING, 0);
         if (handle.IsInvalid)
             throw new IOException($"Cannot open {path} for cache purge: {Marshal.GetLastPInvokeError()}");

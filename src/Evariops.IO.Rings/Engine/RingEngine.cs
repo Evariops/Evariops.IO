@@ -91,14 +91,17 @@ internal abstract class RingEngine : IDisposable
 
     // ---- Platform -----------------------------------------------------------------------------------
 
-    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux on x64 or arm64.";
+    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux on x64 or arm64. On macOS it has a compatibility mode only, from 14.4 on Apple silicon.";
 
     /// <summary>
-    /// Whether this machine can run a pool: a 64-bit process on Linux (x64 or arm64), or on a Windows with I/O rings of
-    /// version 4.
+    /// Whether this machine can run a pool: a 64-bit process on Linux (x64 or arm64), on a Windows with I/O rings of
+    /// version 4, or, in compatibility mode (worker threads), on macOS on Apple silicon.
     /// </summary>
     public static bool IsSupported =>
-        Environment.Is64BitProcess && (OperatingSystem.IsLinux() ? SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture) : IoRingEngine.IsAvailable);
+        Environment.Is64BitProcess && (OperatingSystem.IsLinux() ? SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture)
+            : OperatingSystem.IsMacOS() ? MacOS.IsAvailable : IoRingEngine.IsAvailable);
+
+    private const string NoRingOnMacOS = "compatibility mode: macOS has no I/O ring";
 
     /// <summary>
     /// Whether the library's Linux bindings hold for this architecture: the io_uring system calls have the same numbers
@@ -110,7 +113,12 @@ internal abstract class RingEngine : IDisposable
     {
         if (!Environment.Is64BitProcess)
             throw new PlatformNotSupportedException("Evariops.IO.Rings requires a 64-bit process.");
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsMacOS())
+        {
+            if (!MacOS.IsAvailable)
+                throw new PlatformNotSupportedException($"{Requirement} This process runs on {RuntimeInformation.OSDescription}, {RuntimeInformation.ProcessArchitecture}.");
+        }
+        else if (!OperatingSystem.IsLinux())
             IoRingEngine.ThrowIfUnavailable();
         else if (!SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture))
             throw new PlatformNotSupportedException($"{Requirement} This process runs on {RuntimeInformation.ProcessArchitecture}.");
@@ -118,11 +126,12 @@ internal abstract class RingEngine : IDisposable
 
     /// <summary>What this machine offers the rings (the benchmark records it).</summary>
     public static string PlatformDescription =>
-        OperatingSystem.IsLinux() ? UringEngine.Refusal() is { } refusal ? $"threads (io_uring unavailable: {refusal})" : "io_uring" : IoRingEngine.Describe();
+        OperatingSystem.IsMacOS() ? ThreadEngine.Describe(NoRingOnMacOS)
+        : OperatingSystem.IsLinux() ? UringEngine.Refusal() is { } refusal ? ThreadEngine.Describe(refusal) : "io_uring" : IoRingEngine.Describe();
 
     /// <summary>
     /// The engine of one ring. Linux: io_uring, or blocking system calls on worker threads when io_uring is not
-    /// available to this process (sysctl, seccomp, old kernel, locked-memory limit) or is switched off.
+    /// available to this process (sysctl, seccomp, old kernel, locked-memory limit) or is switched off. macOS: always those.
     /// </summary>
     /// <param name="submissionQueueSize">Operations the ring keeps in the kernel at once.</param>
     /// <param name="options">The pool's options.</param>
@@ -130,6 +139,8 @@ internal abstract class RingEngine : IDisposable
     /// <param name="streams">Whether sockets will live on the ring (io_uring only).</param>
     public static RingEngine Create(int submissionQueueSize, RingPoolOptions options, string? threadsReason = null, bool streams = false)
     {
+        if (OperatingSystem.IsMacOS())
+            return new ThreadEngine(submissionQueueSize, options, NoRingOnMacOS);
         if (!OperatingSystem.IsLinux())
             return new IoRingEngine(submissionQueueSize, options);
         if (threadsReason is not null)

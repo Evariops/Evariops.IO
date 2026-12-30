@@ -22,7 +22,7 @@ public sealed class RingOverloadedException : IOException
     }
 }
 
-/// <summary>An I/O operation that the kernel failed. <see cref="Exception.HResult"/> carries the error (a Windows HRESULT, or 0xA000xxxx for a Linux errno).</summary>
+/// <summary>An I/O operation that the kernel failed. <see cref="Exception.HResult"/> carries the error (a Windows HRESULT, or 0xA000xxxx for an errno of Linux or macOS).</summary>
 public sealed class IoRingException : IOException
 {
     /// <summary>Creates the exception for an operation at <paramref name="offset"/> that failed with <paramref name="hresult"/>.</summary>

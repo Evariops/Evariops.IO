@@ -22,7 +22,7 @@ public sealed class RingTransport
         _options = options ?? new RingTransportOptions();
         RingPool pool = _options.Pool ?? RingPool.Shared;
         if (!pool.TryCarryStreams())
-            throw new PlatformNotSupportedException($"These connections need io_uring: the pool of rings runs on {pool.Backend}.");
+            throw new PlatformNotSupportedException($"These connections need io_uring: the pool of rings runs on {pool.BackendWithoutStreams}.");
         _loads = new RingLoads(pool);
     }
 

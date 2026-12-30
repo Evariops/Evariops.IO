@@ -16,14 +16,16 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
         var sockets = new List<Socket>();
         try
         {
-            for (int i = 0; i < pool.CodeRingCount; i++)
+            // A ring that was refused its io_uring runs on worker threads, and carries no socket
+            RingThread[] rings = [.. Enumerable.Range(0, pool.CodeRingCount).Select(pool.CodeRing).Where(static r => !r.OnThreads)];
+            for (int i = 0; i < rings.Length; i++)
             {
                 sockets.Add(RingDatagramPort.Open(address, joins: i > 0));
                 address = (IPEndPoint)sockets[0].LocalEndPoint!;
             }
 
             Address = address;
-            _ports = [.. sockets.Select((socket, i) => new RingDatagramPort(pool.CodeRing(i), socket, receiver, host))];
+            _ports = [.. sockets.Select((socket, i) => new RingDatagramPort(rings[i], socket, receiver, host))];
             foreach (RingDatagramPort port in _ports)
                 port.Begin();
         }

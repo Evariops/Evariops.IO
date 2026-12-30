@@ -86,7 +86,7 @@ public sealed class MetricsTests : IAsyncLifetime
     }
 
     // The regulation's decisions are published, so that a service sees whether a threshold fires on its machine: here
-    // more flows than one ring of the 8 is for, which the adaptive rings (Linux) route to more of them
+    // more flows than one ring of the 8 is for, which the adaptive rings (Linux, macOS) route to more of them
     [Fact]
     public async Task The_routing_of_the_pool_is_published()
     {
@@ -103,7 +103,7 @@ public sealed class MetricsTests : IAsyncLifetime
                     await file.ReadAsync(0, block);
             }))];
             await Task.Delay(300);
-            bool more = !OperatingSystem.IsLinux() || await Eventually.Until(() => pool.ActiveRingChanges > 0);
+            bool more = OperatingSystem.IsWindows() || await Eventually.Until(() => pool.ActiveRingChanges > 0);
             enough.Cancel();
             await Task.WhenAll(flows);
             Assert.True(more, "one ring all along for 64 flows");
@@ -120,7 +120,7 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Equal(pool.FlowMoves, seen["evariops.io.rings.routing.flows_moved"]);
         Assert.Equal(pool.AllRings.Sum(r => r.InlineDebts), seen["evariops.io.rings.ordinary_code.debts"]);
         Assert.Equal(pool.AllRings.Sum(r => r.FaultyHandOffs), seen["evariops.io.rings.ordinary_code.faulty_handed_over"]);
-        if (OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsWindows())
         {
             // Not how many they are: fewer again by now, or every one on a machine that is busy
             Assert.True(seen["evariops.io.rings.routing.active_ring_changes"] > 0);

@@ -117,7 +117,7 @@ public sealed record RingPoolOptions
 
     /// <summary>
     /// Whether the rings use more of the processor to answer sooner. Default false: a ring with nothing to do sleeps, and uses
-    /// none. True (Linux; no effect on Windows): it first looks for work for a short while, where work usually comes within
+    /// none. True (Linux; no effect on Windows and macOS): it first looks for work for a short while, where work usually comes within
     /// that time. It helps most when few operations are in progress at once, for two to four times the processor time per
     /// operation, and hardly at all once the rings are busy (what it gives and costs: docs/rings/design.md, "Sleeping or
     /// looking for work"). For machines whose processors have nothing else to do.
@@ -222,9 +222,10 @@ public sealed record RingPoolOptions
     /// Adaptive rings: external callers are routed to as many rings as the load needs, not to all of them, so that
     /// each active ring has several operations to batch instead of one ring per caller sleeping after each
     /// operation. Measured on Linux: 16 callers on 2 rings, same throughput as on 16 at a fifth of the CPU per
-    /// operation. On Windows light load is already served by direct calls, and it brought nothing.
+    /// operation. On Windows light load is already served by direct calls, and it brought nothing. macOS runs the worker
+    /// threads of Linux, and does as they do there.
     /// </summary>
-    internal bool AdaptiveRings { get; init; } = OperatingSystem.IsLinux();
+    internal bool AdaptiveRings { get; init; } = !OperatingSystem.IsWindows();
 
     /// <summary>Adaptive rings: operations in flight or waiting per active ring (8 per ring kept the throughput of 16 rings at a half to a fifth of the CPU).</summary>
     internal int RingFlows { get; init; } = 8;
@@ -243,9 +244,10 @@ public sealed record RingPoolOptions
     /// <summary>
     /// Flushes of a file issued while one is in flight share the next one (one flush for all of them,
     /// started when the running one ends). Flushes with a cancellable token are not shared.
-    /// Windows only by default: NTFS serializes concurrent flushes (write + FlushAsync commits: 16 committers 7.0K -> 9.7K/s,
+    /// Not on Linux by default: NTFS serializes concurrent flushes (write + FlushAsync commits: 16 committers 7.0K -> 9.7K/s,
     /// 64: 11.7K -> 37K/s, 256: 10.4K -> 126K/s);
     /// XFS already merges concurrent fsyncs into one log write, and sharing serialized them (64 committers: 294K -> 164K/s).
+    /// On macOS a flush is one of the whole drive, milliseconds long whatever it covers.
     /// </summary>
     internal bool ShareFlushes { get; init; } = !OperatingSystem.IsLinux();
 

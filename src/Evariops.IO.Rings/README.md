@@ -93,6 +93,11 @@ It is not for you if:
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.
 
+**macOS is not a target: it has a compatibility mode, and no more.** Code written for Linux or Windows builds and runs on a Mac
+with Apple silicon (macOS 14.4 or later), to develop and test there. The system has no I/O ring: the same API runs on worker
+threads, with about the throughput of .NET's own file I/O, for more CPU under load. CI does not test it, and it is not meant
+for production. `RingPool.Backend` says "compatibility mode" there.
+
 ## Four rules
 
 1. **Always await.** The package includes an analyzer that reports blocking waits on an Evariops.IO.Rings operation

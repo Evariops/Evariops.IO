@@ -253,4 +253,102 @@ public class ShortageTests
         Assert.Equal((pool.Id, 1), Assert.Single(listener.Refusals, r => r.Pool == pool.Id) is var said ? (said.Pool, said.Ring) : default);
         RawMemory.AlignedFree(taken);
     }
+
+    // ---- Locked memory that is enough for some rings, and not for the others ------------------------------
+    // Every ring counts against RLIMIT_MEMLOCK from Linux 6.14 to 7.3. The service rings of the pool had io_uring, which was taken for all; a
+    // code ring made later was refused it, ran on worker threads, and the first connection given to it ended the process.
+
+    /// <summary>A pool whose service rings have io_uring, and whose code rings are refused it after the first <paramref name="carrying"/>.</summary>
+    private static (RingPool Pool, IDisposable Refusing) ShortOfLockedMemory(int rings, int carrying)
+    {
+        int creating = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.UringCreating && Interlocked.Increment(ref creating) > rings + carrying)
+                throw new UringUnavailableException("io_uring_setup ran out of locked memory (simulated)");
+        };
+        var refusing = new Refusing();
+        try
+        {
+            return (new RingPool(new RingPoolOptions { Rings = rings }), refusing);
+        }
+        catch
+        {
+            refusing.Dispose();
+            throw;
+        }
+    }
+
+    private sealed class Refusing : IDisposable
+    {
+        public void Dispose() => RaceWindow.Hook = null;
+    }
+
+    private static int Times(string text, string part) => text.Split(part).Length - 1;
+
+    [RingsTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Connections_go_to_the_rings_that_have_io_uring_and_the_log_says_that_others_have_not(int carrying)
+    {
+        (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 4, carrying);
+        using (refusing)
+        {
+            await using Served server = await Start(context => context.Response.WriteAsync("ok"), pool: pool);
+            var clients = new List<Socket>();
+            for (int i = 0; i < 12; i++) // all open at once: they would have gone to the four rings
+                clients.Add(await server.Connect());
+            for (int request = 0; request < 2; request++)
+            {
+                foreach (Socket client in clients)
+                {
+                    await client.Get();
+                    Assert.Equal("ok", System.Text.Encoding.ASCII.GetString((await client.Answer()).Body));
+                }
+            }
+
+            Assert.Equal(12, server.Connections.Length); // on the rings, all of them
+            Assert.Equal(carrying, server.Connections.Select(c => ((RingConnection)c).Ring).Distinct().Count());
+            Assert.Equal(4 - carrying, pool.CodeRings.Count(r => r.OnThreads));
+            Assert.Equal(1, Times(server.Log.ToString(), "Some of the rings carry no connection")); // once, not for each ring
+            Assert.Contains("locked memory (simulated)", server.Log.ToString(), StringComparison.Ordinal);
+            foreach (Socket client in clients)
+                client.Dispose();
+        }
+    }
+
+    [RingsFact]
+    public async Task A_pool_with_no_ring_to_carry_connections_leaves_kestrel_to_its_sockets_and_says_why()
+    {
+        (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 4, carrying: 0);
+        using (refusing)
+        {
+            await using Served server = await Start(context => context.Response.WriteAsync("ok"), pool: pool);
+            using Socket client = await server.Connect();
+            await client.Get();
+            Assert.Equal("ok", System.Text.Encoding.ASCII.GetString((await client.Answer()).Body));
+            Assert.Empty(server.Connections);
+            Assert.Contains("Kestrel serves with its own sockets", server.Log.ToString(), StringComparison.Ordinal);
+            Assert.Contains("locked memory (simulated)", server.Log.ToString(), StringComparison.Ordinal); // and not that the pool runs on io_uring
+            Assert.Single(pool.CodeRings); // the others were not asked for nothing
+        }
+    }
+
+    // Code started with Run had the first code ring, on worker threads, before any socket came: the others carry them
+    [RingsFact]
+    public async Task A_socket_never_goes_to_a_ring_that_runs_on_worker_threads()
+    {
+        (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 3, carrying: 0);
+        await using (pool)
+        {
+            using (refusing)
+                Assert.True(await pool.Run(() => ValueTask.FromResult(RingThread.Current!.OnThreads)));
+            Assert.True(pool.TryCarryStreams());
+            var chosen = new HashSet<RingThread>();
+            for (int i = 0; i < 12; i++)
+                chosen.Add(pool.NextStreamRing());
+            Assert.Equal(2, chosen.Count);
+            Assert.DoesNotContain(chosen, ring => ring.OnThreads);
+        }
+    }
 }

@@ -10,7 +10,7 @@ using static Evariops.IO.Rings.Interop.Native;
 
 namespace Evariops.IO.Rings;
 
-/// <summary>What a flush persists: the FILE_FLUSH_MODE of the Windows I/O ring, mapped to fsync or fdatasync on Linux.</summary>
+/// <summary>What a flush persists: the FILE_FLUSH_MODE of the Windows I/O ring, mapped to fsync or fdatasync on Linux. macOS has one flush, which persists everything (F_FULLFSYNC).</summary>
 internal enum FlushMode
 {
     /// <summary>Data and metadata, like FlushFileBuffers (Linux: fsync).</summary>
@@ -81,7 +81,7 @@ public sealed class RingFile : IDisposable
         Handle = handle;
         Path = path;
         Unbuffered = unbuffered;
-        Alignment = !unbuffered ? 1 : OperatingSystem.IsLinux() ? QueryDirectIoAlignment(handle) : QuerySectorSize(handle);
+        Alignment = !unbuffered ? 1 : OperatingSystem.IsLinux() ? QueryDirectIoAlignment(handle) : OperatingSystem.IsMacOS() ? MacAlignment : QuerySectorSize(handle);
         AlignmentMask = Alignment - 1;
         _handle = handle.DangerousGetHandle();
         _pool = pool;
@@ -96,10 +96,10 @@ public sealed class RingFile : IDisposable
     private readonly bool _positional;
 
     private static bool IsPositional(SafeFileHandle handle) =>
-        OperatingSystem.IsLinux() ? LinuxPositional(handle) : GetFileType(handle) == FILE_TYPE_DISK;
+        OperatingSystem.IsWindows() ? GetFileType(handle) == FILE_TYPE_DISK : HasPosition(handle);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool LinuxPositional(SafeFileHandle handle) => Linux.lseek((int)handle.DangerousGetHandle(), 0, Linux.SEEK_CUR) >= 0;
+    private static bool HasPosition(SafeFileHandle handle) => Linux.lseek((int)handle.DangerousGetHandle(), 0, Linux.SEEK_CUR) >= 0;
 
     /// <summary>The handle a ring uses for this file: its own file object when possible (ring thread only).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -119,7 +119,7 @@ public sealed class RingFile : IDisposable
             return _handle; // a file used a little, or slowly, never pays the opens
 
         nint[] handles = _ringHandleValues ?? InitRingHandles(ring.Pool.RingSlots);
-        if (OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsWindows())
         {
             // One descriptor shared by every ring did as well as a descriptor per ring (256 readers 991K vs 862K
             // reads/s, 256 writers 933K vs 908K), without an open per ring and file. Registered with the ring's table of
@@ -190,7 +190,7 @@ public sealed class RingFile : IDisposable
     {
         if (!_positional)
             return 0;
-        if (OperatingSystem.IsLinux())
+        if (!OperatingSystem.IsWindows())
         {
             HandleFor(ring); // counts towards the ring's own handle (its place in the table of files), which pread cannot use
             return _handle;  // positional calls on any descriptor; write-through is a per-call flag (RWF_DSYNC)
@@ -468,6 +468,8 @@ public sealed class RingFile : IDisposable
         string fullPath = System.IO.Path.GetFullPath(path);
         if (OperatingSystem.IsLinux())
             return OpenLinux(fullPath, mode, access, !buffered, pool);
+        if (OperatingSystem.IsMacOS())
+            return OpenMacOS(fullPath, mode, access, !buffered, pool);
         uint desired = (access.HasFlag(FileAccess.Read) ? GENERIC_READ : 0) | (access.HasFlag(FileAccess.Write) ? GENERIC_WRITE : 0);
         uint flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED; // a synchronous handle serializes the ring
         if (!buffered)
@@ -525,13 +527,43 @@ public sealed class RingFile : IDisposable
         }
 
         if (handle.IsInvalid)
-        {
-            int errno = Marshal.GetLastPInvokeError();
-            handle.Dispose();
-            string message = $"Cannot open '{path}': {Linux.ErrorMessage(errno)}";
-            throw errno == Linux.ENOENT ? new FileNotFoundException(message, path) : new IOException(message, Linux.StatusFromErrno(errno));
-        }
+            throw CannotOpen(handle, path);
+        return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
+    }
 
+    /// <summary>What open(2) just refused.</summary>
+    private static IOException CannotOpen(SafeFileHandle handle, string path)
+    {
+        int errno = Marshal.GetLastPInvokeError();
+        handle.Dispose();
+        string message = $"Cannot open '{path}': {Linux.ErrorMessage(errno)}";
+        return errno == Linux.ENOENT ? new FileNotFoundException(message, path) : new IOException(message, Posix.StatusFromErrno(errno));
+    }
+
+    /// <summary>
+    /// macOS: open(2), then F_NOCACHE for an unbuffered file. That is a wish and no condition: a file that cannot do without
+    /// the cache is read and written all the same. <see cref="FileShare"/> is ignored, as on Linux.
+    /// </summary>
+    private static RingFile OpenMacOS(string path, FileMode mode, FileAccess access, bool unbuffered, RingPool? pool)
+    {
+        int flags = MacOS.O_CLOEXEC | access switch
+        {
+            FileAccess.Read => Linux.O_RDONLY, // these three are the same
+            FileAccess.Write => Linux.O_WRONLY,
+            _ => Linux.O_RDWR,
+        } | mode switch
+        {
+            FileMode.CreateNew => MacOS.O_CREAT | MacOS.O_EXCL,
+            FileMode.Create => MacOS.O_CREAT | MacOS.O_TRUNC,
+            FileMode.OpenOrCreate => MacOS.O_CREAT,
+            FileMode.Truncate => MacOS.O_TRUNC,
+            _ => 0,
+        };
+        var handle = new SafeFileHandle(MacOS.Open(path, flags, 0x1B6 /* 0666, less the umask */), ownsHandle: true);
+        if (handle.IsInvalid)
+            throw CannotOpen(handle, path);
+        if (unbuffered)
+            MacOS.BypassCache((int)handle.DangerousGetHandle());
         return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
     }
 
@@ -734,10 +766,11 @@ public sealed class RingFile : IDisposable
     /// (an elevated administrator), returns false when it is not available. Linux: the new range is written with
     /// zeros (FALLOC_FL_WRITE_ZEROES when the kernel and the device offer it, otherwise an actual pass of zeros,
     /// about a second per few GB): write-through writes into it then complete as a single FUA write, without
-    /// a flush or a worker thread (docs/rings/guide.md, Durable writes on Linux).
+    /// a flush or a worker thread (docs/rings/guide.md, Durable writes on Linux). macOS: a pass of zeros too, which makes no later
+    /// write cheaper.
     /// </summary>
     /// <remarks>
-    /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux: zeros.
+    /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux and macOS: zeros.
     /// <para>Nothing else may make the file longer meanwhile: the new range begins at the length the file has when the call begins, and
     /// what another write appended since is written over with zeros.</para>
     /// </remarks>
@@ -767,6 +800,14 @@ public sealed class RingFile : IDisposable
             return true;
         }
 
+        if (OperatingSystem.IsMacOS())
+        {
+            if (!SetWrittenLengthMacOS(length))
+                return false;
+            NoteWrite(length);
+            return true;
+        }
+
         if (!TryEnablePrivilege("SeManageVolumePrivilege"))
             return false;
         if (Length < length)
@@ -790,16 +831,39 @@ public sealed class RingFile : IDisposable
         int zfd = Linux.open($"/proc/self/fd/{fd}", Linux.O_WRONLY | Linux.O_CLOEXEC, 0);
         if (zfd < 0)
             return false;
+        try
+        {
+            if (!WriteZeros(zfd, start, length) || Linux.fdatasync(zfd) != 0)
+                return false;
+            Linux.posix_fadvise(zfd, start, length - start, Linux.POSIX_FADV_DONTNEED);
+            return true;
+        }
+        finally
+        {
+            Linux.close(zfd);
+        }
+    }
+
+    /// <summary>macOS: the same, through the file's own descriptor, which takes any offset (<see cref="MacOS.BypassCache"/>).</summary>
+    private bool SetWrittenLengthMacOS(long length)
+    {
+        int fd = (int)Handle.DangerousGetHandle();
+        long start = Length;
+        return start >= length || (WriteZeros(fd, start, length) && MacOS.FullSync(fd) == 0);
+    }
+
+    private static bool WriteZeros(int fd, long start, long end)
+    {
         const int Chunk = 1 << 20;
         nint zeros = RawMemory.AllocZeroed(Chunk);
         try
         {
-            for (long offset = start; offset < length;)
+            for (long offset = start; offset < end;)
             {
-                nint written = Linux.PWriteOne(zfd, zeros, (nuint)Math.Min(Chunk, length - offset), offset, 0);
+                nint written = Posix.Write(fd, zeros, (nuint)Math.Min(Chunk, end - offset), offset, durable: false);
                 if (written <= 0)
                 {
-                    if (written < 0 && Marshal.GetLastPInvokeError() == Linux.EINTR)
+                    if (written < 0 && Marshal.GetLastPInvokeError() == Posix.EINTR)
                         continue;
                     return false;
                 }
@@ -807,15 +871,11 @@ public sealed class RingFile : IDisposable
                 offset += written;
             }
 
-            if (Linux.fdatasync(zfd) != 0)
-                return false;
-            Linux.posix_fadvise(zfd, start, length - start, Linux.POSIX_FADV_DONTNEED);
             return true;
         }
         finally
         {
             RawMemory.Free(zeros);
-            Linux.close(zfd);
         }
     }
 
@@ -920,17 +980,18 @@ public sealed class RingFile : IDisposable
 
     /// <summary>
     /// Ring thread: an operation other than a read failed. A flush, or in the page cache a write-through write, may have been told of
-    /// writes lost before it: no later one can claim that they are durable.
+    /// writes lost before it: no later one can claim that they are durable. On macOS a write-through write ends with a flush, whatever
+    /// the file: it may be told of them too.
     /// </summary>
     internal void NoteFailure(OpKind kind, bool writeThrough, int status)
     {
-        if (kind == OpKind.Flush ? !NeverStarted(status) : writeThrough && !Unbuffered && IsWriteBack(status))
+        if (kind == OpKind.Flush ? !NeverStarted(status) : writeThrough && (!Unbuffered || OperatingSystem.IsMacOS()) && IsWriteBack(status))
             Interlocked.CompareExchange(ref _lostStatus, status, 0);
 
         static bool NeverStarted(int status) => status is HRESULT_OPERATION_ABORTED or IoOp.StatusPoolDisposed
-            || (Linux.IsErrnoStatus(status) && (status & 0xFFFF) is Linux.EAGAIN or Linux.EBUSY or Linux.ENOMEM);
+            || (Linux.IsErrnoStatus(status) && ((status & 0xFFFF) is Linux.EBUSY or Linux.ENOMEM || (status & 0xFFFF) == Posix.EAGAIN));
 
-        static bool IsWriteBack(int status) => Linux.IsErrnoStatus(status) && (status & 0xFFFF) is Linux.EIO or Linux.ENOSPC or Linux.EDQUOT;
+        static bool IsWriteBack(int status) => Linux.IsErrnoStatus(status) && ((status & 0xFFFF) is Linux.EIO or Linux.ENOSPC || (status & 0xFFFF) == Posix.EDQUOT);
     }
 
     /// <summary>
@@ -944,7 +1005,7 @@ public sealed class RingFile : IDisposable
 
     /// <summary>
     /// Makes the writes that have completed durable: their data, and the metadata needed to read it back, reach
-    /// stable storage (FlushFileBuffers through the ring; fdatasync on Linux).
+    /// stable storage (FlushFileBuffers through the ring; fdatasync on Linux; F_FULLFSYNC on macOS, where fsync stops at the drive's cache).
     /// </summary>
     /// <remarks>
     /// For durable commits on Linux, prefer a write with <c>writeThrough: true</c> into a range made ready by
@@ -1155,6 +1216,9 @@ public sealed class RingFile : IDisposable
 
         return 4096;
     }
+
+    /// <summary>macOS asks for no alignment; what is not aligned on this goes through the cache, block by block.</summary>
+    private const int MacAlignment = 4096;
 
     /// <summary>Linux: what O_DIRECT requires of offsets, lengths and memory (statx STATX_DIOALIGN, Linux 6.1), 4096 when unknown.</summary>
     private static int QueryDirectIoAlignment(SafeFileHandle handle)

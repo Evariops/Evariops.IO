@@ -65,6 +65,35 @@ public class FallbackTests
             Assert.Contains("does not run on io_uring", server.Log.ToString(), StringComparison.Ordinal);
     }
 
+    // A program that serves the files of a pool does so on every system, its connections on the rings or not
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_file_of_a_pool_leaves_by_kestrel_s_sockets_too(bool buffered)
+    {
+        byte[] content = Wire.Bytes(200_001);
+        string path = Path.Combine(AppContext.BaseDirectory, $"fallback-{Guid.NewGuid():n}.bin");
+        await File.WriteAllBytesAsync(path, content);
+        try
+        {
+            var pool = new RingPool(new RingPoolOptions { Rings = 1, LinuxBackend = LinuxBackend.Threads });
+            using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, buffered: buffered, pool: pool);
+            await using Served server = await Served.Start(context => context.Request.Path == "/part"
+                ? context.Response.SendFileAsync(file, 4_097, 150_000)
+                : context.Response.SendFileAsync(file), pool: pool);
+            foreach ((string asked, byte[] expected) in new[] { ("/", content), ("/part", content[4_097..154_097]) })
+            {
+                using Socket client = await server.Connect();
+                await client.Get(asked);
+                Wire.Same(expected, (await client.Answer()).Body);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [RingsFact]
     public async Task An_address_that_is_not_of_ip_stays_with_kestrel_s_sockets()
     {

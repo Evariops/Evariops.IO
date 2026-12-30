@@ -5,6 +5,11 @@
 You need the .NET 11 SDK (see `global.json`) and the .NET 10 runtime, since the library targets both. The tests run the
 rings for real, so they need a system that has them: Linux 6.1 or later, or Windows 11 24H2 or Windows Server 2025.
 
+macOS is not a target. The library runs there in a compatibility mode (worker threads, no I/O ring), which lets you build and
+test on a Mac with Apple silicon, from macOS 14.4: `tools/linux/test.sh` runs the suites, and skips what concerns io_uring,
+IoRing and Kestrel on the rings. CI does not cover it. Run the script on a Mac when you change `Interop/MacOS.cs` or
+`Interop/Posix.cs`.
+
 ```sh
 dotnet build Evariops.IO.slnx -c Release
 tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_uring and worker threads

@@ -5,7 +5,7 @@
 # no abort. With FILTER set, the total is not checked.
 #
 # tools/linux/test.sh [frameworks...]   (default: net10.0 net11.0)
-#   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
+#   ENGINES="uring threads" (default both; threads on macOS, which has nothing else), FILTER="FullyQualifiedName~EdgeTests"
 #   PROJECTS="tests/Evariops.IO.Rings.Kestrel.Tests" (default: that one, tests/Evariops.IO.Rings.Tests and
 #   tests/Evariops.IO.Rings.Transport.Tests)
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
@@ -17,16 +17,20 @@ cd "$(dirname "$0")/../.."
 export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
 PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Transport.Tests tests/Evariops.IO.Rings.Kestrel.Tests}
 FRAMEWORKS=${*:-net10.0 net11.0}
-ENGINES=${ENGINES:-uring threads}
+if [ "$(uname -s)" = Darwin ]; then ENGINES=${ENGINES:-threads}; else ENGINES=${ENGINES:-uring threads}; fi
 FILTER=${FILTER:-}
 PROPS=()
 [ "${RUNTIME_ASYNC:-0}" = 1 ] && PROPS=(-p:RuntimeAsync=true)
+# Not every macOS has timeout(1): --blame-hang-timeout and the caller's own limit are left without it
+TIMEOUT=()
+command -v timeout > /dev/null && TIMEOUT=(timeout 1200)
 failed=0
 
+# ${array[@]+"${array[@]}"}: with set -u, the bash of macOS (3.2) takes an empty array for an unset variable
 for PROJECT in $PROJECTS; do
 for framework in $FRAMEWORKS; do
   run="${PROJECT##*/} $framework"
-  if [ "${NO_BUILD:-0}" != 1 ] && ! dotnet build "$PROJECT" -c Release -f "$framework" "${PROPS[@]}" -nologo -v q > /dev/null; then
+  if [ "${NO_BUILD:-0}" != 1 ] && ! dotnet build "$PROJECT" -c Release -f "$framework" ${PROPS[@]+"${PROPS[@]}"} -nologo -v q > /dev/null; then
     echo "$run: FAILED (build)"
     failed=1
     continue
@@ -41,12 +45,12 @@ for framework in $FRAMEWORKS; do
     fi
     expected=-1
     if [ -z "$FILTER" ]; then # counted for each engine: a theory that is skipped counts for one test, whatever its data
-      expected=$(dotnet test "$PROJECT" -c Release --no-build -f "$framework" "${PROPS[@]}" --list-tests 2>&1 \
+      expected=$(dotnet test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --list-tests 2>&1 \
         | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
     fi
-    args=(test "$PROJECT" -c Release --no-build -f "$framework" "${PROPS[@]}" --blame-hang-timeout 2m --blame-hang-dump-type mini)
+    args=(test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --blame-hang-timeout 2m --blame-hang-dump-type mini)
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
-    output=$(timeout 1200 dotnet "${args[@]}" 2>&1)
+    output=$(${TIMEOUT[@]+"${TIMEOUT[@]}"} dotnet "${args[@]}" 2>&1)
     if [ -n "$FILTER" ] && printf '%s\n' "$output" | grep -a -q 'No test matches the given testcase filter'; then
       echo "$run $engine: no test matches"
       continue

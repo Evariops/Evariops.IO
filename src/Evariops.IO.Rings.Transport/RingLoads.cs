@@ -6,14 +6,17 @@ namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// How many connections each ring carries, all addresses together: a new one goes to a ring that has no more than its share, or where there are
-/// fewest, among the rings that no code holds at that moment.
+/// fewest, among the rings that no code holds at that moment. A ring that was refused its io_uring carries none.
 /// </summary>
+/// <param name="pool">The pool of the rings.</param>
+/// <param name="carriesNone">Told once, on a ring, of the first ring that carries none: what it runs on, and why.</param>
 [SupportedOSPlatform("linux")]
-internal sealed class RingLoads(RingPool pool)
+internal sealed class RingLoads(RingPool pool, Action<string>? carriesNone = null)
 {
     private readonly int[] _counts = new int[pool.CodeRingCount * Spacing];
     private readonly RingThread?[] _rings = new RingThread?[pool.CodeRingCount]; // those that were given one
     private int _next;
+    private int _saidWhy;
     private Total _total; // the connections of all the rings
 
     /// <summary>On a line of its own: whoever opens or closes a connection writes it.</summary>
@@ -28,46 +31,70 @@ internal sealed class RingLoads(RingPool pool)
     public RingPool Pool => pool;
 
     /// <summary>
-    /// The ring of a new connection, which counts there from now on. <paramref name="accepting"/>, whose thread this is, takes
-    /// it when another ring cannot be made: the pool is being disposed (that ring then ends the connection with its others),
-    /// or the machine has no thread or no memory left for one.
+    /// The ring of a new connection, which counts there from now on. <paramref name="accepting"/>: whose thread this is.
+    /// <paramref name="listening"/>, which carries the socket that listens, takes it when another ring cannot be made: the pool is being
+    /// disposed (that ring then ends the connection with its others), or the machine has no thread or no memory left for one.
     /// </summary>
-    public RingThread Add(RingThread accepting)
+    public RingThread Add(RingThread accepting, RingThread listening)
     {
-        int rings = pool.CodeRingCount;
         // The first connection goes next to the ring that accepts, which makes a second ring from the start: there is always
         // one to stand in for the other when code holds it (RingListener.StandIn)
-        int first = (int)((uint)(accepting.Index - pool.RingCount + rings + Interlocked.Increment(ref _next)) % (uint)rings), best = first;
-        int fewest = int.MaxValue;
+        int rings = pool.CodeRingCount;
+        int first = (int)((uint)(accepting.Index - pool.RingCount + rings + Interlocked.Increment(ref _next)) % (uint)rings);
         int share = (Interlocked.Increment(ref _total.Value) - 1) / rings; // one ring at least has no more than that, and the first that has not will do
+        RingThread ring = listening;
+        try
+        {
+            while (Fewest(first, share, accepting) is var best and >= 0)
+            {
+                RingThread made = pool.CodeRing(best);
+                Volatile.Write(ref _rings[best], made);
+                if (!made.OnThreads)
+                {
+                    ring = made;
+                    break;
+                }
+
+                // It was refused its io_uring, and is passed over from now on: each ring is asked once
+                if (carriesNone is not null && Interlocked.Exchange(ref _saidWhy, 1) == 0)
+                    carriesNone(made.Backend);
+            }
+        }
+        catch (Exception)
+        {
+            // an exception here would end the process: this is a ring's thread
+        }
+
+        Interlocked.Increment(ref Count(ring));
+        return ring;
+    }
+
+    /// <summary>Among the rings that carry connections, or have yet to be made: the first that has no more than its share, or the one that has fewest.</summary>
+    private int Fewest(int first, int share, RingThread accepting)
+    {
+        int rings = pool.CodeRingCount, best = -1, fewest = int.MaxValue;
         for (int i = 0; i < rings; i++)
         {
             int at = first + i < rings ? first + i : first + i - rings;
             int count = Volatile.Read(ref _counts[at * Spacing]);
+            if (Volatile.Read(ref _rings[at]) is { } made)
+            {
+                if (made.OnThreads)
+                    continue;
 
-            // It would wait for the code that holds that ring to end, if it does. A ring that works looks held for a moment
-            // too: far better than one that has been for long. The ring that accepts is held by nobody
-            if (Volatile.Read(ref _rings[at]) is { } made && made != accepting && made.IsHeld)
-                count += made.IsStuck(Stopwatch.GetTimestamp()) ? int.MaxValue / 2 : int.MaxValue / 4;
+                // It would wait for the code that holds that ring to end, if it does. A ring that works looks held for a moment
+                // too: far better than one that has been for long. The ring that accepts is held by nobody
+                if (made != accepting && made.IsHeld)
+                    count += made.IsStuck(Stopwatch.GetTimestamp()) ? int.MaxValue / 2 : int.MaxValue / 4;
+            }
+
             if (count < fewest)
                 (fewest, best) = (count, at);
             if (count <= share)
                 break;
         }
 
-        RingThread ring;
-        try
-        {
-            ring = pool.CodeRing(best);
-            Volatile.Write(ref _rings[best], ring);
-        }
-        catch (Exception)
-        {
-            ring = accepting; // an exception here would end the process: this is a ring's thread
-        }
-
-        Interlocked.Increment(ref Count(ring));
-        return ring;
+        return best;
     }
 
     /// <summary>Any thread: a connection left its ring.</summary>

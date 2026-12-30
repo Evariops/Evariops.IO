@@ -21,12 +21,15 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         if (pool.TryCarryStreams())
             return true;
         if (Interlocked.Exchange(ref _saidWhy, 1) == 0)
-            NotOnRings(_log, pool.Backend);
+            NotOnRings(_log, pool.BackendWithoutStreams);
         return false;
     }
 
     [LoggerMessage(2, LogLevel.Warning, "Kestrel serves with its own sockets: the pool of rings does not run on io_uring ({Backend}).")]
     private static partial void NotOnRings(ILogger log, string backend);
+
+    [LoggerMessage(4, LogLevel.Warning, "Some of the rings carry no connection, and leave them to the others: they do not run on io_uring ({Backend}).")]
+    private static partial void CarriesNone(ILogger log, string backend);
 
     [LoggerMessage(3, LogLevel.Debug, "Kestrel listens on {EndPoint} with {Rings} rings.")]
     private static partial void Listens(ILogger log, EndPoint endPoint, int rings);
@@ -40,8 +43,8 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         RingTransportOptions settings = options.Value;
         RingPool pool = settings.Pool ?? RingPool.Shared;
         if (!pool.TryCarryStreams())
-            throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.Backend}.");
-        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool), null) ?? _loads!;
+            throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.BackendWithoutStreams}.");
+        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool, backend => CarriesNone(_log, backend)), null) ?? _loads!;
 
         Socket? socket = null;
         try
