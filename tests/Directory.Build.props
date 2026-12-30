@@ -2,6 +2,12 @@
 
   <Import Project="../Directory.Build.props" />
 
+  <PropertyGroup>
+    <!-- Microsoft.NET.Test.Sdk says so too, but the container of CI runs what is built without the packages:
+         `dotnet test` would run nothing there -->
+    <IsTestProject>true</IsTestProject>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
