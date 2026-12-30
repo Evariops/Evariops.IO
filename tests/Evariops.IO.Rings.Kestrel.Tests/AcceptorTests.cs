@@ -213,7 +213,7 @@ public sealed class AcceptorTests
     [RingsFact]
     public async Task A_server_without_descriptors_accepts_again_once_it_has_some()
     {
-        const int RLIMIT_NOFILE = 7;
+        const int RLIMIT_NOFILE = 7, EMFILE = 24;
         var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         Assert.True(pool.TryCarryStreams());
         pool.CodeRing(0);
@@ -237,7 +237,7 @@ public sealed class AcceptorTests
             Assert.Equal(0, setrlimit(RLIMIT_NOFILE, limit));
         }
 
-        Assert.Contains("Too many open files", log.ToString(), StringComparison.Ordinal);
+        Assert.Contains(Interop.Linux.ErrorMessage(EMFILE), log.ToString(), StringComparison.Ordinal);
         for (int i = 0; i < clients.Length; i++)
         {
             ConnectionContext connection = (await listener.AcceptAsync().AsTask().WaitAsync(Served.Guard))!;
