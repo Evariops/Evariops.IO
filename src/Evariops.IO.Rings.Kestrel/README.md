@@ -169,7 +169,7 @@ connection on the rings, counts its bytes and tells when it ended.
 - To run on io_uring: Linux 6.1 or later; 6.12 or later is recommended, whose receives share their buffers. Docker's and
   Podman's default seccomp profiles refuse io_uring: allow its three system calls (`io_uring_setup`, `io_uring_enter`,
   `io_uring_register`) in a profile of your own.
-- Elsewhere (Windows, macOS 14.4 or later on Apple silicon), the same program runs on Kestrel's own sockets.
+- Elsewhere (Windows, and macOS in the compatibility mode of Evariops.IO.Rings), the same program runs on Kestrel's own sockets.
 
 The package depends on the version of Evariops.IO.Rings released with it, and on no other.
 

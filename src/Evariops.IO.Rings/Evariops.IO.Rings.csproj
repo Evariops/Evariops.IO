@@ -18,6 +18,7 @@
     <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
       <_Parameter1>linux</_Parameter1>
     </AssemblyAttribute>
+    <!-- Not a target: a compatibility mode, on worker threads (docs/rings/design.md). Declared so that the analyzer lets code call it on a Mac. -->
     <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
       <_Parameter1>macos14.4</_Parameter1>
     </AssemblyAttribute>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
 using Evariops.IO.Rings.Interop;
 
 namespace Evariops.IO.Rings.Tests;
@@ -9,6 +10,7 @@ namespace Evariops.IO.Rings.Tests;
 /// calls whose mistakes it would not show.
 /// </summary>
 [Collection("Alone")]
+[SupportedOSPlatform("macos14.4")] // built on Windows too, whose analyzer refuses the calls of Unix
 public sealed class MacOSTests : IAsyncLifetime
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-macos-" + Guid.NewGuid().ToString("N"));
@@ -32,7 +34,7 @@ public sealed class MacOSTests : IAsyncLifetime
     {
         Assert.True(RingPool.IsSupported);
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
-        Assert.Equal("threads (macOS has no I/O ring)", pool.Backend);
+        Assert.Equal("threads (compatibility mode: macOS has no I/O ring)", pool.Backend);
         Assert.False(pool.TryCarryStreams()); // Kestrel keeps its sockets
     }
 

@@ -191,7 +191,7 @@ public sealed partial class RingPool : IAsyncDisposable
     internal RingThread? RingAtSlot(int slot) =>
         slot < _rings.Length ? _rings[slot] : Volatile.Read(ref _codeRings[slot - _rings.Length]);
 
-    /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit.</summary>
+    /// <summary>Whether this machine can run a pool: Windows 11 24H2 or Windows Server 2025 (I/O ring version 4) and later, or Linux; 64-bit. True on macOS too (14.4 and later, Apple silicon), where a pool runs in a compatibility mode, on worker threads: for development, not for production.</summary>
     public static bool IsSupported => RingEngine.IsSupported;
 
     /// <summary>True when the calling code runs on a ring thread (of any pool).</summary>

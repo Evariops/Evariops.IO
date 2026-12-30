@@ -2,9 +2,9 @@ using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings.Interop;
 
-// Bindings for macOS on Apple silicon. It has no I/O ring: the rings run on the worker threads of ThreadEngine there, and
-// these are the calls that differ from Linux's. Those that are the same (pread, preadv, fsync, lseek, close) are Linux's
-// bindings, reached through Posix.
+// Bindings for macOS on Apple silicon, for its compatibility mode. It has no I/O ring: the rings run on the worker threads of
+// ThreadEngine there, and these are the calls that differ from Linux's. Those that are the same (pread, preadv, fsync, lseek,
+// close) are Linux's bindings, reached through Posix.
 //
 // open and fcntl are variadic. On Apple silicon the variadic arguments of a call go on the stack, where Linux and x64 pass
 // them in registers: bound with three parameters, both read whatever the stack held there (a file created with arbitrary

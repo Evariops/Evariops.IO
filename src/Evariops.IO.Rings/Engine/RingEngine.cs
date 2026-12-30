@@ -91,17 +91,17 @@ internal abstract class RingEngine : IDisposable
 
     // ---- Platform -----------------------------------------------------------------------------------
 
-    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, Linux on x64 or arm64, or macOS 14.4 or later on Apple silicon.";
+    protected const string Requirement = "Evariops.IO.Rings requires Windows 11 24H2, Windows Server 2025 or later, or Linux on x64 or arm64. On macOS it has a compatibility mode only, from 14.4 on Apple silicon.";
 
     /// <summary>
     /// Whether this machine can run a pool: a 64-bit process on Linux (x64 or arm64), on a Windows with I/O rings of
-    /// version 4, or on macOS (Apple silicon, on worker threads).
+    /// version 4, or, in compatibility mode (worker threads), on macOS on Apple silicon.
     /// </summary>
     public static bool IsSupported =>
         Environment.Is64BitProcess && (OperatingSystem.IsLinux() ? SupportsLinuxArchitecture(RuntimeInformation.ProcessArchitecture)
             : OperatingSystem.IsMacOS() ? MacOS.IsAvailable : IoRingEngine.IsAvailable);
 
-    private const string NoRingOnMacOS = "macOS has no I/O ring";
+    private const string NoRingOnMacOS = "compatibility mode: macOS has no I/O ring";
 
     /// <summary>
     /// Whether the library's Linux bindings hold for this architecture: the io_uring system calls have the same numbers

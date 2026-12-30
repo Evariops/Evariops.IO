@@ -3,13 +3,16 @@
 ## Building and testing
 
 You need the .NET 11 SDK (see `global.json`) and the .NET 10 runtime, since the library targets both. The tests run the
-rings for real, so they need a system that has them: Linux 6.1 or later, or Windows 11 24H2 or Windows Server 2025. A Mac
-with Apple silicon (macOS 14.4 or later) builds everything and runs the suite on the worker-thread engine: what concerns
-io_uring, IoRing or Kestrel on the rings is skipped there, and needs one of the others.
+rings for real, so they need a system that has them: Linux 6.1 or later, or Windows 11 24H2 or Windows Server 2025.
+
+macOS is not a target. The library runs there in a compatibility mode (worker threads, no I/O ring), which lets you build and
+test on a Mac with Apple silicon, from macOS 14.4: `tools/linux/test.sh` runs the suites, and skips what concerns io_uring,
+IoRing and Kestrel on the rings. CI does not cover it. Run the script on a Mac when you change `Interop/MacOS.cs` or
+`Interop/Posix.cs`.
 
 ```sh
 dotnet build Evariops.IO.slnx -c Release
-tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_uring and worker threads; macOS: worker threads
+tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_uring and worker threads
 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
 ```
 
@@ -40,7 +43,7 @@ minor version, and so does a breaking change until 1.0; anything else moves the 
 a pull request out of the notes.
 
 CI builds everything and runs the tests on Linux x64 (on io_uring, on the worker-thread engine, and with runtime async)
-on Windows (on the I/O ring) and on macOS arm64 (on worker threads), then packs the libraries and checks the packages. It does not run the
+and on Windows (on the I/O ring), then packs the libraries and checks the packages. It does not run the
 benchmarks, whose figures mean nothing on a shared runner.
 
 ## Releases
@@ -63,9 +66,9 @@ the repository stores no key. A new library gets its own file in `.github/releas
 | `src/Evariops.IO.Rings` | the library, with its README |
 | `src/Evariops.IO.Rings.Analyzers` | the analyzer that reports blocking on an operation, shipped in the library's package |
 | `src/Evariops.IO.Rings.Kestrel` | Kestrel's connections on the rings, with its README: a package of its own, released with Rings |
-| `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows, worker threads on macOS) and the analyzer's |
+| `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
 | `tests/Evariops.IO.Rings.Kestrel.Tests` | the tests of Kestrel on the rings, and of its return to its own sockets |
 | `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
 | `bench/Evariops.IO.Rings.Kestrel.Bench` | a server and a script that compares it on the rings and on Kestrel's sockets |
 | `docs/rings` | the guide, how Rings works, its performance, its benchmarks, and the specification of ring code |
-| `tools/` | the test runners: `linux/test.sh` (both engines on Linux, worker threads on macOS) and `test.ps1` (Windows) |
+| `tools/` | the test runners: `linux/test.sh` (both engines) and `test.ps1` (Windows) |

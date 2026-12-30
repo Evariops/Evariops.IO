@@ -14,7 +14,7 @@ kept up to date: the current figures are in [performance.md](performance.md), fo
 - [Single flows: direct calls](#single-flows-direct-calls)
 - [Scans, writers and logs](#scans-writers-and-logs)
 - [Lifetime, cancellation and failures](#lifetime-cancellation-and-failures)
-- [Windows](#windows) · [Linux](#linux) · [macOS](#macos) · sockets: [kestrel.md](kestrel.md)
+- [Windows](#windows) · [Linux](#linux) · [macOS](#macos-a-compatibility-mode) · sockets: [kestrel.md](kestrel.md)
 - [Defaults](#defaults) · [Measured and dropped](#measured-and-dropped)
 - [How the code is checked](#how-the-code-is-checked)
 
@@ -366,11 +366,12 @@ synchronous call on the thread that waits (Windows), or from gathering the flows
   way) runs every ring on worker threads, rather than letting the slowest ring set the pace of the round robin. A
   refusal that may pass (no locked memory or descriptor left right now) is not kept: the next pool asks again.
 
-## macOS
+## macOS: a compatibility mode
 
-macOS has no I/O ring, and the library does not imitate one: the rings run on the worker threads that serve Linux without
-io_uring, so that a program built on the library runs on a Mac as it is. Apple silicon only, from macOS 14.4. What differs
-from Linux is in `Interop/MacOS.cs`, and `Interop/Posix.cs` chooses between the two:
+macOS is not a target. It has no I/O ring, and the library does not imitate one: the rings run on the worker threads that
+serve Linux without io_uring, so that a program built on the library can be developed and tested on a Mac as it is. Nothing
+is tuned for it, CI does not run on it, and its performance is not an aim. Apple silicon only, from macOS 14.4. What
+differs from Linux is in `Interop/MacOS.cs`, and `Interop/Posix.cs` chooses between the two:
 
 - **Variadic calls**: Apple silicon passes the variadic arguments of `open` and `fcntl` on the stack, not in registers as
   Linux and x64 do. Bound as on Linux, `open` gave a new file whatever permissions the stack held.
@@ -553,7 +554,7 @@ mutex. A name that changes makes the ring wait itself, in short turns: slower, n
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
-- **Both engines**: the suite runs on Windows, macOS (arm64, worker threads) and Linux (x64 and arm64), and on Linux once more with
+- **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
   `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with glibc 2.28, one processor, few threads and
   no io_uring.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns

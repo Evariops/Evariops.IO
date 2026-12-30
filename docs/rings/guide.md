@@ -122,7 +122,7 @@ object once the file is used a lot: writes through a single one serialize in the
 - On Windows, `TrySetValidLength` needs an elevated process (`SeManageVolumePrivilege`), and the range then shows
   whatever the disk held before until it is written. It returns false when the privilege is not available.
 
-### Durable writes on macOS
+### Durable writes on macOS (compatibility mode)
 
 `fsync` leaves the data in the drive's volatile cache on macOS. `FlushAsync` and write-through writes therefore issue
 `F_FULLFSYNC`, which empties that cache, as .NET's `RandomAccess.FlushToDisk` does. There is no write that is durable by
@@ -549,5 +549,5 @@ With no listener at all, a dump shows the same: a thread named `Evariops.IO ring
   first of them, and the `RingMemory` blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
   without registration (`RingPool.Backend` says "registered buffers" when it has them), and its reads cost a little
   more. Raise the limit (`LimitMEMLOCK=` in systemd, `--ulimit memlock=` in Docker) for many rings.
-- macOS: for development. The rings run on worker threads (`RingPool.Backend` says so): do not take a decision about
-  performance from what you measure there.
+- macOS is not a target. The rings run there on worker threads, in a compatibility mode meant for development
+  (`RingPool.Backend` says so): do not deploy on it, and take no decision about performance from what you measure there.
