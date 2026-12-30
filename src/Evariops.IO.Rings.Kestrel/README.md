@@ -151,7 +151,7 @@ Three things that this transport does not decide, and that pay with it:
 
 ## Settings
 
-| `RingTransportOptions` | Default | |
+| `RingKestrelOptions` | Default | |
 |---|---|---|
 | `Pool` | `RingPool.Shared` | The pool whose rings carry the connections. Share it with the files a request reads. |
 | `ResumeOnThreadPool` | `false` | Whether requests always begin on the thread pool, rather than on the ring where that is faster. |
@@ -159,8 +159,10 @@ Three things that this transport does not decide, and that pay with it:
 | `MaxWriteBufferSize` | 64 KiB | Written and not sent yet: past it, `FlushAsync` waits. |
 | `Backlog` | 512 | Connections the kernel keeps until they are accepted. |
 | `NoDelay` | `true` | `TCP_NODELAY`. |
+| `MaxUnsentSize` | none | What the kernel holds of a connection without having sent it: past it, it takes no more (`TCP_NOTSENT_LOWAT`). |
+| `CloseTimeout` | 60 s | A connection that Kestrel is done with is cut once its client took nothing of what is left for that long. A slow one is not. |
 
-The last four are those of Kestrel's sockets, with the same defaults. `IRingConnectionFeature`, among the features of a
+`MaxReadBufferSize` to `NoDelay` are those of Kestrel's sockets, with the same defaults. `IRingConnectionFeature`, among the features of a
 connection on the rings, counts its bytes and tells when it ended.
 
 ## Requirements

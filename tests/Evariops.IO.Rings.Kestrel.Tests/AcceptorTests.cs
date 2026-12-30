@@ -14,7 +14,7 @@ public sealed class AcceptorTests
     private static async Task<(RingPool Pool, KestrelListener Listener, IPEndPoint At)> Listen(int rings)
     {
         var pool = new RingPool(new RingPoolOptions { Rings = rings });
-        var options = new RingTransportOptions { Pool = pool };
+        var options = new RingKestrelOptions { Pool = pool };
         var factory = new RingTransportFactory(Microsoft.Extensions.Options.Options.Create(options), new Memories(), NullLoggerFactory.Instance);
         var listener = (KestrelListener)await factory.BindAsync(new IPEndPoint(IPAddress.Loopback, 0));
         return (pool, listener, new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)listener.EndPoint).Port));
@@ -35,7 +35,7 @@ public sealed class AcceptorTests
         if (onThreads is { } refused)
             RefuseUring(pool, refused);
         Assert.True(pool.TryCarryStreams());
-        var options = new Transport.RingTransportOptions { Pool = pool };
+        var options = new RingTransportOptions { Pool = pool };
         Assert.True(clients <= options.Backlog);
         Socket socket = sharesNothing is null ? RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false) : BindAlone(options);
         var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
@@ -45,7 +45,7 @@ public sealed class AcceptorTests
     }
 
     /// <summary>An address that is not shared: whoever would join finds it in use.</summary>
-    private static Socket BindAlone(Transport.RingTransportOptions options)
+    private static Socket BindAlone(RingTransportOptions options)
     {
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
@@ -167,7 +167,7 @@ public sealed class AcceptorTests
     {
         (RingPool pool, KestrelListener listener, IPEndPoint at) = await Listen(rings: 8);
         Assert.Equal(1, listener.Rings.AcceptorCount); // the others join when connections rush in, and not before
-        var second = new RingTransportFactory(Microsoft.Extensions.Options.Options.Create(new RingTransportOptions { Pool = pool }), new Memories(), NullLoggerFactory.Instance);
+        var second = new RingTransportFactory(Microsoft.Extensions.Options.Options.Create(new RingKestrelOptions { Pool = pool }), new Memories(), NullLoggerFactory.Instance);
         await Assert.ThrowsAsync<AddressInUseException>(async () => await second.BindAsync(at));
         using (var plain = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
             Assert.Equal(SocketError.AddressAlreadyInUse, Assert.Throws<SocketException>(() => plain.Bind(at)).SocketErrorCode);

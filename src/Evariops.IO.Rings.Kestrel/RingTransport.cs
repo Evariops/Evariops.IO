@@ -28,7 +28,7 @@ namespace Evariops.IO.Rings.Kestrel
     }
 
     /// <summary>The settings of Kestrel's connections on the rings (<see cref="Microsoft.AspNetCore.Hosting.RingWebHostBuilderExtensions.UseRings"/>).</summary>
-    public sealed class RingTransportOptions
+    public sealed class RingKestrelOptions
     {
         /// <summary>
         /// The pool whose rings carry the connections; null, <see cref="RingPool.Shared"/>. The files the application reads
@@ -55,6 +55,18 @@ namespace Evariops.IO.Rings.Kestrel
         /// </summary>
         public long? MaxWriteBufferSize { get; set; } = 64 * 1024;
 
+        /// <summary>
+        /// The bytes that the kernel holds of a connection without having sent them, past which it takes no more (TCP_NOTSENT_LOWAT). What is on its way does
+        /// not count. Null, the default: as many as it likes, some megabytes for a client that does not read.
+        /// </summary>
+        public int? MaxUnsentSize { get; set; }
+
+        /// <summary>
+        /// How long a connection that Kestrel is done with goes on with a client that takes nothing of what is left to send, before it is cut. One that is slow
+        /// takes all the time that it needs. 60 s by default; null, no limit, as with Kestrel's sockets.
+        /// </summary>
+        public TimeSpan? CloseTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
         /// <summary>The connections the kernel keeps until they are accepted, for each address. 512 by default, as with Kestrel's sockets.</summary>
         public int Backlog { get; set; } = 512;
 
@@ -75,7 +87,7 @@ namespace Microsoft.AspNetCore.Hosting
         /// </summary>
         /// <param name="builder">The host of the application (<c>builder.WebHost</c>).</param>
         /// <param name="configure">Changes the settings, if they are to be changed.</param>
-        public static IWebHostBuilder UseRings(this IWebHostBuilder builder, Action<Evariops.IO.Rings.Kestrel.RingTransportOptions>? configure = null)
+        public static IWebHostBuilder UseRings(this IWebHostBuilder builder, Action<Evariops.IO.Rings.Kestrel.RingKestrelOptions>? configure = null)
         {
             ArgumentNullException.ThrowIfNull(builder);
             return builder.ConfigureServices(services =>

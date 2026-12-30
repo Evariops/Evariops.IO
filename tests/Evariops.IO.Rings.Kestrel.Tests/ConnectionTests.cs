@@ -33,7 +33,7 @@ public class ConnectionTests
 
         public PipeWriter Output => Server.Transport.Output;
 
-        public static async Task<Pair> Make(Action<RingTransportOptions>? configure = null)
+        public static async Task<Pair> Make(Action<RingKestrelOptions>? configure = null)
         {
             var pool = new RingPool(new RingPoolOptions { Rings = 1 });
             IConnectionListener listener = await Listen(pool, configure);
@@ -44,7 +44,7 @@ public class ConnectionTests
             return new Pair { Pool = pool, Listener = listener, Server = server!, Client = client };
         }
 
-        public static async Task<IConnectionListener> Listen(RingPool pool, Action<RingTransportOptions>? configure = null)
+        public static async Task<IConnectionListener> Listen(RingPool pool, Action<RingKestrelOptions>? configure = null)
         {
             var builder = new HostBuilderWithRings(pool, configure);
             var factory = (RingTransportFactory)builder.Services.GetServices<IConnectionListenerFactory>().Last();
@@ -66,7 +66,7 @@ public class ConnectionTests
     {
         public readonly IServiceProvider Services;
 
-        public HostBuilderWithRings(RingPool pool, Action<RingTransportOptions>? configure)
+        public HostBuilderWithRings(RingPool pool, Action<RingKestrelOptions>? configure)
         {
             var host = Microsoft.AspNetCore.Builder.WebApplication.CreateEmptyBuilder(new Microsoft.AspNetCore.Builder.WebApplicationOptions());
             host.WebHost.UseKestrelCore();
