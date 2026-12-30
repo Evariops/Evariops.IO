@@ -243,6 +243,26 @@ internal static class Wire
         return all[..at];
     }
 
+    /// <summary>
+    /// What <paramref name="count"/> stops at: it has begun, then has not moved for fifteen looks, 20 ms apart. Looked at after a fixed time, it had
+    /// not begun on a slow machine, or was still on its way.
+    /// </summary>
+    public static async Task<long> Settled(Func<long> count, string what)
+    {
+        long last = 0;
+        int still = 0;
+        await Until(() => count() > 0, what);
+        for (long start = Environment.TickCount64; still < 15; await Task.Delay(20))
+        {
+            Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, $"{what}: it still moves, at {last}");
+            long now = count();
+            still = now == last ? still + 1 : 0;
+            last = now;
+        }
+
+        return last;
+    }
+
     public static async Task Until(Func<bool> done, string what)
     {
         long start = Environment.TickCount64;
