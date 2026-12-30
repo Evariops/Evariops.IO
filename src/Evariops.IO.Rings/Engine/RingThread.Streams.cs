@@ -71,7 +71,8 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Ring thread: takes a stream in, and gives it the id its operations are built with. One that comes once
-    /// <see cref="StreamsStopped"/> is told nothing more: it leaves by itself.
+    /// <see cref="StreamsStopped"/> is told nothing more: it leaves by itself. Never on a ring that runs on worker threads
+    /// (<see cref="OnThreads"/>): who chooses the ring of a socket looks at that first.
     /// </summary>
     internal int AddStream(IRingStream stream)
     {

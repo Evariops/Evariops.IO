@@ -53,7 +53,7 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
         EndPoint = socket.LocalEndPoint!;
         SharedLocalEndPoint = EndPoint is IPEndPoint bound && (bound.Address.Equals(IPAddress.Any) || bound.Address.Equals(IPAddress.IPv6Any)) ? null : EndPoint;
         _acceptors = new Acceptor?[Math.Max(1, loads.Pool.CodeRingCount / RingsPerAcceptor)];
-        _acceptors[0] = new Acceptor(this, loads.Pool.NextCodeRing(), socket);
+        _acceptors[0] = new Acceptor(this, loads.Pool.NextStreamRing(), socket);
         _acceptors[0]!.Begin();
     }
 
@@ -117,8 +117,12 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
         try
         {
             RingPool pool = _loads.Pool;
-            int first = _acceptors[0]!.Ring.Index - pool.RingCount;
-            RingThread ring = pool.CodeRing((first + place * RingsPerAcceptor) % pool.CodeRingCount);
+            int at = _acceptors[0]!.Ring.Index - pool.RingCount + place * RingsPerAcceptor;
+            RingThread ring = pool.CodeRing(at % pool.CodeRingCount);
+            for (int next = 1; ring.OnThreads && next < RingsPerAcceptor; next++) // it carries no socket: one of those behind it does, or none
+                ring = pool.CodeRing((at + next) % pool.CodeRingCount);
+            if (ring.OnThreads)
+                return;
             acceptor = new Acceptor(this, ring, Bind((IPEndPoint)EndPoint, _options, joins: true));
         }
         catch (Exception) // no descriptor, no thread, no memory left; or a system that shares no address: those there are go on
@@ -358,7 +362,7 @@ internal sealed partial class RingListener : IConnectionListener, IValueTaskSour
     /// <summary>The thread of a ring: its own, or the one that stands in for it.</summary>
     private void Accepted(int descriptor, RingThread of)
     {
-        RingThread ring = _loads.Add(RingThread.Current ?? of);
+        RingThread ring = _loads.Add(RingThread.Current ?? of, of);
         var connection = new RingConnection(this, ring, descriptor);
         connection.Begin();
         object? seen = Volatile.Read(ref _box);

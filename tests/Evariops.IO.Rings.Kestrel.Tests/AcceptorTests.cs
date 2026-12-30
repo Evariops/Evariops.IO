@@ -28,9 +28,11 @@ public sealed class AcceptorTests
     /// A listener whose first clients are in the socket's queue before any ring accepts: the first one finds them all at once and accepts them
     /// without a sleep, however slow the machine is. Clients that rush in while it accepts may be slower than it, and it then sleeps.
     /// </summary>
-    private static async Task<(RingPool Pool, RingListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null)
+    private static async Task<(RingPool Pool, RingListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null, int? onThreads = null)
     {
         var pool = new RingPool(new RingPoolOptions { Rings = rings });
+        if (onThreads is { } refused)
+            RefuseUring(pool, refused);
         Assert.True(pool.TryCarryStreams());
         var options = new RingTransportOptions { Pool = pool };
         Assert.True(clients <= options.Backlog);
@@ -38,6 +40,24 @@ public sealed class AcceptorTests
         var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
         Socket[] waiting = await Connect(at, clients);
         return (pool, new RingListener(new RingLoads(pool), socket, options, System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance), at, waiting);
+    }
+
+    /// <summary>Makes a code ring when there is no locked memory left for its io_uring: it runs on worker threads, and carries no socket.</summary>
+    private static void RefuseUring(RingPool pool, int codeRing)
+    {
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.UringCreating)
+                throw new UringUnavailableException("io_uring_setup ran out of locked memory (simulated)");
+        };
+        try
+        {
+            Assert.True(pool.CodeRing(codeRing).OnThreads);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
     }
 
     private static async Task<Socket[]> Connect(IPEndPoint at, int count)
@@ -78,6 +98,27 @@ public sealed class AcceptorTests
         });
 
         foreach (Socket client in first.Concat(after))
+            client.Dispose();
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
+    // The ring whose turn it is to join was refused its io_uring: the one behind it accepts in its place, and no connection goes to it
+    [RingsFact]
+    public async Task A_ring_that_runs_on_worker_threads_neither_accepts_nor_carries()
+    {
+        const int Clients = 400;
+        (RingPool pool, RingListener listener, _, Socket[] clients) = await ListenToARush(rings: 16, Clients, onThreads: 4); // the second to accept
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
+        Assert.Equal(4, listener.AcceptorCount);
+        Assert.DoesNotContain(accepted, connection => ((RingConnection)connection).Ring.OnThreads);
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+        await accepting.WaitAsync(Served.Guard);
+        foreach (Socket client in clients)
             client.Dispose();
         foreach (ConnectionContext connection in accepted)
             await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
