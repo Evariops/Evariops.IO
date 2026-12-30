@@ -3,6 +3,9 @@
   <PropertyGroup>
     <!-- Loaded by the compiler, whatever it runs on: netstandard2.0. Ships inside the Evariops.IO.Rings package (analyzers/dotnet/cs). -->
     <TargetFramework>netstandard2.0</TargetFramework>
+    <TargetFrameworks />
+    <IsPackable>false</IsPackable>
+    <IsAotCompatible>false</IsAotCompatible>
     <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <IsRoslynComponent>true</IsRoslynComponent>

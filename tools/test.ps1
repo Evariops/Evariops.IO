@@ -48,8 +48,7 @@ function Get-Problems([string[]] $output, [int] $expected) {
 $failed = $false
 foreach ($name in $Projects) {
     $project = Join-Path $PSScriptRoot '..' 'tests' $name
-    foreach ($target in $Frameworks) {
-        $framework = if ($name -eq 'Evariops.IO.Rings.Tests') { "$target-windows" } else { $target }
+    foreach ($framework in $Frameworks) {
         $run = "$name $framework"
         $arguments = @($project, '-c', 'Release', '-f', $framework) + $properties
         if (-not $NoBuild) {

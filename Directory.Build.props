@@ -1,6 +1,9 @@
 <Project>
 
   <PropertyGroup>
+    <!-- For every project but the analyzer. No net11.0-windows: Windows is only called through P/Invoke, and a project
+         declares the systems that it is for (SupportedOSPlatform). -->
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
     <!-- C# 14, .NET 10's, for every project: a released language, whose rules a newer SDK does not change under the
          code, as `latest` would. -->
     <LangVersion>14</LangVersion>
@@ -8,7 +11,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- The rings call the kernel directly (P/Invoke, submission and completion queues in shared memory). -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Deterministic>true</Deterministic>
     <AnalysisLevel>latest</AnalysisLevel>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- Unused usings, members and parameters fail the build (.editorconfig says which rules). IDE0005 only runs with a
@@ -23,8 +25,9 @@
     implements async methods). Opt-in in .NET 11; its own bin/obj folders so both builds stay side by side:
       dotnet build bench/Evariops.IO.Rings.Bench -c Release -f net11.0 -p:RuntimeAsync=true
       -> bench/Evariops.IO.Rings.Bench/bin/rtasync/Release/net11.0/Evariops.IO.Rings.Bench
+    Not for the analyzer: the compiler loads it, and the package takes it from its usual folder.
   -->
-  <PropertyGroup Condition="'$(RuntimeAsync)' == 'true'">
+  <PropertyGroup Condition="'$(RuntimeAsync)' == 'true' and '$(MSBuildProjectName)' != 'Evariops.IO.Rings.Analyzers'">
     <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)/obj/rtasync/</BaseIntermediateOutputPath>
     <BaseOutputPath>$(MSBuildProjectDirectory)/bin/rtasync/</BaseOutputPath>
     <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
@@ -36,7 +39,7 @@
 
   <!-- Package metadata, for the libraries. Nothing here sets a version: the number belongs to a release, and CI passes
        the one a release names. A local `dotnet pack` therefore produces the SDK's default 1.0.0, which is a file name
-       and not a claim. Not packable by default: a library asks for it, the tests, benchmarks and tools never do. -->
+       and not a claim. Not packable by default: only what is in src is (src/Directory.Build.props). -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <Authors>Evariops</Authors>
@@ -47,10 +50,14 @@
          written down. -->
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <PackageProjectUrl>https://github.com/Evariops/Evariops.IO</PackageProjectUrl>
-    <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
   </PropertyGroup>
+
+  <!-- EVA1001 to EVA1003: nothing here blocks on an operation either, the libraries, tests and benchmarks included -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' != 'Evariops.IO.Rings.Analyzers'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)src/Evariops.IO.Rings.Analyzers/Evariops.IO.Rings.Analyzers.csproj" ReferenceOutputAssembly="false" OutputItemType="Analyzer" PrivateAssets="all" />
+  </ItemGroup>
 
   <!-- The license travels with every package; inert wherever IsPackable stays false. -->
   <ItemGroup>

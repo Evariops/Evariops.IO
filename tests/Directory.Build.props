@@ -1,0 +1,18 @@
+<Project>
+
+  <Import Project="../Directory.Build.props" />
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <Using Include="Xunit" />
+    <!-- The race-window hooks of the library (RaceWindow) exist only in a process that sets this switch -->
+    <RuntimeHostConfigurationOption Include="Evariops.IO.Rings.RaceWindows" Value="true" />
+    <!-- io_uring is Linux's: a test that needs it skips itself elsewhere (RingsFact) -->
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>linux</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>
