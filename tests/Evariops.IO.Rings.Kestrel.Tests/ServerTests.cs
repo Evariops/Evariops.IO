@@ -158,8 +158,7 @@ public class ServerTests
         using Socket client = await server.Connect();
         client.ReceiveBufferSize = 65536;
         await client.Get();
-        await Task.Delay(300);
-        Assert.InRange(Interlocked.Read(ref written), 1, body.Length / 2); // it waits for its reader
+        Assert.InRange(await Settled(() => Interlocked.Read(ref written), "The answer does not begin"), 1, body.Length / 2); // it waits for its reader
         Same(body, (await client.Answer()).Body);
     }
 
@@ -179,8 +178,7 @@ public class ServerTests
             await client.Write($"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {body.Length}\r\n\r\n");
             await client.Write(body);
         });
-        await Task.Delay(300);
-        Assert.InRange(server.Connections.Single().BytesReceived, 1, 1_000_000);
+        Assert.InRange(await Settled(() => server.Connections is [var only] ? only.BytesReceived : 0, "The body does not begin to come"), 1, 1_000_000);
         go.SetResult();
         await sending.WaitAsync(Guard);
         Assert.Equal(Convert.ToHexString(SHA256.HashData(body)), Encoding.ASCII.GetString((await client.Answer()).Body));

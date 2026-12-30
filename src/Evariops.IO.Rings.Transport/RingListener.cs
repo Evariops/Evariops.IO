@@ -25,6 +25,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     private readonly RingTransportOptions _options;
     private int _joined = 1; // the places taken: written by whoever has _joining
     private int _joining;    // 1: a ring is making one more
+    private bool _saidWhy;   // that one could not join, and why: said once, for it is tried again every 64 connections. Written as _joined
     private int _left = 1;   // acceptors not over yet
     private int _ending;     // 1: no more joins
 
@@ -123,8 +124,15 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
                 return;
             acceptor = new Acceptor(this, ring, Bind((IPEndPoint)EndPoint, _options, joins: true));
         }
-        catch (Exception) // no descriptor, no thread, no memory left; or a system that shares no address: those there are go on
+        catch (ObjectDisposedException) // the pool stops, and those there are with it
         {
+            return;
+        }
+        catch (Exception e) // no descriptor, no thread, no memory left; or a system that shares no address: those there are go on
+        {
+            if (!_saidWhy)
+                Host.NotJoined(EndPoint, e);
+            _saidWhy = true;
             return;
         }
 

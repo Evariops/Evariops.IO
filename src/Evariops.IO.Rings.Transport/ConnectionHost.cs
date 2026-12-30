@@ -16,6 +16,10 @@ internal class ConnectionHost(Action<Exception>? failed) : IDisposable
     public virtual void Refused(EndPoint endPoint, string reason, double milliseconds) =>
         Tell(new IOException($"A connection to {endPoint} could not be accepted: {reason}. Trying again in {milliseconds} ms."));
 
+    /// <summary>Connections rush in, and no other ring could join those that accept them.</summary>
+    public virtual void NotJoined(EndPoint endPoint, Exception cause) =>
+        Tell(new IOException($"No other ring could join those that accept the connections to {endPoint}, which go on without it: {cause.Message}", cause));
+
     /// <summary>The connection was cut from this side: what its reader gets.</summary>
     public virtual Exception Cut(string reason) => new ConnectionCutException(reason);
 
