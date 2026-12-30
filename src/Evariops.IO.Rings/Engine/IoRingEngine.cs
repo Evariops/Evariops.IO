@@ -16,11 +16,9 @@ internal sealed class IoRingEngine : RingEngine
     /// <summary>Version 4 adds scatter/gather to the reads, writes and flushes of version 3: everything the library issues.</summary>
     private const int RequiredVersion = 400;
 
-    // Behind a reference, which is there whole or not at all. A structure and its mark, written by one thread, gave another that
-    // looked meanwhile a version 0: no I/O ring on this Windows, for whoever created its first pool at that moment
-    private static StrongBox<IORING_CAPABILITIES>? s_capabilities;
+    private static readonly Once<IORING_CAPABILITIES> s_capabilities = new(QueryCapabilities);
 
-    private static IORING_CAPABILITIES Capabilities => (s_capabilities ??= new(QueryCapabilities())).Value;
+    private static IORING_CAPABILITIES Capabilities => s_capabilities.Value;
 
     private static IORING_CAPABILITIES QueryCapabilities()
     {

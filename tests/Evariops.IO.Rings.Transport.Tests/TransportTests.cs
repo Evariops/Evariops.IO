@@ -2,6 +2,7 @@ using System.Buffers;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
+using Evariops.IO.Rings.Tests;
 
 namespace Evariops.IO.Rings.Transport.Tests;
 
@@ -66,6 +67,27 @@ public sealed class TransportTests
     [UringFact]
     public void It_does_without_ASPNET_Core() =>
         Assert.DoesNotContain(typeof(RingTransport).Assembly.GetReferencedAssemblies(), static a => a.Name!.StartsWith("Microsoft.", StringComparison.Ordinal) && a.Name != "Microsoft.Win32.Primitives");
+
+    // Kestrel's library had these files in it, and its test saw them. It is made of this one now, and no test did
+    [Fact]
+    public void The_library_references_no_lock_and_no_blocking_wait_but_one()
+    {
+        // The rooms that a port keeps for the datagrams it sends (RingDatagramPort.Rent): this queue locks when it grows
+        const string Known = "System.Collections.Concurrent.ConcurrentQueue`1";
+        Assert.Equal([Known], NoLocks.LocksIn(typeof(RingTransport).Assembly));
+    }
+
+    [Fact]
+    public void No_field_is_read_while_half_of_it_is_written()
+    {
+        const string Wait = "whoever waits, before it says so by an exchange; then whoever ends that wait", Setting = "the application, before it listens";
+        IEnumerable<string> found = TornFields.In(typeof(RingTransport).Assembly,
+            ("RingInput._awaiter", Wait), ("RingInput._registration", Wait), ("RingOutput._awaiter", Wait), ("RingOutput._registration", Wait),
+            ("RingListener._awaiter", Wait), ("RingDatagrams.Path", "whoever sends them until they are posted, then the ring"),
+            ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting),
+            ("RingTransportOptions.MaxUnsentSize", Setting));
+        Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
+    }
 
     [UringFact]
     public async Task What_a_client_sends_comes_back_whole_and_so_does_its_end()

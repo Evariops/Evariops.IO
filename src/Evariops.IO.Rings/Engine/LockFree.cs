@@ -135,3 +135,26 @@ internal struct IndexStack
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long Tagged(long head, int index) => (((head >> 32) + 1) << 32) | (uint)(index + 1);
 }
+
+/// <summary>
+/// A value computed when it is first asked for, then kept: in the place of <see cref="Lazy{T}"/>, which locks. Threads that ask at once may each compute it:
+/// the first one is kept, and all get that one. A failure is not kept: whoever asks next tries again.
+/// </summary>
+internal sealed class Once<T>(Func<T> compute)
+{
+    // Behind a reference, which is there whole or not at all. A structure beside its mark is two writes: another thread reads the one without the other
+    private Kept? _kept;
+
+    public T Value => (Volatile.Read(ref _kept) ?? Compute()).Value;
+
+    private Kept Compute()
+    {
+        var made = new Kept(compute());
+        return Interlocked.CompareExchange(ref _kept, made, null) ?? made;
+    }
+
+    private sealed class Kept(T value)
+    {
+        public readonly T Value = value;
+    }
+}

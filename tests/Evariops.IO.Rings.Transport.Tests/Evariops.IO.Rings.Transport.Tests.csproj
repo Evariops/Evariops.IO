@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Evariops.IO.Rings.Transport\Evariops.IO.Rings.Transport.csproj" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\NoLocks.cs" Link="NoLocks.cs" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\TornFields.cs" Link="TornFields.cs" />
   </ItemGroup>
 
 
