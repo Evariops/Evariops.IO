@@ -75,10 +75,16 @@ internal static class SystemCache
     /// <summary>Reads what is cached from there on: the bytes read, 0 at the end of the file, or -1 when a disk is to be waited for.</summary>
     public static unsafe int Read(SafeFileHandle file, ref ulong identity, Span<byte> memory, long offset)
     {
-        if (identity == 0)
-            Identify(file, ref identity);
         fixed (byte* address = memory)
         {
+            if (identity == 0)
+            {
+                int read = TryRead(file, (nint)address, memory.Length, offset); // which tells as well whether its file system says what is cached
+                if (Tell(read, ref identity))
+                    return read;
+                IdentifyMute(file, ref identity);
+            }
+
             return identity == Tells ? TryRead(file, (nint)address, memory.Length, offset)
                 : HeldFrom(file, ref identity, offset, memory.Length) == memory.Length ? (int)RandomAccess.Read(file, memory, offset)
                 : -1;
@@ -130,12 +136,21 @@ internal static class SystemCache
     private static unsafe void Identify(SafeFileHandle file, ref ulong identity)
     {
         byte seen;
-        if (TryRead(file, (nint)(&seen), 1, 0) >= 0 || Marshal.GetLastPInvokeError() != Linux.EOPNOTSUPP)
-        {
-            identity = Tells;
-            return;
-        }
+        if (!Tell(TryRead(file, (nint)(&seen), 1, 0), ref identity))
+            IdentifyMute(file, ref identity);
+    }
 
+    /// <summary>What a first read that refuses to wait has shown: false when the file system has no such read, and the file is to be told from others by itself.</summary>
+    private static bool Tell(int read, ref ulong identity)
+    {
+        if (read < 0 && Marshal.GetLastPInvokeError() == Linux.EOPNOTSUPP)
+            return false;
+        identity = Tells;
+        return true;
+    }
+
+    private static void IdentifyMute(SafeFileHandle file, ref ulong identity)
+    {
         bool held = false;
         file.DangerousAddRef(ref held);
         int descriptor = (int)file.DangerousGetHandle();
