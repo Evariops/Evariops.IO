@@ -117,7 +117,7 @@ internal sealed class RingDial : RingWorkItem, IRingStream
         }
 
         _ring.RemoveStream(_stream);
-        var connection = new RingConnection(_ring, _descriptor, RingHttpHandler.MaxReadBufferSize, RingHttpHandler.MaxWriteBufferSize, _servesOnRing);
+        var connection = new RingConnection(_ring, _descriptor, RingHttpHandler.MaxReadBufferSize, RingHttpHandler.MaxWriteBufferSize, _servesOnRing, KestrelHost.OfCalls);
         _descriptor = -1;
         connection.Begin();
         _made.TrySetResult(connection);

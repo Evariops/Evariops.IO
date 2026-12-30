@@ -308,7 +308,7 @@ public class ShortageTests
             }
 
             Assert.Equal(12, server.Connections.Length); // on the rings, all of them
-            Assert.Equal(carrying, server.Connections.Select(c => ((RingConnection)c).Ring).Distinct().Count());
+            Assert.Equal(carrying, server.Connections.Select(c => RingsOf(c).Ring).Distinct().Count());
             Assert.Equal(4 - carrying, pool.CodeRings.Count(r => r.OnThreads));
             Assert.Equal(1, Times(server.Log.ToString(), "Some of the rings carry no connection")); // once, not for each ring
             Assert.Contains("locked memory (simulated)", server.Log.ToString(), StringComparison.Ordinal);

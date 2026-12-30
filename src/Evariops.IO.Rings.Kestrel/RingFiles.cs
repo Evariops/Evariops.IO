@@ -58,7 +58,7 @@ namespace Evariops.IO.Rings.Kestrel
             OperatingSystem.IsLinux() && context.Response.ContentLength is not null
             && (HttpProtocol.IsHttp11(request.Protocol) || HttpProtocol.IsHttp10(request.Protocol))
             && context.Features.Get<ITlsConnectionFeature>() is null
-                ? (context.Features.Get<IRingConnectionFeature>() as RingConnection)?.Direct
+                ? (context.Features.Get<IRingConnectionFeature>() as KestrelConnection)?.Connection.Direct
                 : null;
     }
 }
@@ -82,7 +82,7 @@ namespace Microsoft.AspNetCore.Builder
             ArgumentNullException.ThrowIfNull(app);
             if (!OperatingSystem.IsLinux())
                 return app;
-            RingPool? pool = app.ApplicationServices.GetService<IOptions<RingTransportOptions>>()?.Value.Pool;
+            RingPool? pool = app.ApplicationServices.GetService<IOptions<Evariops.IO.Rings.Kestrel.RingTransportOptions>>()?.Value.Pool;
             return app.Use(next => context =>
             {
                 if (OperatingSystem.IsLinux() && context.Features.Get<IHttpResponseBodyFeature>() is { } body)

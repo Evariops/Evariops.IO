@@ -173,7 +173,7 @@ connection on the rings, counts its bytes and tells when it ended.
   `io_uring_register`) in a profile of your own.
 - Elsewhere (Windows, and macOS in the compatibility mode of Evariops.IO.Rings), the same program runs on Kestrel's own sockets.
 
-The package depends on the version of Evariops.IO.Rings released with it, and on no other.
+The package depends on the versions of Evariops.IO.Rings and Evariops.IO.Rings.Transport released with it, and on no others.
 
 ## License
 

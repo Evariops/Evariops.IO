@@ -11,7 +11,7 @@ public sealed class MovingTests
 {
     private const int Rings = 4;
 
-    private static RingThread RingOf(Served server, int connection) => ((RingConnection)server.Connections[connection]).Ring;
+    private static RingThread RingOf(Served server, int connection) => Served.RingsOf(server.Connections[connection]).Ring;
 
     /// <summary>Connections, in the order the server has them, that have each been served once.</summary>
     private static Task<Socket[]> Connect(Served server, int count) => Connect(server, 0, count);
@@ -237,7 +237,7 @@ public sealed class MovingTests
             while (!over.IsCancellationRequested)
             {
                 int at = random.Next(Clients);
-                var connection = (RingConnection)server.Connections[at];
+                var connection = Served.RingsOf(server.Connections[at]);
                 if (last[at] is { } before && before != connection.Ring)
                     moves++;
                 last[at] = connection.Ring;
@@ -304,7 +304,7 @@ public sealed class MovingTests
             {
                 var random = new Random(round);
                 while (!over.IsCancellationRequested)
-                    ((RingConnection)connections[random.Next(connections.Length)]).MoveTo(rings[random.Next(rings.Length)]);
+                    Served.RingsOf(connections[random.Next(connections.Length)]).MoveTo(rings[random.Next(rings.Length)]);
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             try
             {

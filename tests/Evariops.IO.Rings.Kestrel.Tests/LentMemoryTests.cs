@@ -24,7 +24,7 @@ public sealed class LentMemoryTests
             after?.Invoke(app);
         });
 
-    private static long FromMemory(Served server) => server.Connections.Sum(c => ((RingConnection)c).Direct.FromMemory);
+    private static long FromMemory(Served server) => server.Connections.Sum(c => RingsOf(c).Direct.FromMemory);
 
     private static async Task<(string Head, byte[] Body)> Ask(Served server, string method = "GET")
     {

@@ -189,7 +189,7 @@ public class ConnectionTests
     {
         await using Pair pair = await Pair.Make();
         using var token = new CancellationTokenSource();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         const int Reads = 1000;
         long allocated = 0;
         Task reading = Task.Run(async () =>
@@ -231,7 +231,7 @@ public class ConnectionTests
             for (int piece = 1; piece <= Pieces; piece++)
             {
                 await pair.Client.Write($"{(char)('a' + piece)}{round:00}");
-                while (((RingConnection)pair.Server).BytesReceived < (round * Pieces + piece) * 3)
+                while (RingsOf(pair.Server).BytesReceived < (round * Pieces + piece) * 3)
                     Assert.True(got.Elapsed < Guard);
             }
 
@@ -354,17 +354,17 @@ public class ConnectionTests
     public async Task An_abort_without_a_reason_is_an_orderly_end_unless_there_was_a_reason_before(bool reason)
     {
         await using Pair pair = await Pair.Make();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         byte[] sent = Bytes(300_000); // more than the client's kernel takes before it reads: the rest is with the server's
         await pair.Output.WriteAsync(sent);
         await Until(() => connection.BytesSent == sent.Length, "The bytes are not sent");
         Assert.True(connection.Ring.TryPost(new OnRing(() => // where what they ask can only come after both
         {
             if (reason)
-                connection.Abort(new ConnectionAbortedException("for a reason"));
-            connection.Abort(null!);
+                pair.Server.Abort(new ConnectionAbortedException("for a reason"));
+            pair.Server.Abort(null!);
         })));
-        await ((IRingConnectionFeature)connection).Ended.WaitAsync(Guard);
+        await connection.Ended.WaitAsync(Guard);
         if (reason)
             await Assert.ThrowsAsync<SocketException>(async () => await pair.Client.Rest());
         else
@@ -384,7 +384,7 @@ public class ConnectionTests
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         await client.ConnectAsync(listener.LocalEndpoint);
         Socket accepted = await listener.AcceptSocketAsync();
-        var connection = new RingConnection(ring, Interop.Linux.dup((int)accepted.Handle), 1 << 20, 1 << 16, servesOnRing: true);
+        var connection = new RingConnection(ring, Interop.Linux.dup((int)accepted.Handle), 1 << 20, 1 << 16, servesOnRing: true, KestrelHost.OfCalls);
         accepted.Dispose();
         using var runs = new ManualResetEventSlim();
         using var posted = new ManualResetEventSlim();
@@ -627,7 +627,7 @@ public class ConnectionTests
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         RingThread ring = pool.CodeRing(0);
-        var connection = new RingConnection(ring, -1, 1 << 20, 1 << 16, servesOnRing: true);
+        var connection = new RingConnection(ring, -1, 1 << 20, 1 << 16, servesOnRing: true, KestrelHost.OfCalls);
         const int Rounds = 300_000, Batch = 1000;
         var inputs = new RingInput[Batch];
         using var barrier = new Barrier(2);
@@ -789,7 +789,7 @@ public class ConnectionTests
     public async Task Room_found_for_one_flush_does_not_end_the_next()
     {
         await using Pair pair = await Pair.Make(o => o.ResumeOnThreadPool = true);
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         byte[] sent = Bytes(16 << 20), memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // each more than the sockets hold
         RingThread ring = pair.Pool.CodeRings.Single();
         using var found = new ManualResetEventSlim();
@@ -841,7 +841,7 @@ public class ConnectionTests
     public async Task Memory_comes_back_once_the_ring_let_go_of_it(bool isHandedOver)
     {
         await using Pair pair = await Pair.Make();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         byte[] memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // more than the sockets hold
         var lent = new LentMemory();
         using var token = new CancellationTokenSource();
@@ -869,7 +869,7 @@ public class ConnectionTests
             goOn.Set();
         }
 
-        await ((IRingConnectionFeature)connection).Ended.WaitAsync(Guard);
+        await connection.Ended.WaitAsync(Guard);
         Assert.Equal(!isHandedOver, connection.BytesSent == 0);
     }
 
@@ -881,7 +881,7 @@ public class ConnectionTests
     public async Task What_is_handed_over_as_the_connection_is_cut_goes_back(bool isMemory)
     {
         await using Pair pair = await Pair.Make();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         string path = Path.Combine(AppContext.BaseDirectory, $"cut-{Guid.NewGuid():n}");
         File.WriteAllBytes(path, new byte[100_000]);
         Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path);
@@ -893,8 +893,8 @@ public class ConnectionTests
             if (site != RaceWindow.ChainHandedOver || Environment.CurrentManagedThreadId != writer)
                 return;
             RaceWindow.Hook = null;
-            connection.Abort();
-            Assert.True(((IRingConnectionFeature)connection).Ended.Wait(Guard));
+            pair.Server.Abort();
+            Assert.True(connection.Ended.Wait(Guard));
         };
         try
         {
@@ -947,7 +947,7 @@ public class ConnectionTests
         using (Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path))
         {
             var server = new Counts(pair.Output);
-            Assert.True(((RingConnection)pair.Server).Direct.TryWriteFile(server, file, 0, 100_000));
+            Assert.True(RingsOf(pair.Server).Direct.TryWriteFile(server, file, 0, 100_000));
             Assert.Equal(100_000, server.Counted);
         }
 
@@ -1135,7 +1135,7 @@ public class ConnectionTests
     public async Task The_memory_of_tls_grows_with_what_its_connection_carries()
     {
         await using Pair pair = await Pair.Make();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         MemoryPool<byte> pool = pair.Server.Features.Get<IMemoryPoolFeature>()!.MemoryPool;
         using (IMemoryOwner<byte> before = pool.Rent())
             Assert.Equal((4096, 4096), (before.Memory.Length, pool.MaxBufferSize)); // the server's own, as long as TLS is not there
@@ -1192,7 +1192,7 @@ public class ConnectionTests
     public async Task A_full_record_waits_on_the_ring_for_what_follows(int length, bool secured, bool waits)
     {
         await using Pair pair = await Pair.Make();
-        var connection = (RingConnection)pair.Server;
+        var connection = RingsOf(pair.Server);
         Assert.NotNull(pair.Server.Features.Get<IMemoryPoolFeature>()!.MemoryPool);
         if (secured)
             pair.Server.Features.Set<ITlsConnectionFeature>(new Secured());

@@ -49,6 +49,9 @@ internal sealed class Served : IAsyncDisposable
         At = IPEndPoint.Parse(app.Urls.Single().Split("//")[1]);
     }
 
+    /// <summary>What carries a connection of Kestrel's, whatever it is given as: the connection, or its feature.</summary>
+    public static RingConnection RingsOf(object connection) => ((KestrelConnection)connection).Connection;
+
     /// <summary>Every connection accepted so far.</summary>
     public IRingConnectionFeature[] Connections
     {

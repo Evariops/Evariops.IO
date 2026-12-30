@@ -26,13 +26,13 @@ internal enum RingWaiter : byte
 }
 
 /// <summary>
-/// One of Kestrel's connections, or one that a request makes (<c>RingDial</c>), on a code ring: for life, unless that ring has more than it can serve
+/// A connection of a server, Kestrel or another, or one that a request makes (<c>RingDial</c>), on a code ring: for life, unless that ring has more than it can serve
 /// while another sleeps (<see cref="MoveTo"/>). The ring receives into its buffers for as long as the reader
 /// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
 /// flushes when it is another (<see cref="RingOutput"/>).
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesBetweenRings
+internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStream, IMovesBetweenRings
 {
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
@@ -40,8 +40,8 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     private volatile RingThread _ring; // whoever sees another than before sees what was written before it (Leave for another ring)
     private readonly RingInput _input;
     private readonly RingOutput _output;
-    private readonly Asks _asks;
     private readonly RingListener? _listener; // null: this process made the connection
+    private readonly ConnectionHost _host;
     private readonly CancellationTokenSource _closed = new();
     private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: Kestrel, which waits for it, goes on from there
     private TaskCompletionSource? _endedForOthers;        // the same for the application (IRingConnectionFeature.Ended), once asked for
@@ -64,32 +64,25 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     // the ring for that receive, or the reader that has read what is in it
     private Block? _hasRoom;
 
-    private Exception? _reason;   // why the connection was cut, for Kestrel's reads
+    private Exception? _reason;   // why the connection was cut, for the server's reads
+    private Exception? _reset;    // that reason, when it is that the peer has left: it needs no reset
     private int _directions = 2;  // not over yet: the last to be closes the socket
     private int _receivingOver;   // of the two halves of that direction's end (EndReceiving)
 
     public RingConnection(RingListener listener, RingThread ring, int descriptor)
-        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing) => _listener = listener;
+        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing, listener.Host) => _listener = listener;
 
-    public RingConnection(RingThread ring, int descriptor, long maxReadBufferSize, long maxWriteBufferSize, bool servesOnRing)
+    public RingConnection(RingThread ring, int descriptor, long maxReadBufferSize, long maxWriteBufferSize, bool servesOnRing, ConnectionHost host)
     {
+        _host = host;
+        _endsOnReset = host.EndsOnReset;
+        Closed = _closed.Token;
         _ring = ring;
         Descriptor = descriptor;
         ServesOnRing = servesOnRing;
         _input = new RingInput(this, maxReadBufferSize);
         _output = new RingOutput(this, maxWriteBufferSize);
-        _asks = new Asks(this);
-        Made();
     }
-
-    /// <summary>For the server that the connection is of: it was just made.</summary>
-    partial void Made();
-
-    /// <summary>For the server too: its loop takes the connection.</summary>
-    partial void Taken();
-
-    /// <summary>The server's loop takes the connection.</summary>
-    internal void IsTaken() => Taken();
 
     public int Descriptor { get; }
 
@@ -98,7 +91,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// <summary>Its id on its ring (ring thread). Whoever needs it first takes the connection in: code of that ring may write to it before its start comes.</summary>
     public int Stream => _stream >= 0 ? _stream : _stream = _ring.AddStream(this);
 
-    /// <summary>Whether Kestrel's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
+    /// <summary>Whether the server's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
     public bool ServesOnRing { get; }
 
     private RingRequestContext? _requests;
@@ -114,7 +107,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
         _listener is not null && !(_requests is { } requests && requests.IsServing()) ? RingWaiter.Server
         : _ring.IsCurrent || SynchronizationContext.Current is RingRequestContext ? RingWaiter.Request : RingWaiter.LostRequest;
 
-    // ---- What Kestrel sees --------------------------------------------------------------------------------
+    // ---- What the server sees --------------------------------------------------------------------------------
 
     public PipeReader Input => _input;
 
@@ -132,6 +125,32 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// <summary>Why it was cut, or failed; null, it was not.</summary>
     internal Exception? Reason => Volatile.Read(ref _reason);
 
+    /// <summary>The bytes the socket took so far (any thread).</summary>
+    public long BytesSent => _output.Sent;
+
+    public CancellationToken Closed { get; }
+
+    private bool _endsOnReset;
+
+    /// <summary>Whether a peer that resets the connection is read as one that closes it. Said by the reader on any thread, and read as the reset comes: one that came first throws.</summary>
+    public bool EndsOnReset
+    {
+        get => Volatile.Read(ref _endsOnReset);
+        set => Volatile.Write(ref _endsOnReset, value);
+    }
+
+    /// <summary>What is received and sent are records of TLS: said by the server, once it knows.</summary>
+    internal bool HasRecords { get; set; }
+
+    private IPEndPoint? _remote;
+
+    public IPEndPoint? LocalAddress => ReadEndPoint(remote: false);
+
+    public IPEndPoint? RemoteAddress => _remote ??= ReadEndPoint(remote: true);
+
+    /// <summary>The address of every connection of its listener; null when each has its own.</summary>
+    internal EndPoint? SharedLocalAddress => _listener?.SharedLocalEndPoint;
+
     /// <summary>What its writer writes to, for who has a piece of a file to write there.</summary>
     public RingOutput Direct => _output;
 
@@ -140,15 +159,20 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// it still gets what the kernel took, then the end: Kestrel gives none, whatever the signature says, once the peer has
     /// finished sending. It may well be reading its response, which a reset would cut.
     /// </summary>
-    private void CutFor(ConnectionAbortedException? abortReason)
+    internal void CutFor(Exception? abortReason)
     {
         if (abortReason is not null) // Kestrel's answer to a connection cut for a reason has none either: that one stays
             Volatile.Write(ref _reason, abortReason);
         Ask(Asked.Cut);
     }
 
+    /// <summary>The same, for a reason of this library's.</summary>
+    internal void CutFor(string reason) => CutFor(_host.Cut(reason));
+
+    void IRingConnection.Abort(string reason) => CutFor(reason);
+
     /// <summary>The server is done with the connection: what it wrote is sent, then the socket closes.</summary>
-    private async ValueTask EndAsync()
+    public async ValueTask DisposeAsync()
     {
         _input.Complete();
         _output.Complete();
@@ -160,7 +184,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// The server has written its last: that is sent, then the end, and what the peer still sends can be read. It is to be, up to its end: a socket
     /// closed on bytes that nobody read resets the connection, and its peer may lose a response that it has not read yet. Or the connection is cut.
     /// </summary>
-    internal void EndSending()
+    public void EndSending()
     {
         Volatile.Write(ref _stillReceives, true);
         _output.Complete();
@@ -181,63 +205,60 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
         Arrive = 128,
     }
 
-    /// <summary>One item for whatever is asked: posted by the first who asks, it does all that was asked when it runs.</summary>
-    private sealed class Asks(RingConnection connection) : RingWorkItem
+    private int _asked;
+
+    /// <summary>The connection is itself the item for whatever is asked of it: posted by the first who asks, it does all that was asked when it runs.</summary>
+    public override void Execute()
     {
-        public int What;
-
-        public override void Execute()
+        var asked = (Asked)Interlocked.Exchange(ref _asked, 0);
+        if (!_ring.IsCurrent)
         {
-            var asked = (Asked)Interlocked.Exchange(ref What, 0);
-            if (!connection._ring.IsCurrent)
-            {
-                connection.Ask(asked); // it lives on another ring since this was posted
-                return;
-            }
-
-            if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
-                connection.Start();
-            if ((asked & Asked.Start) != 0)
-                connection.Start();
-            if ((asked & Asked.Cut) != 0)
-                connection.Cut();
-            if ((asked & Asked.Send) != 0)
-                connection._output.SendWithBatch();
-            if ((asked & Asked.Room) != 0)
-                connection.AwaitRoom(onRing: true);
-            if ((asked & Asked.Receive) != 0)
-                connection.Receive();
-            if ((asked & Asked.Leave) != 0)
-                connection.Leave();
-            else if ((asked & Asked.Move) != 0) // after all else, which may keep it here
-                connection.Move();
+            Ask(asked); // it lives on another ring since this was posted
+            return;
         }
+
+        if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
+            Start();
+        if ((asked & Asked.Start) != 0)
+            Start();
+        if ((asked & Asked.Cut) != 0)
+            Cut();
+        if ((asked & Asked.Send) != 0)
+            _output.SendWithBatch();
+        if ((asked & Asked.Room) != 0)
+            AwaitRoom(onRing: true);
+        if ((asked & Asked.Receive) != 0)
+            Receive();
+        if ((asked & Asked.Leave) != 0)
+            Leave();
+        else if ((asked & Asked.Move) != 0) // after all else, which may keep it here
+            Move();
     }
 
     private void Ask(Asked what, bool wake = true)
     {
-        if (Interlocked.Or(ref _asks.What, (int)what) != 0)
+        if (Interlocked.Or(ref _asked, (int)what) != 0)
             return;
-        if (wake ? _ring.TryPost(_asks) : _ring.TryPostWithoutWaking(_asks))
+        if (wake ? _ring.TryPost(this) : _ring.TryPostWithoutWaking(this))
             return;
         // The ring stopped, and told the connections it knew. This one may have been on its way to it, whoever asks
-        if (((Asked)Volatile.Read(ref _asks.What) & (Asked.Start | Asked.Arrive)) != 0)
+        if (((Asked)Volatile.Read(ref _asked) & (Asked.Start | Asked.Arrive)) != 0)
             Abandoned();
     }
 
     /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it or the ring it left, whose alone it is still.</summary>
     private void Abandoned()
     {
-        _reason = new ConnectionAbortedException("The pool of rings was disposed.");
+        _reason = _host.Cut(PoolDisposed);
         _cut = true;
         EndReceiving(null);
         _output.Cut();
     }
 
     /// <summary>Any thread: nobody will serve the connection. Its peer sees a reset.</summary>
-    public void Refuse()
+    public void TurnAway()
     {
-        Abort(new ConnectionAbortedException("The server stopped listening."));
+        CutFor("The server stopped listening.");
         _ = DisposeAsync();
     }
 
@@ -306,10 +327,10 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
             requests.Ring = to;
         _listener!.Moved(from, to);
         // Said before the other ring is named: what others ask of it from then on comes after, or with it
-        bool asked = Interlocked.Or(ref _asks.What, (int)Asked.Arrive) != 0;
+        bool asked = Interlocked.Or(ref _asked, (int)Asked.Arrive) != 0;
         Volatile.Write(ref _moveTo, null);
         _ring = to;
-        if (!asked && !to.TryPost(_asks)) // otherwise it is on its way already, to this ring, which sends it on
+        if (!asked && !to.TryPost(this)) // otherwise it is on its way already, to this ring, which sends it on
             Abandoned();
     }
 
@@ -517,7 +538,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
         }
 
         var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-        EndReceiving(errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure);
+        EndReceiving(errno is ECONNRESET or EPIPE ? _host.Reset(failure) : failure);
     }
 
     /// <summary>
@@ -556,7 +577,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
         }
         catch (AggregateException e)
         {
-            _listener?.Host.CallbackFailed(e); // the application's own affair: the connection still ends
+            _host.CallbackFailed(e); // the application's own affair: the connection still ends
         }
 
         ReceivingOver();
@@ -594,9 +615,11 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// <summary>The sender: the socket refused the bytes.</summary>
     public void SendFailed(int errno)
     {
-        var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
+        Exception failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
         bool hasLeft = errno is ECONNRESET or EPIPE;
-        Interlocked.CompareExchange(ref _reason, hasLeft ? new ConnectionResetException("The peer reset the connection.", failure) : failure, null);
+        if (hasLeft)
+            _reset = failure = _host.Reset(failure);
+        Interlocked.CompareExchange(ref _reason, failure, null);
         if (!hasLeft)
             Ask(Asked.Cut); // a file became shorter, for one: the peer waits for what will not come, and may never say a word. The receive that waits for one would keep the socket open
     }
@@ -609,7 +632,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     /// </summary>
     public void SendingOver()
     {
-        if (Volatile.Read(ref _reason) is not (null or ConnectionResetException))
+        if (Volatile.Read(ref _reason) is { } reason && reason != _reset)
         {
             ResetAtClose(); // aborted, or a file became shorter: what the peer got is not the whole of it, and it must see that
         }
@@ -652,7 +675,7 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
 
     // ---- The end ------------------------------------------------------------------------------------------
 
-    /// <summary>Ring thread: ends both directions now, with a reset if there is a reason (<see cref="Abort(ConnectionAbortedException)"/>).</summary>
+    /// <summary>Ring thread: ends both directions now, with a reset if there is a reason (<see cref="CutFor(Exception)"/>).</summary>
     private void Cut()
     {
         if (_cut || !TryHold())
@@ -696,19 +719,41 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
 
     void IRingStream.RingStopping()
     {
-        Interlocked.CompareExchange(ref _reason, new ConnectionAbortedException("The pool of rings was disposed."), null);
+        Interlocked.CompareExchange(ref _reason, _host.Cut(PoolDisposed), null);
         Cut();
     }
 
-    /// <summary>For the server that the connection is of: its descriptor is about to be closed.</summary>
-    partial void Closing();
+    private const string PoolDisposed = "The pool of rings was disposed.";
+
+    private sealed class Nothing : IDisposable
+    {
+        public void Dispose()
+        {
+        }
+    }
+
+    private static readonly Nothing s_isClosed = new();
+    private IDisposable? _closesToo; // what goes with the socket; s_isClosed once that is closed
+
+    /// <summary>Any thread, once: what is to be closed with the socket. False when the socket is closed, or about to be.</summary>
+    internal bool TryCloseWith(IDisposable other) => Interlocked.CompareExchange(ref _closesToo, other, null) is null;
+
+    /// <summary>A descriptor of the caller's own, over the same socket.</summary>
+    internal int Duplicate()
+    {
+        ObjectDisposedException.ThrowIf(!TryHold(), this);
+        int descriptor = dup(Descriptor);
+        int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+        DirectionOver();
+        return descriptor >= 0 ? descriptor : throw new IOException(ErrorMessage(errno), StatusFromErrno(errno));
+    }
 
     /// <summary>Any thread: one of the two directions is over. The last closes the socket, which nothing names any more.</summary>
     private void DirectionOver()
     {
         if (Interlocked.Decrement(ref _directions) != 0)
             return;
-        Closing();
+        Interlocked.Exchange(ref _closesToo, s_isClosed)?.Dispose();
         _ = close(Descriptor);
         _listener?.Left(_ring);
         if (_ring.IsCurrent)
@@ -728,6 +773,14 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
         _ended.TrySetResult();
         Volatile.Read(ref _endedForOthers)?.TrySetResult(); // read after the end: one made meanwhile sees it (EndedForOthers)
     }
+
+    /// <summary>The end as the server waits for it (<see cref="DisposeAsync"/>): who waits for it goes on where the connection ended.</summary>
+    internal Task EndedForServer => _ended.Task;
+
+    /// <summary>
+    /// The end as others wait for it: they go on on the thread pool. Once it ended, nothing waits that would go on on the ring: no task need be made.
+    /// </summary>
+    internal Task Ended => Volatile.Read(ref _endedForOthers)?.Task ?? (_ended.Task.IsCompleted ? Task.CompletedTask : EndedForOthers());
 
     /// <summary>Any thread: what <c>IRingConnectionFeature.Ended</c> gives while the connection lives, made the first time it is asked for.</summary>
     private Task EndedForOthers()

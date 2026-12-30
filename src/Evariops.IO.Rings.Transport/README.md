@@ -1,9 +1,9 @@
 # Evariops.IO.Rings.Transport
 
 Connections of TCP, the files that they send, and datagrams of UDP on io_uring, for a server of one's own: accepted, received and sent by the rings of
-[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md), the connections given as pipes. These are those of
-[Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md), made of the same files, without
-Kestrel nor ASP.NET Core.
+[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md), the connections given as pipes.
+[Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md) gives the same ones to Kestrel; here
+there is neither Kestrel nor ASP.NET Core.
 
 > **Status: preview.** The API can still change before 1.0.
 

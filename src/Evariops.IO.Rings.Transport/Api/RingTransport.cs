@@ -39,7 +39,7 @@ public sealed class RingTransport
         Socket socket = RingListener.Bind(address, _options, joins: false);
         try
         {
-            return new RingListener(_loads, socket, _options, new ListenerHost(_options.Failed));
+            return new RingListener(_loads, socket, _options, new ConnectionHost(_options.Failed));
         }
         catch
         {
@@ -56,7 +56,7 @@ public sealed class RingTransport
     {
         ArgumentNullException.ThrowIfNull(address);
         ArgumentNullException.ThrowIfNull(receiver);
-        return new RingDatagramEndpoint(_loads.Pool, address, receiver, new ListenerHost(_options.Failed));
+        return new RingDatagramEndpoint(_loads.Pool, address, receiver, new ConnectionHost(_options.Failed));
     }
 }
 
