@@ -562,7 +562,8 @@ mutex. A name that changes makes the ring wait itself, in short turns: slower, n
 - **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
   `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with one processor, few threads and
   no io_uring.
-- **An older C library**: a test lists the functions called, all of them in glibc 2.28 (RHEL 8), and fails for one more.
+- **An older C library**: a test asks the C library in which version each function that is called came, and fails for one
+  that glibc 2.28 (RHEL 8) does not have.
 - **The packages**: CI installs them in an application (`tests/Package`), compiled ahead of time and run.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.

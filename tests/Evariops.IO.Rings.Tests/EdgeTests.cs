@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Evariops.IO.Rings.Tests;
 
@@ -1198,22 +1199,33 @@ public sealed class EdgeTests : IAsyncLifetime
             Assert.False(RingEngine.SupportsLinuxArchitecture(other), other.ToString());
     }
 
-    // One that came later is found missing on RHEL 8, when it is first called: gettid (2.30) is a system call for that reason
-    [Fact]
-    public void Every_function_of_the_C_library_is_in_glibc_2_28()
+    // One that came later is found missing on RHEL 8, when it is first called: gettid (2.30) is a system call for that reason.
+    // The C library here knows in which of its versions each function came
+    [LinuxFact]
+    public unsafe void Every_function_of_the_C_library_is_in_glibc_2_28()
     {
-        string[] there =
-        [
-            "accept4", "clock_gettime", "close", "dup", "eventfd", "fallocate", "fcntl", "fdatasync", "fstatfs", "fsync", "getpeername", "getpriority",
-            "getrlimit", "getsockname", "getsockopt", "lseek", "madvise", "mmap", "munmap", "open", "poll", "posix_fadvise", "pread", "preadv", "preadv2",
-            "pwrite", "pwritev2", "read", "sched_getcpu", "sched_yield", "send", "sendfile", "sendmsg", "setpriority", "setsockopt", "shutdown", "socket",
-            "statx", "syscall", "write",
-        ];
-        IEnumerable<string> called = typeof(RingPool).Assembly.GetTypes()
+        if (!NativeLibrary.TryLoad("libc.so.6", out nint libc) || !NativeLibrary.TryGetExport(libc, "dlvsym", out nint dlvsym))
+            return; // not glibc, or one from before 2.34, which has dlvsym in another library
+
+        string[] until = ["2.2.5", "2.2.6", "2.3", "2.3.2", "2.3.3", "2.3.4", .. Enumerable.Range(4, 25).Select(minor => $"2.{minor}")];
+        string[] since = [.. Enumerable.Range(29, 71).Select(minor => $"2.{minor}")];
+        bool Has(string function, string version)
+        {
+            fixed (byte* name = Encoding.UTF8.GetBytes(function + '\0'), node = Encoding.UTF8.GetBytes($"GLIBC_{version}\0"))
+                return ((delegate* unmanaged<nint, byte*, byte*, nint>)dlvsym)(libc, name, node) != 0;
+        }
+
+        // Since 2.34 the C library also has what was in libpthread, libdl and librt, under the old versions too: 2.28 does not
+        bool TooRecent(string function) => !until.Any(v => Has(function, v)) || since.Any(v => Has(function, v));
+        Assert.True(TooRecent("gettid") && TooRecent("pthread_create") && !TooRecent("statx"), "the versions of the C library are not read");
+
+        string[] called = [.. typeof(RingPool).Assembly.GetTypes()
             .SelectMany(t => t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
             .Select(m => m.GetCustomAttribute<DllImportAttribute>()).OfType<DllImportAttribute>()
-            .Where(i => i.Value == "libc").Select(i => i.EntryPoint!).Distinct();
-        Assert.Equal(there, called.Order(StringComparer.Ordinal));
+            .Where(i => i.Value == "libc").Select(i => i.EntryPoint!).Distinct()];
+        Assert.Contains("statx", called);
+        string[] recent = [.. called.Where(TooRecent)];
+        Assert.True(recent.Length == 0, $"not in the C library of RHEL 8 (glibc 2.28): {string.Join(", ", recent)}. Use the system call, as for gettid");
     }
 
     // The high-priority queue of the thread pool is reached by reflection: renamed by a runtime, the library would fall
