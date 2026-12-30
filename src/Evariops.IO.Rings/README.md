@@ -92,6 +92,8 @@ It is not for you if:
 - Linux 6.1 or later, on x64 (arm64 runs the test suite in CI, and has not been measured); 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.
+- macOS 14.4 or later, on Apple silicon, to develop and test on a Mac: the system has no I/O ring, so the same API runs on
+  worker threads. Expect the throughput of .NET's own file I/O there, for more CPU under load.
 
 ## Four rules
 

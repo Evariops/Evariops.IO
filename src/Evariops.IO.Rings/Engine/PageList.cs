@@ -13,21 +13,21 @@ internal sealed class PageList
     private MemoryHandle[] _pins = [];
     private int _pinned;
 
-    /// <summary>Entries in the segment list: one per page on Windows, one per run of contiguous pages on Linux.</summary>
+    /// <summary>Entries in the segment list: one per page on Windows, one per run of contiguous pages elsewhere.</summary>
     public int Count { get; private set; }
 
     /// <summary>The address of the segment list (allocated on the pinned heap: it never moves).</summary>
     public nint Address { get; private set; }
 
     /// <summary>
-    /// Pins each 4 KiB page and lists them: one address per page on Windows (FILE_SEGMENT_ELEMENT[]); on Linux one
+    /// Pins each 4 KiB page and lists them: one address per page on Windows (FILE_SEGMENT_ELEMENT[]); elsewhere one
     /// iovec per run of pages that follow each other in memory (pages of one RingMemory block are one iovec, which
     /// also keeps the request under the device's segment limit).
     /// </summary>
     public void Set(ReadOnlySpan<Memory<byte>> pages)
     {
-        bool linux = OperatingSystem.IsLinux();
-        int stride = linux ? 2 : 1;
+        bool vectors = !OperatingSystem.IsWindows();
+        int stride = vectors ? 2 : 1;
         if (_segments.Length < pages.Length * stride)
         {
             int capacity = Math.Max(16, (int)BitOperations.RoundUpToPowerOf2((uint)pages.Length));
@@ -47,7 +47,7 @@ internal sealed class PageList
             if ((RawMemory.Address(ref pin) & 4095) != 0)
                 ThrowBadPage(i);
             ulong address = (ulong)RawMemory.Address(ref pin);
-            if (!linux)
+            if (!vectors)
             {
                 segments[count++] = address;
             }
@@ -63,7 +63,7 @@ internal sealed class PageList
             }
         }
 
-        if (linux && count > MaxSegments)
+        if (vectors && count > MaxSegments)
             ThrowTooManySegments(count);
         Count = count;
         Address = RawMemory.AddressOfPinned(segments);
@@ -75,7 +75,7 @@ internal sealed class PageList
     /// </summary>
     public int Skip(int bytes)
     {
-        if (!OperatingSystem.IsLinux())
+        if (OperatingSystem.IsWindows())
         {
             int pages = bytes / 4096;
             Count -= pages;
@@ -120,11 +120,11 @@ internal sealed class PageList
     /// <summary>Pages of segment list kept between operations (1 MiB of pages).</summary>
     private const int KeptPages = 256;
 
-    /// <summary>Runs of contiguous pages in one operation (UIO_MAXIOV): the kernel refuses more with a bare EINVAL.</summary>
+    /// <summary>Runs of contiguous pages in one operation (UIO_MAXIOV on Linux, IOV_MAX on macOS): the kernel refuses more with a bare EINVAL.</summary>
     private const int MaxSegments = 1024;
 
     private static void ThrowTooManySegments(int count) =>
-        throw new ArgumentException($"The pages make {count:N0} separate runs of memory: one operation carries at most {MaxSegments:N0} on Linux. Take them from fewer blocks of RingMemory, or issue several operations.", "pages");
+        throw new ArgumentException($"The pages make {count:N0} separate runs of memory: one operation carries at most {MaxSegments:N0} here. Take them from fewer blocks of RingMemory, or issue several operations.", "pages");
 
     private static void ThrowBadPage(int index) =>
         throw new ArgumentException($"Page {index} must be exactly 4096 bytes and 4 KiB-aligned (use RingMemory).");

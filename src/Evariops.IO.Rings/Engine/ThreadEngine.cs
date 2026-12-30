@@ -1,12 +1,12 @@
 using System.Numerics;
-using static Evariops.IO.Rings.Interop.Linux;
+using static Evariops.IO.Rings.Interop.Posix;
 
 namespace Evariops.IO.Rings;
 
 /// <summary>
-/// Linux without io_uring (RHEL and container defaults, an old kernel, RLIMIT_MEMLOCK, EVARIOPS_IO_RINGS_DISABLEIOURING=1): the
-/// same ring interface over blocking system calls (pread, pwritev2, fdatasync...) run by a set of worker threads
-/// shared by every ring. Everything above the engine (adaptive resumption, admission, scans, writers) is unchanged;
+/// Linux without io_uring (RHEL and container defaults, an old kernel, RLIMIT_MEMLOCK, EVARIOPS_IO_RINGS_DISABLEIOURING=1), and
+/// macOS, whose kernel has no I/O ring: the same ring interface over blocking system calls (pread, pwritev2, fdatasync...:
+/// <see cref="Interop.Posix"/>) run by a set of worker threads shared by every ring. Everything above the engine (adaptive resumption, admission, scans, writers) is unchanged;
 /// only the kernel path differs, so throughput is bounded by the workers as it is for .NET's own file I/O.
 /// </summary>
 internal sealed partial class ThreadEngine : RingEngine
@@ -47,7 +47,11 @@ internal sealed partial class ThreadEngine : RingEngine
     /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="RingEngine.ReleaseWake"/>).</summary>
     private unsafe ref int SignalWord => ref *(int*)_signal;
 
-    public override string Description => $"threads (io_uring unavailable: {_reason})";
+    public override string Description => Describe(_reason);
+
+    /// <summary>What <see cref="RingPool.Backend"/> says of rings on worker threads.</summary>
+    internal static string Describe(string reason) =>
+        OperatingSystem.IsMacOS() ? $"threads ({reason})" : $"threads (io_uring unavailable: {reason})";
 
     /// <summary>Worker threads of this process, started and not ended (tests).</summary>
     internal static int WorkerThreads => Workers.Threads;
@@ -77,7 +81,7 @@ internal sealed partial class ThreadEngine : RingEngine
             OpKind.Write => (Kind.Write, MemoryOf(op), op.Length),
             OpKind.ReadScatter => (Kind.ReadV, op.Address, op.Segments),
             OpKind.WriteGather => (Kind.WriteV, op.Address, op.Segments),
-            _ => ((FlushMode)op.FlushMode == FlushMode.Full ? Kind.FSync : Kind.FDataSync, 0, 0),
+            _ => ((FlushMode)op.FlushMode == FlushMode.Full ? Kind.FlushAll : Kind.Flush, 0, 0),
         };
         w.Fd = (int)file;
         w.Offset = op.Offset;

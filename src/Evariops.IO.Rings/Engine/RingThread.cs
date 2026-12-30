@@ -377,7 +377,7 @@ internal sealed partial class RingThread
         _engine.FreeSlab();
     }
 
-    /// <summary>Whether the ring runs on the fallback engine (Linux, worker threads).</summary>
+    /// <summary>Whether the ring runs on worker threads (Linux without io_uring, macOS).</summary>
     internal bool OnThreads => _engine is ThreadEngine;
 
     /// <summary>Room in the ring's queues of waiting operations (tests).</summary>
@@ -397,18 +397,20 @@ internal sealed partial class RingThread
 
     public Task Exited => _exited.Task;
 
-    /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included). Linux: nanoseconds of CPU time.</summary>
+    /// <summary>Cycles consumed by the ring thread so far (kernel time on its behalf included). Linux, macOS: nanoseconds of CPU time.</summary>
     public ulong CycleTime
     {
         get
         {
             if (OperatingSystem.IsLinux())
                 return _tid != 0 ? (ulong)Linux.ClockNanoseconds(Linux.ThreadCpuClock(_tid)) : 0;
+            if (OperatingSystem.IsMacOS())
+                return Volatile.Read(ref _tid) is not 0 and int thread ? (ulong)MacOS.CpuNanoseconds(thread) : 0;
             return _threadHandle != 0 && QueryThreadCycleTime(_threadHandle, out ulong cycles) != 0 ? cycles : 0;
         }
     }
 
-    /// <summary>Linux: the ring thread's id, once it started (0 before; the benchmark reads its counters in /proc).</summary>
+    /// <summary>Linux: the ring thread's id, once it started (0 before; the benchmark reads its counters in /proc). macOS: its Mach port.</summary>
     internal int ThreadId => Volatile.Read(ref _tid);
 
     /// <summary>

@@ -356,7 +356,7 @@ public sealed class RingFileTests : IAsyncLifetime
     }
 
     // A gather written in part goes on with its rest: whole pages on Windows, where a page written in part is written again,
-    // and any byte on Linux, where an entry is a run of memory.
+    // and any byte elsewhere, where an entry is a run of memory.
     [Fact]
     public void A_list_of_pages_goes_on_after_those_that_are_written()
     {
@@ -364,17 +364,17 @@ public sealed class RingFileTests : IAsyncLifetime
         var list = new PageList();
         list.Set(Enumerable.Range(0, 4).Select(i => memory.Memory.Slice(i * 2 * 4096, 4096)).ToArray());
         nint whole = list.Address;
-        int entry = OperatingSystem.IsLinux() ? 16 : 8;
+        int entry = OperatingSystem.IsWindows() ? 8 : 16;
         Assert.Equal(2 * 4096, list.Skip(2 * 4096));
         Assert.Equal((2, whole + 2 * entry), (list.Count, list.Address));
-        Assert.Equal(OperatingSystem.IsLinux() ? 4096 + 512 : 4096, list.Skip(4096 + 512));
+        Assert.Equal(OperatingSystem.IsWindows() ? 4096 : 4096 + 512, list.Skip(4096 + 512));
         Assert.Equal((1, whole + 3 * entry), (list.Count, list.Address));
         list.Unpin();
     }
 
     // One call to the kernel writes 2 GiB less 4 KiB at most, or what is left of the file system: the count came back to a
     // caller that seldom looks at it, and the rest was lost. (/dev/null reads nothing of the memory: no page of it exists.)
-    [LinuxTheory]
+    [UnixTheory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task A_write_the_system_cuts_short_is_carried_to_its_end(bool onRing)
@@ -389,7 +389,7 @@ public sealed class RingFileTests : IAsyncLifetime
 
     // A pipe, a console, NUL on Windows: no length to ask for. Asked by the first write, for the writers that extend and cut
     // files, its refusal failed every write, and kept the file's handle and the caller's memory for good.
-    [LinuxFact]
+    [UnixFact]
     public async Task A_file_that_has_no_length_is_written_like_another()
     {
         string path = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -429,7 +429,7 @@ public sealed class RingFileTests : IAsyncLifetime
         static extern int mkfifo([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, uint mode);
     }
 
-    [LinuxFact]
+    [UnixFact]
     public void The_rest_of_a_gather_write_starts_where_the_system_stopped()
     {
         using RingMemory memory = RingMemory.Allocate(16 * 4096);
@@ -451,7 +451,7 @@ public sealed class RingFileTests : IAsyncLifetime
     }
 
     // The kernel takes 1,024 runs of memory in one operation, and refused more with an EINVAL that named nothing.
-    [LinuxFact]
+    [UnixFact]
     public async Task Too_many_separate_pages_for_one_operation_are_refused_with_the_reason()
     {
         using RingFile file = Open(NewContentFile(8 * 4096));

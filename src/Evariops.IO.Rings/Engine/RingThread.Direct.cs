@@ -15,9 +15,12 @@ internal sealed partial class RingThread
 {
     private bool TryDirect(IoOp op)
     {
-        bool linux = OperatingSystem.IsLinux();
-        if (op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (linux && op.Kind == OpKind.Flush))
+        bool windows = OperatingSystem.IsWindows();
+        if (op.Target is not null || op.CancellationToken.CanBeCanceled || !(op.Kind is OpKind.Read or OpKind.Write || (!windows && op.Kind == OpKind.Flush))
             || Volatile.Read(ref _shared.UnconsumedDirect) != 0 || !InboxEmpty)
+            return false;
+        // Making anything durable on macOS flushes the whole drive (Posix.Write, Posix.Flush), milliseconds every time: never on the ring
+        if (OperatingSystem.IsMacOS() && (op.WriteThrough || op.Kind == OpKind.Flush))
             return false;
         // Several sockets live here (RingThread.Streams): what one of them wrote would wait for the device with the ring
         if (_streamCount > 1)
@@ -119,9 +122,9 @@ internal sealed partial class RingThread
 
     private static (int Status, int Bytes) Call(OpKind kind, nint handle, nint memory, long offset, int length, bool writeThrough, int flushMode)
     {
-        (int status, int bytes) = OperatingSystem.IsLinux()
-            ? DirectLinux(kind, (int)handle, memory, offset, length, writeThrough, flushMode)
-            : DirectWindows(kind, handle, memory, offset, length);
+        (int status, int bytes) = OperatingSystem.IsWindows()
+            ? DirectWindows(kind, handle, memory, offset, length)
+            : DirectPosix(kind, (int)handle, memory, offset, length, writeThrough, flushMode);
         return (ReadAtEndIsZero(status, kind), bytes);
     }
 
@@ -139,36 +142,33 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// pread / pwritev2 (RWF_DSYNC for a write-through write: the Linux FUA) / fsync or fdatasync
-    /// (a flush: io_uring would hand it to a worker thread) on a descriptor of the file.
+    /// (a flush: io_uring would hand it to a worker thread) on a descriptor of the file; their counterparts on macOS
+    /// (<see cref="Posix"/>).
     /// </summary>
-    private static (int Status, int Bytes) DirectLinux(OpKind kind, int fd, nint memory, long offset, int length, bool writeThrough, int flushMode)
+    private static (int Status, int Bytes) DirectPosix(OpKind kind, int fd, nint memory, long offset, int length, bool writeThrough, int flushMode)
     {
         nint result;
         if (kind == OpKind.Write)
         {
-            result = Linux.PWriteOne(fd, memory, (nuint)length, offset, writeThrough ? (int)Linux.RWF_DSYNC : 0);
+            result = Posix.Write(fd, memory, (nuint)length, offset, writeThrough);
         }
         else if (kind == OpKind.Flush)
         {
-            result = (FlushMode)flushMode switch
-            {
-                FlushMode.Full => Linux.fsync(fd),
-                _ => Linux.fdatasync(fd),
-            };
+            result = Posix.Flush(fd, everything: (FlushMode)flushMode == FlushMode.Full);
             if (result >= 0)
                 return (0, 0);
         }
         else
         {
-            result = Linux.pread(fd, memory, (nuint)length, offset);
+            result = Posix.Read(fd, memory, (nuint)length, offset);
         }
 
         if (result < 0)
         {
             int errno = Marshal.GetLastPInvokeError();
-            return errno == Linux.EINTR
-                ? DirectLinux(kind, fd, memory, offset, length, writeThrough, flushMode) // a signal, before anything was done
-                : (Linux.StatusFromErrno(errno), 0);
+            return errno == Posix.EINTR
+                ? DirectPosix(kind, fd, memory, offset, length, writeThrough, flushMode) // a signal, before anything was done
+                : (Posix.StatusFromErrno(errno), 0);
         }
 
         return (0, (int)result); // 0 bytes at the end of the file: a success, as on the I/O ring (ReadAtEndIsZero)
