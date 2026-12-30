@@ -120,7 +120,8 @@ public sealed class MaxPerformanceTests : IAsyncLifetime
         }
 
         double looked = Looked(pool) * 1e3 / System.Diagnostics.Stopwatch.Frequency, ran = pool.Rings[0].CycleTime / 1e6;
-        Assert.True(looked <= ran, $"it looked for {looked:F1} ms, and ran for {ran:F1} ms");
+        // An interruption shorter than those it takes off is counted (up to 13 % more than it ran, on a shared runner). With them all, it was 12 times as much
+        Assert.True(looked <= 2 * ran, $"it looked for {looked:F1} ms, and ran for {ran:F1} ms");
     }
 
     // Marked as awake while it looks, it is not woken by who posts to it: it has to see what comes by itself, whatever it is
