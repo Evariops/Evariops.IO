@@ -595,7 +595,10 @@ internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesB
     public void SendFailed(int errno)
     {
         var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-        Interlocked.CompareExchange(ref _reason, errno is ECONNRESET or EPIPE ? new ConnectionResetException("The peer reset the connection.", failure) : failure, null);
+        bool hasLeft = errno is ECONNRESET or EPIPE;
+        Interlocked.CompareExchange(ref _reason, hasLeft ? new ConnectionResetException("The peer reset the connection.", failure) : failure, null);
+        if (!hasLeft)
+            Ask(Asked.Cut); // a file became shorter, for one: the peer waits for what will not come, and may never say a word. The receive that waits for one would keep the socket open
     }
 
     /// <summary>

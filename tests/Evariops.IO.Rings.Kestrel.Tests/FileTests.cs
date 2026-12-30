@@ -186,13 +186,13 @@ public sealed class FileTests : IDisposable
         if (Cached(view, 0, Size) != 0)
             return; // a file system that forgets nothing
 
-        using Source source = Source.TryOpen(path, null, out _)!;
+        using RingFileSource source = RingFileSource.TryOpen(path)!;
         source.ReadAhead(0, Count); // nothing was missing yet
         await Task.Delay(50);
         Assert.Equal(0, Cached(view, 0, Size));
         source.StartReadingAhead(65_536, Count);
-        await Wire.Until(() => Cached(view, 65_536, Source.Ahead) == Source.Ahead, "Nothing was read ahead");
-        for (int left = Count; left >= Source.Ahead; left -= 65_536)
+        await Wire.Until(() => Cached(view, 65_536, RingFileSource.Ahead) == RingFileSource.Ahead, "Nothing was read ahead");
+        for (int left = Count; left >= RingFileSource.Ahead; left -= 65_536)
             source.ReadAhead(65_536 + Count - left, left);
         await Wire.Until(() => Cached(view, 65_536, Count) == Count, "The end is asked for too late, or never"); // a MiB before it is needed
         Assert.Equal(0, Cached(view, 65_536 + Count, Size - Count - 65_536));

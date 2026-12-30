@@ -1,6 +1,6 @@
 # Evariops.IO.Rings.Transport
 
-Connections of TCP and datagrams of UDP on io_uring, for a server of one's own: accepted, received and sent by the rings of
+Connections of TCP, the files that they send, and datagrams of UDP on io_uring, for a server of one's own: accepted, received and sent by the rings of
 [Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md), the connections given as pipes. These are those of
 [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md), made of the same files, without
 Kestrel nor ASP.NET Core.
@@ -38,6 +38,28 @@ static async Task Echo(IRingConnection connection)
   connection would be reset, and the client could lose the response.
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
+
+## Files
+
+```csharp
+static async Task Send(IRingConnection connection, string path)
+{
+    using RingFileSource? file = RingFileSource.TryOpen(path);
+    long length = file?.Length ?? 0;
+    for (long at = 0; at < length;)
+    {
+        at += await file!.WriteAsync(connection, at, length - at); // a piece of it, after what was written before
+        if ((await connection.Output.FlushAsync()).IsCompleted)
+            return; // the client is gone
+    }
+}
+```
+
+- **Nobody waits for a disk on a ring.** What the system has in its cache is taken at once, and a ring reads the rest while its thread serves the others.
+- **A piece of 48 KiB or more that is cached leaves from there**, by `sendfile`: nobody reads it, and nobody copies it. A client that takes its time holds none of the server's memory.
+- **`WriteAsync` is for bytes that leave as they are in the file.** A server that encrypts them, or cuts them in frames, reads them (`ReadAsync`) and writes what it made of them.
+- **`TryRead` never waits**: it says -1 when a disk would have to be waited for, for a server that has something else to do then.
+- **Replace files by renaming another.** One that is written to while it is sent arrives as a mix of both contents, and one that becomes shorter has its client's connection reset.
 
 ## Datagrams
 
