@@ -1,0 +1,42 @@
+name: Draft release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # from another branch, it only says what it would draft
+    inputs:
+      version:
+        description: 'Version of the draft (0.2.0 for instance); empty, the merged pull requests decide'
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  draft:
+    name: Update the draft
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write # the draft
+      pull-requests: read # its notes
+    steps:
+      # The first release is 0.1.0: from 0.0.0, a fix alone would make it 0.0.1
+      - name: Resolve the version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+          if [[ -z "$VERSION" && "$released" != *rings/v* ]]; then
+            VERSION=0.1.0
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        with:
+          version: ${{ steps.version.outputs.version }}
+          dry-run: ${{ github.ref != 'refs/heads/main' }}

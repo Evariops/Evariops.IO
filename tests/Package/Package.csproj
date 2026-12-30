@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- What an application gets: the packages of artifacts/package, installed, compiled ahead of time and run (tools/ci/pack.sh).
+       Not in the solution, which has no package. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+    <RestoreAdditionalProjectSources>$(MSBuildThisFileDirectory)../../artifacts/package</RestoreAdditionalProjectSources>
+    <DefineConstants Condition="'$(Blocks)' == 'true'">$(DefineConstants);BLOCKS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Evariops.IO.Rings.Kestrel" Version="[$(LibraryVersion)]" />
+    <AssemblyAttribute Include="System.Runtime.Versioning.SupportedOSPlatformAttribute">
+      <_Parameter1>linux</_Parameter1>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+</Project>
