@@ -83,9 +83,9 @@ public sealed class TransportTests
         const string Wait = "whoever waits, before it says so by an exchange; then whoever ends that wait", Setting = "the application, before it listens";
         IEnumerable<string> found = TornFields.In(typeof(RingTransport).Assembly,
             ("RingInput._awaiter", Wait), ("RingInput._registration", Wait), ("RingOutput._awaiter", Wait), ("RingOutput._registration", Wait),
-            ("RingListener._awaiter", Wait), ("RingDatagrams.Path", "whoever sends them until they are posted, then the ring"),
+            ("RingListener._awaiter", Wait), ("DatagramRoom.Path", "whoever sends them until they are posted, then the ring"),
             ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting),
-            ("RingTransportOptions.MaxUnsentSize", Setting));
+            ("RingTransportOptions.MaxUnsentSize", Setting), ("RingTransportOptions.MaxDatagramPorts", Setting));
         Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
     }
 

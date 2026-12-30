@@ -11,13 +11,13 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
     private readonly RingDatagramPort[] _ports = [];
 
     /// <exception cref="SocketException">The address cannot be received from.</exception>
-    public RingDatagramEndpoint(RingPool pool, IPEndPoint address, IRingDatagramReceiver receiver, ConnectionHost host)
+    public RingDatagramEndpoint(RingPool pool, IPEndPoint address, IRingDatagramReceiver receiver, ConnectionHost host, int mostPorts = int.MaxValue)
     {
         var sockets = new List<Socket>();
         try
         {
             // A ring that was refused its io_uring runs on worker threads, and carries no socket
-            RingThread[] rings = [.. Enumerable.Range(0, pool.CodeRingCount).Select(pool.CodeRing).Where(static r => !r.OnThreads)];
+            RingThread[] rings = [.. Enumerable.Range(0, pool.CodeRingCount).Select(pool.CodeRing).Where(static r => !r.OnThreads).Take(mostPorts)];
             for (int i = 0; i < rings.Length; i++)
             {
                 sockets.Add(RingDatagramPort.Open(address, joins: i > 0));
@@ -39,6 +39,9 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
     }
 
     public IPEndPoint Address { get; }
+
+    /// <summary>Tests: those that receive.</summary>
+    internal int PortCount => _ports.Length;
 
     public async ValueTask DisposeAsync() => await Task.WhenAll(_ports.Select(static p => p.EndAsync())).ConfigureAwait(false);
 }
