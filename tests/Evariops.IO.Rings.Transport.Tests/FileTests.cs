@@ -265,4 +265,25 @@ public sealed class FileTests : IDisposable
         await toSlow.DisposeAsync();
         await toQuick.DisposeAsync();
     }
+
+    /// <summary>Closed in order, the connection would tell a client that does not count the bytes that it has them all.</summary>
+    [UringFact]
+    public async Task A_file_that_became_shorter_ends_the_connection_or_is_told()
+    {
+        byte[] content = Bytes(200_000);
+        string path = Make(content);
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        await using IRingConnection __ = server;
+        using RingFileSource file = RingFileSource.TryOpen(path)!;
+        Assert.Equal(content.Length, await file.WriteAsync(server, 0, content.Length)); // it is in the cache: nobody has read it yet
+        using (FileStream shorter = File.OpenWrite(path))
+            shorter.SetLength(0);
+        await Assert.ThrowsAsync<EndOfStreamException>(async () => await file.WriteAsync(server, 0, 10));
+        await server.Output.FlushAsync();
+        var received = new byte[10];
+        SocketException error = await Assert.ThrowsAsync<SocketException>(async () => await client.ReceiveAsync(received).WaitAsync(s_guard));
+        Assert.Equal(SocketError.ConnectionReset, error.SocketErrorCode);
+    }
 }
