@@ -153,7 +153,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             if (op is null)
                 return default;
             int length = _scan ? (int)Math.Min(op.Bytes, _end - op.Offset) : op.Bytes;
-            return new IoBlock(_scanWindow!.Manager(op.Slot), op.Tag, op.Offset, length);
+            return new IoBlock(_scanWindow!.Chunk(op.Slot), op.Tag, op.Offset, length);
         }
     }
 

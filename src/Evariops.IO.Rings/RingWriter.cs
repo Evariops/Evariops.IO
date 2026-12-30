@@ -32,7 +32,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private readonly RingFile _file;
     private readonly RingThread[] _rings;
     private readonly int _bufferSize;
-    private readonly NativeMemoryManager[] _managers;
+    private readonly WriterMemory[] _managers;
     private readonly nint _memory;
     private readonly long _nativeBytes; // counted in the pool's native memory until freed
     private int _freed;
@@ -98,14 +98,14 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             _rings[i] = first.IsCodeRing ? pool.CodeRing((start + i) % pool.RingCount) : pool.ServiceRing((start + i) % pool.RingCount);
 
         _start = offset;
-        _memory = LargeBuffers.Allocate((nuint)bufferCount * (nuint)bufferSize);
         _nativeBytes = (long)bufferCount * bufferSize;
         pool.AddNativeBytes(_nativeBytes);
-        _managers = new NativeMemoryManager[bufferCount];
+        _memory = LargeBuffers.Allocate((nuint)_nativeBytes); // after its count: the finalizer takes both back
+        _managers = new WriterMemory[bufferCount];
         _freeBits = new long[(bufferCount + 63) / 64];
         for (int i = 0; i < bufferCount; i++)
         {
-            _managers[i] = new NativeMemoryManager(Buffer(i), bufferSize);
+            _managers[i] = new WriterMemory(this, i);
             _freeBits[i >> 6] |= 1L << (i & 63);
         }
 
@@ -137,7 +137,31 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
     private nint Buffer(int index) => _memory + (nint)index * _bufferSize;
 
-    private Span<byte> BufferSpan(int index) => _managers[index].GetSpan();
+    private Span<byte> BufferSpan(int index)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _freed) != 0, this);
+        return RawMemory.Span(Buffer(index), _bufferSize);
+    }
+
+    /// <summary>One of its buffers. Kept once the writer is disposed, it throws: that memory is the system's again.</summary>
+    private sealed class WriterMemory(RingWriter writer, int index) : MemoryManager<byte>
+    {
+        public override Span<byte> GetSpan() => writer.BufferSpan(index);
+
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            _ = writer.BufferSpan(index)[elementIndex..];
+            return RawMemory.Pin(writer.Buffer(index) + elementIndex, this);
+        }
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
+    }
 
     // =============================================================================================
     // IBufferWriter
@@ -398,12 +422,20 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         }
     }
 
+    /// <summary>A writer that was forgotten: its file keeps what was written, and may keep zeros after it. Its writes in flight keep it alive.</summary>
+    ~RingWriter()
+    {
+        if (_memory != 0) // the constructor went that far
+            FreeIfIdle();
+    }
+
     private void FreeIfIdle()
     {
         if (Volatile.Read(ref _inFlight) != 0 || Interlocked.Exchange(ref _freed, 1) != 0)
             return;
         LargeBuffers.Free(_memory, (nuint)_nativeBytes);
         _file.Pool.AddNativeBytes(-_nativeBytes);
+        GC.SuppressFinalize(this);
     }
 
     // =============================================================================================
