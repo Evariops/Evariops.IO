@@ -26,6 +26,8 @@ internal sealed partial class KestrelListenerHost(MemoryPool<byte> memory, ILogg
 
     public override void Refused(EndPoint endPoint, string reason, double milliseconds) => Refused(log, endPoint, reason, milliseconds);
 
+    public override void NotJoined(EndPoint endPoint, Exception cause) => NotJoined(log, cause, endPoint);
+
     public override void Dispose() => memory.Dispose();
 
     [LoggerMessage(1, LogLevel.Warning, "A connection to {EndPoint} could not be accepted: {Reason}. Trying again in {Milliseconds} ms.")]
@@ -33,4 +35,7 @@ internal sealed partial class KestrelListenerHost(MemoryPool<byte> memory, ILogg
 
     [LoggerMessage(2, LogLevel.Error, "A callback registered on ConnectionClosed threw.")]
     private static partial void ClosedCallbackFailed(ILogger log, Exception failure);
+
+    [LoggerMessage(3, LogLevel.Warning, "No other ring could join those that accept the connections to {EndPoint}, which go on without it.")]
+    private static partial void NotJoined(ILogger log, Exception cause, EndPoint endPoint);
 }

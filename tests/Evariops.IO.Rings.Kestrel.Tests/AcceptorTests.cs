@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using Microsoft.AspNetCore.Connections;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
@@ -28,7 +29,7 @@ public sealed class AcceptorTests
     /// A listener whose first clients are in the socket's queue before any ring accepts: the first one finds them all at once and accepts them
     /// without a sleep, however slow the machine is. Clients that rush in while it accepts may be slower than it, and it then sleeps.
     /// </summary>
-    private static async Task<(RingPool Pool, KestrelListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null, int? onThreads = null)
+    private static async Task<(RingPool Pool, KestrelListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null, int? onThreads = null, ILogger? sharesNothing = null)
     {
         var pool = new RingPool(new RingPoolOptions { Rings = rings });
         if (onThreads is { } refused)
@@ -36,11 +37,20 @@ public sealed class AcceptorTests
         Assert.True(pool.TryCarryStreams());
         var options = new Transport.RingTransportOptions { Pool = pool };
         Assert.True(clients <= options.Backlog);
-        Socket socket = RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false);
+        Socket socket = sharesNothing is null ? RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false) : BindAlone(options);
         var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
         Socket[] waiting = await Connect(at, clients);
-        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance);
+        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, sharesNothing ?? NullLogger.Instance);
         return (pool, new KestrelListener(new RingListener(new RingLoads(pool), socket, options, host), host), at, waiting);
+    }
+
+    /// <summary>An address that is not shared: whoever would join finds it in use.</summary>
+    private static Socket BindAlone(Transport.RingTransportOptions options)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        socket.Listen(options.Backlog);
+        return socket;
     }
 
     /// <summary>Makes a code ring when there is no locked memory left for its io_uring: it runs on worker threads, and carries no socket.</summary>
@@ -99,6 +109,30 @@ public sealed class AcceptorTests
         });
 
         foreach (Socket client in first.Concat(after))
+            client.Dispose();
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
+    // Nothing told that a server under a rush accepted with one ring where it should have had four
+    [RingsFact]
+    public async Task A_ring_that_cannot_join_is_said_once_and_the_others_go_on()
+    {
+        const int Clients = 400; // six times 64: as many attempts
+        var log = new Served.Said();
+        (RingPool pool, KestrelListener listener, IPEndPoint at, Socket[] clients) = await ListenToARush(rings: 16, Clients, sharesNothing: log);
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
+        Assert.Equal(1, listener.Rings.AcceptorCount);
+        string said = Assert.Single(log.ToString().Split("Warning: ", StringSplitOptions.RemoveEmptyEntries));
+        Assert.StartsWith($"No other ring could join those that accept the connections to {at}", said, StringComparison.Ordinal);
+        Assert.Contains(nameof(SocketException), said, StringComparison.Ordinal); // and why
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+        await accepting.WaitAsync(Served.Guard);
+        foreach (Socket client in clients)
             client.Dispose();
         foreach (ConnectionContext connection in accepted)
             await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);

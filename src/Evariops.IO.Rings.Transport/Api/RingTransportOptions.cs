@@ -32,7 +32,8 @@ public sealed class RingTransportOptions
 
     /// <summary>
     /// Told of what goes wrong and is no client's doing: a connection that could not be accepted for want of descriptors or of memory (it is tried again a
-    /// little later), or a callback on <see cref="IRingConnection.Closed"/> that threw. Called on a ring, or on the thread pool: it does not block.
+    /// little later), a ring that could not join those that accept when connections rush in (said once for each address), or a callback on
+    /// <see cref="IRingConnection.Closed"/> that threw. Called on a ring, or on the thread pool: it does not block.
     /// </summary>
     public Action<Exception>? Failed { get; set; }
 }
