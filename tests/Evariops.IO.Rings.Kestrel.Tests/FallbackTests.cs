@@ -17,6 +17,15 @@ public class FallbackTests
         Assert.True(!found.Any(), "Evariops.IO.Rings.Kestrel must not lock: " + string.Join(", ", found));
     }
 
+    [Fact]
+    public void No_field_is_read_while_half_of_it_is_written()
+    {
+        const string Setting = "the application, before its server starts";
+        IEnumerable<string> found = TornFields.In(typeof(RingTransportOptions).Assembly,
+            ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting));
+        Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
+    }
+
     // Where a run is meant to test the rings, a machine that lost io_uring must not pass for one where all is well
     [Fact]
     public void The_rings_are_tested_where_they_are_expected()

@@ -48,7 +48,7 @@ for framework in $FRAMEWORKS; do
       expected=$(dotnet test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --list-tests 2>&1 \
         | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
     fi
-    args=(test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --blame-hang-timeout 2m --blame-hang-dump-type mini)
+    args=(test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --blame-hang-timeout 2m --blame-hang-dump-type mini --logger trx)
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
     output=$(${TIMEOUT[@]+"${TIMEOUT[@]}"} dotnet "${args[@]}" 2>&1)
     if [ -n "$FILTER" ] && printf '%s\n' "$output" | grep -a -q 'No test matches the given testcase filter'; then
@@ -71,7 +71,8 @@ for framework in $FRAMEWORKS; do
     else
       failed=1
       echo "$run $engine: FAILED ($problems )"
-      printf '%s\n' "$output" | grep -a -E '^\s+Failed |Error Message|Test Run Aborted|crashed' -A3 | head -40
+      # The whole of each failure: cut after three lines, a comparison of strings lost what the test had got
+      printf '%s\n' "$output" | grep -a -E '^\s+Failed |Test Run Aborted|crashed' -A25 | head -200
     fi
   done
 done

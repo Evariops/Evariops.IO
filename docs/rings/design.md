@@ -554,6 +554,8 @@ mutex. A name that changes makes the ring wait itself, in short turns: slower, n
 
 - **Allocation**: tests run a steady stream of reads, scans and appends and fail if they allocate.
 - **No lock**: the metadata test above, plus stress tests of each lock-free structure.
+- **No half-written read**: a structure of several values takes several writes. A test lists every field that holds one, with what keeps its
+  readers from its writer, and fails for one that it does not know. None is static: a value computed once is a `Once<T>`.
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.

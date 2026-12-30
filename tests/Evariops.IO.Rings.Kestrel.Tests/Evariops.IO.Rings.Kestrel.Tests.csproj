@@ -15,6 +15,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\Evariops.IO.Rings.Kestrel\Evariops.IO.Rings.Kestrel.csproj" />
     <Compile Include="..\Evariops.IO.Rings.Tests\NoLocks.cs" Link="NoLocks.cs" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\TornFields.cs" Link="TornFields.cs" />
   </ItemGroup>
 
   <!-- The race-window hooks of the library (RaceWindow) exist only in a process that sets this switch -->

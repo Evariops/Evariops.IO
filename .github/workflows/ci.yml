@@ -214,6 +214,14 @@ jobs:
       - name: Test (net10.0 and net11.0)
         run: tools/linux/test.sh
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: linux-arm64-test-results
+          path: tests/*/TestResults/**
+          if-no-files-found: ignore
+          retention-days: 7
+
   linux-container:
     name: Test in a constrained container (glibc 2.28)
     # What the runner's own machine never shows, all at once: a C library older than some of the functions of today's (RHEL
