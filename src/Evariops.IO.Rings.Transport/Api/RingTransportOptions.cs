@@ -18,6 +18,12 @@ public sealed class RingTransportOptions
     /// <summary>The bytes written and not sent yet, past which a flush waits: 64 KiB by default. Null or 0: no limit.</summary>
     public long? MaxWriteBufferSize { get; set; } = 64 * 1024;
 
+    /// <summary>
+    /// The bytes that the kernel holds of a connection without having sent them, past which it takes no more (<c>TCP_NOTSENT_LOWAT</c>). What is on its way does not count, and is as much as the path takes.
+    /// Null, the default, or 0: as many as it likes, some megabytes for a peer that does not read.
+    /// </summary>
+    public int? MaxUnsentSize { get; set; }
+
     /// <summary>The connections the kernel keeps until they are accepted: 512 by default.</summary>
     public int Backlog { get; set; } = 512;
 

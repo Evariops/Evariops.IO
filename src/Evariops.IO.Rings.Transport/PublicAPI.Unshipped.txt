@@ -45,6 +45,8 @@ Evariops.IO.Rings.Transport.RingTransportOptions.Failed.get -> System.Action<Sys
 Evariops.IO.Rings.Transport.RingTransportOptions.Failed.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.get -> long?
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxUnsentSize.get -> int?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxUnsentSize.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.get -> long?
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.NoDelay.get -> bool

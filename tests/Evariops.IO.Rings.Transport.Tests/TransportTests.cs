@@ -173,4 +173,27 @@ public sealed class TransportTests
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
         await listener.DisposeAsync();
     }
+
+    /// <summary>What a peer that does not read makes the kernel hold: some megabytes, unless it is given a bound. A flush waits once that is there.</summary>
+    [UringTheory]
+    [InlineData(null)]
+    [InlineData(64 * 1024)]
+    public async Task What_the_kernel_holds_unsent_may_have_a_bound(int? most)
+    {
+        await using IRingListener listener = Listen(new RingTransportOptions { MaxUnsentSize = most });
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveBufferSize = 4096 };
+        await client.ConnectAsync(listener.Address);
+        await using IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        long written = 0;
+        for (Task<FlushResult> flushing = Task.FromResult(default(FlushResult)); ;)
+        {
+            if (await Task.WhenAny(flushing, Task.Delay(500)) != flushing)
+                break;
+            flushing = server.Output.WriteAsync(new byte[16 * 1024]).AsTask();
+            written += 16 * 1024;
+        }
+
+        Assert.InRange(written, most is null ? 1024 * 1024 : 64 * 1024, most is null ? long.MaxValue : 512 * 1024);
+        server.Abort("The test is over.");
+    }
 }

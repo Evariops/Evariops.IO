@@ -67,12 +67,15 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
     /// <summary>The socket of an address: it is bound as if it were alone, so that an address in use is refused, then others may join it.</summary>
     public static Socket Bind(IPEndPoint address, RingTransportOptions options, bool joins)
     {
+        const int TCP_NOTSENT_LOWAT = 25;
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
             if (address.Address.Equals(IPAddress.IPv6Any))
                 socket.DualMode = true; // as Kestrel's sockets: "any" is any
             socket.NoDelay = options.NoDelay; // the connections it accepts are born with it
+            if (options.MaxUnsentSize is { } unsent and > 0)
+                socket.SetRawSocketOption(IPPROTO_TCP, TCP_NOTSENT_LOWAT, BitConverter.GetBytes(unsent)); // and with this
             if (joins)
                 Share(socket);
             socket.Bind(address);
