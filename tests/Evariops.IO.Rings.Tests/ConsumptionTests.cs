@@ -325,7 +325,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
         // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the
         // test is about the spreading
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
-        using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
+        // A device that answers at once: a ring is saturated whatever the disk is. On that of a container's image it was not, and nothing had to move
+        using RingFile file = RingFile.Open("/dev/zero", buffered: true, pool: pool);
         var over = new StrongBox<bool>();
 
         // Started on ring 0: every flow issues its first reads there, and resumes there
@@ -335,9 +336,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
 
         // Spread: a tenth of a second in which no ring makes more than a fifth of the reads. It takes 1 to 3 s, one flow at a time,
         // and stays so. Without the mechanism, the flows drift between two or three rings: never less than 24 % on one in 20 s.
-        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to move:
-        // the test needs a device faster than a ring (hundreds of thousands of reads/s). Without io_uring, worker threads are the limit
-        // and two flows do not saturate a ring: they stay there, and half of the reads is the bound
+        // Without io_uring, worker threads are the limit and two flows do not saturate a ring: they stay there, and half of the reads is the bound
         int most = pool.Rings[0].OnThreads ? 2 : 5;
         bool spread = false;
         var seen = new List<string>();
@@ -345,11 +344,9 @@ public sealed class ConsumptionTests : IAsyncLifetime
         while (!spread && Stopwatch.GetElapsedTime(t0) < TimeSpan.FromSeconds(20))
         {
             long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
-            long since = Stopwatch.GetTimestamp();
             await Task.Delay(100);
             long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
-            double rate = reads.Sum() / Stopwatch.GetElapsedTime(since).TotalSeconds;
-            spread = rate < 100_000 || reads.Max() <= reads.Sum() / most;
+            spread = reads.Sum() > 0 && reads.Max() <= reads.Sum() / most;
             seen.Add(string.Join(' ', reads));
         }
 

@@ -894,7 +894,9 @@ public class ConnectionTests
                 return;
             RaceWindow.Hook = null;
             pair.Server.Abort();
+#pragma warning disable EVA1001 // what blocks here is the subject of the test
             Assert.True(connection.Ended.Wait(Guard));
+#pragma warning restore EVA1001
         };
         try
         {

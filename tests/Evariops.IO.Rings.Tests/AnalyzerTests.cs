@@ -34,6 +34,10 @@ public class AnalyzerTests
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); await b.ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.WhenAny(a, Task.Delay(1)).ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.Run(() => a.Result);", "Result")]
+    // the connections of Evariops.IO.Rings.Transport, and their pipes, which are .NET's
+    [InlineData("var next = listener.AcceptAsync().AsTask().Result;", "Result")]
+    [InlineData("connection.Input.ReadAsync().AsTask().Wait();", "Wait")]
+    [InlineData("var pending = connection.Output.FlushAsync(); var flushed = pending.GetAwaiter().GetResult();", "GetResult")]
     // ring code's own methods: a RingTask is the library's, blocking on it holds a ring as well
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).GetAwaiter().GetResult();", "GetResult")]
     [InlineData("static async RingTask<int> Read(RingFile f, Memory<byte> m) => await f.ReadAsync(0, m); int n = Read(file, memory).AsValueTask().Result;", "Result")]
@@ -66,6 +70,9 @@ public class AnalyzerTests
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); _ = Task.Factory.ContinueWhenAll(new[] { a, b }, _ => a.Result + b.Result);")]
     [InlineData("var awaiter = file.ReadAsync(0, memory).GetAwaiter(); awaiter.OnCompleted(() => { int n = awaiter.GetResult(); });")]
     [InlineData("var awaiter = file.ReadAsync(0, memory).ConfigureAwait(false).GetAwaiter(); awaiter.UnsafeOnCompleted(Done); void Done() { int n = awaiter.GetResult(); }")]
+    [InlineData("var next = await listener.AcceptAsync(); var read = await connection.Input.ReadAsync(); connection.Input.AdvanceTo(read.Buffer.End);")]
+    [InlineData("if (connection.Input.TryRead(out var read)) connection.Input.AdvanceTo(read.Buffer.End);")]
+    [InlineData("var pipe = new System.IO.Pipelines.Pipe(); pipe.Reader.ReadAsync().AsTask().Wait();")] // of somebody else
     // tasks that are not operations of the library
     [InlineData("int n = Task.Run(() => 1).Result;")]
     [InlineData("var foreign = Task.FromResult(1); foreign.Wait(); int n = foreign.GetAwaiter().GetResult();")]
@@ -166,6 +173,29 @@ public class AnalyzerTests
             .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path)),
     ];
 
+    /// <summary>As much of Evariops.IO.Rings.Transport as the rules look at: this project does without that library.</summary>
+    private static readonly MetadataReference s_transport = Transport();
+
+    private static MetadataReference Transport()
+    {
+        const string Source = """
+            namespace Evariops.IO.Rings.Transport;
+
+            public interface IRingConnection : System.IO.Pipelines.IDuplexPipe;
+
+            public interface IRingListener
+            {
+                System.Threading.Tasks.ValueTask<IRingConnection?> AcceptAsync();
+            }
+            """;
+        var compilation = CSharpCompilation.Create("Evariops.IO.Rings.Transport", [CSharpSyntaxTree.ParseText(Source)], s_references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
+        var assembly = new MemoryStream();
+        Assert.True(compilation.Emit(assembly).Success);
+        assembly.Position = 0;
+        return MetadataReference.CreateFromStream(assembly);
+    }
+
     private static async Task<ImmutableArray<Diagnostic>> Analyze(string statements)
     {
         string source = $$"""
@@ -173,10 +203,11 @@ public class AnalyzerTests
             using System.IO;
             using System.Threading.Tasks;
             using Evariops.IO.Rings;
+            using Evariops.IO.Rings.Transport;
 
             static class Consumer
             {
-                static async Task Use(RingFile file, RingPool pool, RingStream stream, Memory<byte> memory, Memory<byte> other)
+                static async Task Use(RingFile file, RingPool pool, RingStream stream, Memory<byte> memory, Memory<byte> other, IRingListener listener, IRingConnection connection)
                 {
                     {{statements}}
                     await Task.Yield();
@@ -186,7 +217,7 @@ public class AnalyzerTests
         CSharpCompilation compilation = CSharpCompilation.Create(
             "Consumer",
             [CSharpSyntaxTree.ParseText(source)],
-            s_references,
+            [.. s_references, s_transport],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         // A case that does not compile would prove nothing

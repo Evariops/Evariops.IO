@@ -161,6 +161,94 @@ public sealed class AcceptorTests
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
     }
 
+    // The rings stop accepting when nobody takes what they accepted, and go on once somebody does. With so few at a time they do that all along: a ring that was
+    // not told to go on would leave the clients that follow in the queue of its socket, for good
+    [RingsFact]
+    public async Task Rings_that_wait_for_the_server_go_on_with_it()
+    {
+        const int Clients = 1500;
+        var pool = new RingPool(new RingPoolOptions { Rings = 16 });
+        Assert.True(pool.TryCarryStreams());
+        var options = new RingTransportOptions { Pool = pool, Backlog = 128 };
+        Socket socket = RingListener.Bind(new IPEndPoint(IPAddress.Loopback, 0), options, joins: false);
+        var at = (IPEndPoint)socket.LocalEndPoint!;
+        options.Backlog = 3; // of the rings alone: a socket that keeps so few refuses clients, which try again a second later
+        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance);
+        var listener = new KestrelListener(new RingListener(new RingLoads(pool), socket, options, host), host);
+        var random = new Random(1);
+        int most = 0;
+        var accepted = new List<ConnectionContext>();
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+            {
+                accepted.Add(connection);
+                most = Math.Max(most, listener.Rings.WaitingCount);
+                if (random.Next(4) == 0)
+                    await Task.Delay(random.Next(2));
+            }
+        });
+        var clients = new List<Socket>();
+        while (clients.Count < Clients)
+        {
+            clients.AddRange(await Connect(at, 50)); // several at once, and no more than the sockets keep
+            await Wire.Until(() => accepted.Count == clients.Count, "A connection is left in the queue of a socket");
+        }
+
+        Assert.InRange(most, 1, 60);
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+        await accepting.WaitAsync(Served.Guard);
+        clients.ForEach(static c => c.Dispose());
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int setrlimit(int resource, in Interop.RLimit limit);
+
+    // No descriptor is left: it is said, and the clients that wait are served once there are some again. The kernel looks at the limit as it is given the
+    // operation, and not at each client
+    [RingsFact]
+    public async Task A_server_without_descriptors_accepts_again_once_it_has_some()
+    {
+        const int RLIMIT_NOFILE = 7;
+        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        Assert.True(pool.TryCarryStreams());
+        pool.CodeRing(0);
+        pool.CodeRing(1);
+        var options = new RingTransportOptions { Pool = pool };
+        Socket socket = RingListener.Bind(new IPEndPoint(IPAddress.Loopback, 0), options, joins: false);
+        var log = new Served.Said();
+        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, log);
+        Socket[] clients = await Connect((IPEndPoint)socket.LocalEndPoint!, 5);
+        Assert.Equal(0, Interop.Linux.getrlimit(RLIMIT_NOFILE, out Interop.RLimit limit));
+        KestrelListener listener;
+        try
+        {
+            Assert.Equal(0, setrlimit(RLIMIT_NOFILE, limit with { rlim_cur = 3 }));
+            listener = new KestrelListener(new RingListener(new RingLoads(pool), socket, options, host), host);
+            for (int i = 0; i < 5000 && log.ToString().Length == 0; i++)
+                Thread.Sleep(1);
+        }
+        finally
+        {
+            Assert.Equal(0, setrlimit(RLIMIT_NOFILE, limit));
+        }
+
+        Assert.Contains("Too many open files", log.ToString(), StringComparison.Ordinal);
+        for (int i = 0; i < clients.Length; i++)
+        {
+            ConnectionContext connection = (await listener.AcceptAsync().AsTask().WaitAsync(Served.Guard))!;
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        }
+
+        Array.ForEach(clients, static c => c.Dispose());
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
     // Rings that share an address must not let another server take it without a word
     [RingsFact]
     public async Task An_address_in_use_is_refused()
