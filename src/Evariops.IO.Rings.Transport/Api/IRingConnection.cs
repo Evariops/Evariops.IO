@@ -15,6 +15,16 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     /// <summary>The address of the peer; null once it is gone, unless it was asked for before.</summary>
     IPEndPoint? RemoteAddress { get; }
 
+    /// <summary>
+    /// The bytes that the peer has acknowledged so far, by what the kernel knows; null once the connection is over. While a flush waits, they grow for a peer that is slow, and not for one that takes nothing: that is
+    /// how a server tells whom to cut. They may be read on any thread. Each time asks the kernel: now and then, and not for each response.
+    /// </summary>
+    /// <remarks>
+    /// The peer's kernel acknowledges what it has room for, before its application reads it. One whose application reads slowly makes room by large steps, of half its buffer: some hundreds of kilobytes may be read
+    /// between two of them.
+    /// </remarks>
+    long? BytesAcknowledged { get; }
+
     /// <summary>Cancelled once nothing more is received: the peer ended its side or left, or the connection was cut.</summary>
     CancellationToken Closed { get; }
 

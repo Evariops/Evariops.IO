@@ -1,6 +1,7 @@
 #nullable enable
 Evariops.IO.Rings.Transport.IRingConnection
 Evariops.IO.Rings.Transport.IRingConnection.Abort(string! reason) -> void
+Evariops.IO.Rings.Transport.IRingConnection.BytesAcknowledged.get -> long?
 Evariops.IO.Rings.Transport.IRingConnection.Closed.get -> System.Threading.CancellationToken
 Evariops.IO.Rings.Transport.IRingConnection.EndSending() -> void
 Evariops.IO.Rings.Transport.IRingConnection.LocalAddress.get -> System.Net.IPEndPoint?
