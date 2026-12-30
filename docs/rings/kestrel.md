@@ -219,22 +219,6 @@ response, by the same rules.
 A file that becomes shorter while it is sent leaves a response that is not whole: the connection is reset. Closed in order, it
 told a client that does not count the bytes that it had them all.
 
-### Small files that are sent again and again
-
-`RingFileCache` keeps the contents of files in memory once they were read, 64 MiB of them by default, and none larger than 1 MiB. It is for code that
-answers by itself, not a middleware:
-
-```csharp
-var files = new RingFileCache();
-if (files.TryRead("/srv/www/app.css"u8, out ReadOnlyMemory<byte> contents))
-    ...
-```
-
-They follow the disk: on each call the kernel is asked whether the file is still the one that was read (its inode, its size, the times of its last
-change), one system call instead of the five that open it, measure it, read it and close it. A file that was replaced, written to or removed is
-never given as it was, and one that changed less than a tenth of a second ago is read again: the times of a file move by steps, and two changes
-within one look the same. What it gives is never changed: a response may be sent from it meanwhile.
-
 ### Large pieces of memory
 
 With `UseRingFiles` too, a piece of 128 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
