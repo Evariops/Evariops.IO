@@ -385,29 +385,39 @@ public sealed class TransportTests
         await server.Output.FlushAsync().AsTask().WaitAsync(s_guard);
     }
 
-    /// <summary>A client that reads nothing, or that never ends its side, does not hold a connection that the server is done with.</summary>
-    [UringTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_silent_client_does_not_hold_the_end_of_its_connection(bool endsItsSideOnly)
+    /// <summary>A client that reads nothing does not hold a connection that the server is done with.</summary>
+    [UringFact]
+    public async Task A_silent_client_does_not_hold_the_end_of_its_connection()
     {
         await using IRingListener listener = Listen(new RingTransportOptions { MaxWriteBufferSize = null, CloseTimeout = TimeSpan.FromMilliseconds(300) });
         (Socket client, IRingConnection server) = await PairAsync(listener);
         using Socket _ = client;
-        if (endsItsSideOnly)
-        {
-            await WriteAsync(server, [1]);
-            server.EndSending();
-        }
-        else
-        {
-            await WriteAsync(server, new byte[20_000_000]); // more than the kernel takes
-        }
-
+        await WriteAsync(server, new byte[20_000_000]); // more than the kernel takes
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
-        Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds, 250, 10_000);
+        Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds, 100, 10_000); // it was silent before the end already
         Assert.True(server.Closed.IsCancellationRequested);
+    }
+
+    /// <summary>Nor does one that never ends its side: the server that ended its own reads no more once it disposes the connection. No time is set, for none is needed.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_client_that_never_ends_its_side_does_not_hold_the_end_of_its_connection(bool hasLeftFirst)
+    {
+        await using IRingListener listener = Listen(new RingTransportOptions { CloseTimeout = null });
+        for (int i = 0; i < 200; i++) // its two ends come in any order
+        {
+            (Socket client, IRingConnection server) = await PairAsync(listener);
+            using Socket _ = client;
+            server.Output.Write("refused"u8);
+            server.EndSending();
+            if (hasLeftFirst)
+                Assert.Equal("refused"u8.ToArray(), await ReadToEndAsync(client));
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            if (!hasLeftFirst)
+                Assert.Equal("refused"u8.ToArray(), await ReadToEndAsync(client));
+        }
     }
 
     /// <summary>One that is slow gets all of it, though it takes many times as long.</summary>

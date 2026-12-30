@@ -34,9 +34,9 @@ public sealed class RingTransportOptions
     public bool NoDelay { get; set; } = true;
 
     /// <summary>
-    /// How long a connection that was disposed goes on with a peer that takes nothing of what is left to send, or that does not end its own side after
-    /// <see cref="IRingConnection.EndSending"/>: it is cut then, and its disposal ends. One that is slow takes all the time that it needs. 60 s by default; null or 0: no limit, and the peer
-    /// alone decides.
+    /// How long a connection that was disposed goes on with a peer that takes nothing of what is left to send: it is cut then, and its disposal ends. One that is slow takes all the time that
+    /// it needs. TCP itself counts (<c>TCP_USER_TIMEOUT</c>), as it asks the peer now and then whether it has room: the cut may come somewhat later. 60 s by default; null or 0: no limit, and the
+    /// peer alone decides.
     /// </summary>
     public TimeSpan? CloseTimeout { get; set; } = TimeSpan.FromSeconds(60);
 

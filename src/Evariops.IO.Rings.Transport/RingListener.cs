@@ -50,7 +50,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         Host = host;
         ServesOnRing = !options.ResumeOnThreadPool;
         _most = options.Backlog > 0 ? options.Backlog : 1;
-        CloseTimeout = options.CloseTimeout is { } time && time > TimeSpan.Zero ? time : Timeout.InfiniteTimeSpan;
+        CloseTimeout = options.CloseTimeout is { } time && time > TimeSpan.Zero ? (int)Math.Clamp(time.TotalMilliseconds, 1, int.MaxValue) : 0;
         MaxReadBufferSize = options.MaxReadBufferSize is { } read and > 0 ? read : long.MaxValue / 4;
         MaxWriteBufferSize = options.MaxWriteBufferSize is { } write and > 0 ? write : long.MaxValue / 4;
         EndPoint = socket.LocalEndPoint!;
@@ -196,7 +196,8 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
     public long MaxWriteBufferSize { get; }
 
-    public TimeSpan CloseTimeout { get; }
+    /// <summary>In milliseconds; 0: none.</summary>
+    public int CloseTimeout { get; }
 
     /// <summary>Any thread: a connection ended.</summary>
     public void Left(RingThread ring) => _loads.Remove(ring);
