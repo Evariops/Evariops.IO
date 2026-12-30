@@ -507,6 +507,7 @@ internal static class Linux
     public const int UDP_SEGMENT = 103;
     public const int IPPROTO_TCP = 6;
     public const int TCP_NODELAY = 1;
+    public const int TCP_INFO = 11;
     public const int MSG_DONTWAIT = 0x40;
     public const int MSG_WAITALL = 0x100;
     public const int MSG_MORE = 0x8000;
@@ -543,6 +544,9 @@ internal static class Linux
     /// <summary>How many of the descriptors have something to say, in <see cref="PollFd.revents"/>. Waits for none with a <paramref name="timeout"/> of 0.</summary>
     [DllImport(Libc, SetLastError = true)]
     public static extern unsafe int poll(PollFd* descriptors, nuint count, int timeout);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getsockopt(int fd, int level, int name, nint value, nint length);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int setsockopt(int fd, int level, int name, nint value, int length);

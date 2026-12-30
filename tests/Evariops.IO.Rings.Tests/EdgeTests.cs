@@ -1205,8 +1205,8 @@ public sealed class EdgeTests : IAsyncLifetime
         string[] there =
         [
             "accept4", "clock_gettime", "close", "dup", "eventfd", "fallocate", "fcntl", "fdatasync", "fstatfs", "fsync", "getpeername", "getpriority",
-            "getrlimit", "getsockname", "lseek", "madvise", "mmap", "munmap", "open", "poll", "posix_fadvise", "pread", "preadv", "preadv2", "pwrite",
-            "pwritev2", "read", "sched_getcpu", "sched_yield", "send", "sendfile", "sendmsg", "setpriority", "setsockopt", "shutdown", "socket",
+            "getrlimit", "getsockname", "getsockopt", "lseek", "madvise", "mmap", "munmap", "open", "poll", "posix_fadvise", "pread", "preadv", "preadv2",
+            "pwrite", "pwritev2", "read", "sched_getcpu", "sched_yield", "send", "sendfile", "sendmsg", "setpriority", "setsockopt", "shutdown", "socket",
             "statx", "syscall", "write",
         ];
         IEnumerable<string> called = typeof(RingPool).Assembly.GetTypes()

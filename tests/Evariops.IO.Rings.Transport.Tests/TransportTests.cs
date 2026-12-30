@@ -218,4 +218,77 @@ public sealed class TransportTests
         Assert.InRange(written, most is null ? 1024 * 1024 : 64 * 1024, most is null ? long.MaxValue : 512 * 1024);
         server.Abort("The test is over.");
     }
+
+    /// <summary>A flush waits as long for a client that reads slowly as for one that does not read: what they acknowledge tells them apart.</summary>
+    [UringTheory]
+    [InlineData(null)]
+    [InlineData(128 * 1024)]
+    public async Task What_a_client_takes_is_seen_while_a_flush_waits(int? mostUnsent)
+    {
+        const int Length = 8_000_000;
+        await using IRingListener listener = Listen(new RingTransportOptions { MaxUnsentSize = mostUnsent });
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveBufferSize = 16 * 1024 };
+        await client.ConnectAsync(listener.Address);
+        IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        Assert.InRange(server.BytesAcknowledged ?? -1, 0, 1); // the kernel may count the beginning of the connection for one
+        Task<FlushResult> flushing = server.Output.WriteAsync(new byte[Length]).AsTask();
+        long before = await SettleAsync();
+        Assert.InRange(before, 1, Length / 2);
+        await Task.Delay(100);
+        Assert.Equal(before, server.BytesAcknowledged); // it reads nothing
+
+        var piece = new byte[4096];
+        long read = 0, steps = 0;
+        while (read < Length)
+        {
+            int count = await client.ReceiveAsync(piece).WaitAsync(s_guard);
+            Assert.NotEqual(0, count);
+            read += count;
+            long now = server.BytesAcknowledged ?? -1;
+            Assert.InRange(now, before, Length + 1);
+            if (now > before && !flushing.IsCompleted)
+                steps++;
+            before = now;
+        }
+
+        Assert.InRange(steps, 10, long.MaxValue); // and not all of it at the end
+        await flushing.WaitAsync(s_guard);
+        Assert.InRange(await SettleAsync(), Length, Length + 1);
+        client.Dispose();
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        Assert.Null(server.BytesAcknowledged);
+
+        async Task<long> SettleAsync()
+        {
+            for (long last = -1; ; await Task.Delay(50))
+            {
+                long now = server.BytesAcknowledged ?? throw new InvalidOperationException("The connection is over.");
+                if (now == last)
+                    return now;
+                last = now;
+            }
+        }
+    }
+
+    /// <summary>It is asked from any thread, whatever becomes of the connection meanwhile: the descriptor of one that is closed may be that of another.</summary>
+    [UringFact]
+    public async Task A_connection_that_ends_may_be_asked_all_along()
+    {
+        await using IRingListener listener = Listen();
+        for (int i = 0; i < 50; i++)
+        {
+            (Socket client, IRingConnection server) = await PairAsync(listener);
+            Task<long> asking = Task.Run(() =>
+            {
+                long last = 0;
+                while (server.BytesAcknowledged is { } now)
+                    last = now;
+                return last;
+            });
+            await server.Output.WriteAsync(new byte[1000]);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            Assert.InRange(await asking.WaitAsync(s_guard), 0, 1002); // the end may count for one too
+            Assert.Equal(1000, (await ReadToEndAsync(client)).Length);
+        }
+    }
 }

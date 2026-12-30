@@ -36,6 +36,8 @@ static async Task Echo(IRingConnection connection)
 - **A client that resets its connection is read as one that closes it**: no exception is thrown for it.
 - **`EndSending` ends one side only**: a server that refuses a body says so, then reads what its client still sends. Closed at once, the
   connection would be reset, and the client could lose the response.
+- **A slow client is not a silent one**: while a flush waits, `BytesAcknowledged` grows for the first, and not for the second. A server that looks at it once a second knows
+  which of them to cut.
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
