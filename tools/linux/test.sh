@@ -10,6 +10,7 @@
 #   tests/Evariops.IO.Rings.Transport.Tests)
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (-p:RuntimeAsync=true, net11.0 only, in bin/rtasync)
+#   HANG_DUMP=mini (or full): keep the memory of a test host that hangs, in TestResults (default none: CI's files are public)
 #   NO_BUILD=1: run what is built. By default each framework is built first (incremental): the runtime-async build
 #   has its own folders, which a plain build does not touch, and a run once tested a build from before the last commit.
 set -uo pipefail
@@ -19,6 +20,7 @@ PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Trans
 FRAMEWORKS=${*:-net10.0 net11.0}
 if [ "$(uname -s)" = Darwin ]; then ENGINES=${ENGINES:-threads}; else ENGINES=${ENGINES:-uring threads}; fi
 FILTER=${FILTER:-}
+HANG_DUMP=${HANG_DUMP:-none}
 PROPS=()
 [ "${RUNTIME_ASYNC:-0}" = 1 ] && PROPS=(-p:RuntimeAsync=true)
 # Not every macOS has timeout(1): --blame-hang-timeout and the caller's own limit are left without it
@@ -48,7 +50,7 @@ for framework in $FRAMEWORKS; do
       expected=$(dotnet test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --list-tests 2>&1 \
         | sed -n '/The following Tests are available:/,$p' | tail -n +2 | grep -c '^    [^ ]')
     fi
-    args=(test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --blame-hang-timeout 2m --blame-hang-dump-type mini --logger trx)
+    args=(test "$PROJECT" -c Release --no-build -f "$framework" ${PROPS[@]+"${PROPS[@]}"} --blame-hang-timeout 2m --blame-hang-dump-type "$HANG_DUMP")
     [ -n "$FILTER" ] && args+=(--filter "$FILTER")
     output=$(${TIMEOUT[@]+"${TIMEOUT[@]}"} dotnet "${args[@]}" 2>&1)
     if [ -n "$FILTER" ] && printf '%s\n' "$output" | grep -a -q 'No test matches the given testcase filter'; then
