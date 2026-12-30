@@ -34,6 +34,13 @@ Evariops.IO.Rings.Transport.RingDatagramPort.State.set -> void
 Evariops.IO.Rings.Transport.RingDatagrams
 Evariops.IO.Rings.Transport.RingDatagrams.Dispose() -> void
 Evariops.IO.Rings.Transport.RingDatagrams.Memory.get -> System.Memory<byte>
+Evariops.IO.Rings.Transport.RingFileSource
+Evariops.IO.Rings.Transport.RingFileSource.Dispose() -> void
+Evariops.IO.Rings.Transport.RingFileSource.Handle.get -> Microsoft.Win32.SafeHandles.SafeFileHandle!
+Evariops.IO.Rings.Transport.RingFileSource.Length.get -> long
+Evariops.IO.Rings.Transport.RingFileSource.ReadAsync(long offset, System.Memory<byte> destination, long next = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.Transport.RingFileSource.TryRead(long offset, System.Span<byte> destination) -> int
+Evariops.IO.Rings.Transport.RingFileSource.WriteAsync(Evariops.IO.Rings.Transport.IRingConnection! connection, long offset, long count, int most = 1048576, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
 Evariops.IO.Rings.Transport.RingTransport
 Evariops.IO.Rings.Transport.RingTransport.Bind(System.Net.IPEndPoint! address, Evariops.IO.Rings.Transport.IRingDatagramReceiver! receiver) -> Evariops.IO.Rings.Transport.IRingDatagramEndpoint!
 Evariops.IO.Rings.Transport.RingTransport.Listen(System.Net.IPEndPoint! address) -> Evariops.IO.Rings.Transport.IRingListener!
@@ -56,4 +63,5 @@ Evariops.IO.Rings.Transport.RingTransportOptions.Pool.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.get -> bool
 Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.RingTransportOptions() -> void
+static Evariops.IO.Rings.Transport.RingFileSource.TryOpen(string! path, Evariops.IO.Rings.RingPool? pool = null) -> Evariops.IO.Rings.Transport.RingFileSource?
 static Evariops.IO.Rings.Transport.RingTransport.IsAvailable(Evariops.IO.Rings.RingPool? pool = null) -> bool

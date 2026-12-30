@@ -15,8 +15,9 @@ internal sealed class RingBody(HttpContext context, IHttpResponseBodyFeature bod
 {
     public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default)
     {
-        if (Source.TryOpen(path, pool, out long length) is not { } source)
+        if (RingFileSource.TryOpen(path, pool) is not { } source)
             return body.SendFileAsync(path, offset, count, cancellationToken);
+        long length = source.Length;
         if (offset < 0 || offset > length || count < 0 || count > length - offset)
         {
             source.Dispose();

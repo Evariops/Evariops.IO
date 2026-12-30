@@ -3,7 +3,7 @@ using System.Runtime.Versioning;
 using Evariops.IO.Rings.Interop;
 using Microsoft.Win32.SafeHandles;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// What the system's cache holds of a file: a thread that serves connections reads that itself, and leaves to a ring what a

@@ -1,41 +1,26 @@
 using System.IO.Pipelines;
 using System.Runtime.Versioning;
 using Evariops.IO.Rings;
-using Evariops.IO.Rings.Interop;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Microsoft.Win32.SafeHandles;
 
 namespace Evariops.IO.Rings.Kestrel
 {
-    /// <summary>
-    /// Sends files as responses. A large piece that the system holds in its cache leaves from there: nobody reads it, and
-    /// nobody copies it. Any other piece is read into the very memory that is sent: at once when it is cached, by a ring when
-    /// a disk is to be waited for.
-    /// </summary>
+    /// <summary>Sends files as responses: piece by piece, each as <see cref="RingFileSource"/> finds best.</summary>
     [SupportedOSPlatform("linux")]
     [SupportedOSPlatform("windows10.0.26100")]
     [SupportedOSPlatform("macos14.4")]
     internal static class RingFiles
     {
-        /// <summary>From there on the kernel's calls to send pages cost less than to copy them (32 KiB: 7 % more; 64 KiB: 21 % less).</summary>
-        private const int WorthSending = 48 * 1024;
-
-        /// <summary>One look at the cache is good for that much: a slow peer takes its time, and the cache changes.</summary>
-        private const int Piece = 1024 * 1024;
-
-        /// <summary>What is read at once: a block of the connection (Block.Large).</summary>
-        private const int ReadSize = 64 * 1024;
-
         /// <summary>
         /// Sends that part of <paramref name="source"/>, and disposes it. <paramref name="untilAborted"/>: the token is the end of
         /// the request, and as with the framework's own, a peer that leaves is no error of the application.
         /// </summary>
-        public static async Task Send(HttpContext context, IHttpResponseBodyFeature body, Source source, long offset, long count, CancellationToken cancellationToken, bool untilAborted = false)
+        public static async Task Send(HttpContext context, IHttpResponseBodyFeature body, RingFileSource source, long offset, long count, CancellationToken cancellationToken, bool untilAborted = false)
         {
-            using Source used = source;
+            using RingFileSource used = source;
             try
             {
                 await body.StartAsync(cancellationToken); // the memory of the response is the connection's from there on
@@ -46,25 +31,11 @@ namespace Evariops.IO.Rings.Kestrel
                     return;
 
                 PipeWriter writer = body.Writer;
-                RingOutput? output = count >= WorthSending && source.IsCachedBySystem ? DirectOutput(context, request) : null;
+                if (count >= RingFileSource.WorthSending && source.IsCachedBySystem)
+                    source.Direct = DirectOutput(context, request);
                 while (count > 0)
                 {
-                    int length = 0;
-                    if (output is not null && OperatingSystem.IsLinux() && count >= WorthSending)
-                        length = SystemCache.HeldFrom(source.Handle, ref source.Identity, offset, (int)Math.Min(count, Piece));
-                    if (length >= WorthSending && OperatingSystem.IsLinux())
-                    {
-                        if (!output!.TryWriteFile(writer, source.Handle, offset, length))
-                        {
-                            output = null;
-                            continue;
-                        }
-                    }
-                    else
-                    {
-                        length = await Read(writer, source, offset, (int)Math.Min(count, ReadSize), count, cancellationToken);
-                    }
-
+                    int length = await source.Write(writer, offset, count, RingFileSource.Piece, cancellationToken);
                     offset += length;
                     count -= length;
                     if (OperatingSystem.IsLinux())
@@ -89,176 +60,6 @@ namespace Evariops.IO.Rings.Kestrel
             && context.Features.Get<ITlsConnectionFeature>() is null
                 ? (context.Features.Get<IRingConnectionFeature>() as RingConnection)?.Direct
                 : null;
-
-        private static ValueTask<int> Read(PipeWriter writer, Source source, long offset, int length, long left, CancellationToken cancellationToken)
-        {
-            // A file that bypasses the cache is read by whole sectors: into a block of its own, which begins on a page
-            int alignment = source.Alignment;
-            Memory<byte> memory = writer.GetMemory(alignment == 1 ? length : ReadSize);
-            if (alignment == 1)
-            {
-                memory = memory[..length];
-                int read = OperatingSystem.IsLinux() ? SystemCache.Read(source.Handle, ref source.Identity, memory.Span, offset) : -1;
-                if (read > 0)
-                {
-                    writer.Advance(read);
-                    return new ValueTask<int>(read);
-                }
-
-                if (read == 0)
-                    return ValueTask.FromException<int>(Shorter(source));
-                if (OperatingSystem.IsLinux())
-                    source.StartReadingAhead(offset + length, left - length);
-            }
-
-            return Wait(writer, source, memory, offset, length, isLast: length == left, cancellationToken).AsValueTask();
-        }
-
-        private static async RingTask<int> Wait(PipeWriter writer, Source source, Memory<byte> memory, long offset, int length, bool isLast, CancellationToken cancellationToken)
-        {
-            RingFile file = source.File;
-            int alignment = file.Alignment;
-            int before = (int)(offset & (alignment - 1)); // read with it, and left out
-            int read;
-            if (alignment == 1)
-            {
-                read = await file.ReadAsync(offset, memory, cancellationToken);
-                if (OperatingSystem.IsLinux())
-                    SystemCache.WasRead(source.Identity, offset, read, isLast);
-            }
-            else if (before == 0 && IsAligned(memory, alignment) && length <= (memory.Length & -alignment))
-            {
-                read = Math.Min(length, await file.ReadAsync(offset, memory[..((length + alignment - 1) & -alignment)], cancellationToken));
-            }
-            else
-            {
-                length = Math.Min(length, ReadSize - before);
-                using IoLease lease = await file.ReadAsync(offset - before, (before + length + alignment - 1) & -alignment, cancellationToken);
-                read = Math.Clamp(lease.Length - before, 0, length);
-                lease.Memory.Slice(Math.Min(before, lease.Length), read).CopyTo(memory);
-            }
-
-            if (read == 0)
-                throw Shorter(source);
-            writer.Advance(read);
-            return read;
-        }
-
-        private static unsafe bool IsAligned(Memory<byte> memory, int alignment)
-        {
-            using System.Buffers.MemoryHandle pinned = memory.Pin();
-            return ((nint)pinned.Pointer & (alignment - 1)) == 0;
-        }
-
-        private static EndOfStreamException Shorter(Source source) => new($"'{source.Path}' ends before the bytes that were to be sent.");
-    }
-
-    /// <summary>A file to send: one that the application keeps open, or one opened for a response and closed after it.</summary>
-    [SupportedOSPlatform("linux")]
-    [SupportedOSPlatform("windows10.0.26100")]
-    [SupportedOSPlatform("macos14.4")]
-    internal sealed class Source : IDisposable
-    {
-        private readonly RingPool? _pool;
-        private readonly bool _isOurs;
-        private RingFile? _file;
-        public readonly SafeFileHandle Handle;
-        public readonly string Path;
-        public readonly int Alignment;
-
-        private ulong _identity;
-
-        /// <summary>Which file it is, for <see cref="SystemCache"/>: 0 until it is asked.</summary>
-        public ref ulong Identity => ref _isOurs ? ref _identity : ref _file!.CacheIdentity;
-
-        public Source(RingFile file)
-        {
-            _file = file;
-            Handle = file.Handle;
-            Path = file.Path;
-            Alignment = file.Alignment;
-        }
-
-        private Source(SafeFileHandle handle, string path, RingPool? pool)
-        {
-            Handle = handle;
-            Path = path;
-            Alignment = 1;
-            _pool = pool;
-            _isOurs = true;
-        }
-
-        /// <summary>Null when it cannot be opened, or is no file (a directory opens): whoever asked says why better.</summary>
-        [SupportedOSPlatform("linux")]
-        public static Source? TryOpen(string path, RingPool? pool, out long length)
-        {
-            length = -1;
-            int descriptor = Linux.open(path, Linux.O_RDONLY | Linux.O_CLOEXEC, 0);
-            if (descriptor < 0)
-                return null;
-            length = Linux.FileLength(descriptor);
-            if (length >= 0)
-                return new Source(new SafeFileHandle(descriptor, ownsHandle: true), path, pool);
-            Linux.close(descriptor);
-            return null;
-        }
-
-        /// <summary>What the system is asked to read before it is needed. Twice as much brought no more, and half as much less.</summary>
-        internal const int Ahead = 1024 * 1024;
-
-        private const int Request = 128 * 1024;
-
-        /// <summary>Up to where it was asked; 0 as long as everything was cached.</summary>
-        private long _askedTo;
-
-        /// <summary>
-        /// A disk is to be waited for: what the response needs next is asked for meanwhile. The system reads ahead by itself,
-        /// by 128 KiB: a disk that takes a while to answer then sends no faster than that much at a time.
-        /// </summary>
-        [SupportedOSPlatform("linux")]
-        public void StartReadingAhead(long offset, long count)
-        {
-            if (_askedTo < offset)
-                _askedTo = offset;
-            ReadAhead(offset, count);
-        }
-
-        /// <summary>Goes on so once it started: never past what the response sends.</summary>
-        [SupportedOSPlatform("linux")]
-        public void ReadAhead(long offset, long count)
-        {
-            if (_askedTo == 0)
-                return;
-            long to = offset + Math.Min(count, Ahead), from = Math.Max(offset, _askedTo);
-            if (to <= from || (to - from < Ahead / 2 && to < offset + count))
-                return; // enough of it is on its way, or all
-            _askedTo = to;
-            bool held = false;
-            Handle.DangerousAddRef(ref held);
-
-            // Never on a ring's thread: the call reads where the file's bytes are, and may wait for the disk
-            ThreadPool.UnsafeQueueUserWorkItem(static asked =>
-            {
-                // The kernel cuts each request to what the disk takes at once, which may be no more than that
-                for (long at = asked.from; at < asked.to; at += Request)
-                    Linux.posix_fadvise((int)asked.Handle.DangerousGetHandle(), at, Math.Min(Request, asked.to - at), Linux.POSIX_FADV_WILLNEED);
-                asked.Handle.DangerousRelease();
-            }, (Handle, from, to), preferLocal: false);
-        }
-
-        /// <summary>What reads it when a disk is to be waited for.</summary>
-        public RingFile File => _file ??= new RingFile(Handle, Path, unbuffered: false, _pool);
-
-        public bool IsCachedBySystem => Alignment == 1 && OperatingSystem.IsLinux();
-
-        /// <summary>The pieces that wait to be sent keep it open for themselves.</summary>
-        public void Dispose()
-        {
-            if (!_isOurs)
-                return;
-            _file?.Dispose();
-            Handle.Dispose();
-        }
     }
 }
 
@@ -322,7 +123,7 @@ namespace Microsoft.AspNetCore.Http
             HttpContext context = response.HttpContext;
             IHttpResponseBodyFeature body = context.Features.GetRequiredFeature<IHttpResponseBodyFeature>();
             bool untilAborted = !cancellationToken.CanBeCanceled;
-            return RingFiles.Send(context, body, new Source(file), offset, count ?? file.Length - offset, untilAborted ? context.RequestAborted : cancellationToken, untilAborted);
+            return RingFiles.Send(context, body, new RingFileSource(file), offset, count ?? file.Length - offset, untilAborted ? context.RequestAborted : cancellationToken, untilAborted);
         }
     }
 }
