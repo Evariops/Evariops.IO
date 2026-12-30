@@ -6,7 +6,8 @@
 #
 # tools/linux/test.sh [frameworks...]   (default: net10.0 net11.0)
 #   ENGINES="uring threads" (default both), FILTER="FullyQualifiedName~EdgeTests"
-#   PROJECTS="tests/Evariops.IO.Rings.Kestrel.Tests" (default: that one and tests/Evariops.IO.Rings.Tests)
+#   PROJECTS="tests/Evariops.IO.Rings.Kestrel.Tests" (default: that one, tests/Evariops.IO.Rings.Tests and
+#   tests/Evariops.IO.Rings.Transport.Tests)
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (-p:RuntimeAsync=true, net11.0 only, in bin/rtasync)
 #   NO_BUILD=1: run what is built. By default each framework is built first (incremental): the runtime-async build
@@ -14,7 +15,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
-PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Kestrel.Tests}
+PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Transport.Tests tests/Evariops.IO.Rings.Kestrel.Tests}
 FRAMEWORKS=${*:-net10.0 net11.0}
 ENGINES=${ENGINES:-uring threads}
 FILTER=${FILTER:-}
