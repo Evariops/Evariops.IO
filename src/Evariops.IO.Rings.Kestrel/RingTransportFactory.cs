@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Sockets;
-using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -29,6 +28,9 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
     [LoggerMessage(2, LogLevel.Warning, "Kestrel serves with its own sockets: the pool of rings does not run on io_uring ({Backend}).")]
     private static partial void NotOnRings(ILogger log, string backend);
 
+    [LoggerMessage(4, LogLevel.Warning, "Some of the rings carry no connection, and leave them to the others: they do not run on io_uring ({Backend}).")]
+    private static partial void CarriesNone(ILogger log, string backend);
+
     [LoggerMessage(3, LogLevel.Debug, "Kestrel listens on {EndPoint} with {Rings} rings.")]
     private static partial void Listens(ILogger log, EndPoint endPoint, int rings);
 
@@ -42,13 +44,13 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         RingPool pool = settings.Pool ?? RingPool.Shared;
         if (!pool.TryCarryStreams())
             throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.BackendWithoutStreams}.");
-        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool, _log), null) ?? _loads!;
+        RingLoads loads = Volatile.Read(ref _loads) ?? Interlocked.CompareExchange(ref _loads, new RingLoads(pool, backend => CarriesNone(_log, backend)), null) ?? _loads!;
 
         Socket? socket = null;
         try
         {
             socket = RingListener.Bind(address, settings, joins: false);
-            var listener = new RingListener(loads, socket, settings, memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);
+            var listener = new RingListener(loads, socket, settings, new ListenerHost(memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log));
             Listens(_log, listener.EndPoint, pool.CodeRingCount);
             return new(listener);
         }

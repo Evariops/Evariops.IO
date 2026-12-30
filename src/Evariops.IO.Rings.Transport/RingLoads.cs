@@ -1,16 +1,17 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
-using Microsoft.Extensions.Logging;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// How many connections each ring carries, all addresses together: a new one goes to a ring that has no more than its share, or where there are
 /// fewest, among the rings that no code holds at that moment. A ring that was refused its io_uring carries none.
 /// </summary>
+/// <param name="pool">The pool of the rings.</param>
+/// <param name="carriesNone">Told once, on a ring, of the first ring that carries none: what it runs on, and why.</param>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingLoads(RingPool pool, ILogger? log = null)
+internal sealed class RingLoads(RingPool pool, Action<string>? carriesNone = null)
 {
     private readonly int[] _counts = new int[pool.CodeRingCount * Spacing];
     private readonly RingThread?[] _rings = new RingThread?[pool.CodeRingCount]; // those that were given one
@@ -55,8 +56,8 @@ internal sealed partial class RingLoads(RingPool pool, ILogger? log = null)
                 }
 
                 // It was refused its io_uring, and is passed over from now on: each ring is asked once
-                if (log is not null && Interlocked.Exchange(ref _saidWhy, 1) == 0)
-                    CarriesNone(log, made.Backend);
+                if (carriesNone is not null && Interlocked.Exchange(ref _saidWhy, 1) == 0)
+                    carriesNone(made.Backend);
             }
         }
         catch (Exception)
@@ -95,9 +96,6 @@ internal sealed partial class RingLoads(RingPool pool, ILogger? log = null)
 
         return best;
     }
-
-    [LoggerMessage(4, LogLevel.Warning, "Some of the rings carry no connection, and leave them to the others: they do not run on io_uring ({Backend}).")]
-    private static partial void CarriesNone(ILogger log, string backend);
 
     /// <summary>Any thread: a connection left its ring.</summary>
     public void Remove(RingThread ring)

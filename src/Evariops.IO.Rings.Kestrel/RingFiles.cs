@@ -2,7 +2,6 @@ using System.IO.Pipelines;
 using System.Runtime.Versioning;
 using Evariops.IO.Rings;
 using Evariops.IO.Rings.Interop;
-using Evariops.IO.Rings.Kestrel;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;

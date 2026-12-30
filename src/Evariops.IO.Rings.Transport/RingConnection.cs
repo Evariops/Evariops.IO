@@ -1,11 +1,9 @@
-using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
 using System.IO.Pipelines;
+using System.Net;
 using System.Runtime.Versioning;
-using Microsoft.AspNetCore.Connections;
 using static Evariops.IO.Rings.Interop.Linux;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>Who waits for a connection, to read from it or to write to it.</summary>
 internal enum RingWaiter : byte
@@ -28,16 +26,14 @@ internal enum RingWaiter : byte
 }
 
 /// <summary>
-/// One of Kestrel's connections, or one that a request makes (<see cref="RingDial"/>), on a code ring: for life, unless that ring has more than it can serve
+/// One of Kestrel's connections, or one that a request makes (<c>RingDial</c>), on a code ring: for life, unless that ring has more than it can serve
 /// while another sleeps (<see cref="MoveTo"/>). The ring receives into its buffers for as long as the reader
 /// follows, and resumes Kestrel where the bytes arrive; what Kestrel flushes is sent by the ring, or by the thread that
 /// flushes when it is another (<see cref="RingOutput"/>).
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, IRingStream, IMovesBetweenRings
+internal sealed partial class RingConnection : IDuplexPipe, IRingStream, IMovesBetweenRings
 {
-    private static long s_lastId = DateTime.UtcNow.Ticks;
-
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
 
@@ -60,6 +56,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private bool _noMore;         // nothing more is to be received
     private bool _cut;
     private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
+    private bool _stillReceives;  // once nothing more is sent: said by the server before it ends its side (EndSending)
     private bool _wasReset;       // by its peer: written by the ring, a hint for the sender
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
@@ -70,7 +67,6 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private Exception? _reason;   // why the connection was cut, for Kestrel's reads
     private int _directions = 2;  // not over yet: the last to be closes the socket
     private int _receivingOver;   // of the two halves of that direction's end (EndReceiving)
-    private string? _id;
 
     public RingConnection(RingListener listener, RingThread ring, int descriptor)
         : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing) => _listener = listener;
@@ -83,9 +79,17 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         _input = new RingInput(this, maxReadBufferSize);
         _output = new RingOutput(this, maxWriteBufferSize);
         _asks = new Asks(this);
-        Transport = this;
-        ConnectionClosed = _closed.Token;
+        Made();
     }
+
+    /// <summary>For the server that the connection is of: it was just made.</summary>
+    partial void Made();
+
+    /// <summary>For the server too: its loop takes the connection.</summary>
+    partial void Taken();
+
+    /// <summary>The server's loop takes the connection.</summary>
+    internal void IsTaken() => Taken();
 
     public int Descriptor { get; }
 
@@ -100,7 +104,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     private RingRequestContext? _requests;
 
     /// <summary>
-    /// Where the code of its requests runs (<see cref="RingRequests"/>): made when it is first asked for, by whoever serves the
+    /// Where the code of its requests runs (<c>RingRequests</c>): made when it is first asked for, by whoever serves the
     /// connection then. One that a request made carries what that request waits for: its ring asks.
     /// </summary>
     internal RingRequestContext Requests => _requests ??= _listener is null ? _ring.RequestContext : new RingRequestContext(_ring, ofConnection: true) { Connection = this };
@@ -131,38 +135,35 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
     /// <summary>What its writer writes to, for who has a piece of a file to write there.</summary>
     public RingOutput Direct => _output;
 
-    public override IDuplexPipe Transport { get; set; }
-
-    public override CancellationToken ConnectionClosed { get; set; }
-
-    [AllowNull]
-    public override string ConnectionId
-    {
-        get => _id ??= Interlocked.Increment(ref s_lastId).ToString("X16", CultureInfo.InvariantCulture);
-        set => _id = value;
-    }
-
     /// <summary>
     /// Any thread: cuts the connection. Its peer sees a reset, not the end of a response that would be short. Without a reason,
     /// it still gets what the kernel took, then the end: Kestrel gives none, whatever the signature says, once the peer has
     /// finished sending. It may well be reading its response, which a reset would cut.
     /// </summary>
-    public override void Abort(ConnectionAbortedException? abortReason)
+    private void CutFor(ConnectionAbortedException? abortReason)
     {
         if (abortReason is not null) // Kestrel's answer to a connection cut for a reason has none either: that one stays
             Volatile.Write(ref _reason, abortReason);
         Ask(Asked.Cut);
     }
 
-    public override void Abort() => Abort(new ConnectionAbortedException("The connection was aborted by the application."));
-
-    /// <summary>Kestrel is done with the connection: what it wrote is sent, then the socket closes.</summary>
-    public override async ValueTask DisposeAsync()
+    /// <summary>The server is done with the connection: what it wrote is sent, then the socket closes.</summary>
+    private async ValueTask EndAsync()
     {
         _input.Complete();
         _output.Complete();
         await _ended.Task.ConfigureAwait(false);
         _closed.Dispose();
+    }
+
+    /// <summary>
+    /// The server has written its last: that is sent, then the end, and what the peer still sends can be read. It is to be, up to its end: a socket
+    /// closed on bytes that nobody read resets the connection, and its peer may lose a response that it has not read yet. Or the connection is cut.
+    /// </summary>
+    internal void EndSending()
+    {
+        Volatile.Write(ref _stillReceives, true);
+        _output.Complete();
     }
 
     // ---- What other threads ask of the ring ---------------------------------------------------------------
@@ -555,7 +556,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         }
         catch (AggregateException e)
         {
-            _listener?.CallbackFailed(e); // the application's own affair: the connection still ends
+            _listener?.Host.CallbackFailed(e); // the application's own affair: the connection still ends
         }
 
         ReceivingOver();
@@ -609,6 +610,11 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         {
             ResetAtClose(); // aborted, or a file became shorter: what the peer got is not the whole of it, and it must see that
         }
+        else if (Volatile.Read(ref _stillReceives))
+        {
+            if (!Volatile.Read(ref _wasReset))
+                _ = shutdown(Descriptor, SHUT_WR); // the server reads on: the other direction ends when the peer ends it, or when it is cut
+        }
         else
         {
             Volatile.Write(ref _shut, true);
@@ -617,6 +623,28 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         }
 
         DirectionOver();
+    }
+
+    // ---- Its addresses ------------------------------------------------------------------------------------
+
+    /// <summary>Null once the peer is gone: the kernel no longer knows.</summary>
+    private unsafe IPEndPoint? ReadEndPoint(bool remote)
+    {
+        if (!TryHold())
+            return null;
+        byte* address = stackalloc byte[128]; // sockaddr_storage
+        int length = 128;
+        int failed = remote ? getpeername(Descriptor, (nint)address, (nint)(&length)) : getsockname(Descriptor, (nint)address, (nint)(&length));
+        DirectionOver();
+        if (failed != 0)
+            return null;
+        int port = (address[2] << 8) | address[3];
+        return *(ushort*)address switch
+        {
+            2 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 4, 4)), port),                               // AF_INET
+            10 => new IPEndPoint(new IPAddress(new ReadOnlySpan<byte>(address + 8, 16), *(uint*)(address + 24)), port), // AF_INET6
+            _ => null,
+        };
     }
 
     // ---- The end ------------------------------------------------------------------------------------------
@@ -669,12 +697,15 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         Cut();
     }
 
+    /// <summary>For the server that the connection is of: its descriptor is about to be closed.</summary>
+    partial void Closing();
+
     /// <summary>Any thread: one of the two directions is over. The last closes the socket, which nothing names any more.</summary>
     private void DirectionOver()
     {
         if (Interlocked.Decrement(ref _directions) != 0)
             return;
-        CloseSocket();
+        Closing();
         _ = close(Descriptor);
         _listener?.Left(_ring);
         if (_ring.IsCurrent)
@@ -695,7 +726,7 @@ internal sealed partial class RingConnection : ConnectionContext, IDuplexPipe, I
         Volatile.Read(ref _endedForOthers)?.TrySetResult(); // read after the end: one made meanwhile sees it (EndedForOthers)
     }
 
-    /// <summary>Any thread: what <see cref="IRingConnectionFeature.Ended"/> gives while the connection lives, made the first time it is asked for.</summary>
+    /// <summary>Any thread: what <c>IRingConnectionFeature.Ended</c> gives while the connection lives, made the first time it is asked for.</summary>
     private Task EndedForOthers()
     {
         var made = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

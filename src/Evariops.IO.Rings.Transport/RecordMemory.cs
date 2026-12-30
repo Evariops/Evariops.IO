@@ -1,7 +1,7 @@
 using System.Buffers;
 using System.Runtime.Versioning;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// The memory between the server and TLS. A record of TLS holds up to 16 KiB, but the server writes a response in the blocks

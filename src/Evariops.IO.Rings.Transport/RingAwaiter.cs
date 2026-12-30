@@ -1,7 +1,7 @@
 using System.Runtime.Versioning;
 using System.Threading.Tasks.Sources;
 
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// Who waits for a connection's bytes, for room to write, or for the next connection, and how it goes on: right here on the ring that

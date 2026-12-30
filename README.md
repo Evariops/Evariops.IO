@@ -10,6 +10,7 @@ I/O libraries for .NET.
 |:--|:--|:--|
 | [Rings](src/Evariops.IO.Rings/README.md) | Evariops.IO.Rings | Asynchronous disk I/O on the kernel's I/O rings: io_uring on Linux, IoRing on Windows (macOS: compatibility mode only) |
 | [Rings, for Kestrel](src/Evariops.IO.Rings.Kestrel/README.md) | Evariops.IO.Rings.Kestrel | ASP.NET Core's connections on the same rings: Kestrel on io_uring, in one line |
+| [Rings, for a server of one's own](src/Evariops.IO.Rings.Transport/README.md) | Evariops.IO.Rings.Transport, not published yet | The same connections as pipes, and datagrams of UDP, without ASP.NET Core |
 
 Each library has its own README, documentation and releases; the packages of one library are released together.
 

@@ -1,0 +1,59 @@
+#nullable enable
+Evariops.IO.Rings.Transport.IRingConnection
+Evariops.IO.Rings.Transport.IRingConnection.Abort(string! reason) -> void
+Evariops.IO.Rings.Transport.IRingConnection.Closed.get -> System.Threading.CancellationToken
+Evariops.IO.Rings.Transport.IRingConnection.EndSending() -> void
+Evariops.IO.Rings.Transport.IRingConnection.LocalAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Transport.IRingConnection.RemoteAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Transport.IRingDatagramEndpoint
+Evariops.IO.Rings.Transport.IRingDatagramEndpoint.Address.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Transport.IRingDatagramReceiver
+Evariops.IO.Rings.Transport.IRingDatagramReceiver.EndReceive(Evariops.IO.Rings.Transport.RingDatagramPort! port) -> void
+Evariops.IO.Rings.Transport.IRingDatagramReceiver.Receive(Evariops.IO.Rings.Transport.RingDatagramPort! port, System.Span<byte> datagrams, int size, Evariops.IO.Rings.Transport.RingDatagramMark mark, in Evariops.IO.Rings.Transport.RingDatagramPath from) -> void
+Evariops.IO.Rings.Transport.IRingListener
+Evariops.IO.Rings.Transport.IRingListener.AcceptAsync() -> System.Threading.Tasks.ValueTask<Evariops.IO.Rings.Transport.IRingConnection?>
+Evariops.IO.Rings.Transport.IRingListener.Address.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Transport.IRingListener.UnbindAsync() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.Transport.RingDatagramMark
+Evariops.IO.Rings.Transport.RingDatagramMark.Capable = 2 -> Evariops.IO.Rings.Transport.RingDatagramMark
+Evariops.IO.Rings.Transport.RingDatagramMark.Capable1 = 1 -> Evariops.IO.Rings.Transport.RingDatagramMark
+Evariops.IO.Rings.Transport.RingDatagramMark.Congested = 3 -> Evariops.IO.Rings.Transport.RingDatagramMark
+Evariops.IO.Rings.Transport.RingDatagramMark.None = 0 -> Evariops.IO.Rings.Transport.RingDatagramMark
+Evariops.IO.Rings.Transport.RingDatagramPath
+Evariops.IO.Rings.Transport.RingDatagramPath.HasSameRemote(in Evariops.IO.Rings.Transport.RingDatagramPath other) -> bool
+Evariops.IO.Rings.Transport.RingDatagramPath.LocalAddress.get -> System.Net.IPAddress?
+Evariops.IO.Rings.Transport.RingDatagramPath.Remote.get -> System.ReadOnlySpan<byte>
+Evariops.IO.Rings.Transport.RingDatagramPath.RemoteAddress.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Transport.RingDatagramPath.RingDatagramPath() -> void
+Evariops.IO.Rings.Transport.RingDatagramPath.RingDatagramPath(System.Net.SocketAddress! remote) -> void
+Evariops.IO.Rings.Transport.RingDatagramPort
+Evariops.IO.Rings.Transport.RingDatagramPort.Rent() -> Evariops.IO.Rings.Transport.RingDatagrams!
+Evariops.IO.Rings.Transport.RingDatagramPort.Send(Evariops.IO.Rings.Transport.RingDatagrams! datagrams, int length, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to, Evariops.IO.Rings.Transport.RingDatagramMark mark = Evariops.IO.Rings.Transport.RingDatagramMark.None) -> void
+Evariops.IO.Rings.Transport.RingDatagramPort.State.get -> object?
+Evariops.IO.Rings.Transport.RingDatagramPort.State.set -> void
+Evariops.IO.Rings.Transport.RingDatagrams
+Evariops.IO.Rings.Transport.RingDatagrams.Dispose() -> void
+Evariops.IO.Rings.Transport.RingDatagrams.Memory.get -> System.Memory<byte>
+Evariops.IO.Rings.Transport.RingTransport
+Evariops.IO.Rings.Transport.RingTransport.Bind(System.Net.IPEndPoint! address, Evariops.IO.Rings.Transport.IRingDatagramReceiver! receiver) -> Evariops.IO.Rings.Transport.IRingDatagramEndpoint!
+Evariops.IO.Rings.Transport.RingTransport.Listen(System.Net.IPEndPoint! address) -> Evariops.IO.Rings.Transport.IRingListener!
+Evariops.IO.Rings.Transport.RingTransport.RingTransport(Evariops.IO.Rings.Transport.RingTransportOptions? options = null) -> void
+Evariops.IO.Rings.Transport.RingTransportOptions
+Evariops.IO.Rings.Transport.RingTransportOptions.Backlog.get -> int
+Evariops.IO.Rings.Transport.RingTransportOptions.Backlog.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.Failed.get -> System.Action<System.Exception!>?
+Evariops.IO.Rings.Transport.RingTransportOptions.Failed.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.get -> long?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxReadBufferSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxUnsentSize.get -> int?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxUnsentSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.get -> long?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxWriteBufferSize.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.NoDelay.get -> bool
+Evariops.IO.Rings.Transport.RingTransportOptions.NoDelay.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.Pool.get -> Evariops.IO.Rings.RingPool?
+Evariops.IO.Rings.Transport.RingTransportOptions.Pool.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.get -> bool
+Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.RingTransportOptions() -> void
+static Evariops.IO.Rings.Transport.RingTransport.IsAvailable(Evariops.IO.Rings.RingPool? pool = null) -> bool

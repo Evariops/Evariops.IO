@@ -108,6 +108,7 @@ jobs:
         run: |
           dotnet build Evariops.IO.slnx -c Release ${VERSION_PROPERTY:+"$VERSION_PROPERTY"}
           dotnet build tests/Evariops.IO.Rings.Tests -c Release -f net11.0 -p:RuntimeAsync=true
+          dotnet build tests/Evariops.IO.Rings.Transport.Tests -c Release -f net11.0 -p:RuntimeAsync=true
           dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release -f net11.0 -p:RuntimeAsync=true
 
       # tools/linux/test.sh: io_uring and the worker-thread engine, each run accounting for every test (a test host that
@@ -227,6 +228,7 @@ jobs:
       - name: Build
         run: |
           dotnet build tests/Evariops.IO.Rings.Tests -c Release
+          dotnet build tests/Evariops.IO.Rings.Transport.Tests -c Release
           dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release
 
       - name: Test (net10.0 and net11.0, worker threads)

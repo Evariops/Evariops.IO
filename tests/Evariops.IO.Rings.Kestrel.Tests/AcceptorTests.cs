@@ -39,7 +39,7 @@ public sealed class AcceptorTests
         Socket socket = RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false);
         var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
         Socket[] waiting = await Connect(at, clients);
-        return (pool, new RingListener(new RingLoads(pool), socket, options, System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance), at, waiting);
+        return (pool, new RingListener(new RingLoads(pool), socket, options, new ListenerHost(System.Buffers.MemoryPool<byte>.Shared, NullLogger.Instance)), at, waiting);
     }
 
     /// <summary>Makes a code ring when there is no locked memory left for its io_uring: it runs on worker threads, and carries no socket.</summary>

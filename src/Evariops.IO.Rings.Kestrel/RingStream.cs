@@ -2,7 +2,6 @@ using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
-using Microsoft.AspNetCore.Connections;
 
 namespace Evariops.IO.Rings.Kestrel;
 

@@ -1,4 +1,4 @@
-namespace Evariops.IO.Rings.Kestrel;
+namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
 /// Memory of the application that is sent from where it is. It is the application's to reuse once its write ends, and the
