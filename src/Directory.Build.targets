@@ -1,0 +1,13 @@
+<Project>
+
+  <Import Project="../Directory.Build.targets" />
+
+  <!-- The libraries use each other's internals, and are released together with the same version: a package asks for that
+       very version, [1.2.3], where a project reference would ask for that one or any later -->
+  <Target Name="DependOnTheSameRelease" AfterTargets="_GetProjectReferenceVersions">
+    <ItemGroup>
+      <_ProjectReferencesWithVersions Update="@(_ProjectReferencesWithVersions)" ProjectVersion="[%(ProjectVersion)]" />
+    </ItemGroup>
+  </Target>
+
+</Project>

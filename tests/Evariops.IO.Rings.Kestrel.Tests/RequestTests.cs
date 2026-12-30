@@ -694,11 +694,13 @@ public class RequestTests
             if (Interlocked.Increment(ref inside) == rings)
                 Volatile.Write(ref together, true);
             SpinWait.SpinUntil(() => Volatile.Read(ref together), 1000);
+#pragma warning disable EVA1001 // the wait is what this test is about
             string? where = pool.Run(async () =>
             {
                 await Task.Yield(); // it lives somewhere, and comes back there
                 return RingThread.Current is null ? null : "code";
             }).GetAwaiter().GetResult();
+#pragma warning restore EVA1001
             await context.Response.WriteAsync(where ?? "lost");
         }, pool: pool);
         Socket[] clients = new Socket[rings];

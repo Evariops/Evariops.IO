@@ -26,7 +26,7 @@ dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- quic
 dotnet run -c Release -f net10.0 --project bench/Evariops.IO.Rings.Bench -- cases
 ```
 
-On Windows, use `-f net10.0-windows`. `--dir` can also come from the `EVARIOPS_IO_RINGS_BENCH_DIR` environment variable.
+`--dir` can also come from the `EVARIOPS_IO_RINGS_BENCH_DIR` environment variable.
 
 | Command | What it does |
 |---|---|

@@ -1,0 +1,9 @@
+<Project>
+
+  <!-- An application gets the packages, and nothing of this repository -->
+  <PropertyGroup>
+    <ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets>
+    <ImportDirectoryPackagesProps>false</ImportDirectoryPackagesProps>
+  </PropertyGroup>
+
+</Project>
