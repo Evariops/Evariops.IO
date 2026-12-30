@@ -1,28 +1,15 @@
 name: Release Drafter
 
-# Keeps a draft release of each library up to date on every push to main: one job per library, each with its own
-# configuration in .github/release-drafter/, its own tags (<library>/v<version>) and its own draft. What publishing a
-# draft does is described in .github/release-drafter/common.yml.
-#
-# A library with no published release is drafted as 0.1.0. Run this workflow by hand with a library and a version to
-# draft another one.
-
 on:
   push:
     branches: [main]
-  workflow_dispatch:
+  workflow_dispatch: # from another branch, it only says what it would draft
     inputs:
-      library:
-        description: 'The library whose draft to update'
-        required: true
-        type: choice
-        options: [rings]
       version:
-        description: 'Explicit version for the draft (e.g. 0.2.0); empty resolves it from the merged pull requests'
+        description: 'Version of the draft (0.2.0 for instance); empty, the merged pull requests decide'
         required: false
         default: ''
 
-# Least privilege by default; the job raises only what it needs.
 permissions: {}
 
 concurrency:
@@ -30,40 +17,26 @@ concurrency:
 
 jobs:
   draft:
-    name: Update the draft of ${{ matrix.library }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # One entry per library: the name of its configuration in .github/release-drafter/ and of its tags.
-        library: [rings]
+    name: Update the draft
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
-      contents: write # create and update the draft release
-      pull-requests: read # list the merged pull requests for the notes
+      contents: write # the draft
+      pull-requests: read # its notes
     steps:
-      # The version given by hand; else 0.1.0 while the library has no published release (Release Drafter would start
-      # from 0.0.0, and a fix alone would make that 0.0.1); else empty, which leaves it to the merged pull requests.
+      # The first release is 0.1.0: from 0.0.0, a fix alone would make it 0.0.1
       - name: Resolve the version
         id: version
-        if: github.event_name == 'push' || inputs.library == matrix.library
         env:
           GH_TOKEN: ${{ github.token }}
-          LIBRARY: ${{ matrix.library }}
           VERSION: ${{ inputs.version }}
         run: |
-          if [[ -z "$VERSION" ]]; then
-            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-              --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | grep -c "^$LIBRARY/v" || true)
-            if [[ "$published" == 0 ]]; then
-              VERSION=0.1.0
-            fi
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+          if [[ -z "$VERSION" && "$released" != *rings/v* ]]; then
+            VERSION=0.1.0
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
-        if: steps.version.outcome == 'success'
         with:
-          config-name: release-drafter/${{ matrix.library }}.yml
-          # Empty when the pull requests decide; the action treats '' as unset.
           version: ${{ steps.version.outputs.version }}
+          dry-run: ${{ github.ref != 'refs/heads/main' }}

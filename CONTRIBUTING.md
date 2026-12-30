@@ -54,10 +54,9 @@ Evariops.IO.Rings, for instance. A library's first release is 0.1.0.
 A library's packages share its releases: every package of a library is published with the version of its release, so
 that each depends on the others at the version it was released with.
 
-Each merged pull request updates the draft release of every library whose files it changes. Publishing a draft creates
-its tag and runs every check again on it. Once they all pass, the packages go to nuget.org, through Trusted Publishing:
-the repository stores no key. A new library gets its own file in `.github/release-drafter/`, an entry in the matrix of
-`.github/workflows/release-drafter.yml`, and its tag and packages in `tools/ci`.
+Each merged pull request updates the draft of the next release. Publishing it creates its tag and runs every check again
+on it. Once they all pass, and the release is approved, the packages go to nuget.org, through Trusted Publishing: the
+repository stores no key.
 
 ## Repository layout
 
