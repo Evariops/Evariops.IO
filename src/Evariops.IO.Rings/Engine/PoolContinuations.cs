@@ -57,8 +57,9 @@ internal static class ThreadPoolHighPriority
 /// <para>A drainer with nothing to run sleeps in the kernel, and whoever keeps a continuation wakes it. One that sleeps is
 /// enough: another that finds nothing to run ends. One more comes only when none sleeps and none has got on for 10 ms (they are
 /// blocked, or run code that computes for long), or when one was busy for 60 % of 10 ms, as the rings count it, with batches
-/// of more than 25 µs, for which the next one waits: one drainer alone ran 1.2 million continuations a second of 256 flows, several three times as many. The last one ends after a second without a continuation, or when a probe item queued to the pool was started within
-/// 1 ms: the pool is fine again. It is sent every 20 ms once one started late, and wakes the drainer that sleeps. While the
+/// of more than 25 µs, for which the next one waits: one drainer alone ran 1.2 million continuations a second of 256 flows, several three times as many. The last one ends after a second without a continuation, or when two probes in a
+/// row, items queued to the pool 20 ms apart, were each started within 1 ms: the pool is fine again. One is not enough: a starved pool makes a thread now
+/// and then, which may come by just then. A probe that is answered wakes the drainer that sleeps. While the
 /// last probe waits for a worker, the pool is still starved: the next continuation handed over starts a drainer at once.
 /// Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like the thread pool.</para>
 /// <para>Until 29 December they polled, for 2 ms without a continuation, then ended. A read every 5 ms next to a starved
@@ -77,8 +78,9 @@ internal static unsafe class PoolContinuations
     private static readonly long s_lingerTicks = Stopwatch.Frequency;        // asleep for a second without a continuation: the I/O is idle
     private static readonly long s_lateTicks = Stopwatch.Frequency / 100;    // no drainer got on for 10 ms: blocked, or as good as
     private static readonly long s_slowTicks = Stopwatch.Frequency / 40_000; // a batch that takes more than 25 µs keeps the next one waiting for as long
-    private static readonly long s_probeTicks = Stopwatch.Frequency / 50;    // after a probe that started late, the next one leaves 20 ms later
-    private static readonly long s_promptTicks = Stopwatch.Frequency / 1000; // a probe started within 1 ms: the pool is fine
+    private static readonly long s_probeTicks = Stopwatch.Frequency / 50;    // after a probe that was answered, the next one leaves 20 ms later
+    private static readonly long s_promptTicks = Stopwatch.Frequency / 1000; // a probe started within 1 ms: a worker was free
+    private const int PromptProbes = 2;                                      // in a row: the pool is fine
     private static readonly Probe s_probe = new();
 
     // The bottom of the stack. A carrier whose link is null is not in the stack; in it, its link is the carrier
@@ -91,8 +93,8 @@ internal static unsafe class PoolContinuations
     private static int s_stuck;                          // 1: no drainer serves, the thread pool gets everything
     private static int s_drainers;                       // drainers running: above 0, continuations are kept here
     private static long s_probeSent;                     // when the probe was queued (0: none is out)
-    private static long s_probeLatency = long.MaxValue;  // how long the last probe waited for a worker (MaxValue: no verdict yet)
-    private static long s_nextProbe;                     // not before: the last probe started late
+    private static int s_prompt;                         // the last probes in a row that a worker started at once
+    private static long s_nextProbe;                     // not before
     private static long s_progress;                      // when a drainer last took a continuation (Asleep: one sleeps, or is being woken)
     private static int s_takeBack;                       // 1: a ring saw what it handed to the pool wait: the drainer that wakes takes it back
 
@@ -214,7 +216,7 @@ internal static unsafe class PoolContinuations
     /// still starved. A ring would take 100 ms to find out again, for each continuation of a flow sparser than a
     /// drainer lingers (a device that answers in 5 ms paid 100 ms per operation): the next one starts a drainer at once.
     /// </summary>
-    private static bool StillStarved => Volatile.Read(ref s_probeSent) != 0;
+    internal static bool StillStarved => Volatile.Read(ref s_probeSent) != 0;
 
     /// <summary>
     /// Pushes a carrier, unless it is in the stack already. That happens: a carrier kept here may be served by a pool
@@ -266,8 +268,12 @@ internal static unsafe class PoolContinuations
             int seen = Interlocked.CompareExchange(ref s_drainers, drainers + 1, drainers);
             if (seen == drainers)
             {
-                if (drainers == 0)
-                    Volatile.Write(ref s_probeLatency, long.MaxValue); // a new episode: no verdict from an older one
+                if (drainers == 0) // a new episode: no verdict from an older one, and the first probe leaves at once
+                {
+                    Volatile.Write(ref s_prompt, 0);
+                    Volatile.Write(ref s_nextProbe, 0);
+                }
+
                 Interlocked.Increment(ref Captures);
                 Volatile.Write(ref s_progress, Stopwatch.GetTimestamp()); // it gets on from here
                 // The default stack and no ExecutionContext: it runs callers' continuations, as a thread-pool worker does
@@ -375,7 +381,7 @@ internal static unsafe class PoolContinuations
                 idle = now;
             long left = s_lingerTicks - (now - idle);
             if (Volatile.Read(ref s_probeSent) == 0)
-                left = Math.Min(left, Math.Max(1, Volatile.Read(ref s_nextProbe) - now)); // the pool answered late: asked again then
+                left = Math.Min(left, Math.Max(1, Volatile.Read(ref s_nextProbe) - now)); // the pool answered: asked again then
             if (now - idle >= s_lingerTicks || !Sleep(place, left))
             {
                 Leave(place, fine: false);
@@ -508,20 +514,20 @@ internal static unsafe class PoolContinuations
     }
 
     /// <summary>
-    /// The verdict of the last probe, and a new probe when it is time. A probe is a work item queued like a
-    /// continuation: started at once, a worker was free (the pool is fine, and a drainer started for nothing leaves
-    /// within a fraction of a millisecond); still waiting, or started late, there was none. Looked at on every round
+    /// The verdict of the last probes, and a new probe when it is time. A probe is a work item queued like a
+    /// continuation: started at once, a worker was free; still waiting, or started late, there was none. The pool is fine
+    /// after two in a row that started at once: a drainer started for nothing leaves after 20 ms. After one alone, it left
+    /// on the answer of a thread that the starved pool had just made, and that blocked right after. Looked at on every round
     /// of a drainer: two reads.
     /// </summary>
     private static bool PoolIsFine(long now)
     {
         if (Volatile.Read(ref s_probeSent) != 0)
             return false; // the last probe still waits for a worker
-        long latency = Volatile.Read(ref s_probeLatency);
-        if (latency < s_promptTicks)
+        if (Volatile.Read(ref s_prompt) >= PromptProbes)
             return true;
-        if (latency != long.MaxValue && now < Volatile.Read(ref s_nextProbe))
-            return false; // the last one started late: the next one leaves a little later
+        if (now < Volatile.Read(ref s_nextProbe))
+            return false;
         SendProbe(now);
         return false;
     }
@@ -541,9 +547,9 @@ internal static unsafe class PoolContinuations
             if (sent == 0)
                 return;
             long now = Stopwatch.GetTimestamp();
-            Volatile.Write(ref s_probeLatency, now - sent);
-            // Late, it ran on a thread that the pool has just made, and that would run the next one at once before it takes
-            // one of the items that starve the pool: the drainer left on that answer, with everything still blocked
+            Volatile.Write(ref s_prompt, now - sent < s_promptTicks ? Volatile.Read(ref s_prompt) + 1 : 0); // one probe is out at a time
+            // It may have run on a thread that the pool has just made, and that would run the next one at once before it takes one
+            // of the items that starve the pool
             Volatile.Write(ref s_nextProbe, now + s_probeTicks);
             Interlocked.Exchange(ref s_probeSent, 0); // a full fence, before it looks for a drainer that sleeps
             Wake(); // the pool starts what it is given: the drainer looks how fast, and leaves
