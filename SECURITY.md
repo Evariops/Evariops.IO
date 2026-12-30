@@ -4,7 +4,7 @@
 
 Report it privately: open the repository's **Security** tab and choose **Report a vulnerability**. This creates an advisory that only you and the maintainers can see. Please do not open a public issue, which cannot be taken back.
 
-Include the code that reproduces the problem, the system it ran on (Linux kernel or Windows build), and the engine that ran it (`RingPool.Backend`).
+Include the code that reproduces the problem, the system it ran on (Linux kernel, Windows build or macOS version), and the engine that ran it (`RingPool.Backend`).
 
 ## What counts as a vulnerability
 
