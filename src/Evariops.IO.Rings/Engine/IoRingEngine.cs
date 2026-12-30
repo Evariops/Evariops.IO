@@ -205,8 +205,26 @@ internal sealed class IoRingEngine : RingEngine
         int hr = SubmitIoRing(_handle, 0, 0, ref submitted);
         _unsubmitted -= (int)submitted;
         CountSubmitted((int)submitted);
-        ThrowIfFailed(hr);
+        if (hr < 0)
+            SubmissionFailed(hr);
     }
+
+    /// <summary>
+    /// The system is short of memory: what it did not take is still in the queue, and goes with the next call, as on Linux (EAGAIN, EBUSY). Thrown on the ring's thread,
+    /// it ended the process. A moment is left to the system first: the ring comes back at once, with something still to submit.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SubmissionFailed(int hr)
+    {
+        if (!MayPass(hr))
+            ThrowIfFailed(hr);
+        _ = WaitForSingleObject(_wakeEvent, 1); // work posted meanwhile is looked at next in any case
+    }
+
+    /// <summary>Whether a failure is one of want, which passes, rather than of a ring that is broken.</summary>
+    internal static bool MayPass(int hr) => (uint)hr is 0x8007000E or 0x80070008 // out of memory: E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY
+        or 0x800705AA or 0x800705AD or 0x800705AE or 0x800705AF // ERROR_NO_SYSTEM_RESOURCES, the quotas of the working set and of the page file, ERROR_COMMITMENT_LIMIT
+        or 0x80070718 or 0xD000009A or 0xD0000017; // ERROR_NOT_ENOUGH_QUOTA; STATUS_INSUFFICIENT_RESOURCES and STATUS_NO_MEMORY, as HRESULTs
 
     /// <summary>User mode, no syscall.</summary>
     public override int TryPopMany(Span<RingCompletion> completions)

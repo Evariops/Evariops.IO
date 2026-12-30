@@ -121,6 +121,16 @@ public sealed class EngineTests : IAsyncLifetime
     // to the device, and one that gives its reads back one by one never let sixteen wait at once (30 s, on a CI runner). So the
     // first of two reads keeps the ring until the other, longer, has ended, then asks for twenty: they leave in the call that
     // fetches that other one. How long that takes is the device's affair: twice as long each time.
+    /// <summary>A system that is short of memory for a moment does not end the process; a ring that is broken does.</summary>
+    [Theory]
+    [InlineData(0x8007000E, true)] // E_OUTOFMEMORY
+    [InlineData(0x800705AA, true)] // ERROR_NO_SYSTEM_RESOURCES
+    [InlineData(0x80070718, true)] // ERROR_NOT_ENOUGH_QUOTA
+    [InlineData(0x80070006, false)] // ERROR_INVALID_HANDLE
+    [InlineData(0x80070057, false)] // E_INVALIDARG
+    [InlineData(0x80460006, false)] // IORING_E_CORRUPT
+    public void A_submission_that_fails_for_want_of_memory_may_pass(uint error, bool passes) => Assert.Equal(passes, IoRingEngine.MayPass(unchecked((int)error)));
+
     [LinuxFact]
     public async Task A_code_ring_with_a_deep_flow_submits_while_fetching_and_a_service_ring_never_does()
     {

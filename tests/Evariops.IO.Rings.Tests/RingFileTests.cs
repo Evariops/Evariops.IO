@@ -936,4 +936,47 @@ public sealed class RingFileTests : IAsyncLifetime
             Assert.Throws<ObjectDisposedException>(() => _ = memory.Pin());
         }
     }
+
+    /// <summary>What .NET throws for a file that it cannot open, the library does, for the same reason and on every system: null when it opens.</summary>
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("missing/file")]
+    [InlineData("folder")]
+    [InlineData("there", FileMode.CreateNew, FileAccess.Write)]
+    [InlineData("there/file")]
+    [InlineData("denied")]
+    [InlineData("readonly", FileMode.Open, FileAccess.Write)]
+    [InlineData("folder", FileMode.Open, FileAccess.ReadWrite)]
+    [InlineData("long")]
+    [InlineData("there")]
+    public void A_file_that_cannot_be_opened_throws_as_with_NET(string name, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read)
+    {
+        string dir = Path.Combine(_dir, Guid.NewGuid().ToString("N")), path = Path.Combine(dir, name == "long" ? new string('a', 300) : name);
+        Directory.CreateDirectory(Path.Combine(dir, "folder"));
+        foreach (string file in (string[])["there", "denied", "readonly"])
+            File.WriteAllBytes(Path.Combine(dir, file), new byte[4096]);
+        File.SetAttributes(Path.Combine(dir, "readonly"), FileAttributes.ReadOnly);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(Path.Combine(dir, "denied"), UnixFileMode.None);
+        Exception? expected = Record.Exception(() => File.OpenHandle(path, mode, access).Dispose());
+        Assert.Equal(name != "there" || mode == FileMode.CreateNew || path.Contains("missing"), expected is not null || name is "denied" or "readonly"); // whoever may do all opens those two
+        foreach (bool buffered in (bool[])[true, false])
+        {
+            Exception? thrown = Record.Exception(() => RingFile.Open(path, mode, access, buffered: buffered, pool: _pool).Dispose());
+            Assert.Equal(expected?.GetType(), thrown?.GetType());
+            if (thrown is not null)
+                Assert.Contains(Path.GetFileName(path), thrown.Message);
+        }
+
+        File.SetAttributes(Path.Combine(dir, "readonly"), FileAttributes.Normal);
+    }
+
+    /// <summary>"Invalid argument" said nothing of what to do.</summary>
+    [LinuxFact]
+    public void A_file_system_without_unbuffered_transfers_is_told()
+    {
+        IOException refused = Assert.Throws<IOException>(() => RingFile.Open("/proc/version", pool: _pool));
+        Assert.Contains("buffered: true", refused.Message);
+        RingFile.Open("/proc/version", buffered: true, pool: _pool).Dispose();
+    }
 }

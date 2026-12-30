@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -455,6 +454,10 @@ public sealed class RingFile : IDisposable
     /// access to one file.
     /// </param>
     /// <param name="pool">The executor serving this file (default: <see cref="RingPool.Shared"/>, which resumes ordinary code on the ring, <see cref="ResumeMode.Ring"/>): pass a pool created with <see cref="RingPoolOptions.Resume"/> to choose the other mode.</param>
+    /// <exception cref="FileNotFoundException">The file does not exist. As those that follow, it is what <see cref="File.OpenHandle"/> throws, on every system.</exception>
+    /// <exception cref="DirectoryNotFoundException">Its folder does not.</exception>
+    /// <exception cref="UnauthorizedAccessException">The system refuses the access, or the path is a folder's.</exception>
+    /// <exception cref="IOException">Anything else: a file that exists already (<see cref="FileMode.CreateNew"/>), or, on Linux, a file system that has no unbuffered transfers.</exception>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare? share = null, bool buffered = false, RingPool? pool = null)
     {
@@ -481,7 +484,7 @@ public sealed class RingFile : IDisposable
         {
             int error = Marshal.GetLastPInvokeError();
             handle.Dispose();
-            throw new IOException($"Cannot open '{fullPath}': {Marshal.GetPInvokeErrorMessage(error)}", new Win32Exception(error));
+            throw OpenFailure.OfWin32(fullPath, error);
         }
 
         return new RingFile(handle, fullPath, !buffered, pool, desired, (uint)sharing, flags);
@@ -527,17 +530,35 @@ public sealed class RingFile : IDisposable
         }
 
         if (handle.IsInvalid)
-            throw CannotOpen(handle, path);
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw unbuffered && errno == Linux.EINVAL ? RefusedUnbuffered(path, mode, flags) : OpenFailure.OfErrno(path, errno);
+        }
+
+        if (Linux.IsFolder((int)handle.DangerousGetHandle()))
+        {
+            handle.Dispose();
+            throw OpenFailure.OfFolder(path);
+        }
+
         return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
     }
 
-    /// <summary>What open(2) just refused.</summary>
-    private static IOException CannotOpen(SafeFileHandle handle, string path)
+    /// <summary>
+    /// The system says "invalid argument" for a file system that has no unbuffered transfers, and has made the file by then: one that was to be new goes away
+    /// with it, or the next try would find it there.
+    /// </summary>
+    private static Exception RefusedUnbuffered(string path, FileMode mode, int flags)
     {
-        int errno = Marshal.GetLastPInvokeError();
-        handle.Dispose();
-        string message = $"Cannot open '{path}': {Linux.ErrorMessage(errno)}";
-        return errno == Linux.ENOENT ? new FileNotFoundException(message, path) : new IOException(message, Posix.StatusFromErrno(errno));
+        using SafeFileHandle buffered = OpenLinux(path, flags & ~(Linux.O_DIRECT | Linux.O_CREAT | Linux.O_EXCL | Linux.O_TRUNC));
+        if (buffered.IsInvalid)
+            return OpenFailure.OfErrno(path, Linux.EINVAL); // it was for something else
+        if (Linux.IsFolder((int)buffered.DangerousGetHandle()))
+            return OpenFailure.OfFolder(path);
+        if (mode == FileMode.CreateNew)
+            File.Delete(path);
+        return OpenFailure.OfUnbuffered(path);
     }
 
     /// <summary>
@@ -561,7 +582,18 @@ public sealed class RingFile : IDisposable
         };
         var handle = new SafeFileHandle(MacOS.Open(path, flags, 0x1B6 /* 0666, less the umask */), ownsHandle: true);
         if (handle.IsInvalid)
-            throw CannotOpen(handle, path);
+        {
+            int errno = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw OpenFailure.OfErrno(path, errno);
+        }
+
+        if (Directory.Exists(path))
+        {
+            handle.Dispose();
+            throw OpenFailure.OfFolder(path);
+        }
+
         if (unbuffered)
             MacOS.BypassCache((int)handle.DangerousGetHandle());
         return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
@@ -569,7 +601,13 @@ public sealed class RingFile : IDisposable
 
     private static SafeFileHandle OpenLinux(string path, int flags)
     {
-        int fd = Linux.open(path, flags, 0x1B6 /* 0666, less the umask */);
+        int fd;
+        do
+        {
+            fd = Linux.open(path, flags, 0x1B6 /* 0666, less the umask */);
+        }
+        while (fd < 0 && Marshal.GetLastPInvokeError() == Linux.EINTR); // a file system over a network, or in a program, that a signal of the runtime interrupts
+
         return new SafeFileHandle(fd, ownsHandle: true);
     }
 

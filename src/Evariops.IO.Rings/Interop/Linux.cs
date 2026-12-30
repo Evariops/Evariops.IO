@@ -333,15 +333,19 @@ internal static class Linux
     public const int ENOENT = 2;
     public const int EINTR = 4;
     public const int EIO = 5;
+    public const int EBADF = 9;
     public const int EAGAIN = 11;
     public const int ENOMEM = 12;
     public const int EACCES = 13;
     public const int EBUSY = 16;
+    public const int ENOTDIR = 20;
+    public const int EISDIR = 21;
     public const int EINVAL = 22;
     public const int ENFILE = 23;
     public const int EMFILE = 24;
     public const int ENOSPC = 28;
     public const int EPIPE = 32;
+    public const int ENAMETOOLONG = 36;
     public const int ENOSYS = 38;
     public const int ENODATA = 61;
     public const int ETIME = 62;
@@ -450,6 +454,14 @@ internal static class Linux
         const int S_IFMT = 0xF000, S_IFREG = 0x8000;
         statx_t stat = default;
         return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE | STATX_SIZE, ref stat) == 0 && (stat.stx_mode & S_IFMT) == S_IFREG ? (long)stat.stx_size : -1;
+    }
+
+    /// <summary>Whether an open descriptor is that of a folder.</summary>
+    public static bool IsFolder(int fd)
+    {
+        const int S_IFMT = 0xF000, S_IFDIR = 0x4000;
+        statx_t stat = default;
+        return statx(fd, "", AT_EMPTY_PATH, STATX_TYPE, ref stat) == 0 && (stat.stx_mode & S_IFMT) == S_IFDIR;
     }
 
     [DllImport(Libc, SetLastError = true)]

@@ -109,7 +109,7 @@ public sealed class MacOSTests : IAsyncLifetime
         Assert.Contains("temporarily unavailable", new IoRingException(Posix.StatusFromErrno(MacOS.EAGAIN), 0).Message, StringComparison.Ordinal);
 
         Assert.Throws<FileNotFoundException>(() => RingFile.Open(NewPath()));
-        IOException refused = Assert.Throws<IOException>(() => RingFile.Open(_dir, access: FileAccess.ReadWrite));
+        Exception refused = Assert.Throws<UnauthorizedAccessException>(() => RingFile.Open(_dir, access: FileAccess.ReadWrite)).InnerException!;
         Assert.Contains("Is a directory", refused.Message, StringComparison.Ordinal);
     }
 
