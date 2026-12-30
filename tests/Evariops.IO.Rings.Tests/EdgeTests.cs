@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -1195,6 +1196,24 @@ public sealed class EdgeTests : IAsyncLifetime
         Assert.True(RingEngine.SupportsLinuxArchitecture(Architecture.Arm64));
         foreach (Architecture other in Enum.GetValues<Architecture>().Where(a => a is not (Architecture.X64 or Architecture.Arm64)))
             Assert.False(RingEngine.SupportsLinuxArchitecture(other), other.ToString());
+    }
+
+    // One that came later is found missing on RHEL 8, when it is first called: gettid (2.30) is a system call for that reason
+    [Fact]
+    public void Every_function_of_the_C_library_is_in_glibc_2_28()
+    {
+        string[] there =
+        [
+            "accept4", "clock_gettime", "close", "dup", "eventfd", "fallocate", "fcntl", "fdatasync", "fstatfs", "fsync", "getpeername", "getpriority",
+            "getrlimit", "getsockname", "lseek", "madvise", "mmap", "munmap", "open", "poll", "posix_fadvise", "pread", "preadv", "preadv2", "pwrite",
+            "pwritev2", "read", "sched_getcpu", "sched_yield", "send", "sendfile", "sendmsg", "setpriority", "setsockopt", "shutdown", "socket",
+            "statx", "syscall", "write",
+        ];
+        IEnumerable<string> called = typeof(RingPool).Assembly.GetTypes()
+            .SelectMany(t => t.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            .Select(m => m.GetCustomAttribute<DllImportAttribute>()).OfType<DllImportAttribute>()
+            .Where(i => i.Value == "libc").Select(i => i.EntryPoint!).Distinct();
+        Assert.Equal(there, called.Order(StringComparer.Ordinal));
     }
 
     // The high-priority queue of the thread pool is reached by reflection: renamed by a runtime, the library would fall

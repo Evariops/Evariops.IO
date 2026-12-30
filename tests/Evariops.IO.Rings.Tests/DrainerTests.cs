@@ -266,6 +266,32 @@ public sealed class DrainerTests
         Assert.NotEqual(Drainer, Piece.Queue(Nothing).Ends().Thread);
     }
 
+    // A starved pool makes a thread now and then. One that came by as the drainer asked answered at once, then took an item that blocks: the
+    // drainer left, the pool being fine, and what followed waited for the next thread, half a second later
+    [Fact]
+    public void A_worker_that_only_comes_by_does_not_send_the_drainer_away()
+    {
+        Eventually.Here(() => PoolContinuations.Drainers == 0 && !PoolContinuations.StillStarved, "the drainer of another test stayed");
+        using ManualResetEventSlim there = new(), asked = new();
+        ThreadPool.UnsafeQueueUserWorkItem(_ =>
+        {
+            there.Set();
+            for (var wait = new SpinWait(); !PoolContinuations.StillStarved;) // until it is asked: it answers at once, then blocks like the others
+                wait.SpinOnce(sleep1Threshold: -1);
+            asked.Set();
+        }, null);
+        Assert.True(there.Wait(Eventually.Guard));
+        using (new StarvedThreadPool())
+        {
+            PoolContinuations.Capture(another: false);
+            Assert.True(asked.Wait(Eventually.Guard), "the drainer asks nothing");
+            Eventually.Here(() => !PoolContinuations.StillStarved || PoolContinuations.Drainers == 0, "nobody answered");
+            Eventually.Here(() => PoolContinuations.StillStarved || PoolContinuations.Drainers == 0, "the drainer does not ask again");
+            Assert.Equal(1, PoolContinuations.Drainers);
+            Assert.Equal(Drainer, Piece.Queue(Nothing).Ends().Thread);
+        }
+    }
+
     // The next caller's code inherited them, on a drainer: its thread-local values, and a thread of the highest priority
     [Fact]
     public void What_a_continuation_leaves_on_a_drainer_does_not_reach_the_next()

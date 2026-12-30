@@ -560,8 +560,10 @@ mutex. A name that changes makes the ring wait itself, in short turns: slower, n
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
 - **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
-  `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with glibc 2.28, one processor, few threads and
+  `EVARIOPS_IO_RINGS_DISABLEIOURING=1`. It runs a last time in a container with one processor, few threads and
   no io_uring.
+- **An older C library**: a test lists the functions called, all of them in glibc 2.28 (RHEL 8), and fails for one more.
+- **The packages**: CI installs them in an application (`tests/Package`), compiled ahead of time and run.
 - **Unsafe code** is confined to the interop layer, the mapped io_uring rings and one small helper type that turns
   addresses into spans; addresses travel as `nint` elsewhere.
 - **Performance changes** are measured with an A/B of two builds run in alternation on the same cases

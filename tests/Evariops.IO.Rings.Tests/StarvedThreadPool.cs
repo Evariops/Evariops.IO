@@ -12,6 +12,8 @@ internal sealed class StarvedThreadPool : IDisposable
 
     public StarvedThreadPool()
     {
+        // The drainer of the test before may still ask whether the pool is fine: starved again meanwhile, it would stay for this test
+        Eventually.Here(() => PoolContinuations.Drainers == 0 && !PoolContinuations.StillStarved, "the drainer of another test stayed");
         for (int k = 0; k < Blockers; k++)
             ThreadPool.UnsafeQueueUserWorkItem(static s => { s.Gate.Wait(); s.Done.Signal(); }, (Gate: _gate, Done: _done), preferLocal: false);
         Thread.Sleep(400); // every worker has taken a blocker
