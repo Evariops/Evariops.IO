@@ -32,7 +32,7 @@ failed=0
 for PROJECT in $PROJECTS; do
 for framework in $FRAMEWORKS; do
   run="${PROJECT##*/} $framework"
-  if [ "${NO_BUILD:-0}" != 1 ] && ! dotnet build "$PROJECT" -c Release -f "$framework" ${PROPS[@]+"${PROPS[@]}"} -nologo -v q > /dev/null; then
+  if [ "${NO_BUILD:-0}" != 1 ] && ! dotnet build "$PROJECT" -c Release -f "$framework" ${PROPS[@]+"${PROPS[@]}"} -nologo -v q; then
     echo "$run: FAILED (build)"
     failed=1
     continue

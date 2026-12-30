@@ -5,18 +5,15 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # Publishing a library's draft release creates its tag and runs everything again on it (see
-  # .github/release-drafter/common.yml), then the publish job below.
-  release:
+  release: # a draft that is published (.github/release-drafter/common.yml): checked again on its tag, then pushed to nuget.org
     types: [published]
 
-# Least privilege by default; only the publish job raises what it needs, and none writes to the repository.
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+concurrency: # a pull request keeps its last run, every commit of main has its own
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   DOTNET_NOLOGO: "1"
@@ -24,302 +21,115 @@ env:
 
 jobs:
   hooks:
-    name: Hooks (betterleaks + zizmor)
+    name: Hooks
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: pipx run prek==0.6.2 run --all-files
 
-      # CI mirror of the local prek hooks: local hooks can be bypassed.
-      - name: prek run --all-files
-        run: pipx run prek run --all-files
-
-  zizmor:
-    name: Workflow security (zizmor)
+  package:
+    name: Package
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      # Version matches the zizmor-pre-commit rev in .pre-commit-config.yaml.
-      - name: zizmor (pedantic)
-        run: pipx run zizmor==1.33.1 --persona=pedantic --no-online-audits .github/workflows/
-
-  linux:
-    name: Build and test (Linux)
-    # io_uring: directly on the runner VM (container seccomp profiles block it).
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The SDK global.json names builds both targets; the .NET 10 runtime runs the net10.0 tests.
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-          dotnet-version: 10.0.x
-
-      - name: Kernel
-        # What the suite exercises here: io_uring unless the kernel disables it, and the ring threads' scheduler slice
-        # (RingSlice) only from Linux 6.12; before, the system's slice.
-        run: |
-          echo "kernel $(uname -r); RingSlice applies from 6.12"
-          if [ -r /proc/sys/kernel/io_uring_disabled ]; then echo "io_uring_disabled $(cat /proc/sys/kernel/io_uring_disabled)"; fi
-          echo "locked memory limit $(ulimit -l) KiB (registered buffers)"
-
-      # A release tag is <library>/v<version>, rings/v1.2.3 for instance: each library has its own release cycle (see
-      # .github/release-drafter/). A release builds with that version and packs that library; any other run leaves the
-      # version unset and packs every library with the SDK's default, a file name and not a claim.
-      #
-      # A library's packages share its releases: rings/v1.2.3 packs every Rings package with that version, so that each
-      # depends on the others at the version it was released with.
-      - name: Resolve the release
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
-            library="${GITHUB_REF_NAME%%/v*}"
-            version="${GITHUB_REF_NAME#*/v}"
-            case "$library" in
-              rings) projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Transport src/Evariops.IO.Rings.Kestrel" ;;
-              *)
-                echo "::error::$GITHUB_REF_NAME names no library: a release tag is <library>/v<version>"
-                exit 1
-                ;;
-            esac
-            if [[ "$GITHUB_REF_NAME" != "$library/v$version" || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::$GITHUB_REF_NAME is not <library>/v followed by a SemVer version"
-              exit 1
-            fi
-            echo "VERSION_PROPERTY=-p:Version=$version" >> "$GITHUB_ENV"
-          else
-            projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Transport src/Evariops.IO.Rings.Kestrel"
-          fi
-          echo "PACK_PROJECTS=$projects" >> "$GITHUB_ENV"
-
-      # The whole solution, so that the benchmark and the tools keep compiling, then the tests once more with runtime
-      # async (net11.0, in folders of their own). The benchmark never runs here: its figures mean something on a quiet
-      # machine only.
-      - name: Build
-        run: |
-          dotnet build Evariops.IO.slnx -c Release ${VERSION_PROPERTY:+"$VERSION_PROPERTY"}
-          dotnet build tests/Evariops.IO.Rings.Tests -c Release -f net11.0 -p:RuntimeAsync=true
-          dotnet build tests/Evariops.IO.Rings.Transport.Tests -c Release -f net11.0 -p:RuntimeAsync=true
-          dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release -f net11.0 -p:RuntimeAsync=true
-
-      # tools/linux/test.sh: io_uring and the worker-thread engine, each run accounting for every test (a test host that
-      # dies reports "Passed!" for what ran before it).
-      - name: Test (net10.0 and net11.0)
-        run: NO_BUILD=1 tools/linux/test.sh
-
-      - name: Test (net11.0, runtime async)
-        run: NO_BUILD=1 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0
-
-      # A hung test host leaves the sequence of the tests it ran: which one hung. Never a dump, here or on Windows: anybody can
-      # download what a public repository uploads, and even a small dump has the variables of the environment in it.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: linux-test-results
-          path: tests/*/TestResults/**
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Pack
-        run: |
-          for project in $PACK_PROJECTS; do
-            dotnet pack "$project" -c Release --no-build -o artifacts/package ${VERSION_PROPERTY:+"$VERSION_PROPERTY"}
-          done
-
-      # What a consumer gets: both targets with their documentation, the readme, the license and the symbols, and the
-      # analyzer in Rings' package. A file that stops being found fails here, and nowhere else would.
-      - name: Check the packages
-        run: |
-          set -euo pipefail
-          # check <project> <assembly> <extra entries...>: the one package of that project, with its files.
-          check() {
-            local project=$1 assembly=$2
-            shift 2
-            if [[ " $PACK_PROJECTS " != *" $project "* ]]; then
-              return
-            fi
-            local packages=(artifacts/package/"$assembly".[0-9]*.nupkg)
-            if [ "${#packages[@]}" -ne 1 ] || [ ! -f "${packages[0]}" ]; then
-              echo "::error::expected one package of $assembly, found: ${packages[*]}"
-              exit 1
-            fi
-            local package=${packages[0]} name=${assembly//./\\.}
-            local contents
-            contents=$(unzip -Z1 "$package")
-            for entry in README.md LICENSE \
-              "lib/net10\\.0/$name\\.dll" "lib/net10\\.0/$name\\.xml" \
-              "lib/net11\\.0/$name\\.dll" "lib/net11\\.0/$name\\.xml" "$@"; do
-              if ! grep -qxE "$entry" <<< "$contents"; then
-                echo "::error::$package has no $entry"
-                exit 1
-              fi
-            done
-            if [ ! -f "${package%.nupkg}.snupkg" ]; then
-              echo "::error::$package has no symbol package"
-              exit 1
-            fi
-            echo "$package: complete"
-          }
-          check src/Evariops.IO.Rings Evariops.IO.Rings \
-            'analyzers/dotnet/cs/Evariops\.IO\.Rings\.Analyzers\.dll'
-          check src/Evariops.IO.Rings.Transport Evariops.IO.Rings.Transport
-          check src/Evariops.IO.Rings.Kestrel Evariops.IO.Rings.Kestrel
-
-          # Each of these uses the internals of the others that it is released with: no other version will do
-          # depends <assembly> <the ones it depends on...>
-          depends() {
-            local assembly=$1 package version nuspec
-            shift
-            package=$(echo artifacts/package/"$assembly".[0-9]*.nupkg)
-            version=${package#artifacts/package/"$assembly".}
-            nuspec=$(unzip -p "$package" "$assembly.nuspec")
-            for other in "$@"; do
-              if [[ "$nuspec" != *"id=\"$other\" version=\"[${version%.nupkg}]\""* ]]; then
-                echo "::error::$package does not depend on $other [${version%.nupkg}]"
-                exit 1
-              fi
-            done
-          }
-          depends Evariops.IO.Rings.Transport Evariops.IO.Rings
-          depends Evariops.IO.Rings.Kestrel Evariops.IO.Rings Evariops.IO.Rings.Transport
-
+      - uses: $/.github/actions/setup
+      - run: dotnet build Evariops.IO.slnx -c Release
+      - run: tools/ci/pack.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package
           path: artifacts/package/
           if-no-files-found: error
 
-  linux-arm64:
-    name: Build and test (Linux arm64)
-    runs-on: ubuntu-26.04-arm
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-          dotnet-version: 10.0.x
-
-      - name: Test (net10.0 and net11.0)
-        run: tools/linux/test.sh
-
-  linux-container:
-    name: Test in a constrained container (glibc 2.28)
-    # What the runner's own machine never shows, all at once: a C library older than some of the functions of today's (RHEL
-    # 8), a seccomp profile that refuses io_uring (Docker's default one), one processor and a limit of threads. The
-    # processor is reserved (--cpuset-cpus): a quota (--cpus) stops every thread for tens of milliseconds, the owner of a
-    # lock included, and a test that looks for held rings then finds one now and then.
-    runs-on: ubuntu-26.04
+  linux:
+    name: ${{ matrix.runner }}, ${{ matrix.framework }}${{ matrix.runtime-async && ', runtime async' || '' }}
+    runs-on: ${{ matrix.runner }} # and in no container, whose seccomp profile would refuse io_uring
     timeout-minutes: 20
-    env:
-      # AlmaLinux 8 as .NET's own tests run on it
-      IMAGE: mcr.microsoft.com/dotnet-buildtools/prereqs:almalinux-8-helix-amd64@sha256:9ad756708028567100f95ffd64254ffdc4c2ae89558781433655d0227d49d5b2
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+        framework: [net10.0, net11.0]
+        runtime-async: [false]
+        include:
+          - { runner: ubuntu-26.04, framework: net11.0, runtime-async: true }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: $/.github/actions/setup
+      - run: tools/linux/test.sh "$FRAMEWORK"
+        env:
+          FRAMEWORK: ${{ matrix.framework }}
+          RUNTIME_ASYNC: ${{ matrix.runtime-async && 1 || 0 }}
 
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+  container:
+    name: Constrained container
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          global-json-file: global.json
-          dotnet-version: 10.0.x
-
-      - name: Build
-        run: |
-          dotnet build tests/Evariops.IO.Rings.Tests -c Release
-          dotnet build tests/Evariops.IO.Rings.Transport.Tests -c Release
-          dotnet build tests/Evariops.IO.Rings.Kestrel.Tests -c Release
-
-      - name: Test (net10.0 and net11.0, worker threads)
-        run: |
-          docker run --rm --user 0 --cpuset-cpus=0 --pids-limit=256 --volume "$PWD:/repo" --workdir /repo \
-            --volume "$DOTNET_ROOT:/dotnet:ro" --env DOTNET_ROOT=/dotnet --env PATH=/dotnet:/usr/bin:/bin \
-            --env DOTNET_NOLOGO --env DOTNET_CLI_TELEMETRY_OPTOUT --env NO_BUILD=1 --env ENGINES=threads \
-            "$IMAGE" tools/linux/test.sh
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - run: tools/ci/container.sh
 
   windows:
-    name: Build and test (Windows)
-    # The I/O ring needs Windows 11 / Server 2025 (build 26100: I/O ring v4, writes and scatter/gather).
-    runs-on: windows-2025
-    timeout-minutes: 30
+    name: windows-2025${{ matrix.runtime-async && ', runtime async' || '' }}
+    runs-on: windows-2025 # the first with version 4 of the I/O ring
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime-async: [false, true]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-          dotnet-version: 10.0.x
-
-      - name: Build
+      - uses: $/.github/actions/setup
+      - if: ${{ !matrix.runtime-async }}
         run: dotnet build Evariops.IO.slnx -c Release
+      - if: ${{ !matrix.runtime-async }}
+        run: tools/test.ps1 -NoBuild
+      - if: matrix.runtime-async
+        run: tools/test.ps1 -RuntimeAsync
 
-      # One framework after the other, as on Linux: `dotnet test` runs them at once by default, and the tests that need the
-      # machine for themselves then share its processors with another suite. Windows does not tell how long a thread waited
-      # for one: a ring kept from it looks held by its code.
-      - name: Test (net10.0 and net11.0)
-        env:
-          EVARIOPS_IO_RINGS_TEST_ENGINE: IoRing # the suite fails if the pools run on anything else
-        run: dotnet test tests/Evariops.IO.Rings.Tests -c Release --no-build -p:TestTfmsInParallel=false --blame-hang-timeout 2m --blame-hang-dump-type none --logger trx --results-directory TestResults
+  ci: # the one check that main requires, and what a release waits for: a new job goes into its needs
+    name: CI
+    if: always()
+    needs: [hooks, package, linux, container, windows]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
+        run: exit 1
 
-      - name: Test that Kestrel keeps its sockets here
-        run: dotnet test tests/Evariops.IO.Rings.Kestrel.Tests -c Release --no-build --blame-hang-timeout 2m --blame-hang-dump-type none --logger trx --results-directory TestResults
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: windows-test-results
-          path: TestResults/**
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # A published release's packages go to nuget.org, under the Evariops account, once every job of the run has passed.
-  # Trusted Publishing trades the job's GitHub OIDC token for an API key that lives an hour, so no key is stored here;
-  # the policy nuget.org holds names this repository, this file (ci.yml) and the release environment: renaming either
-  # stops the push.
+  # Trusted Publishing: no key is stored. The policy on nuget.org names this file and this environment
   publish:
     name: Publish to nuget.org
-    needs: [hooks, zizmor, linux, windows]
+    needs: ci
     if: github.event_name == 'release'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     environment: release
     permissions:
-      id-token: write # the OIDC token Trusted Publishing trades for a nuget.org key that lives an hour
+      id-token: write # traded for a key of nuget.org that lives an hour
     steps:
-      # The packages of the released library only: the linux job packs nothing else on a release.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: package
           path: package
-
-      # The user is the nuget.org account that created the trusted publishing policy, not the Evariops organization
-      # that owns the packages. It is a variable of the release environment, read when the job runs, so a change of
-      # account needs no new tag: re-run the failed job.
       - uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         id: login
         with:
           user: ${{ vars.NUGET_USER }}
-
-      # Each .snupkg goes up with its .nupkg. A package already there is skipped, so a push that failed halfway can be
-      # re-run.
-      - name: Push
+      - run: dotnet nuget push "package/*.nupkg" --skip-duplicate --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
         env:
           NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
-        run: |
-          dotnet nuget push "package/*.nupkg" --skip-duplicate \
-            --api-key "$NUGET_API_KEY" \
-            --source https://api.nuget.org/v3/index.json

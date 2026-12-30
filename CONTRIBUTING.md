@@ -16,8 +16,8 @@ tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_u
 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
 ```
 
-On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and
-`dotnet test tests/Evariops.IO.Rings.Kestrel.Tests` checks that Kestrel keeps its own sockets there.
+On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Kestrel keeps its
+own sockets there.
 
 Prefer these scripts to a bare `dotnet test`: they count the tests first, then fail unless each run accounted for every
 one of them. `dotnet test` prints "Passed!" even when the test host died and took a class with it. On Linux the suite
@@ -57,7 +57,7 @@ that each depends on the others at the version it was released with.
 Each merged pull request updates the draft release of every library whose files it changes. Publishing a draft creates
 its tag and runs every check again on it. Once they all pass, the packages go to nuget.org, through Trusted Publishing:
 the repository stores no key. A new library gets its own file in `.github/release-drafter/`, an entry in the matrix of
-`.github/workflows/release-drafter.yml`, and its tag in the release step of `.github/workflows/ci.yml`.
+`.github/workflows/release-drafter.yml`, and its tag and packages in `tools/ci`.
 
 ## Repository layout
 
@@ -73,4 +73,5 @@ the repository stores no key. A new library gets its own file in `.github/releas
 | `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
 | `bench/Evariops.IO.Rings.Kestrel.Bench` | a server and a script that compares it on the rings and on Kestrel's sockets |
 | `docs/rings` | the guide, how Rings works, its performance, its benchmarks, and the specification of ring code |
-| `tools/` | the test runners: `linux/test.sh` (both engines) and `test.ps1` (Windows) |
+| `tests/Package` | an application that installs the packages, which CI runs |
+| `tools/` | the test runners, `linux/test.sh` (both engines) and `test.ps1` (Windows), and what CI runs (`ci/`) |
