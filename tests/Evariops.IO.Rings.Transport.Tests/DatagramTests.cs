@@ -13,6 +13,7 @@ public sealed class DatagramTests
     private sealed class Receiver : IRingDatagramReceiver
     {
         public readonly ConcurrentQueue<(RingDatagramPort Port, byte[] Bytes, int Size, RingDatagramPath From)> Came = new();
+        public readonly ConcurrentQueue<RingDatagramMark> Marks = new();
         public int Ended;
 
         public Action<RingDatagramPort, byte[], int, RingDatagramPath> Does { get; init; } = static (port, bytes, size, from) => Answer(port, bytes, size, from);
@@ -24,8 +25,9 @@ public sealed class DatagramTests
             port.Send(answer, bytes.Length, size, to);
         }
 
-        void IRingDatagramReceiver.Receive(RingDatagramPort port, Span<byte> datagrams, int size, in RingDatagramPath from)
+        void IRingDatagramReceiver.Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
         {
+            Marks.Enqueue(mark);
             byte[] bytes = datagrams.ToArray();
             datagrams.Clear(); // it is ours for that long
             Came.Enqueue((port, bytes, size, from));
@@ -193,6 +195,52 @@ public sealed class DatagramTests
         Assert.All(receiver.Came, static c => Assert.True(c.Size == 1200 || c.Bytes.Length == c.Size));
         Assert.Equal(sent, receiver.Came.SelectMany(static c => c.Bytes));
         Assert.InRange(receiver.Came.Count, 1, 3);
+    }
+
+    /// <summary>RFC 3168: what is said to routers gets to the other end, by IPv4, by IPv6, and by the one within the other; by one datagram, by several, and by several that leave one by one.</summary>
+    [UringTheory]
+    [InlineData("127.0.0.1", "127.0.0.1")]
+    [InlineData("0.0.0.0", "127.0.0.2")]
+    [InlineData("::1", "::1")]
+    [InlineData("::", "::1")]
+    [InlineData("::", "127.0.0.1")]
+    public async Task A_mark_gets_to_the_other_end(string bound, string asked)
+    {
+        Receiver here = new() { Does = static (_, _, _, _) => { } }, there = new() { Does = static (_, _, _, _) => { } };
+        await using IRingDatagramEndpoint server = Bind(there, IPAddress.Parse(bound));
+        IPAddress address = IPAddress.Parse(asked);
+        using Socket client = Connect(address, server.Address.Port);
+        await client.SendAsync(new byte[1]); // to know the port
+        await WaitAsync(() => there.Came.Count == 1);
+        Assert.Equal(RingDatagramMark.None, Assert.Single(there.Marks));
+        RingDatagramPort port = there.Came.First().Port;
+
+        await using IRingDatagramEndpoint ours = Bind(here, address.AddressFamily == AddressFamily.InterNetwork ? IPAddress.Loopback : IPAddress.IPv6Loopback);
+        bool isWithin = IPAddress.Parse(bound).AddressFamily != address.AddressFamily; // IPv4 by a socket of IPv6
+        SocketAddress to = new IPEndPoint(isWithin ? ours.Address.Address.MapToIPv6() : ours.Address.Address, ours.Address.Port).Serialize();
+        foreach (bool isTogether in (bool[])[true, false])
+        {
+            port.SendsTogether = isTogether;
+            foreach (RingDatagramMark mark in Enum.GetValues<RingDatagramMark>())
+            {
+                foreach (int length in (int[])[100, 3000])
+                {
+                    here.Marks.Clear();
+                    here.Came.Clear();
+                    RingDatagrams room = port.Rent();
+                    port.Send(room, length, 1200, new RingDatagramPath(to), mark);
+                    await WaitAsync(() => here.Came.Sum(static c => c.Bytes.Length) == length);
+                    Assert.All(here.Marks, m => Assert.Equal(mark, m));
+                }
+            }
+        }
+    }
+
+    private static async Task WaitAsync(Func<bool> isSo)
+    {
+        for (int i = 0; i < 5000 && !isSo(); i++)
+            await Task.Delay(1);
+        Assert.True(isSo());
     }
 
     /// <summary>More at once than there are buffers: they wait in the socket, none is lost, and nothing is wrong.</summary>

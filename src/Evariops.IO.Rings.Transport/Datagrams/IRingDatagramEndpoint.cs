@@ -21,8 +21,9 @@ public interface IRingDatagramReceiver
     /// <param name="port">The port of that ring, by which to answer.</param>
     /// <param name="datagrams">Their bytes. They may be written over, and are another's once this returns.</param>
     /// <param name="size">The bytes of each, but for the last, which may have less.</param>
+    /// <param name="mark">What the routers on their way say, of each of them.</param>
     /// <param name="from">Who sent them, and to which address of this machine.</param>
-    void Receive(RingDatagramPort port, Span<byte> datagrams, int size, in RingDatagramPath from);
+    void Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from);
 
     /// <summary>All that had come to that port was given: what several datagrams are to have as one answer is best sent now.</summary>
     /// <param name="port">The port.</param>

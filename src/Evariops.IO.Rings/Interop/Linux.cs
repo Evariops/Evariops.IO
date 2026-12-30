@@ -530,9 +530,9 @@ internal static class Linux
     public const int SOL_SOCKET = 1;
     public const int SO_LINGER = 13;
     public const int IPPROTO_IP = 0;
-    public const int IP_PKTINFO = 8;
+    public const int IP_PKTINFO = 8, IP_TOS = 1;
     public const int IPPROTO_IPV6 = 41;
-    public const int IPV6_PKTINFO = 50;
+    public const int IPV6_PKTINFO = 50, IPV6_TCLASS = 67;
     public const int SOL_UDP = 17;
     public const int UDP_SEGMENT = 103;
     public const int IPPROTO_TCP = 6;

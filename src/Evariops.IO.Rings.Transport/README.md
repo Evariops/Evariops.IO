@@ -46,7 +46,7 @@ await using IRingDatagramEndpoint endpoint = new RingTransport().Bind(new IPEndP
 
 sealed class Echo : IRingDatagramReceiver
 {
-    public void Receive(RingDatagramPort port, Span<byte> datagrams, int size, in RingDatagramPath from)
+    public void Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
     {
         RingDatagrams answer = port.Rent();
         datagrams.CopyTo(answer.Memory.Span);
@@ -62,6 +62,7 @@ sealed class Echo : IRingDatagramReceiver
   last. Where it cannot, they leave one by one.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
 - **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once.
+- **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 
 Requirements: Linux 6.1 or later, .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.

@@ -54,7 +54,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     /// </summary>
     internal static Socket Open(IPEndPoint address, bool joins)
     {
-        const int SO_REUSEPORT = 15, IP_MTU_DISCOVER = 10, IPV6_MTU_DISCOVER = 23, IPV6_RECVPKTINFO = 49, UDP_GRO = 104;
+        const int SO_REUSEPORT = 15, IP_MTU_DISCOVER = 10, IPV6_MTU_DISCOVER = 23, IPV6_RECVPKTINFO = 49, IP_RECVTOS = 13, IPV6_RECVTCLASS = 66, UDP_GRO = 104;
         const int Probe = 3;                 // whole or not at all, whatever the kernel thinks of the path: who sends datagrams knows their size
         const int BufferSize = 4 * 1024 * 1024; // the kernel gives no more than it is told to (net.core.rmem_max)
         var socket = new Socket(address.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
@@ -74,6 +74,9 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
                 TrySet(IPPROTO_IPV6, IPV6_MTU_DISCOVER, Probe);
             if (isAny) // else, there is one address, and all leaves from there
                 Set(isIpV6 ? IPPROTO_IPV6 : IPPROTO_IP, isIpV6 ? IPV6_RECVPKTINFO : IP_PKTINFO, 1);
+            TrySet(IPPROTO_IP, IP_RECVTOS, 1); // an address of IPv6 takes IPv4 too, perhaps
+            if (isIpV6)
+                TrySet(IPPROTO_IPV6, IPV6_RECVTCLASS, 1);
             TrySet(SOL_UDP, UDP_GRO, 1);
             return socket;
         }
@@ -173,7 +176,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         ReadOnlySpan<byte> name = RawMemory.Span(at + sizeof(io_uring_recvmsg_out), (int)head.namelen);
         ReadOnlySpan<byte> control = RawMemory.Span(at + sizeof(io_uring_recvmsg_out) + DatagramBuffers.NameLength, (int)Math.Min(head.controllen, DatagramBuffers.ControlLength));
         int size = length;
-        ReadOnlySpan<byte> local = ReadControl(control, ref size);
+        ReadOnlySpan<byte> local = ReadControl(control, ref size, out RingDatagramMark mark);
         if (!_isDeferred)
         {
             _isDeferred = true;
@@ -182,7 +185,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
 
         try
         {
-            _receiver.Receive(this, RawMemory.Span(at + DatagramBuffers.Head, length), size, new RingDatagramPath(name, local));
+            _receiver.Receive(this, RawMemory.Span(at + DatagramBuffers.Head, length), size, mark, new RingDatagramPath(name, local));
         }
         catch (Exception e)
         {
@@ -190,9 +193,11 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         }
     }
 
-    /// <summary>What the kernel says beside: the size of each when it has put several together, and the address of this machine, which is given back.</summary>
-    private static ReadOnlySpan<byte> ReadControl(ReadOnlySpan<byte> control, ref int size)
+    /// <summary>What the kernel says beside: the size of each when it has put several together, their mark, and the address of this machine, which is given back.</summary>
+    private static ReadOnlySpan<byte> ReadControl(ReadOnlySpan<byte> control, ref int size, out RingDatagramMark mark)
     {
+        const byte Marks = 3; // of the byte that has them: what is above says how urgent it is
+        mark = RingDatagramMark.None;
         const int UDP_GRO = 104;
         int head = Unsafe.SizeOf<CMsgHdr>();
         ReadOnlySpan<byte> local = default;
@@ -206,6 +211,9 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
             {
                 case (SOL_UDP, UDP_GRO):
                     size = MemoryMarshal.Read<int>(data);
+                    break;
+                case (IPPROTO_IP, IP_TOS) or (IPPROTO_IPV6, IPV6_TCLASS): // in a byte, or in the first of an integer
+                    mark = (RingDatagramMark)(data[0] & Marks);
                     break;
                 case (IPPROTO_IP, IP_PKTINFO):
                     local = data.Slice(4, 4); // struct in_pktinfo: the interface, then the address that answers leave from
@@ -260,12 +268,13 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     /// <param name="length">All their bytes.</param>
     /// <param name="size">Those of each, but for the last, which may have less. No more than 64 leave together.</param>
     /// <param name="to">Where to, and from where: as it came with those that they answer.</param>
-    public void Send(RingDatagrams datagrams, int length, int size, in RingDatagramPath to)
+    /// <param name="mark">What each says to routers.</param>
+    public void Send(RingDatagrams datagrams, int length, int size, in RingDatagramPath to, RingDatagramMark mark = RingDatagramMark.None)
     {
         ArgumentNullException.ThrowIfNull(datagrams);
         ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)RingDatagrams.Capacity, nameof(length));
         ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
-        datagrams.Prepare(length, size, to);
+        datagrams.Prepare(length, size, to, mark);
         if (datagrams.IsSeveral && !_sendsTogether)
         {
             SendEach(datagrams, to);

@@ -15,7 +15,7 @@ namespace Evariops.IO.Rings.Transport;
 public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
 {
     // struct msghdr, struct iovec, the client's address, and what else the kernel is told: from which address, and of which size each is
-    private const int VectorAt = 56, NameAt = VectorAt + 16, ControlAt = NameAt + 32, ControlLength = 64, Head = 256;
+    private const int VectorAt = 56, NameAt = VectorAt + 16, ControlAt = NameAt + 32, ControlLength = 96, Head = 256;
 
     internal const int Capacity = 65_536;
 
@@ -23,6 +23,7 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     private readonly byte[] _memory = GC.AllocateUninitializedArray<byte>(Head + Capacity, pinned: true); // the kernel reads all of it where it is
     private readonly SendItem _send;
     private int _length, _size;
+    private RingDatagramMark _mark;
 
     internal RingDatagrams(RingDatagramPort port)
     {
@@ -48,11 +49,11 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     internal RingWorkItem Sending => _send;
 
     /// <summary>Says to the kernel what leaves, where to, and from where.</summary>
-    internal void Prepare(int length, int size, in RingDatagramPath to)
+    internal void Prepare(int length, int size, in RingDatagramPath to, RingDatagramMark mark)
     {
-        (_length, _size) = (length, size);
+        (_length, _size, _mark) = (length, size, mark);
         to.Remote.CopyTo(_memory.AsSpan(NameAt));
-        int control = WriteLocal(to.LocalBytes);
+        int control = WriteMark(WriteLocal(to.LocalBytes), to);
         if (length > size)
             control = WriteControl(control, SOL_UDP, UDP_SEGMENT, BitConverter.GetBytes((ushort)size));
         Describe(0, length, to.Remote.Length, control);
@@ -62,7 +63,7 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     internal int PrepareOne(int at, in RingDatagramPath to)
     {
         int length = Math.Min(_size, _length - at);
-        Describe(at, length, to.Remote.Length, WriteLocal(to.LocalBytes));
+        Describe(at, length, to.Remote.Length, WriteMark(WriteLocal(to.LocalBytes), to));
         return at + length;
     }
 
@@ -98,6 +99,16 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
 
         address.CopyTo(info[4..]); // behind the interface, that the route tells
         return WriteControl(0, IPPROTO_IP, IP_PKTINFO, info[..12]);
+    }
+
+    /// <summary>What routers read, which IPv4 and IPv6 have each a place for. An address of IPv4 that is written as one of IPv6 is of IPv4.</summary>
+    private int WriteMark(int at, in RingDatagramPath to)
+    {
+        if (_mark == RingDatagramMark.None)
+            return at;
+        Span<byte> mark = stackalloc byte[sizeof(int)];
+        MemoryMarshal.Write(mark, (int)_mark);
+        return to.IsIpV4 ? WriteControl(at, IPPROTO_IP, IP_TOS, mark) : WriteControl(at, IPPROTO_IPV6, IPV6_TCLASS, mark);
     }
 
     private int WriteControl(int at, int level, int type, ReadOnlySpan<byte> data)

@@ -52,6 +52,9 @@ public readonly struct RingDatagramPath
     [UnscopedRef]
     internal ReadOnlySpan<byte> LocalBytes => ((ReadOnlySpan<byte>)_local)[.._localLength];
 
+    /// <summary>Whether it is of IPv4, as itself or within IPv6 (::ffff:0:0/96).</summary>
+    internal bool IsIpV4 => _remoteLength <= 16 || Remote.Slice(8, 12).SequenceEqual((ReadOnlySpan<byte>)[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF]);
+
     /// <summary>The client's address.</summary>
     public IPEndPoint RemoteAddress
     {
