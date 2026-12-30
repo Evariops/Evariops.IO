@@ -1,5 +1,5 @@
 # The draft of the next release of Rings: its packages, released together with one version. Every merge to main updates it
-# (.github/workflows/release-drafter.yml). Publishing it creates its tag, on which ci.yml runs again, then pushes to nuget.org.
+# (.github/workflows/draft-release.yml). Publishing it creates its tag, on which ci.yml runs again, then pushes to nuget.org.
 #
 # A pull request is filed by its title, read as a Conventional Commits header, under the first category that matches.
 
