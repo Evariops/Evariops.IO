@@ -1,5 +1,5 @@
 name: Set up .NET
-description: The SDK that global.json names, the .NET 10 runtime that its tests run on, and the version of a release
+description: The SDK that global.json names, and the .NET 10 runtime for the tests of net10.0
 runs:
   using: composite
   steps:
@@ -7,6 +7,3 @@ runs:
       with:
         global-json-file: global.json
         dotnet-version: 10.0.x
-    - if: github.event_name == 'release'
-      shell: bash
-      run: tools/ci/version.sh >> "$GITHUB_ENV"

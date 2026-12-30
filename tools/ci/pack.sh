@@ -1,8 +1,15 @@
 #!/usr/bin/env bash
 # Packs the libraries into artifacts/package, checks what is in each package, then installs them in an application
-# (tests/Package) that is compiled ahead of time and run. Version, from the environment, is that of a release (version.sh).
+# (tests/Package) that is compiled ahead of time and run. A release has the version of its tag: 1.2.3 for rings/v1.2.3.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+if [[ ${GITHUB_EVENT_NAME:-} == release ]]; then
+  if [[ ! $GITHUB_REF_NAME =~ ^rings/v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+    echo "::error::$GITHUB_REF_NAME is not rings/v followed by a SemVer version" >&2
+    exit 1
+  fi
+  export Version=${BASH_REMATCH[1]} # which MSBuild reads
+fi
 out=artifacts/package version=${Version:-1.0.0}
 
 # pack <library> <the ones it depends on...>: each uses the internals of the others, so no other version will do
