@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using static Evariops.IO.Rings.Interop.Linux;
 
 namespace Evariops.IO.Rings.Transport;
 
@@ -9,6 +11,13 @@ internal sealed partial class RingListener : IRingListener
     ValueTask<IRingConnection?> IRingListener.AcceptAsync() => AcceptAsync(CancellationToken.None);
 
     ValueTask IRingListener.UnbindAsync() => UnbindAsync(CancellationToken.None);
+
+    static partial void Prepare(Socket socket, RingTransportOptions options)
+    {
+        const int TCP_NOTSENT_LOWAT = 25;
+        if (options.MaxUnsentSize is { } unsent and > 0)
+            socket.SetRawSocketOption(IPPROTO_TCP, TCP_NOTSENT_LOWAT, BitConverter.GetBytes(unsent));
+    }
 }
 
 /// <summary>What the server gives a listener: who is told of what goes wrong.</summary>
