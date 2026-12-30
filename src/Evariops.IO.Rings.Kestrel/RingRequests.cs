@@ -31,7 +31,7 @@ internal sealed class RingRequests : IStartupFilter
     [SupportedOSPlatform("linux")]
     private static RingRequestContext? Find(HttpContext context)
     {
-        if (context.Features.Get<IRingConnectionFeature>() is not RingConnection { ServesOnRing: true } connection)
+        if (context.Features.Get<IRingConnectionFeature>() is not KestrelConnection { Connection: { ServesOnRing: true } connection })
             return null;
         connection.Requests.Server = context.Features;
         return connection.Requests;

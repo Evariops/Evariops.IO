@@ -114,7 +114,7 @@ internal sealed class RingStream(RingConnection connection) : Stream
     {
         int writer = Interlocked.Exchange(ref _writer, Closed);
         if (!disposing || writer == Busy) // what the peer got is not the whole of it: it must see that
-            connection.Abort(new ConnectionAbortedException("The call was given up."));
+            connection.CutFor("The call was given up.");
         switch (Interlocked.Exchange(ref _reader, Closed))
         {
             case Free:
@@ -132,7 +132,7 @@ internal sealed class RingStream(RingConnection connection) : Stream
             _ = CutLater();
     }
 
-    private Task Ended => ((IRingConnectionFeature)connection).Ended;
+    private Task Ended => connection.Ended;
 
     private async Task CutLater()
     {
@@ -142,7 +142,7 @@ internal sealed class RingStream(RingConnection connection) : Stream
         }
         catch (TimeoutException)
         {
-            connection.Abort(new ConnectionAbortedException("The peer did not take what was left to send."));
+            connection.CutFor("The peer did not take what was left to send.");
         }
     }
 

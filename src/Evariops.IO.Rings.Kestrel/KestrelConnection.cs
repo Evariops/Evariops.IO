@@ -5,15 +5,18 @@ using System.Globalization;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.Versioning;
 using Microsoft.AspNetCore.Connections.Features;
 using Microsoft.AspNetCore.Http.Features;
-using static Evariops.IO.Rings.Interop.Linux;
 
-namespace Evariops.IO.Rings.Transport;
+namespace Evariops.IO.Rings.Kestrel;
 
-// What Kestrel and the application find on a connection. The connection is its own collection of features: a handful of
-// them, which it implements, and the few that Kestrel adds, in a small array.
-internal sealed partial class RingConnection : ConnectionContext, IFeatureCollection, IConnectionIdFeature, IConnectionTransportFeature, IConnectionItemsFeature,
+/// <summary>
+/// What Kestrel and the application find on a connection of the rings: there is one of these for each, and Kestrel reads and writes past it, by the connection's own <see cref="RingConnection.Input"/> and
+/// <see cref="RingConnection.Output"/>. It is its own collection of features: a handful of them, which it implements, and the few that Kestrel adds, in a small array.
+/// </summary>
+[SupportedOSPlatform("linux")]
+internal sealed class KestrelConnection : ConnectionContext, IFeatureCollection, IConnectionIdFeature, IConnectionTransportFeature, IConnectionItemsFeature,
     IMemoryPoolFeature, IConnectionLifetimeFeature, IConnectionEndPointFeature, IConnectionSocketFeature, IRingConnectionFeature
 {
     private KeyValuePair<Type, object?>[] _added = []; // null: taken away, though the connection implements it
@@ -24,16 +27,22 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
     private static long s_lastId = DateTime.UtcNow.Ticks;
     private string? _id;
 
-    /// <summary>The kernel forgets the peer's address once the peer is gone, and whoever logs the connection asks later.</summary>
-    partial void Taken() => _ = RemoteEndPoint;
+    private readonly MemoryPool<byte> _memory;
 
-    partial void Made()
+    /// <summary>Kestrel's loop takes the connection.</summary>
+    public KestrelConnection(RingConnection connection, MemoryPool<byte> memory)
     {
-        Transport = this;
-        ConnectionClosed = _closed.Token;
+        Connection = connection;
+        _memory = memory;
+        Transport = connection;
+        ConnectionClosed = connection.Closed;
+        _ = RemoteEndPoint; // the kernel forgets it once the peer is gone, and whoever logs the connection asks later
     }
 
-    public override IDuplexPipe Transport { get; set; } = null!; // set as it is made
+    /// <summary>What receives and sends.</summary>
+    public RingConnection Connection { get; }
+
+    public override IDuplexPipe Transport { get; set; }
 
     public override CancellationToken ConnectionClosed { get; set; }
 
@@ -44,11 +53,11 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
         set => _id = value;
     }
 
-    public override void Abort(ConnectionAbortedException? abortReason) => CutFor(abortReason);
+    public override void Abort(ConnectionAbortedException? abortReason) => Connection.CutFor(abortReason);
 
     public override void Abort() => Abort(new ConnectionAbortedException("The connection was aborted by the application."));
 
-    public override ValueTask DisposeAsync() => EndAsync();
+    public override ValueTask DisposeAsync() => Connection.DisposeAsync();
 
     public override IFeatureCollection Features => this;
 
@@ -68,28 +77,21 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
     {
         get
         {
-            MemoryPool<byte> pool = _listener?.Host.Memory ?? MemoryPool<byte>.Shared;
-            return _records is null ? _records = new RecordMemory(this, pool) : _records.ForRecords ? pool : _records;
+            return _records is null ? _records = new RecordMemory(Connection, _memory) : _records.ForRecords ? _memory : _records;
         }
     }
 
-    /// <summary>What is received and sent are records of TLS.</summary>
-    internal bool HasRecords => _records is { ForRecords: true };
+    public long BytesReceived => Connection.BytesReceived;
 
-    public long BytesSent => _output.Sent;
+    public long BytesSent => Connection.BytesSent;
 
-    // Once it ended, nothing waits that would go on on the ring: no task need be made
-    Task IRingConnectionFeature.Ended => Volatile.Read(ref _endedForOthers)?.Task ?? (_ended.Task.IsCompleted ? Task.CompletedTask : EndedForOthers());
+    public Task Ended => Connection.Ended;
 
-    /// <summary>Said by the reader on any thread, and read as the reset comes: one that came first throws.</summary>
     public bool EndsOnReset
     {
-        get => Volatile.Read(ref field);
-        set => Volatile.Write(ref field, value);
+        get => Connection.EndsOnReset;
+        set => Connection.EndsOnReset = value;
     }
-
-    /// <summary>The end as Kestrel waits for it (<see cref="DisposeAsync"/>): who waits for it goes on where the connection ended.</summary>
-    internal Task EndedForServer => _ended.Task;
 
     // ---- The collection -----------------------------------------------------------------------------------
 
@@ -114,7 +116,7 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
         {
             _revision++;
             if (key == typeof(ITlsConnectionFeature) && _records is { } records)
-                records.ForRecords = true;
+                records.ForRecords = Connection.HasRecords = true;
             foreach (ref KeyValuePair<Type, object?> added in _added.AsSpan(0, _addedCount))
             {
                 if (added.Key != key)
@@ -171,7 +173,7 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
         {
             if (!_localRead)
             {
-                _local = _listener?.SharedLocalEndPoint ?? ReadEndPoint(remote: false);
+                _local = Connection.SharedLocalAddress ?? Connection.LocalAddress;
                 _localRead = true;
             }
 
@@ -186,7 +188,7 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
         {
             if (!_remoteRead)
             {
-                _remote = ReadEndPoint(remote: true);
+                _remote = Connection.RemoteAddress;
                 _remoteRead = true;
             }
 
@@ -198,7 +200,6 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
     // ---- Its socket ----------------------------------------------------------------------------------------
 
     private Socket? _socket;
-    private int _socketClosed;
 
     /// <summary>
     /// The connection's socket, for its options: over a descriptor of its own, made for whoever asks, closed with the
@@ -210,28 +211,16 @@ internal sealed partial class RingConnection : ConnectionContext, IFeatureCollec
         {
             if (Volatile.Read(ref _socket) is { } known)
                 return known;
-            ObjectDisposedException.ThrowIf(!TryHold(), this);
-            int descriptor = dup(Descriptor);
-            int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
-            DirectionOver();
-            if (descriptor < 0)
-                throw new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-            var socket = new Socket(new SafeSocketHandle(descriptor, ownsHandle: true));
+            var socket = new Socket(new SafeSocketHandle(Connection.Duplicate(), ownsHandle: true));
             if (Interlocked.CompareExchange(ref _socket, socket, null) is { } first)
             {
                 socket.Dispose();
                 return first;
             }
 
-            if (Volatile.Read(ref _socketClosed) != 0) // set before the socket is looked for (full fences on both sides)
-                socket.Dispose();
+            if (!Connection.TryCloseWith(socket))
+                socket.Dispose(); // the connection ended meanwhile
             return socket;
         }
-    }
-
-    partial void Closing()
-    {
-        Interlocked.Exchange(ref _socketClosed, 1);
-        Volatile.Read(ref _socket)?.Dispose();
     }
 }

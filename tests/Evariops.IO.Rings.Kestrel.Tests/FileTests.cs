@@ -56,7 +56,7 @@ public sealed class FileTests : IDisposable
             pipeline?.Invoke(app);
         });
 
-    private static long FromFiles(Served server) => server.Connections.Sum(c => ((RingConnection)c).Direct.FromFiles);
+    private static long FromFiles(Served server) => server.Connections.Sum(c => RingsOf(c).Direct.FromFiles);
 
     private static async Task<(string Head, byte[] Body)> Ask(Served server, string path)
     {

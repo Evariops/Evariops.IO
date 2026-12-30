@@ -239,7 +239,7 @@ public class RequestTests
         {
             if (context.Request.Path == "/leaves") // as one that other threads resume twice
             {
-                RingRequestContext requests = ((RingConnection)context.Features.Get<IRingConnectionFeature>()!).Requests;
+                RingRequestContext requests = RingsOf(context.Features.Get<IRingConnectionFeature>()!).Requests;
                 for (int i = 0; i < 2; i++)
                     requests.MayReturn();
             }
@@ -881,8 +881,8 @@ public class RequestTests
         await using Served server = await Start(context => context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring"), pool: Brief(),
             listen: l => l.Use(next => connection =>
             {
-                var ring = (RingConnection)connection.Features.Get<IRingConnectionFeature>()!;
-                Task ended = ((IRingConnectionFeature)ring).Ended;
+                var ring = RingsOf(connection.Features.Get<IRingConnectionFeature>()!);
+                Task ended = ring.Ended;
                 went = (OnRingAfter(ring.EndedForServer), awaited ? OnRingAfterAwaiting(ended) : OnRingAfter(ended));
                 return next(connection);
             }));

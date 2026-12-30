@@ -8,11 +8,11 @@ using static Evariops.IO.Rings.Interop.Linux;
 namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
-/// An address Kestrel listens on: one operation, on one ring, accepts its connections for as long as it is bound, and others join it on
+/// An address that a server listens on: one operation, on one ring, accepts its connections for as long as it is bound, and others join it on
 /// other rings when they come faster than it sleeps (<see cref="Acceptor"/>). Each goes to live on a ring that carries no more than its share.
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>, IThreadPoolWorkItem
+internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnection?>, IThreadPoolWorkItem
 {
     // In the place of the accepted connections: Kestrel waits for one; or there will be no more
     private static readonly object s_waiting = new(), s_closed = new();
@@ -36,7 +36,7 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
     private RingAwaiter _awaiter;
     private short _version;
 
-    public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, ListenerHost host)
+    public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, ConnectionHost host)
     {
         _loads = loads;
         _options = options;
@@ -73,7 +73,8 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
             if (address.Address.Equals(IPAddress.IPv6Any))
                 socket.DualMode = true; // as Kestrel's sockets: "any" is any
             socket.NoDelay = options.NoDelay; // the connections it accepts are born with it
-            Prepare(socket, options);
+            if (options.MaxUnsentSize is { } unsent and > 0)
+                socket.SetRawSocketOption(IPPROTO_TCP, TCP_NOTSENT_LOWAT, BitConverter.GetBytes(unsent));
             if (joins)
                 Share(socket);
             socket.Bind(address);
@@ -89,8 +90,7 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
         }
     }
 
-    /// <summary>For the server that the listener is of: what else its connections are to be born with.</summary>
-    static partial void Prepare(Socket socket, RingTransportOptions options);
+    private const int TCP_NOTSENT_LOWAT = 25;
 
     private static void Share(Socket socket)
     {
@@ -139,11 +139,13 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
 
     public EndPoint EndPoint { get; }
 
+    IPEndPoint IRingListener.Address => (IPEndPoint)EndPoint;
+
     /// <summary>The address of every connection it accepts; null when it listens on all of the machine's.</summary>
     public EndPoint? SharedLocalEndPoint { get; }
 
     /// <summary>What the server gave the listener: who is told of what goes wrong, for one.</summary>
-    public ListenerHost Host { get; }
+    public ConnectionHost Host { get; }
 
     public bool ServesOnRing { get; }
 
@@ -380,7 +382,7 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
 
             if (seen == s_closed)
             {
-                connection.Refuse();
+                connection.TurnAway();
                 return;
             }
 
@@ -399,13 +401,18 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
         if (seen == s_waiting)
             Resume(null);
         for (var refused = seen as RingConnection; refused is not null; refused = refused.Below)
-            refused.Refuse();
+            refused.TurnAway();
         _unbound.TrySetResult();
     }
 
     // ---- Kestrel's loop --------------------------------------------------------------------------------------
 
-    public ValueTask<TakenConnection?> AcceptAsync(CancellationToken cancellationToken = default)
+    ValueTask<IRingConnection?> IRingListener.AcceptAsync() => AcceptAsync(CancellationToken.None);
+
+    /// <summary>Which of its waits an incomplete accept is: for who waits for it in the place of its caller, by this <see cref="IValueTaskSource{T}"/>.</summary>
+    internal short Version => _version;
+
+    public ValueTask<IRingConnection?> AcceptAsync(CancellationToken cancellationToken)
     {
         if (cancellationToken.CanBeCanceled)
             return AcceptCancellable(cancellationToken);
@@ -413,11 +420,11 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
     }
 
     /// <summary>Kestrel gives no token. For another caller, a cancelled accept leaves the listener as it was only once it ended: it unbinds.</summary>
-    private async ValueTask<TakenConnection?> AcceptCancellable(CancellationToken cancellationToken)
+    private async ValueTask<IRingConnection?> AcceptCancellable(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         using CancellationTokenRegistration registration = cancellationToken.UnsafeRegister(static s => ((RingListener)s!).AskEnd(), this);
-        TakenConnection? connection = await AcceptAsync(CancellationToken.None).ConfigureAwait(false);
+        IRingConnection? connection = await AcceptAsync(CancellationToken.None).ConfigureAwait(false);
         if (connection is null)
             cancellationToken.ThrowIfCancellationRequested();
         return connection;
@@ -445,14 +452,13 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
             return Volatile.Read(ref _box) == s_closed;
         _taken = connection.Below;
         connection.Below = null;
-        connection.IsTaken();
         return true;
     }
 
-    ValueTaskSourceStatus IValueTaskSource<TakenConnection?>.GetStatus(short token) =>
+    ValueTaskSourceStatus IValueTaskSource<IRingConnection?>.GetStatus(short token) =>
         _taken is not null || Volatile.Read(ref _box) is { } seen && seen != s_waiting ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
 
-    void IValueTaskSource<TakenConnection?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+    void IValueTaskSource<IRingConnection?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
             throw new InvalidOperationException("Concurrent accepts are not supported.");
@@ -461,7 +467,7 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
     }
 
-    TakenConnection? IValueTaskSource<TakenConnection?>.GetResult(short token)
+    IRingConnection? IValueTaskSource<IRingConnection?>.GetResult(short token)
     {
         if (token != _version)
             throw new InvalidOperationException("Concurrent accepts are not supported.");
@@ -500,17 +506,19 @@ internal sealed partial class RingListener : IValueTaskSource<TakenConnection?>,
     /// Stops accepting; ends once the address is free, or <paramref name="cancellationToken"/> says not to wait for that. It never
     /// throws: Kestrel, which gives it no time after a start that failed, would neither say why it failed nor close the rest.
     /// </summary>
-    public async ValueTask UnbindAsync(CancellationToken cancellationToken = default)
+    public async ValueTask UnbindAsync(CancellationToken cancellationToken)
     {
         AskEnd();
         await _unbound.Task.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
     }
 
+    ValueTask IRingListener.UnbindAsync() => UnbindAsync(CancellationToken.None);
+
     public async ValueTask DisposeAsync()
     {
-        await UnbindAsync().ConfigureAwait(false);
+        await UnbindAsync(CancellationToken.None).ConfigureAwait(false);
         while (TryTake(out RingConnection? connection) && connection is not null)
-            connection.Refuse();
+            connection.TurnAway();
         Host.Dispose(); // the server closes its connections before
     }
 }

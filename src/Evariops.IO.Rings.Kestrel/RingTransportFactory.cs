@@ -49,8 +49,17 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         Socket? socket = null;
         try
         {
-            socket = RingListener.Bind(address, settings, joins: false);
-            var listener = new RingListener(loads, socket, settings, new ListenerHost(memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log));
+            var ofRings = new Transport.RingTransportOptions
+            {
+                ResumeOnThreadPool = settings.ResumeOnThreadPool,
+                MaxReadBufferSize = settings.MaxReadBufferSize,
+                MaxWriteBufferSize = settings.MaxWriteBufferSize,
+                Backlog = settings.Backlog,
+                NoDelay = settings.NoDelay,
+            };
+            socket = RingListener.Bind(address, ofRings, joins: false);
+            var host = new KestrelListenerHost(memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);
+            var listener = new KestrelListener(new RingListener(loads, socket, ofRings, host), host);
             Listens(_log, listener.EndPoint, pool.CodeRingCount);
             return new(listener);
         }

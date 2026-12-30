@@ -75,7 +75,7 @@ namespace Microsoft.AspNetCore.Hosting
         /// </summary>
         /// <param name="builder">The host of the application (<c>builder.WebHost</c>).</param>
         /// <param name="configure">Changes the settings, if they are to be changed.</param>
-        public static IWebHostBuilder UseRings(this IWebHostBuilder builder, Action<RingTransportOptions>? configure = null)
+        public static IWebHostBuilder UseRings(this IWebHostBuilder builder, Action<Evariops.IO.Rings.Kestrel.RingTransportOptions>? configure = null)
         {
             ArgumentNullException.ThrowIfNull(builder);
             return builder.ConfigureServices(services =>

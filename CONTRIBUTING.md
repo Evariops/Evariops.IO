@@ -65,7 +65,7 @@ the repository stores no key. A new library gets its own file in `.github/releas
 |:--|:--|
 | `src/Evariops.IO.Rings` | the library, with its README |
 | `src/Evariops.IO.Rings.Analyzers` | the analyzer that reports blocking on an operation, shipped in the library's package |
-| `src/Evariops.IO.Rings.Transport` | connections, the files they send, and datagrams on the rings for a server without ASP.NET Core, with its README. Kestrel's library compiles its files too |
+| `src/Evariops.IO.Rings.Transport` | connections, the files they send, and datagrams on the rings for a server without ASP.NET Core, with its README: a package of its own, released with Rings. Kestrel's library is made of it |
 | `src/Evariops.IO.Rings.Kestrel` | Kestrel's connections on the rings, with its README: a package of its own, released with Rings |
 | `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
 | `tests/Evariops.IO.Rings.Transport.Tests` | the tests of the connections, files and datagrams without Kestrel |

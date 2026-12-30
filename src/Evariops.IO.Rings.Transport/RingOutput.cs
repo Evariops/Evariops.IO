@@ -202,7 +202,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (isHere)
             lent.GiveBack();
         if (isHere || !isFlushed) // these bytes will miss; and a peer that takes none would hold them for as long as it wants
-            connection.Abort(new ConnectionAbortedException("A write was given up."));
+            connection.CutFor("A write was given up.");
         return lent.UntilBack();
     }
 

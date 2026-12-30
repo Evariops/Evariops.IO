@@ -698,7 +698,7 @@ public class HttpCallTests
             using var listener = new TcpListener(only, 0);
             listener.Start();
             RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint("localhost", ((IPEndPoint)listener.LocalEndpoint).Port), servesOnRing: true, default).WaitAsync(Guard);
-            Assert.Equal(only, ((IPEndPoint)connection.RemoteEndPoint!).Address);
+            Assert.Equal(only, connection.RemoteAddress!.Address);
             using Socket peer = await listener.AcceptSocketAsync();
             await connection.DisposeAsync();
         }

@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 namespace Evariops.IO.Rings.Transport.Tests;
 
 /// <summary>
-/// Files that a server of one's own sends. Where their bytes come from, and when a disk is asked for them, is tested through Kestrel too (Evariops.IO.Rings.Kestrel.Tests, FileTests), with the same files.
+/// Files that a server of one's own sends. Where their bytes come from, and when a disk is asked for them, is tested through Kestrel too (Evariops.IO.Rings.Kestrel.Tests, FileTests).
 /// </summary>
 public sealed class FileTests : IDisposable
 {

@@ -85,7 +85,7 @@ jobs:
             library="${GITHUB_REF_NAME%%/v*}"
             version="${GITHUB_REF_NAME#*/v}"
             case "$library" in
-              rings) projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Kestrel" ;;
+              rings) projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Transport src/Evariops.IO.Rings.Kestrel" ;;
               *)
                 echo "::error::$GITHUB_REF_NAME names no library: a release tag is <library>/v<version>"
                 exit 1
@@ -97,7 +97,7 @@ jobs:
             fi
             echo "VERSION_PROPERTY=-p:Version=$version" >> "$GITHUB_ENV"
           else
-            projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Kestrel"
+            projects="src/Evariops.IO.Rings src/Evariops.IO.Rings.Transport src/Evariops.IO.Rings.Kestrel"
           fi
           echo "PACK_PROJECTS=$projects" >> "$GITHUB_ENV"
 
@@ -170,16 +170,26 @@ jobs:
           }
           check src/Evariops.IO.Rings Evariops.IO.Rings \
             'analyzers/dotnet/cs/Evariops\.IO\.Rings\.Analyzers\.dll'
+          check src/Evariops.IO.Rings.Transport Evariops.IO.Rings.Transport
           check src/Evariops.IO.Rings.Kestrel Evariops.IO.Rings.Kestrel
 
-          # Evariops.IO.Rings.Kestrel uses the internals of the Evariops.IO.Rings released with it: no other version will do
-          package=$(echo artifacts/package/Evariops.IO.Rings.Kestrel.[0-9]*.nupkg)
-          version=${package#artifacts/package/Evariops.IO.Rings.Kestrel.}
-          nuspec=$(unzip -p "$package" Evariops.IO.Rings.Kestrel.nuspec)
-          if [[ "$nuspec" != *"id=\"Evariops.IO.Rings\" version=\"[${version%.nupkg}]\""* ]]; then
-            echo "::error::$package does not depend on Evariops.IO.Rings [${version%.nupkg}]"
-            exit 1
-          fi
+          # Each of these uses the internals of the others that it is released with: no other version will do
+          # depends <assembly> <the ones it depends on...>
+          depends() {
+            local assembly=$1 package version nuspec
+            shift
+            package=$(echo artifacts/package/"$assembly".[0-9]*.nupkg)
+            version=${package#artifacts/package/"$assembly".}
+            nuspec=$(unzip -p "$package" "$assembly.nuspec")
+            for other in "$@"; do
+              if [[ "$nuspec" != *"id=\"$other\" version=\"[${version%.nupkg}]\""* ]]; then
+                echo "::error::$package does not depend on $other [${version%.nupkg}]"
+                exit 1
+              fi
+            done
+          }
+          depends Evariops.IO.Rings.Transport Evariops.IO.Rings
+          depends Evariops.IO.Rings.Kestrel Evariops.IO.Rings Evariops.IO.Rings.Transport
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

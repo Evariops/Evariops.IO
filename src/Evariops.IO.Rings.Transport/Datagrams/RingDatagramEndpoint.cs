@@ -11,7 +11,7 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
     private readonly RingDatagramPort[] _ports = [];
 
     /// <exception cref="SocketException">The address cannot be received from.</exception>
-    public RingDatagramEndpoint(RingPool pool, IPEndPoint address, IRingDatagramReceiver receiver, ListenerHost host)
+    public RingDatagramEndpoint(RingPool pool, IPEndPoint address, IRingDatagramReceiver receiver, ConnectionHost host)
     {
         var sockets = new List<Socket>();
         try

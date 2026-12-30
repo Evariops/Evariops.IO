@@ -27,7 +27,7 @@ public sealed class UringTheoryAttribute : TheoryAttribute
 
 /// <summary>
 /// What a server of one's own sees of the connections. How they receive, send, move and end is tested through Kestrel
-/// (Evariops.IO.Rings.Kestrel.Tests), whose connections are made of the same files.
+/// (Evariops.IO.Rings.Kestrel.Tests), whose connections are these.
 /// </summary>
 public sealed class TransportTests
 {

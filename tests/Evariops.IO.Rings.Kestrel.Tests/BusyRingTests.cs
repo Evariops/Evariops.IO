@@ -77,7 +77,7 @@ public sealed class BusyRingTests : IDisposable
                 _kept.Add(client);
                 await client.Get();
                 await client.Answer();
-                if (((RingConnection)server.Connections[^1]).Ring != server.Pool.CodeRings.ElementAt(ring))
+                if (Served.RingsOf(server.Connections[^1]).Ring != server.Pool.CodeRings.ElementAt(ring))
                     continue;
                 await client.Get("/hold");
                 holding = client.Answer();
@@ -94,7 +94,7 @@ public sealed class BusyRingTests : IDisposable
                     Assert.True(await Task.WhenAny(answer, Task.Delay(10_000)) == answer, $"Connection {i} got no answer while ring {held.Index} was held, {server.Connections.Length} accepted. "
                         + $"Thread pool: {ThreadPool.ThreadCount} threads, {ThreadPool.PendingWorkItemCount} waiting.\n{server.Pool.DebugState}");
                     await answer;
-                    Assert.NotEqual(held, ((RingConnection)server.Connections[^1]).Ring);
+                    Assert.NotEqual(held, Served.RingsOf(server.Connections[^1]).Ring);
                 }
             }
             finally

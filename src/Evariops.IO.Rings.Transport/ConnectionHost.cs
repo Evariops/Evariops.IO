@@ -1,0 +1,41 @@
+using System.Net;
+
+namespace Evariops.IO.Rings.Transport;
+
+/// <summary>
+/// The server whose connections these are, as they see it: who is told of what goes wrong, and by which exceptions it knows how a connection ended. This one is a server of one's own; Kestrel's library has its own.
+/// </summary>
+internal class ConnectionHost(Action<Exception>? failed) : IDisposable
+{
+    /// <summary>Whether a peer that resets its connection is read as one that closes it, unless the connection says otherwise (<see cref="RingConnection.EndsOnReset"/>).</summary>
+    public virtual bool EndsOnReset => true;
+
+    /// <summary>A callback of the application on the end of a connection threw. The connection ends all the same.</summary>
+    public virtual void CallbackFailed(Exception failure) => Tell(failure);
+
+    public virtual void Refused(EndPoint endPoint, string reason, double milliseconds) =>
+        Tell(new IOException($"A connection to {endPoint} could not be accepted: {reason}. Trying again in {milliseconds} ms."));
+
+    /// <summary>The connection was cut from this side: what its reader gets.</summary>
+    public virtual Exception Cut(string reason) => new ConnectionCutException(reason);
+
+    /// <summary>The peer reset the connection.</summary>
+    public virtual Exception Reset(Exception cause) => new PeerResetException(cause);
+
+    /// <summary>On the thread pool: the ring goes on.</summary>
+    private void Tell(Exception failure)
+    {
+        if (failed is not null)
+            System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static t => t.failed(t.failure), (failed, failure), preferLocal: false);
+    }
+
+    public virtual void Dispose()
+    {
+    }
+
+    protected const string WasReset = "The peer reset the connection.";
+
+    private sealed class ConnectionCutException(string message) : OperationCanceledException(message);
+
+    private sealed class PeerResetException(Exception cause) : IOException(WasReset, cause);
+}

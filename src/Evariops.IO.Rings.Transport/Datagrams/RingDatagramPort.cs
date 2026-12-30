@@ -24,7 +24,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     private readonly Socket _socket;
     private readonly int _descriptor;
     private readonly IRingDatagramReceiver _receiver;
-    private readonly ListenerHost _host;
+    private readonly ConnectionHost _host;
     private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentQueue<RingDatagrams> _rooms = new();
     private readonly byte[] _message = GC.AllocateArray<byte>(Unsafe.SizeOf<MsgHdr>(), pinned: true); // the kernel looks at it as long as it receives
@@ -37,7 +37,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     private int _leaving;                              // of those, the kernel has
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
 
-    internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ListenerHost host)
+    internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
     {
         (_ring, _socket, _receiver, _host) = (ring, socket, receiver, host);
         _descriptor = (int)socket.Handle;
