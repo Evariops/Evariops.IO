@@ -68,3 +68,5 @@ Evariops.IO.Rings.Transport.RingDatagramWriter<TState>
 virtual Evariops.IO.Rings.Transport.RingDatagramWriter<TState>.Invoke(System.Span<byte> room, TState state) -> int
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxDatagramPorts.get -> int?
 Evariops.IO.Rings.Transport.RingTransportOptions.MaxDatagramPorts.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.CloseTimeout.get -> System.TimeSpan?
+Evariops.IO.Rings.Transport.RingTransportOptions.CloseTimeout.set -> void

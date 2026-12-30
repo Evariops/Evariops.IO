@@ -24,11 +24,21 @@ public sealed class RingTransportOptions
     /// </summary>
     public int? MaxUnsentSize { get; set; }
 
-    /// <summary>The connections the kernel keeps until they are accepted: 512 by default.</summary>
+    /// <summary>
+    /// The connections that wait for the server, 512 by default: the kernel keeps that many. The rings take up to as many from it before <see cref="IRingListener.AcceptAsync"/> gives
+    /// them, and receive nothing from one that was not given. A server that calls it no more thus holds a bounded number of them, and none of what they send.
+    /// </summary>
     public int Backlog { get; set; } = 512;
 
     /// <summary>Whether small pieces leave at once (<c>TCP_NODELAY</c>): true by default.</summary>
     public bool NoDelay { get; set; } = true;
+
+    /// <summary>
+    /// How long a connection that was disposed goes on with a peer that takes nothing of what is left to send, or that does not end its own side after
+    /// <see cref="IRingConnection.EndSending"/>: it is cut then, and its disposal ends. One that is slow takes all the time that it needs. 60 s by default; null or 0: no limit, and the peer
+    /// alone decides.
+    /// </summary>
+    public TimeSpan? CloseTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// The rings that receive the datagrams of an address, at most (<see cref="RingTransport.Bind"/>): null, the default, or 0, all of them. They are chosen as the address is bound, for a client's datagrams

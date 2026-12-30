@@ -273,7 +273,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 
     private static readonly long s_trimEvery = Stopwatch.Frequency * 10;
     private int _rented; // since the last look
-    private long _nextTrim;
+    private long _nextTrim = Stopwatch.GetTimestamp() + s_trimEvery;
 
     void IWatched.Watch(long now) => LetGo(now);
 

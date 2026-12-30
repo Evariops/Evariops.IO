@@ -1237,7 +1237,8 @@ public class ConnectionTests
         ConnectionContext one = (await listener.AcceptAsync().AsTask().WaitAsync(Guard))!;
         using var left = new Socket(SocketType.Stream, ProtocolType.Tcp);
         await left.ConnectAsync(listener.EndPoint);
-        await Until(() => pool.CodeRings.Single().StreamCount == 3, "The second connection never comes");
+        await Until(() => ((KestrelListener)listener).Rings.WaitingCount == 1, "The second connection never comes");
+        Assert.Equal(2, pool.CodeRings.Single().StreamCount); // the listener, and the one that was taken: nobody receives from the other
         await listener.UnbindAsync().AsTask().WaitAsync(Guard);
         Assert.Null(await listener.AcceptAsync().AsTask().WaitAsync(Guard));
         await Assert.ThrowsAsync<SocketException>(left.Rest);

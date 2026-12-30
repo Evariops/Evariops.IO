@@ -37,6 +37,9 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
 
+    /// <summary>How many those are, with this one.</summary>
+    public int CountBelow;
+
     private volatile RingThread _ring; // whoever sees another than before sees what was written before it (Leave for another ring)
     private readonly RingInput _input;
     private readonly RingOutput _output;
@@ -70,7 +73,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private int _receivingOver;   // of the two halves of that direction's end (EndReceiving)
 
     public RingConnection(RingListener listener, RingThread ring, int descriptor)
-        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing, listener.Host) => _listener = listener;
+        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing, listener.Host) =>
+        (_listener, _closeTimeout) = (listener, listener.CloseTimeout);
 
     public RingConnection(RingThread ring, int descriptor, long maxReadBufferSize, long maxWriteBufferSize, bool servesOnRing, ConnectionHost host)
     {
@@ -192,8 +196,35 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     {
         _input.Complete();
         _output.Complete();
+        // Usually over at once, or as soon as its ring says so. What is left waits for the peer, which may never take it, nor end its side
+        if ((!_output.IsFinished || Volatile.Read(ref _stillReceives)) && _closeTimeout != Timeout.InfiniteTimeSpan)
+            _ = CutIfSilent();
         await _ended.Task.ConfigureAwait(false);
         _closed.Dispose();
+    }
+
+    private readonly TimeSpan _closeTimeout = Timeout.InfiniteTimeSpan;
+
+    /// <summary>
+    /// The server is done with the connection, and its peer has still to take what is left, or to end its side: it is cut once it took nothing for that long. A slow one goes on for as
+    /// long as it takes something (<see cref="BytesAcknowledged"/>). By this the end of a connection never depends on its peer alone.
+    /// </summary>
+    private async Task CutIfSilent()
+    {
+        for (long? seen = BytesAcknowledged; ;)
+        {
+            await Ended.WaitAsync(_closeTimeout).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (Ended.IsCompleted)
+                return;
+            long? now = BytesAcknowledged;
+            if (now == seen)
+            {
+                CutFor($"The peer took nothing of what was left to send for {_closeTimeout.TotalSeconds} s.");
+                return;
+            }
+
+            seen = now;
+        }
     }
 
     /// <summary>
@@ -274,13 +305,17 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>Any thread: nobody will serve the connection. Its peer sees a reset.</summary>
     public void TurnAway()
     {
-        CutFor("The server stopped listening.");
+        Volatile.Write(ref _reason, _host.Cut("The server stopped listening."));
+        Ask(_hasBegun ? Asked.Cut : Asked.Start | Asked.Cut); // its ring does not know one that nobody took
         _ = DisposeAsync();
     }
+
+    private bool _hasBegun; // whoever has the connection
 
     /// <summary>Any thread, once: the connection goes to live on its ring, and receives from then on.</summary>
     public void Begin()
     {
+        _hasBegun = true;
         if (_ring.IsCurrent)
             Start();
         else
