@@ -89,7 +89,7 @@ It is not for you if:
 
 - .NET 10 or 11, 64-bit.
 - Windows 11 24H2 or later, or Windows Server 2025 (I/O ring version 4).
-- Linux 6.1 or later, on x64 (arm64 runs the test suite in CI, and has not been measured); 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
+- Linux 6.1 or later, with glibc 2.28 or later or musl (Alpine), on x64 (arm64 runs the test suite in CI, and has not been measured); 6.18 or later is recommended. Where io_uring is not available (RHEL's default sysctl, the
   seccomp profiles of Docker and Podman, an old kernel), the same API runs on worker threads, with the throughput of
   .NET's own file I/O. `RingPool.Backend` tells which engine runs and why.
 
@@ -102,7 +102,8 @@ for production. `RingPool.Backend` says "compatibility mode" there.
 
 1. **Always await.** The package includes an analyzer that reports blocking waits on an Evariops.IO.Rings operation
    (`EVA1001`) and synchronous use of a `RingStream` (`EVA1002`) as compile errors.
-2. **Dispose every `IoLease` once, and soon.** A lease holds one of its ring's buffers.
+2. **Dispose every `IoLease` once, and soon.** A lease holds one of its ring's buffers. Used after that, it throws: it never shows the bytes of
+   whoever has the buffer next.
 3. **Unbuffered files need aligned I/O.** Files open unbuffered by default: offsets, lengths and memory must be
    multiples of `file.Alignment`. Leases and `RingMemory` are aligned.
 4. **Know where your code resumes.** By default, on a `Evariops.IO ring N` thread: code that is correct on any thread

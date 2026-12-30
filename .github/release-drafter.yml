@@ -1,5 +1,5 @@
 # The draft of the next release of Rings: its packages, released together with one version. Every merge to main updates it
-# (.github/workflows/draft-release.yml). Publishing it creates its tag, on which ci.yml runs again, then pushes to nuget.org.
+# (.github/workflows/draft-release.yml), but for the first one, whose notes are written (.github/first-release.md). Publishing it creates its tag, on which ci.yml runs again, then pushes to nuget.org.
 #
 # A pull request is filed by its title, read as a Conventional Commits header, under the first category that matches.
 
@@ -16,11 +16,12 @@ categories:
       paths:
         - 'src/Evariops.IO.Rings/**'
         - 'src/Evariops.IO.Rings.*/**'
+        - 'src/Directory.Build.*'
         - 'tests/Evariops.IO.Rings.*/**'
         - 'bench/Evariops.IO.Rings.*/**'
         - 'docs/rings/**'
         - 'tools/**'
-        - 'Directory.Build.props'
+        - 'Directory.Build.*'
         - 'Directory.Packages.props'
         - 'global.json'
         - 'nuget.config'

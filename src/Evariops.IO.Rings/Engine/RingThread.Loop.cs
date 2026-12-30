@@ -409,7 +409,7 @@ internal sealed partial class RingThread
             t1 = Stopwatch.GetTimestamp();
             // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
             // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
-            // last watch, up to the second a sleep lasts (seen by Cadastre: holds of 985 to 998 ms, a second apart)
+            // last watch, up to the second a sleep lasts (seen in an application: holds of 985 to 998 ms, a second apart)
             Volatile.Write(ref Turns, Turns + 1);
             Volatile.Write(ref _shared.IdleSince, 0);
             Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));

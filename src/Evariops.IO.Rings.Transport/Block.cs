@@ -206,7 +206,7 @@ internal sealed class Block : IMemoryOwner<byte>
 
 /// <summary>
 /// The blocks that wait to be used again. A ring has some of its own; the threads of the pool share those of the processor they run on,
-/// which one of them takes for as long as it rents or returns. Kept by each thread, as they were until 29 December, a hundred threads
+/// which one of them takes for as long as it rents or returns. Kept by each thread, a hundred threads
 /// that had each served one block of each size held 46 MB, pinned, for as long as they lived.
 /// </summary>
 /// <remarks>

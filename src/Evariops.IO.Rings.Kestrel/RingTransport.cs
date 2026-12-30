@@ -67,7 +67,7 @@ namespace Evariops.IO.Rings.Kestrel
         /// </summary>
         public TimeSpan? CloseTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
-        /// <summary>The connections the kernel keeps until they are accepted, for each address. 512 by default, as with Kestrel's sockets.</summary>
+        /// <summary>The connections that wait to be accepted, for each address: the kernel keeps that many, and the rings as many. 512 by default, as with Kestrel's sockets.</summary>
         public int Backlog { get; set; } = 512;
 
         /// <summary>Whether what is written leaves at once rather than wait for more (TCP_NODELAY). True by default, as with Kestrel's sockets.</summary>

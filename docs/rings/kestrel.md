@@ -19,6 +19,9 @@ four rings at most: a server that its clients do not rush keeps one, and the ker
 binds the address as if it were alone, so that one in use is refused as ever. When another cannot join (no descriptor or no thread left), those there
 are go on, and the server's log says why, once for each address.
 
+The rings accept no more than the server takes: once as many connections wait for it as the backlog says, they stop, and the kernel keeps the next ones, then refuses. Nothing is received
+from a connection before it is taken. Without this, 200 clients of a server that took none of them cost it 191 MB, with a backlog of 16.
+
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the
 connection's own, over the memory the kernel fills and sends, and each hands over to the ring with one atomic operation.
@@ -265,6 +268,10 @@ A connection counts who uses its descriptor, and the last closes it: an abort th
 another connection which was given the same number. An answer that the application or a limit of Kestrel cuts short ends with
 a reset, never with an orderly end that would look like the end of the answer. A pool disposed under a running server ends its
 connections the same way, then stops its rings.
+
+A connection that Kestrel is done with sends what is left, and that depends on its client: one that reads no more held it for ever. It is cut once the client's kernel has
+acknowledged nothing new for `CloseTimeout`, 60 s by default (what nginx allows with `send_timeout`). A slow client is not cut, since what it reads is acknowledged. Most connections have nothing left
+as they end, and cost no timer.
 
 A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,

@@ -16,8 +16,8 @@ tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_u
 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
 ```
 
-On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Kestrel keeps its
-own sockets there.
+On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Transport says that it is not
+available there, and that Kestrel keeps its own sockets.
 
 Prefer these scripts to a bare `dotnet test`: they count the tests first, then fail unless each run accounted for every
 one of them. `dotnet test` prints "Passed!" even when the test host died and took a class with it. On Linux the suite
@@ -42,7 +42,7 @@ Give the pull request a [Conventional Commits](https://www.conventionalcommits.o
 minor version, and so does a breaking change until 1.0; anything else moves the patch. The `skip-changelog` label leaves
 a pull request out of the notes.
 
-CI builds everything and runs the tests on Linux x64 (on io_uring, on the worker-thread engine, and with runtime async)
+CI builds everything and runs the tests on Linux x64 and arm64 (on io_uring, on the worker-thread engine, and with runtime async), on Alpine,
 and on Windows (on the I/O ring), then packs the libraries and checks the packages. It does not run the
 benchmarks, whose figures mean nothing on a shared runner.
 
@@ -56,7 +56,11 @@ that each depends on the others at the version it was released with.
 
 Each merged pull request updates the draft of the next release. Publishing it creates its tag and runs every check again
 on it. Once they all pass, and the release is approved, the packages go to nuget.org, through Trusted Publishing: the
-repository stores no key.
+repository stores no key. The notes of the first release are not made of pull requests: they are in `.github/first-release.md`.
+
+What a release published is a contract. Once it is on nuget.org, run `tools/after-release.sh 0.1.0`, with its version, and open a pull request
+with the result: the public API and the analyzer's rules go to the shipped files, and from then on a change that breaks the published packages fails `dotnet pack`
+until it is declared (`-p:ApiCompatGenerateSuppressionFile=true`).
 
 ## Repository layout
 
@@ -73,4 +77,4 @@ repository stores no key.
 | `bench/Evariops.IO.Rings.Kestrel.Bench` | a server and a script that compares it on the rings and on Kestrel's sockets |
 | `docs/rings` | the guide, how Rings works, its performance, its benchmarks, and the specification of ring code |
 | `tests/Package` | an application that installs the packages, which CI runs |
-| `tools/` | the test runners, `linux/test.sh` (both engines) and `test.ps1` (Windows), and what CI runs (`ci/`) |
+| `tools/` | the test runners, `linux/test.sh` (both engines) and `test.ps1` (Windows), what CI runs (`ci/`), and what follows a release (`after-release.sh`) |

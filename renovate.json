@@ -38,10 +38,10 @@
       "datasourceTemplate": "pypi"
     },
     {
-      "description": "The image of the constrained container, in its script.",
+      "description": "The images of the containers, in their scripts.",
       "customType": "regex",
       "managerFilePatterns": [
-        "/^tools/ci/container\\.sh$/"
+        "/^tools/ci/(alpine|container)\\.sh$/"
       ],
       "matchStrings": [
         "image=(?<depName>[^:@\\s]+):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]+)"

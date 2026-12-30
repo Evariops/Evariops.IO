@@ -170,7 +170,7 @@ internal sealed class IoRingEngine : RingEngine
     // The rings of a pool share a file's handle until the file earns their own (RingFile.BecomesHot), and their ids are
     // their own (0 to Depth - 1). A cancellation names its target by file and user data, and the system looks it up among
     // the file object's requests whatever ring issued them: ring A cancelling its id 5 aborted ring B's id 5 on the same
-    // file, a read nobody cancelled (found by the endurance trial, 10 December). Each engine tags its user data with a
+    // file, a read nobody cancelled (found by the endurance trial). Each engine tags its user data with a
     // number of its own, in the high half, taken off again on completion.
     private static int s_tags;
     private readonly nuint _tag = (nuint)(uint)Interlocked.Increment(ref s_tags) << 32;

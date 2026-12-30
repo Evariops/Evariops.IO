@@ -581,8 +581,8 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     /// Scan: the consumer has to wait for the device, so more read-ahead would help: one more operation in
     /// flight and chunks twice as large, up to the limits. A consumer slower than the device never comes here
     /// after the first read and keeps its small window: each block it takes lets the ring read the next one ahead
-    /// (pump mode: a pump follows every take; direct mode: the take refills). Until 14 December a window of one
-    /// read nothing ahead after a wait, and a slow consumer always grew to 256 KiB, two in flight. (Ring thread.)
+    /// (pump mode: a pump follows every take; direct mode: the take refills). A window of one that
+    /// reads nothing ahead after a wait has a slow consumer grow to 256 KiB, two in flight. (Ring thread.)
     /// </summary>
     private void Grow()
     {

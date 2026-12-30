@@ -34,6 +34,10 @@ static async Task Echo(IRingConnection connection)
 - **The code that reads a connection goes on on its ring**, which serves others too: it never blocks there. For code that may,
   `RingTransportOptions.ResumeOnThreadPool`.
 - **A client that resets its connection is read as one that closes it**: no exception is thrown for it.
+- **A server that stops accepting is not flooded.** What it did not take waits, as many as `Backlog` on the rings and as many in the kernel, and nothing is received from a connection before
+  `AcceptAsync` gives it. How many it serves at once is its own to bound: call `AcceptAsync` again once there is room.
+- **`DisposeAsync` always ends.** It sends what was written, for as long as the client goes on taking it. One that takes nothing any more is cut after `RingTransportOptions.CloseTimeout`, 60 s by
+  default; `Abort` cuts it at once.
 - **`EndSending` ends one side only**: a server that refuses a body says so, then reads what its client still sends. Closed at once, the
   connection would be reset, and the client could lose the response.
 - **A slow client is not a silent one**: while a flush waits, `BytesAcknowledged` grows for the first, and not for the second. A server that looks at it once a second knows
@@ -72,21 +76,27 @@ sealed class Echo : IRingDatagramReceiver
 {
     public void Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
     {
-        RingDatagrams answer = port.Rent();
-        datagrams.CopyTo(answer.Memory.Span);
-        port.Send(answer, datagrams.Length, size, from);
+        port.Send(datagrams, size, from);
     }
 
     public void EndReceive(RingDatagramPort port) { }
 }
 ```
 
+```csharp
+// A string of 9,000 bytes at the most, in datagrams of 1,200, encoded where it leaves from: the function tells how many bytes there are
+port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => Encoding.UTF8.GetBytes(text, room));
+```
+
 - **Each ring has a port of its own at the address**, and the kernel shares the clients among them: what one sends always comes to the same ring.
 - **Several datagrams travel as one**, both ways, where the kernel can (`UDP_SEGMENT`, `UDP_GRO`): they lie one behind the other, each of `size` bytes but for the
   last. Where it cannot, they leave one by one.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
-- **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once.
+- **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once. The bytes are yours again as soon as it returns.
+- **Nothing of one client gets to another.** The memory that datagrams leave from is never in the application's hands. To write there rather than to have your bytes copied, give `Send` a
+  function: it gets a span of zeros, for as long as it runs.
+- **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 
-Requirements: Linux 6.1 or later, .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.
+Requirements: Linux 6.1 or later (glibc or musl), .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.

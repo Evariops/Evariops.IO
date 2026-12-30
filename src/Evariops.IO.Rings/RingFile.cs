@@ -44,7 +44,7 @@ public sealed class RingFile : IDisposable
     // 64 KiB file cost up to 31 % more than with .NET). So a file keeps one handle for its first operations, and
     // each ring opens its own after that: a file read or written a little (a small file written once from the thread
     // pool) pays no open per ring, and one written a lot gets the measured gain. "A lot" is a rate, not a count: after a
-    // count, every file of a long run ends with a handle per ring (Cadastre: 80,000), and many files each used a little
+    // count, every file of a long run ends with a handle per ring (80,000 of them, in an application), and many files each used a little
     // read and wrote slower that way (RingPoolOptions.OwnHandlesRate). When the share mode forbids reopening, every ring
     // uses the main handle.
     private readonly uint _access;

@@ -62,7 +62,7 @@ internal static class ThreadPoolHighPriority
 /// and then, which may come by just then. A probe that is answered wakes the drainer that sleeps. While the
 /// last probe waits for a worker, the pool is still starved: the next continuation handed over starts a drainer at once.
 /// Lock-free: a stack any thread pushes onto, taken whole by a drainer; process-wide, like the thread pool.</para>
-/// <para>Until 29 December they polled, for 2 ms without a continuation, then ended. A read every 5 ms next to a starved
+/// <para>They do not poll. When they did, for 2 ms without a continuation, a read every 5 ms next to a starved
 /// pool took 44 % of a processor and a thread each, and each continuation waited 100 ms once a drainer was blocked: what ran was
 /// counted, and not what was free to run.</para>
 /// <para>A drainer runs callers' code, which may block it, for good if what it waits for is behind it. So what a drainer
