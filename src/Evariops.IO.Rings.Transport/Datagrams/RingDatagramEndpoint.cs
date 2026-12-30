@@ -40,7 +40,5 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
 
     public IPEndPoint Address { get; }
 
-    internal IReadOnlyList<RingDatagramPort> Ports => _ports;
-
     public async ValueTask DisposeAsync() => await Task.WhenAll(_ports.Select(static p => p.EndAsync())).ConfigureAwait(false);
 }
