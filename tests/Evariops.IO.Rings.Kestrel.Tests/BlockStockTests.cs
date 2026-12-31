@@ -64,6 +64,50 @@ public sealed class BlockStockTests
         }
     }
 
+    /// <summary>What a rush left on the shelves that all share stays while they serve, and goes once nobody came for a while.</summary>
+    [RingsFact]
+    public void What_a_rush_left_stays_while_it_serves_and_goes_after()
+    {
+        const int Rush = 200, OfOneProcessor = 16; // which keeps that many beside the shelves
+        BlockStock.Trim(calm: -1000); // what other tests left
+        Thread.Sleep(1_100);
+        WeakReference[] blocks = Used();
+        AssertKept(); // they came to the shelves just now
+        Thread.Sleep(1_100);
+        WhileSomeServe(AssertKept); // some left them just now
+        for (int i = 0; i < 100 && blocks.Any(static b => b.IsAlive); i++, Thread.Sleep(10))
+        {
+            BlockStock.Trim(calm: -1000);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.DoesNotContain(blocks, static b => b.IsAlive);
+
+        void AssertKept()
+        {
+            BlockStock.Trim(calm: 1_000);
+            GC.Collect();
+            Assert.InRange(blocks.Count(static b => b.IsAlive), Rush / 2, Rush); // the tests that run beside this one take some
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)] // what it holds is on no stack once it returned
+        static void WhileSomeServe(Action then)
+        {
+            Block[] taken = [.. Enumerable.Range(0, 3 * OfOneProcessor).Select(static _ => Block.Rent(Block.Medium))];
+            then();
+            Array.ForEach(taken, static b => b.Return());
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference[] Used()
+        {
+            Block[] rush = [.. Enumerable.Range(0, Rush).Select(_ => Block.Rent(Block.Medium))];
+            Array.ForEach(rush, static b => b.Return());
+            return [.. rush.Select(static b => new WeakReference(b))];
+        }
+    }
+
     // Each piece of a file that was sent, and each piece of memory of the application, had an object made for it
     [RingsFact]
     public void Pieces_sent_one_after_the_other_use_the_same_blocks()
