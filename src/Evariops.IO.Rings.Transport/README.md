@@ -45,7 +45,11 @@ static async Task Echo(IRingConnection connection)
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
-## Files
+## Sending files
+
+A server often answers with a file. `RingFileSource` streams one to a client, by pieces of 1 MiB at the most: a large one is never whole in the server's memory.
+A piece leaves from the system's cache without a copy when it can: that takes the connection's socket, which is why this is here. To read and write files for anything else, see `RingFile` in
+[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md).
 
 ```csharp
 static async Task Send(IRingConnection connection, string path)
@@ -61,8 +65,18 @@ static async Task Send(IRingConnection connection, string path)
 }
 ```
 
-- **Nobody waits for a disk on a ring.** What the system has in its cache is taken at once, and a ring reads the rest while its thread serves the others.
-- **A piece of 48 KiB or more that is cached leaves from there**, by `sendfile`: nobody reads it, and nobody copies it. A client that takes its time holds none of the server's memory.
+io_uring is there for what must be waited for, a disk or a client. The rest is done at once, by plain system calls that do not wait:
+
+| | What happens |
+|---|---|
+| The piece is cached, 48 KiB or more of it | `sendfile`: it goes from the cache to the socket, and the server neither reads nor copies it |
+| The piece is cached, and smaller | It is read into the server's memory at once, then sent |
+| The piece is not cached | **io_uring** reads it from the disk, then it is sent |
+| The client is slower than the server | **io_uring** tells when the socket has room again, and the sending goes on |
+
+- **A thread that serves connections never waits for a disk**: it serves the others while a ring reads.
+- **A slow client costs little memory**: a piece that leaves by `sendfile` holds none of the server's while it waits.
+- **Below 48 KiB, a copy costs less** than the kernel's work to send the pages themselves.
 - **`WriteAsync` is for bytes that leave as they are in the file.** A server that encrypts them, or cuts them in frames, reads them (`ReadAsync`) and writes what it made of them.
 - **`TryRead` never waits**: it says -1 when a disk would have to be waited for, for a server that has something else to do then.
 - **Replace files by renaming another.** One that is written to while it is sent arrives as a mix of both contents, and one that becomes shorter has its client's connection reset.
