@@ -200,6 +200,10 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>What its writer writes to, for who has a piece of a file to write there.</summary>
     public RingOutput Direct => _output;
 
+    public ValueTask<FlushResult> WriteLentAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken = default) => _output.WriteLentAsync(new ReadOnlySpan<ReadOnlyMemory<byte>>(in memory), cancellationToken);
+
+    public ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken = default) => _output.WriteLentAsync(pieces, cancellationToken);
+
     /// <summary>
     /// Any thread: cuts the connection. Its peer sees a reset, not the end of a response that would be short. Without a reason,
     /// it still gets what the kernel took, then the end: Kestrel gives none, whatever the signature says, once the peer has
@@ -230,6 +234,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
         BoundSending(_closeTimeout);
         await _ended.Task.ConfigureAwait(false);
+        _output.LetGo(); // of what a write that nobody awaited had lent
         _closed.Dispose();
     }
 

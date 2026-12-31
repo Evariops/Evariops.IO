@@ -33,6 +33,26 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     CancellationToken Closed { get; }
 
     /// <summary>
+    /// Sends memory from where it is, without a copy, after what was written to <see cref="IDuplexPipe.Output"/> and with it: a head written there leaves in the same call. Below
+    /// 128 KiB a copy costs less, and it is copied.
+    /// </summary>
+    /// <remarks>
+    /// The memory is left alone until this ends, as for any write that is awaited. This ends once nobody reads that memory any more, and never before, however the connection ends meanwhile: it can be
+    /// filled again at once. It is a flush: nothing else is written until then, and <see cref="PipeWriter.CancelPendingFlush"/> does not shorten it.
+    /// </remarks>
+    /// <param name="memory">What is sent.</param>
+    /// <param name="cancellationToken">Gives the write up. Its peer has a part of it by then, and would take what comes next for the rest: the connection is cut.</param>
+    /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>
+    ValueTask<FlushResult> WriteLentAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken = default);
+
+    /// <summary>The same for several pieces, that leave one behind the other: frames, each with its head. They are copied if they have less than 128 KiB together, or less than 4 KiB each as a mean.</summary>
+    /// <param name="pieces">What is sent. The pieces themselves are left alone until this ends, and not this list of them.</param>
+    /// <param name="cancellationToken">Gives the write up, and cuts the connection.</param>
+    /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>
+    /// <inheritdoc cref="WriteLentAsync(ReadOnlyMemory{byte}, CancellationToken)" path="/remarks"/>
+    ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Ends this side, and this side only: what was written is sent, then the peer is told that nothing more comes. What it still sends is to be
     /// read, up to its end, before the connection is disposed, or the connection is to be cut (<see cref="Abort"/>). A socket that is closed on bytes that nobody read resets the
     /// connection, and its peer may lose what it has not read yet.

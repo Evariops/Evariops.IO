@@ -208,6 +208,126 @@ public sealed class RefusalTests : IDisposable
         Assert.True(took < TimeSpan.FromSeconds(2), $"{Rounds} connections took {took.TotalSeconds:n1} s to end"); // a second each, before
     }
 
+    /// <summary>
+    /// A server answers each client from one buffer, that it writes over as soon as an answer ended, and gives some answers up. Whatever fails, and whenever, no client gets a byte that is not of its answer.
+    /// </summary>
+    [UringTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Memory_that_came_back_is_never_sent(int seed)
+    {
+        const int Clients = 12, OneIn = 40, Most = 12 << 20; // the kernel takes 2.6 MiB of a local connection at once
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = new ConcurrentBag<Task>();
+        int random = seed, failed = 0, givenUp = 0;
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+                serving.Add(AnswerAsync(connection));
+        });
+
+        int Next(int below) => (int)((uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8) % below;
+        bool Fails() => Next(OneIn) == 0 && Interlocked.Increment(ref failed) > 0;
+        RaceWindow.RefusesHook = _ => Fails();
+        RaceWindow.CallHook = () => Fails() ? new[] { ENOMEM, EPIPE, ECONNRESET, ETIMEDOUT }[Next(4)] : 0;
+        RaceWindow.AnswerHook = (op, result, flags) => op == StreamOp.Accept || (flags & 3) != 0 || (op == StreamOp.Receive && result > 0) || !Fails() ? result : -new[] { ENOMEM, EIO, ECONNRESET }[Next(3)];
+
+        int right = 0, cut = 0;
+        await Task.WhenAll(Enumerable.Range(0, Clients).Select(c => Task.Run(async () =>
+        {
+            var its = new Random(seed * 1000 + c);
+            var buffer = new byte[256 * 1024];
+            for (int round = 0; round < 8; round++)
+            {
+                using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+                    for (int answer = 0; answer < 4; answer++)
+                    {
+                        byte what = (byte)(1 + its.Next(250));
+                        int size = its.Next(3) == 0 ? its.Next(200_000) : its.Next(Most);
+                        await client.SendAsync(new[] { what, (byte)size, (byte)(size >> 8), (byte)(size >> 16) });
+                        for (int left = size; left > 0;)
+                        {
+                            int n = await client.ReceiveAsync(buffer.AsMemory(0, Math.Min(left, buffer.Length))).AsTask().WaitAsync(s_guard);
+                            if (n == 0)
+                                throw new SocketException(ECONNRESET);
+                            Assert.Equal(-1, buffer.AsSpan(0, n).IndexOfAnyExcept(what));
+                            left -= n;
+                        }
+
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (SocketException)
+                {
+                    Interlocked.Increment(ref cut);
+                }
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+        Heal();
+        Assert.True(failed > 10 && givenUp > 0 && right > 0 && cut > 0, $"{failed} failures, {givenUp} given up, {right} right, {cut} cut");
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+        await Task.WhenAll(serving).WaitAsync(s_guard);
+        await listener.UnbindAsync();
+        await accepting.WaitAsync(s_guard);
+
+        async Task AnswerAsync(IRingConnection connection)
+        {
+            const byte Later = 0xFF; // nobody asks for it
+            var its = new byte[Most];
+            await using (connection)
+            {
+                try
+                {
+                    while (true)
+                    {
+                        ReadResult read = await connection.Input.ReadAsync();
+                        if (read.Buffer.Length < 4)
+                        {
+                            connection.Input.AdvanceTo(read.Buffer.Start, read.Buffer.End);
+                            if (read.IsCompleted)
+                                return;
+                            continue;
+                        }
+
+                        var asked = new byte[4];
+                        read.Buffer.Slice(0, 4).CopyTo(asked);
+                        connection.Input.AdvanceTo(read.Buffer.GetPosition(4));
+                        Memory<byte> answer = its.AsMemory(0, asked[1] | (asked[2] << 8) | (asked[3] << 16));
+                        answer.Span.Fill(asked[0]);
+                        int half = answer.Length / 2;
+                        using var token = new CancellationTokenSource();
+                        ValueTask<FlushResult> writing = Next(2) == 0 ? connection.WriteLentAsync(answer, token.Token) : connection.WriteLentAsync([answer[..half], answer[half..]], token.Token);
+                        if (Next(12) == 0)
+                            await token.CancelAsync();
+                        try
+                        {
+                            if ((await writing).IsCompleted)
+                                return;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            Interlocked.Increment(ref givenUp);
+                            return;
+                        }
+                        finally
+                        {
+                            answer.Span.Fill(Later);
+                        }
+                    }
+                }
+                catch (Exception e) when (e is IOException or OperationCanceledException)
+                {
+                    // What failed
+                }
+            }
+        }
+    }
+
     /// <summary>The kernel has no memory for the operation that accepts: it is said, and asked again.</summary>
     [UringFact]
     public async Task A_server_that_could_not_accept_does_again()

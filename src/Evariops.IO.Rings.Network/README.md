@@ -49,6 +49,24 @@ static async Task Echo(IRingConnection connection)
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
+## Sending memory without a copy
+
+What is written to `Output` is copied, then sent. A large answer that is in memory already leaves from there with `WriteLentAsync`:
+
+```csharp
+connection.Output.Write(head);
+await connection.WriteLentAsync(body); // the head and the body leave together. The body is yours again here
+await connection.WriteLentAsync([frame1, data1, frame2, data2]); // or several pieces, one behind the other
+```
+
+- **It ends once nobody reads that memory any more, and never before**, however the connection ends meanwhile. Until then, leave it alone, as for any write that is awaited.
+- **Giving it up cuts the connection**: its client has a part of the answer by then, and would take what comes next for the rest.
+- **Below 128 KiB a copy costs less** than to wait for the socket: the library copies by itself. Several pieces are copied too if they have less than 4 KiB each as a mean.
+- **It makes no object** for a write of one piece.
+
+Answers of 1 MiB to eight clients on two rings, against a copy: 17 % less processor time, and 19 % more of them (.NET 11, Linux 7.3, loopback). At 256 KiB, 16 and 18 %; at 128 KiB, 13 and 11 %.
+In frames of 16 KiB, each behind its head of 9 bytes, 15 and 18 %.
+
 ## Sending files
 
 A server often answers with a file. `RingFileSource` streams one to a client, by pieces of 1 MiB at the most: a large one is never whole in the server's memory.
