@@ -285,6 +285,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         Send = 32,
         Move = 64,
         Arrive = 128,
+        Now = 1 << 30, // the ring is to be woken for it
     }
 
     private int _asked;
@@ -319,10 +320,23 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
     private void Ask(Asked what, bool wake = true)
     {
-        if (Interlocked.Or(ref _asked, (int)what) != 0)
+        var before = (Asked)Interlocked.Or(ref _asked, (int)(wake ? what | Asked.Now : what));
+        if (before != 0)
+        {
+            if (wake && (before & Asked.Now) == 0)
+                _ring.Wake(); // it was posted without waking the ring, or is about to be: who does that looks at what was asked meanwhile
             return;
+        }
+
+        if (!wake)
+            RaceWindow.At(RaceWindow.AskedQuietly);
         if (wake ? _ring.TryPost(this) : _ring.TryPostWithoutWaking(this))
+        {
+            if (!wake && ((Asked)Volatile.Read(ref _asked) & Asked.Now) != 0)
+                _ring.Wake();
             return;
+        }
+
         // The ring stopped, and told the connections it knew. This one may have been on its way to it, whoever asks
         if (((Asked)Volatile.Read(ref _asked) & (Asked.Start | Asked.Arrive)) != 0)
             Abandoned();

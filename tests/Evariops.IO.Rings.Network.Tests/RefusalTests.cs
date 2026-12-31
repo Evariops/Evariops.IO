@@ -23,6 +23,7 @@ public sealed class RefusalTests : IDisposable
         RaceWindow.AnswerHook = null;
         RaceWindow.CallHook = null;
         RaceWindow.BuffersHook = null;
+        RaceWindow.Hook = null;
     }
 
     private static async Task Until(Func<bool> condition, string otherwise)
@@ -158,6 +159,53 @@ public sealed class RefusalTests : IDisposable
     private sealed class OnRing(Action act) : RingWorkItem
     {
         public override void Execute() => act();
+    }
+
+    /// <summary>
+    /// A connection is asked to live on another ring, which nobody wakes its own for, then to do something that does not wait: the ring slept on until something else woke it, for up to a second.
+    /// </summary>
+    [UringTheory]
+    [InlineData(false)]
+    [InlineData(true)] // it is asked before the connection is posted for the first
+    public async Task What_is_asked_of_a_connection_that_is_to_move_does_not_wait(bool inBetween)
+    {
+        const int Rounds = 10;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var took = TimeSpan.Zero;
+        for (int round = 0; round < Rounds; round++)
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            await Task.Delay(20);
+            await Until(() => server.Ring.IsAsleep, "The ring does not sleep");
+            RingThread other = pool.CodeRings.First(r => r != server.Ring);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (inBetween)
+            {
+                RaceWindow.Hook = site =>
+                {
+                    if (site != RaceWindow.AskedQuietly)
+                        return;
+                    RaceWindow.Hook = null;
+                    ((IRingConnection)server).Abort("enough");
+                    SpinWait.SpinUntil(() => false, 5); // the ring that this woke finds nothing, and sleeps again
+                };
+                server.MoveTo(other);
+            }
+            else
+            {
+                server.MoveTo(other);
+                ((IRingConnection)server).Abort("enough");
+            }
+
+            await server.EndedForServer.WaitAsync(s_guard);
+            took += System.Diagnostics.Stopwatch.GetElapsedTime(start);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+
+        Assert.True(took < TimeSpan.FromSeconds(2), $"{Rounds} connections took {took.TotalSeconds:n1} s to end"); // a second each, before
     }
 
     /// <summary>The kernel has no memory for the operation that accepts: it is said, and asked again.</summary>

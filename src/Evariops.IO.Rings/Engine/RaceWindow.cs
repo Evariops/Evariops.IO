@@ -30,6 +30,7 @@ internal static class RaceWindow
     public const int SenderLeft = 22;                           // a connection's sender found nothing more to send, and another may take its place (RingOutput)
     public const int ChainHandedOver = 23;                      // a connection's writer is about to give its sender a chain, which may be the one that cuts it (RingOutput)
     public const int RoomFound = 24;                            // a connection's sender found room for what its writer waits with, and is about to end that wait (RingOutput)
+    public const int AskedQuietly = 30;                         // something that is in no hurry was asked of a connection, which is about to be posted to its ring without waking it (RingConnection)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
