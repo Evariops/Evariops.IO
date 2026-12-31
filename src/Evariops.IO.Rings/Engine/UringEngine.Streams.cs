@@ -116,7 +116,7 @@ internal sealed partial class UringEngine
 
     /// <summary>
     /// Lends the ring of buffers at <paramref name="address"/> to the kernel (the ring's receives choose from it).
-    /// <paramref name="incremental"/>: a buffer is filled by several receives (Linux 6.12). False when the kernel refuses.
+    /// <paramref name="incremental"/>: a buffer is filled by several receives. False when the kernel refuses.
     /// </summary>
     public bool RegisterReceiveBuffers(nint address, int entries, bool incremental, ushort group = 0)
     {

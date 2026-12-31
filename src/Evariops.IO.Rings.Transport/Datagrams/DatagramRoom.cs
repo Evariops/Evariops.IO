@@ -51,7 +51,7 @@ internal sealed class DatagramRoom : IRingStream
     /// <summary>Whether the kernel takes that many at once.</summary>
     public bool IsFew => _length <= (long)_size * MostTogether;
 
-    private const int MostTogether = 64; // UDP_MAX_SEGMENTS; 128 from Linux 6.9 on
+    private const int MostTogether = 128; // UDP_MAX_SEGMENTS
 
     /// <summary>Its sending, for the ring to see to.</summary>
     public RingWorkItem Sending => _send;

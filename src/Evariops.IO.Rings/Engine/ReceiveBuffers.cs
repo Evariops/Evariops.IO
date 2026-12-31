@@ -10,16 +10,14 @@ namespace Evariops.IO.Rings;
 /// connection, on any thread, and the buffer goes back to the kernel once all of it was read.
 /// </summary>
 /// <remarks>
-/// Linux 6.12 fills a buffer with one receive after the other: small requests lie side by side in a few buffers, which stay
-/// in the processor's cache, and a body gets a large one. Before, a receive takes a whole buffer, however little it brings:
-/// there are more of them, smaller. How many are lent at once follows the need: it doubles when the kernel ran out.
+/// The kernel fills a buffer with one receive after the other (IOU_PBUF_RING_INC): small requests lie side by side in a few buffers, which stay
+/// in the processor's cache, and a body gets a large one. How many are lent at once follows the need: it doubles when the kernel ran out.
 /// </remarks>
 internal sealed class ReceiveBuffers
 {
     private const int Entries = 256;         // of the ring shared with the kernel (a power of 2), and buffers at most
     private const int PerChunk = 8;          // buffers allocated together
-    private const int LargeSize = 64 * 1024; // filled by several receives
-    private const int SmallSize = 16 * 1024; // one receive each
+    private const int UsualSize = 64 * 1024;
 
     private readonly RingThread _ring;
     private readonly unsafe io_uring_buf* _entries;
@@ -40,18 +38,14 @@ internal sealed class ReceiveBuffers
     private readonly int[] _read = new int[Entries];                      // the kernel is done with them, not all their readers
     private int _readCount;
 
-    private unsafe ReceiveBuffers(RingThread ring, nint entries, bool incremental, int size)
+    private unsafe ReceiveBuffers(RingThread ring, nint entries, int size)
     {
         _ring = ring;
         _entries = (io_uring_buf*)entries;
-        Incremental = incremental;
-        _size = size != 0 ? size : incremental ? LargeSize : SmallSize;
-        _wanted = size != 0 ? Entries : incremental ? 2 : 16;
+        _size = size != 0 ? size : UsualSize;
+        _wanted = size != 0 ? Entries : 2;
         TopUp();
     }
-
-    /// <summary>Whether one buffer is filled by several receives (Linux 6.12).</summary>
-    public bool Incremental { get; }
 
     /// <summary>The memory of the buffers (diagnostics).</summary>
     public long Bytes => (long)Volatile.Read(ref _count) * _size;
@@ -66,9 +60,7 @@ internal sealed class ReceiveBuffers
         nint entries = RawMemory.AlignedAlloc(page, page);
         NativeMemory.Clear((void*)entries, page);
         if (uring.RegisterReceiveBuffers(entries, Entries, incremental: true))
-            return new ReceiveBuffers(ring, entries, incremental: true, size);
-        if (uring.RegisterReceiveBuffers(entries, Entries, incremental: false))
-            return new ReceiveBuffers(ring, entries, incremental: false, size);
+            return new ReceiveBuffers(ring, entries, size);
         refusal = Linux.ErrorMessage(Marshal.GetLastPInvokeError());
         RawMemory.AlignedFree(entries);
         return null;

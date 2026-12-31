@@ -235,7 +235,7 @@ awaited it right there, on its own thread, within a budget:
   time (a lookup, a chain of dependent reads) gets the latency of the device.
 - **Ring threads run above normal priority** (nice −5 on Linux when the process may lower it): they sleep most of the
   time and must run promptly when the application saturates the processors. A short continuation resumed on a ring
-  runs at that priority too. On Linux 6.12 and later they also ask the scheduler for slices of 200 µs, which needs no
+  runs at that priority too. On Linux they also ask the scheduler for slices of 200 µs, which needs no
   privilege: woken by a completion, a ring preempts a busy thread (64 callers next to a busy thread pool, as an
   ordinary user: 754K → 1.03M reads/s).
 - **Ordinary code is the thread pool's guest**: what it changes on the thread (its name, priority, background state,

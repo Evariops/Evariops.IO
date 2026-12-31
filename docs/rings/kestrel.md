@@ -73,8 +73,7 @@ when it has bytes to put there, among those the ring lends to all its connection
   of the transport's.
 - **Kestrel reads where the kernel wrote.** Nothing is copied, except the start of a request that waits for its end: it
   moves to memory of the connection's own, so that a slow client keeps no shared buffer.
-- **From Linux 6.12 a 64 KiB buffer is filled by one receive after the other**: small requests lie side by side in a few
-  buffers, which stay in the processor's cache. Before, each receive takes a 16 KiB buffer.
+- **A buffer of 64 KiB is filled by one receive after the other**: small requests lie side by side in a few buffers, which stay in the processor's cache.
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into a block of its own rather than wait: once it has bytes to receive,
   and one receive behind the other in the same block for as long as its reader does not follow.

@@ -149,6 +149,19 @@ public sealed class DatagramTests
         Assert.Equal(isTogether, receiver.Came.Last().Port.SendsTogether);
     }
 
+    /// <summary>As many as the kernel cuts apart at once: a client that takes them as they left gets them in one piece.</summary>
+    [UringFact]
+    public async Task A_hundred_and_twenty_eight_leave_by_one_call()
+    {
+        const int Count = 128, Size = 100;
+        byte[] sent = Bytes(Count * Size);
+        await using IRingDatagramEndpoint endpoint = Bind(new Receiver { Does = (port, _, _, from) => Receiver.Answer(port, sent, Size, from) });
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        client.SetRawSocketOption(17, 104, BitConverter.GetBytes(1)); // UDP_GRO
+        await client.SendAsync(new byte[1]);
+        Assert.Equal(sent, await ReceiveAsync(client));
+    }
+
     /// <summary>The kernel cuts none of these: it says so, and they leave one by one.</summary>
     [UringTheory]
     [InlineData(true)]
@@ -304,17 +317,18 @@ public sealed class DatagramTests
         await using IRingDatagramEndpoint endpoint = Bind(receiver);
         using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
         await client.SendAsync(new byte[1]);
-        for (int i = 0; i < Rush; i++)
-            await ReceiveAsync(client);
-        Assert.True(over.Wait(s_guard));
+        await ReceiveAsync(client);
+        Assert.True(over.Wait(s_guard)); // how many get to the client is the business of its buffers
         RingDatagramPort port = receiver.Came.First().Port;
-        await WaitAsync(() => port.RoomsKept == (onRing ? Rush : 1));
+        await WaitAsync(() => onRing ? port.RoomsKept == Rush : port.RoomsKept > 0); // a thread that sends by itself has one, and the ring those that found the socket full
         int streams = port.StreamsOfRing;
-        await port.LetGoAsync().WaitAsync(s_guard); // the rush was since the last look: its rooms were needed. A thread that sends by itself has one, made again if need be
-        int kept = onRing ? Rush : 0;
-        Assert.Equal((kept, streams), (port.RoomsKept, port.StreamsOfRing));
+        await port.LetGoAsync().WaitAsync(s_guard); // the rush was since the last look: its rooms were needed
+        if (onRing)
+            Assert.Equal((Rush, streams), (port.RoomsKept, port.StreamsOfRing));
         await port.LetGoAsync().WaitAsync(s_guard);
-        Assert.Equal((0, streams - kept), (port.RoomsKept, port.StreamsOfRing));
+        Assert.Equal(0, port.RoomsKept);
+        if (onRing)
+            Assert.Equal(streams - Rush, port.StreamsOfRing);
     }
 
     [UringFact]

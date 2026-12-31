@@ -193,7 +193,6 @@ internal static class Linux
     public const uint IORING_SETUP_DEFER_TASKRUN = 1u << 13;
     public const uint IORING_SETUP_NO_SQARRAY = 1u << 16;
 
-    public const uint IORING_FEAT_SINGLE_MMAP = 1u << 0;
 
     public const long IORING_OFF_SQ_RING = 0;
     public const long IORING_OFF_SQES = 0x10000000;
@@ -207,7 +206,7 @@ internal static class Linux
     public const uint IORING_CQE_F_BUFFER = 1u << 0;
     public const uint IORING_CQE_F_MORE = 1u << 1;
     public const uint IORING_CQE_F_SOCK_NONEMPTY = 1u << 2;
-    public const uint IORING_CQE_F_BUF_MORE = 1u << 4; // Linux 6.12: the kernel goes on filling the buffer (IOU_PBUF_RING_INC)
+    public const uint IORING_CQE_F_BUF_MORE = 1u << 4; // the kernel goes on filling the buffer (IOU_PBUF_RING_INC)
     public const int IORING_CQE_BUFFER_SHIFT = 16;
 
     public const byte IORING_OP_READV = 1;
@@ -250,7 +249,7 @@ internal static class Linux
     public const uint IORING_UNREGISTER_RING_FDS = 21;
     public const uint IORING_REGISTER_PBUF_RING = 22;
     public const uint IORING_UNREGISTER_PBUF_RING = 23;
-    public const ushort IOU_PBUF_RING_INC = 2; // Linux 6.12: a buffer is filled by several receives, one after the other
+    public const ushort IOU_PBUF_RING_INC = 2; // a buffer is filled by several receives, one after the other
 
     public static int io_uring_setup(uint entries, ref io_uring_params p)
     {
@@ -714,7 +713,7 @@ internal static class Linux
         public ulong Flags;
         public int Nice;
         public uint Priority;
-        public ulong Runtime;   // SCHED_OTHER: the slice the thread asks for (Linux 6.12 and later; ignored before)
+        public ulong Runtime;   // SCHED_OTHER: the slice the thread asks for
         public ulong Deadline;
         public ulong Period;
     }
