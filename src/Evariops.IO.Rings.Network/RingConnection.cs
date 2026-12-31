@@ -314,7 +314,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
             Start();
         if ((asked & Asked.Start) != 0)
-            Start();
+            BeginHere();
         if ((asked & Asked.Cut) != 0)
             Cut();
         if ((asked & Asked.Send) != 0)
@@ -385,9 +385,31 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     {
         _hasBegun = true;
         if (_ring.IsCurrent)
-            Start();
+            BeginHere();
         else
             Ask(Asked.Start);
+    }
+
+    // ---- What the metrics tell of it (the ring's thread) ----------------------------------------------------
+
+    private bool _isCounted;
+
+    private int Kind => _listener is not null ? 0 : 1; // RingThread.ConnectionKinds
+
+    private void BeginHere()
+    {
+        _isCounted = true;
+        _ring.ConnectionsBegun[Kind]++;
+        Start();
+    }
+
+    private void CountEnd()
+    {
+        if (!_isCounted)
+            return;
+        Exception? reason = Volatile.Read(ref _reason);
+        int how = Volatile.Read(ref _wasReset) || (reason is not null && reason == _reset) ? 1 : reason is not null ? 2 : 0; // RingThread.ConnectionEnds
+        _ring.ConnectionsEnded[Kind * RingThread.ConnectionEnds.Length + how]++;
     }
 
     // ---- Receiving (the ring's thread) --------------------------------------------------------------------
@@ -950,5 +972,9 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         return made.Task;
     }
 
-    private void Leave() => _ring.RemoveStream(_stream);
+    private void Leave()
+    {
+        CountEnd();
+        _ring.RemoveStream(_stream);
+    }
 }

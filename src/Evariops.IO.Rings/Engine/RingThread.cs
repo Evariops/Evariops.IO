@@ -200,6 +200,17 @@ internal sealed partial class RingThread
     private int _moverEpoch;
     private object? _mover; // the flow that moves in this epoch (the state of its continuations)
 
+    // What serves the network on the rings counts here, for the metrics of the pool (RingMetrics): at the ends of a connection's life, and not at what it receives or sends.
+    // Single writer: the ring thread. A connection may begin on one ring and end on another: only their sum tells how many there are
+    internal static readonly string[] ConnectionKinds = ["accepted", "made"];
+    internal static readonly string[] ConnectionEnds = ["closed", "reset", "cut"];
+    internal readonly long[] ConnectionsBegun = new long[ConnectionKinds.Length];
+    internal readonly long[] ConnectionsEnded = new long[ConnectionKinds.Length * ConnectionEnds.Length]; // by kind, then by end
+    internal long AcceptFailures;
+    internal long DatagramsReceived;
+    internal long DatagramsNotTaken; // interlocked: the kernel dropped them, for their receiver did not follow
+    internal long DatagramsNotSent;  // interlocked: any thread sends
+
     // counters (single writer: the ring thread)
     internal long Turns;
     internal long Posted; // items taken from the inbox: work handed to this ring by another thread (or posted to itself)

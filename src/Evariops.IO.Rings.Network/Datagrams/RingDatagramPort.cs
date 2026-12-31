@@ -177,11 +177,17 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         io_uring_recvmsg_out head = *(io_uring_recvmsg_out*)at;
         length -= DatagramBuffers.Head;
         if (length <= 0 || (head.flags & IsCut) != 0 || head.namelen > DatagramBuffers.NameLength)
+        {
+            if ((head.flags & IsCut) != 0)
+                Interlocked.Increment(ref _ring.DatagramsNotTaken);
             return;
+        }
+
         ReadOnlySpan<byte> name = RawMemory.Span(at + sizeof(io_uring_recvmsg_out), (int)head.namelen);
         ReadOnlySpan<byte> control = RawMemory.Span(at + sizeof(io_uring_recvmsg_out) + DatagramBuffers.NameLength, (int)Math.Min(head.controllen, DatagramBuffers.ControlLength));
         int size = length;
         ReadOnlySpan<byte> local = ReadControl(control, ref size, out RingDatagramMark mark);
+        _ring.DatagramsReceived += length <= size || size <= 0 ? 1 : (length + size - 1) / size;
         if (!_isDeferred)
         {
             _isDeferred = true;
@@ -280,11 +286,61 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     /// <summary>One ring at a time.</summary>
     void IWatched.Watch(long now)
     {
+        if (now >= _nextLook)
+        {
+            _nextLook = now + s_lookEvery;
+            LookForDropped();
+        }
+
         if (now < _nextTrim)
             return;
         _nextTrim = now + s_trimEvery;
         if (!_rooms.IsEmpty)
             _ = LetGoAsync();
+    }
+
+    // ---- What the kernel dropped ----
+    // It counts what found no room in the socket, and tells it to whoever asks
+
+    private static readonly long s_lookEvery = Stopwatch.Frequency;
+    private long _nextLook;
+    private uint _dropped; // as of the last look: the kernel's count, which begins again at zero after four billion
+
+    /// <summary>Any thread: the ring that watches, and this one's own as the port ends.</summary>
+    private unsafe void LookForDropped()
+    {
+        const int SO_MEMINFO = 55, Counts = 9, Drops = 8;
+        uint* counts = stackalloc uint[Counts];
+        int length = Counts * sizeof(uint);
+        bool isHeld = false;
+        try
+        {
+            _socket.SafeHandle.DangerousAddRef(ref isHeld); // its ring may close it meanwhile
+            if (getsockopt(_descriptor, SOL_SOCKET, SO_MEMINFO, (nint)counts, (nint)(&length)) != 0 || length < Counts * sizeof(uint))
+                return;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        finally
+        {
+            if (isHeld)
+                _socket.SafeHandle.DangerousRelease();
+        }
+
+        uint now = counts[Drops];
+        for (uint before = Volatile.Read(ref _dropped); (int)(now - before) > 0;) // or another thread asked later, and counted them
+        {
+            uint seen = Interlocked.CompareExchange(ref _dropped, now, before);
+            if (seen == before)
+            {
+                Interlocked.Add(ref _ring.DatagramsNotTaken, now - before);
+                return;
+            }
+
+            before = seen;
+        }
     }
 
     /// <summary>Any thread: has its ring look at the rooms.</summary>
@@ -451,10 +507,15 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         else if (IsNotTogether(error, room))
         {
             SendEach(room, to);
+            error = 0;
         }
 
+        if (error != 0)
+            Lost(room.Count);
         Return(room);
     }
+
+    private void Lost(int count) => Interlocked.Add(ref _ring.DatagramsNotSent, count);
 
     /// <summary>
     /// Whether they are to leave one by one, for the error that they left with together. A path that cuts none (EIO) says so for those that follow too; datagrams that are too long
@@ -496,7 +557,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         for (int at = 0; !room.IsLast(at);)
         {
             at = room.PrepareOne(at, to);
-            Call(room.Message);
+            if (Call(room.Message) != 0)
+                Lost(1);
         }
     }
 
@@ -505,7 +567,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     {
         if (_isEnding)
         {
-            Call(room.Message); // now or never
+            if (Call(room.Message) != 0) // now or never
+                Lost(room.Count);
             Return(room);
             return;
         }
@@ -518,9 +581,14 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         }
 
         if (!_ring.Uring!.SendDatagrams(_descriptor, room.Stream, room.Message))
+        {
+            Lost(room.Count);
             Return(room);
+        }
         else if (++_leaving > _mostLeaving)
+        {
             _mostLeaving = _leaving;
+        }
     }
 
     /// <summary>Ring thread: the kernel has done with it.</summary>
@@ -529,6 +597,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         _leaving--;
         if (IsNotTogether(-result, room))
             SendEach(room, room.Path);
+        else if (result < 0)
+            Lost(room.Count);
         Return(room);
         if (_isEnding)
             EndWhenAllLeft();
@@ -573,6 +643,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
             return;
         _isOver = true;
         _ring.Pool.RemoveWatched(this);
+        LookForDropped();
         foreach (DatagramRoom one in _onRing)
             _ring.RemoveStream(one.Stream);
         _ring.RemoveStream(_stream);

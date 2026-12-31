@@ -383,6 +383,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         /// <summary>Out of descriptors, or of memory: those it has are served, and it goes on accepting a little later.</summary>
         private void AcceptLater(int errno)
         {
+            _ring.AcceptFailures++;
             _listener.Host.Refused(_listener.EndPoint, ErrorMessage(errno), s_afterRefusal.TotalMilliseconds);
             RingAlarm.TrySetHere(s_afterRefusal, static s => ((Acceptor)s!).Accept(), this)!.OfTheLibrary = true;
         }
