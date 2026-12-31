@@ -313,6 +313,14 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         _onRing.RemoveAt(_onRing.Count - 1);
     }
 
+    /// <summary>Any thread: the kernel ends the operation that receives, as it may by itself (tests).</summary>
+    internal void StopReceiving() => _ring.TryPost(new Stop(this));
+
+    private sealed class Stop(RingDatagramPort port) : RingWorkItem
+    {
+        public override void Execute() => port._ring.Uring!.Cancel(port._stream, StreamOp.Receive);
+    }
+
     /// <summary>The rooms kept for the next datagrams (tests).</summary>
     internal int RoomsKept => _rooms.Count;
 
@@ -431,6 +439,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         try
         {
             _socket.SafeHandle.DangerousAddRef(ref isHeld); // another thread may close it meanwhile, and its number be another's
+            if (RaceWindow.CallError() is > 0 and var refused)
+                return refused;
             return sendmsg(_descriptor, message, MSG_DONTWAIT | MSG_NOSIGNAL) >= 0 ? 0 : Marshal.GetLastPInvokeError();
         }
         catch (ObjectDisposedException)

@@ -47,6 +47,33 @@ internal static class RaceWindow
             Hook?.Invoke(site);
     }
 
+    // ---- What the kernel refuses ---------------------------------------------------------------------------------
+    // It is out of memory, a card cuts no datagrams, a peer is gone: what a machine at rest never answers
+
+    /// <summary>Whether an operation of a socket is refused as it is given to the ring: the kernel takes nothing more.</summary>
+    public static Func<StreamOp, bool>? RefusesHook;
+
+    /// <summary>What an operation of a socket ends with, for what the kernel said (its result, and its flags).</summary>
+    public static Func<StreamOp, int, uint, int>? AnswerHook;
+
+    /// <summary>The error of a call that sends to a socket, made by the library itself; 0: the call is made.</summary>
+    public static Func<int>? CallHook;
+
+    /// <summary>Whether the kernel refuses the buffers that a ring's sockets, or a port, receive into.</summary>
+    public static Func<bool>? BuffersHook;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && hook(UringEngine.OpOf(userData));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Answer(StreamOp op, int result, uint flags) => Enabled && AnswerHook is { } hook ? hook(op, result, flags) : result;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int CallError() => Enabled && CallHook is { } hook ? hook() : 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool RefusesBuffers() => Enabled && BuffersHook is { } hook && hook();
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void AtSignal()
     {

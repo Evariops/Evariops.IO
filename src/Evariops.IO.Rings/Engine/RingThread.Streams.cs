@@ -131,7 +131,8 @@ internal sealed partial class RingThread
         IRingStream? stream = _streams[(int)(uint)userData];
         if (stream is null)
             ThrowUnexpectedCompletion((int)(uint)userData, null);
-        stream.Completed((StreamOp)((userData >> UringEngine.StreamOpShift) & 0xF), result, flags);
+        StreamOp op = UringEngine.OpOf(userData);
+        stream.Completed(op, RaceWindow.Answer(op, result, flags), flags);
     }
 
     private const int Far = 6, Near = 3; // completions ahead: each takes 0.1 us or so, and a line of memory 0.1 to 0.2

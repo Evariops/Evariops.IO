@@ -23,6 +23,8 @@ internal sealed partial class UringEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static ulong StreamData(int stream, StreamOp op) => StreamBase | ((ulong)op << StreamOpShift) | (uint)stream;
 
+    internal static StreamOp OpOf(ulong userData) => (StreamOp)((userData >> StreamOpShift) & 0xF);
+
     /// <summary>Receives until the stream ends or no buffer is left, one completion each time, into the buffers of the ring (<see cref="ReceiveBuffers"/>).</summary>
     public bool ReceiveAlways(int fd, int stream) =>
         PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT);
@@ -77,7 +79,7 @@ internal sealed partial class UringEngine
     private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0, ulong offset = 0)
     {
         uint slot = _sqLocalTail & _sqMask;
-        if (Prep(opcode, fd, address, length, offset, opFlags, userData, 0, sqeFlags) < 0) // the buffers' group is 0, the only one
+        if (RaceWindow.Refuses(userData) || Prep(opcode, fd, address, length, offset, opFlags, userData, 0, sqeFlags) < 0) // the buffers' group is 0, the only one
             return false;
         _sqes[slot].ioprio = modifiers;
         _unsubmitted++;
@@ -118,6 +120,8 @@ internal sealed partial class UringEngine
     /// </summary>
     public bool RegisterReceiveBuffers(nint address, int entries, bool incremental, ushort group = 0)
     {
+        if (RaceWindow.RefusesBuffers())
+            return false;
         io_uring_buf_reg registration = new() { ring_addr = (ulong)address, ring_entries = (uint)entries, bgid = group, flags = incremental ? IOU_PBUF_RING_INC : (ushort)0 };
         return io_uring_register(_fd, IORING_REGISTER_PBUF_RING, new Span<io_uring_buf_reg>(ref registration)) == 0;
     }

@@ -60,6 +60,9 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         _acceptors[0]!.Begin();
     }
 
+    /// <summary>The connections of each ring, then those of all of them (tests).</summary>
+    internal int[] Carried => _loads.Carried;
+
     /// <summary>Those that were accepted, and that nobody took (tests).</summary>
     internal int WaitingCount => (Volatile.Read(ref _box) as RingConnection)?.CountBelow ?? 0;
 
