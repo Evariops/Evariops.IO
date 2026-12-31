@@ -1,21 +1,28 @@
 namespace Evariops.IO.Rings.Network;
 
 /// <summary>
-/// Memory of the application that is sent from where it is. It is the application's to reuse once its write ends, and the
+/// Memory of the application that is sent from where it is, in one piece or in several. It is the application's to reuse once its write ends, and the
 /// write ends when nobody reads that memory any more, whatever became of the connection.
 /// </summary>
-internal sealed class LentMemory
+internal sealed class LentMemory(int pieces = 1)
 {
-    private static readonly object s_back = new();
-    private object? _state; // null: lent; a TaskCompletionSource: the same, and the writer waits; s_back: nobody reads it, nor will
+    private int _pieces = pieces;       // lent, and not back
+    private TaskCompletionSource? _back; // the writer that waits for them (UntilBack)
 
     /// <summary>
     /// Any thread. The sender finds it so when the writer took back what it had not handed over (<see cref="RingOutput.TakeBack"/>).
     /// </summary>
-    public bool IsBack => Volatile.Read(ref _state) == s_back;
+    public bool IsBack => Volatile.Read(ref _pieces) <= 0;
 
-    /// <summary>Whoever holds it last: it is not read any more.</summary>
-    public void GiveBack() => (Interlocked.Exchange(ref _state, s_back) as TaskCompletionSource)?.TrySetResult();
+    /// <summary>The writer, once all it had lent is back: it lends as many pieces, that nobody has yet.</summary>
+    public void Lend(int pieces) => Volatile.Write(ref _pieces, pieces);
+
+    /// <summary>Whoever holds a piece last: it is not read any more.</summary>
+    public void GiveBack()
+    {
+        if (Interlocked.Decrement(ref _pieces) == 0) // a full fence before the writer is looked for (UntilBack). Below: the writer had taken it back already
+            Volatile.Read(ref _back)?.TrySetResult();
+    }
 
     /// <summary>The writer, once: over when the memory is its own again.</summary>
     public Task UntilBack()
@@ -23,6 +30,7 @@ internal sealed class LentMemory
         if (IsBack)
             return Task.CompletedTask;
         var back = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        return Interlocked.CompareExchange(ref _state, back, null) is null ? back.Task : Task.CompletedTask;
+        Interlocked.Exchange(ref _back, back); // said, then the count is looked at again: one side sees the other
+        return IsBack ? Task.CompletedTask : back.Task;
     }
 }

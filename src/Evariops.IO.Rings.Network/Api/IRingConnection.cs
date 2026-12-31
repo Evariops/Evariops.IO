@@ -29,8 +29,51 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     /// </remarks>
     long? BytesAcknowledged { get; }
 
+    /// <summary>
+    /// The bytes that the peer has sent and that came so far, by what the kernel knows, read here or not yet; null once the connection is over. While a read waits (<see cref="ReadIntoAsync"/>, which says nothing before
+    /// all of it came, or one of <see cref="IDuplexPipe.Input"/>), they grow for a peer that is slow, and not for one that sends nothing: that is how a server tells whom to cut. They may be read on any thread. Each time
+    /// asks the kernel: now and then, and not for each request.
+    /// </summary>
+    /// <remarks>
+    /// A server that reads nothing for a while makes its peer wait once the kernel has no more room: they stop growing then, and the peer is not to blame. The kernel may count the end of what it sends for one more.
+    /// </remarks>
+    long? BytesReceived { get; }
+
     /// <summary>Cancelled once nothing more is received: the peer ended its side or left, or the connection was cut.</summary>
     CancellationToken Closed { get; }
+
+    /// <summary>
+    /// Fills memory with what the peer sends: first with what had come, then the kernel writes the rest there, without a copy. For a body whose length is known. What comes behind it is read from
+    /// <see cref="IDuplexPipe.Input"/>, as before.
+    /// </summary>
+    /// <remarks>
+    /// The memory is left alone until this ends, as for any read that is awaited. This ends once nobody writes there any more, and never before, however the connection ends meanwhile. It is a read: nothing else is read until then,
+    /// what the last one gave was let go (<see cref="PipeReader.AdvanceTo(SequencePosition)"/>), and <see cref="PipeReader.CancelPendingRead"/> does not shorten it.
+    /// </remarks>
+    /// <param name="destination">Where the bytes go.</param>
+    /// <param name="cancellationToken">Gives the read up. Nothing is lost by that: what had come is read again, by the next read.</param>
+    /// <returns>The length of <paramref name="destination"/>; less if the peer ended its side before that, or left.</returns>
+    ValueTask<int> ReadIntoAsync(Memory<byte> destination, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Sends memory from where it is, without a copy, after what was written to <see cref="IDuplexPipe.Output"/> and with it: a head written there leaves in the same call. Below
+    /// 128 KiB a copy costs less, and it is copied.
+    /// </summary>
+    /// <remarks>
+    /// The memory is left alone until this ends, as for any write that is awaited. This ends once nobody reads that memory any more, and never before, however the connection ends meanwhile: it can be
+    /// filled again at once. It is a flush: nothing else is written until then, and <see cref="PipeWriter.CancelPendingFlush"/> does not shorten it.
+    /// </remarks>
+    /// <param name="memory">What is sent.</param>
+    /// <param name="cancellationToken">Gives the write up. Its peer has a part of it by then, and would take what comes next for the rest: the connection is cut.</param>
+    /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>
+    ValueTask<FlushResult> WriteLentAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken = default);
+
+    /// <summary>The same for several pieces, that leave one behind the other: frames, each with its head. They are copied if they have less than 128 KiB together, or less than 4 KiB each as a mean.</summary>
+    /// <param name="pieces">What is sent. The pieces themselves are left alone until this ends, and not this list of them.</param>
+    /// <param name="cancellationToken">Gives the write up, and cuts the connection.</param>
+    /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>
+    /// <inheritdoc cref="WriteLentAsync(ReadOnlyMemory{byte}, CancellationToken)" path="/remarks"/>
+    ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Ends this side, and this side only: what was written is sent, then the peer is told that nothing more comes. What it still sends is to be

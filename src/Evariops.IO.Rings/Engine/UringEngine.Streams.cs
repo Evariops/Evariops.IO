@@ -29,9 +29,12 @@ internal sealed partial class UringEngine
     public bool ReceiveAlways(int fd, int stream) =>
         PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT);
 
-    /// <summary>Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>).</summary>
-    public bool Receive(int fd, int stream, nint address, int length) =>
-        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive));
+    /// <summary>
+    /// Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>), or what comes is awaited (<paramref name="isWhole"/>): one completion then, once
+    /// all of it came, or with what did before the stream ended or the operation was cancelled.
+    /// </summary>
+    public bool Receive(int fd, int stream, nint address, int length, bool isWhole = false) =>
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, isWhole ? (uint)MSG_WAITALL : 0, StreamData(stream, StreamOp.Receive));
 
     /// <summary>Sends the whole of a buffer: one completion, once all of it left or the stream failed.</summary>
     public bool Send(int fd, int stream, nint address, int length) =>
@@ -72,8 +75,55 @@ internal sealed partial class UringEngine
     public bool Connect(int fd, int stream, nint address, int length) =>
         PrepStream(IORING_OP_CONNECT, fd, (ulong)address, 0, 0, StreamData(stream, StreamOp.Connect), offset: (ulong)length);
 
-    /// <summary>Asks the kernel to end an operation, whose completion then comes; nothing if it holds it no more.</summary>
-    public bool Cancel(int stream, StreamOp op) => PrepStream(IORING_OP_ASYNC_CANCEL, -1, StreamData(stream, op), 0, 0, EngineCancelUserData);
+    // ---- Ending an operation ----------------------------------------------------------------------------------
+    // The kernel does not find an operation that is between two tries: its socket was ready, it waits for its turn to look again, then goes on as if nothing had been asked. That of a receive that waits for
+    // a whole body, as bytes come, was never told. So the kernel's answer is read, and it is asked again for as long as the operation has not ended. Nothing is asked for one that has: that would be for good
+
+    internal const ulong CancelMark = 1UL << (StreamOpShift + 4); // the id of that answer: the operation's, with this
+    private const int OneAsked = 1 << 8;
+    private int[] _streamOps = [];                                 // by stream: those of its operations that the kernel has, a bit each, and above, those that it was asked to end
+    private readonly List<ulong> _missed = [];
+
+    /// <summary>Asks the kernel to end an operation, whose completion then comes, whatever it is doing. False when there is none, or its completion has come already, or the kernel takes nothing more.</summary>
+    public bool Cancel(int stream, StreamOp op)
+    {
+        if ((uint)stream >= (uint)_streamOps.Length || (_streamOps[stream] & (1 << (int)op)) == 0)
+            return false;
+        _streamOps[stream] |= OneAsked << (int)op;
+        return AskEnd(StreamData(stream, op));
+    }
+
+    private bool AskEnd(ulong operation) =>
+        PrepStream(IORING_OP_ASYNC_CANCEL, -1, RaceWindow.Misses(OpOf(operation)) ? CancelMark : operation, 0, 0, operation | CancelMark);
+
+    /// <summary>What the kernel says of an operation of a stream: false when it is of one that it was asked to end, which nobody else needs to know.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool IsOfStream(ulong userData, int result, uint flags)
+    {
+        if ((userData & CancelMark) != 0)
+        {
+            if (result == -ENOENT)
+                _missed.Add(userData & ~CancelMark);
+            return false;
+        }
+
+        if ((flags & IORING_CQE_F_MORE) == 0)
+            _streamOps[(int)(uint)userData] &= ~((OneAsked | 1) << (int)OpOf(userData));
+        return true;
+    }
+
+    /// <summary>Once all that the kernel said is read: an operation that did end has said so before the answer that it was not found.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void AskMissedAgain()
+    {
+        foreach (ulong operation in _missed)
+        {
+            if ((_streamOps[(int)(uint)operation] & (OneAsked << (int)OpOf(operation))) != 0)
+                AskEnd(operation);
+        }
+
+        _missed.Clear();
+    }
 
     /// <summary>Fills one entry; false when the kernel takes nothing more (it is out of memory).</summary>
     private unsafe bool PrepStream(byte opcode, int fd, ulong address, uint length, uint opFlags, ulong userData, ushort modifiers = 0, byte sqeFlags = 0, ulong offset = 0)
@@ -83,6 +133,14 @@ internal sealed partial class UringEngine
             return false;
         _sqes[slot].ioprio = modifiers;
         _unsubmitted++;
+        if ((userData & CancelMark) == 0)
+        {
+            int stream = (int)(uint)userData;
+            if (stream >= _streamOps.Length)
+                Array.Resize(ref _streamOps, Math.Max(64, stream * 2));
+            _streamOps[stream] |= 1 << (int)OpOf(userData);
+        }
+
         return true;
     }
 

@@ -232,14 +232,70 @@ public sealed class DatagramTests
             Assert.Equal([1, 2, 3, .. Enumerable.Repeat((byte)7, length - 3)], await ReceiveAsync(client));
     }
 
+    /// <summary>The function says where they go, and with which mark, once it has written them: to two clients in turn, that each get their own.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Where_they_go_is_told_once_they_are_written(bool onRing)
+    {
+        const int Rounds = 50;
+        var paths = new ConcurrentDictionary<byte, RingDatagramPath>();
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                paths[bytes[0]] = from;
+                if (paths.Count < 2)
+                    return;
+                if (onRing)
+                    Answers(port);
+                else
+                    _ = Task.Run(() => Answers(port));
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver, options: new RingTransportOptions { MaxDatagramPorts = 1 });
+        using Socket one = Connect(IPAddress.Loopback, endpoint.Address.Port), other = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await one.SendAsync((byte[])[1]);
+        await WaitAsync(() => !paths.IsEmpty);
+        await other.SendAsync((byte[])[2]);
+        for (int i = 0; i < Rounds; i++)
+        {
+            foreach ((Socket client, byte who) in new[] { (one, (byte)1), (other, (byte)2) })
+            {
+                byte[] first = await ReceiveAsync(client), second = await ReceiveAsync(client);
+                Assert.Equal([who, (byte)i, .. new byte[998]], first);
+                Assert.Equal([who, .. new byte[499]], second);
+            }
+        }
+
+        Assert.Equal(0, one.Available + other.Available);
+
+        void Answers(RingDatagramPort port)
+        {
+            for (int i = 0; i < 2 * Rounds; i++)
+            {
+                port.Send(9000, 1000, (Paths: paths, Turn: i), static (Span<byte> room, (ConcurrentDictionary<byte, RingDatagramPath> Paths, int Turn) state, out RingDatagramPath to, out RingDatagramMark mark) =>
+                {
+                    byte who = (byte)(1 + (state.Turn & 1));
+                    (room[0], room[1], room[1000]) = (who, (byte)(state.Turn / 2), who);
+                    room[1500..].Fill(0xDD); // written, and not said: a datagram that it kept for later
+                    (to, mark) = (state.Paths[who], RingDatagramMark.Capable);
+                    return 1500;
+                });
+            }
+        }
+    }
+
     /// <summary>
     /// A function that counts more than it wrote, one that writes nothing, one that throws: a client gets zeros or nothing, and never a byte of what another one was sent. Whoever held
     /// the room could give it back twice, or write to it once it was another's: nobody holds it now.
     /// </summary>
     [UringTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Nothing_of_one_client_gets_to_another(bool onRing)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task Nothing_of_one_client_gets_to_another(bool onRing, bool isToldLast)
     {
         const int Rounds = 300;
         var failures = new ConcurrentQueue<Exception>();
@@ -252,6 +308,11 @@ public sealed class DatagramTests
                     if (bytes[0] == 1)
                     {
                         port.Send(Enumerable.Repeat((byte)0xEE, 5000).ToArray(), 5000, from); // this one's secret
+                        port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (room, _) =>
+                        {
+                            room.Fill(0xEE);
+                            return 0; // it is there all the same: what the last one said that it wrote does not tell what is to be cleared
+                        });
                         return;
                     }
 
@@ -259,6 +320,25 @@ public sealed class DatagramTests
                     Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => 5001));
                     Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => -1));
                     Assert.Throws<FormatException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => throw new FormatException()));
+                    port.Send(5000, 5000, 0, Counts(0));
+                    int kept = port.RoomsKept;
+                    Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, Counts(5001)));
+                    Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, Counts(-1)));
+                    Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, 0, Counts(5000))); // to nobody
+                    Assert.Throws<FormatException>(() => port.Send(5000, 5000, from, static (Span<byte> _, RingDatagramPath _, out RingDatagramPath _, out RingDatagramMark _) => throw new FormatException()));
+                    if (onRing) // where nobody else sends meanwhile
+                        Assert.Equal(kept, port.RoomsKept);
+                    if (isToldLast)
+                    {
+                        port.Send(5000, 5000, from, static (Span<byte> room, RingDatagramPath from, out RingDatagramPath to, out RingDatagramMark mark) =>
+                        {
+                            (to, mark) = (from, RingDatagramMark.None);
+                            room[0] = 2;
+                            return room.Length; // of which it wrote one
+                        });
+                        return;
+                    }
+
                     port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (room, _) =>
                     {
                         room[0] = 2;
@@ -286,6 +366,12 @@ public sealed class DatagramTests
 
         Assert.Empty(failures);
         Assert.Equal(0, one.Available + other.Available); // what wrote nothing sent nothing
+
+        static RingAddressedDatagramWriter<object> Counts(int count) => (Span<byte> _, object to, out RingDatagramPath path, out RingDatagramMark mark) =>
+        {
+            (path, mark) = (to is RingDatagramPath known ? known : default, RingDatagramMark.None);
+            return count;
+        };
     }
 
     /// <summary>What a rush needed is kept for a while, and no longer.</summary>

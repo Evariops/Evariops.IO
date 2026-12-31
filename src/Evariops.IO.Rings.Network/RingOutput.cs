@@ -50,6 +50,9 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private long _unflushed;       // since the last flush
     private int _completed;        // 1: the writer is done, all it wrote is handed over
     private bool _lends;           // the next flush, or the one that waits, ends when all is sent: the application's memory is in it
+    private LentMemory? _lent;     // what WriteLentAsync lends, one write after the other: no flush ends before all of it is back
+    private MemoryHandle[] _pins = []; // that memory, which the collector leaves where it is...
+    private int _pinned;           // ... and in how many pieces: whoever puts 0 back lets go of them, once
 
     // The sender
     private Block? _toSend;        // the chain it holds, from the block it is at
@@ -71,18 +74,33 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private short _version;
     private bool _waited; // the writer left its thread, unless there was room at once
 
+    private bool _cuts;   // the flush at hand, once given up, has the connection cut: its peer has a part of what it sends (WriteLentAsync)
+
     /// <summary>What a flush's token cancels: that wait, and no later one.</summary>
-    private sealed class TokenOfWait(RingOutput output, int wait)
+    private sealed class TokenOfWait(RingOutput output, int wait, bool cuts)
     {
-        public bool Cancelled;
+        private int _cancelled;
+
+        public bool IsCancelled => Volatile.Read(ref _cancelled) != 0;
 
         public void Cancel()
         {
-            Volatile.Write(ref Cancelled, true);
-            if (Interlocked.CompareExchange(ref output._isWaiting, 0, wait) == wait)
+            Interlocked.Exchange(ref _cancelled, 1); // a full fence before the wait is looked at: if it is over, whoever ended it sees this
+            if (cuts)
+            {
+                if (Volatile.Read(ref output._isWaiting) == wait)
+                    output.GiveUp(); // the end of the connection ends the wait, once the kernel has let go of what it sends
+            }
+            else if (Interlocked.CompareExchange(ref output._isWaiting, 0, wait) == wait)
+            {
                 output.ResumeOnPool();
+            }
         }
     }
+
+    private void GiveUp() => connection.CutFor(GivenUp);
+
+    private const string GivenUp = "A write was given up.";
 
     /// <summary>The bytes that left without being read (the sender; tests).</summary>
     internal long FromFiles;
@@ -127,12 +145,17 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         // The first block of a response is a small one: most need no other
         Block block = sizeHint == ForPiece && _offered is { } offered ? offered
             : Block.Rent(Math.Max(sizeHint, _building == 0 && _unflushed < Piece ? Block.Small : Block.Large));
+        Append(block);
+        return block;
+    }
+
+    private void Append(Block block)
+    {
         if (_first is null)
             _first = block;
         else
             _last!.Next = block;
         _last = block;
-        return block;
     }
 
     // ---- Files, and memory of the application ---------------------------------------------------------------
@@ -206,8 +229,97 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (isHere)
             lent.GiveBack();
         if (isHere || !isFlushed) // these bytes will miss; and a peer that takes none would hold them for as long as it wants
-            connection.CutFor("A write was given up.");
+            GiveUp();
         return lent.UntilBack();
+    }
+
+    /// <summary>Below this many bytes a piece, a call to the kernel for every <see cref="Vectors"/> of them costs more than to copy them side by side.</summary>
+    private const int LeastPieces = 4096;
+
+    /// <summary>
+    /// The writer: sends <paramref name="pieces"/> from where they are, one behind the other, after what was written and with it. The wait is the connection's own, which nothing ends as long as one of them
+    /// may be read: neither the end of the connection, nor the token, which cuts it. Where a copy costs less, they are copied.
+    /// </summary>
+    public ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_completed != 0, this);
+        if (_awaiter.IsSet || _lent is { IsBack: false })
+            ThrowMisuse(); // before anything is written: the memory of the one that waits is the kernel's
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<FlushResult>(cancellationToken);
+        LetGo(); // of a write that nobody awaited
+
+        long length = 0;
+        foreach (ReadOnlyMemory<byte> piece in pieces)
+            length += piece.Length;
+        if (_over)
+        {
+            // The flush says so
+        }
+        else if (length >= WorthLending && length / pieces.Length >= LeastPieces)
+        {
+            Lend(pieces);
+            FromMemory += length;
+        }
+        else
+        {
+            foreach (ReadOnlyMemory<byte> piece in pieces)
+                this.Write(piece.Span);
+        }
+
+        return Flush(now: length > DeferredAtMost, cuts: true, cancellationToken);
+    }
+
+    private void Lend(ReadOnlySpan<ReadOnlyMemory<byte>> pieces)
+    {
+        LentMemory lent = _lent ??= new LentMemory(0);
+        if (_pins.Length < pieces.Length)
+            _pins = new MemoryHandle[pieces.Length];
+        int pinned = 0;
+        try
+        {
+            for (; pinned < pieces.Length; pinned++)
+                _pins[pinned] = pieces[pinned].Pin(); // the application's code, for memory that it manages itself
+        }
+        finally
+        {
+            Volatile.Write(ref _pinned, pinned);
+            if (pinned < pieces.Length)
+                LetGo(); // nothing was written
+        }
+
+        lent.Lend(pieces.Length);
+        int written = 0;
+        try
+        {
+            for (; written < pieces.Length; written++)
+            {
+                Block block = Block.OfMemory(lent, AddressOf(_pins[written]), pieces[written].Length);
+                block.Written = block.Capacity;
+                Append(block);
+                _building += block.Written;
+            }
+        }
+        catch
+        {
+            lent.Lend(written); // no memory for the rest: what is there goes back, and what it was to follow is of no use alone
+            Discard();
+            LetGo();
+            GiveUp();
+            throw;
+        }
+    }
+
+    /// <summary>Any thread, once nobody reads it: the collector may move the memory that was lent.</summary>
+    internal void LetGo()
+    {
+        if (Volatile.Read(ref _pinned) == 0)
+            return;
+        for (int i = Interlocked.Exchange(ref _pinned, 0) - 1; i >= 0; i--)
+        {
+            _pins[i].Dispose();
+            _pins[i] = default;
+        }
     }
 
     private bool TryWrite(PipeWriter writer, Block piece, int length)
@@ -483,6 +595,11 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         long unflushed = _unflushed;
+        return Flush(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent), cuts: false, cancellationToken);
+    }
+
+    private ValueTask<FlushResult> Flush(bool now, bool cuts, CancellationToken cancellationToken)
+    {
         _unflushed = 0;
         if (_over)
         {
@@ -490,13 +607,15 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
         }
 
-        HandOver(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent));
-        if (_written - Volatile.Read(ref _sent) < (_lends ? 1 : limit) || HasNews)
+        HandOver(now);
+        if (IsLentBack && (_written - Volatile.Read(ref _sent) < (_lends ? 1 : limit) || HasNews))
         {
             _lends = false;
+            LetGo();
             return new ValueTask<FlushResult>(Result());
         }
 
+        _cuts = cuts;
         _token = cancellationToken;
         return new ValueTask<FlushResult>(this, _version);
     }
@@ -505,6 +624,12 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         new(isCanceled: Volatile.Read(ref _cancelled) != 0 && Interlocked.Exchange(ref _cancelled, 0) != 0, isCompleted: _over);
 
     private bool HasNews => _over || Volatile.Read(ref _cancelled) != 0;
+
+    /// <summary>Whether nobody reads what <see cref="WriteLentAsync"/> lent, nor will. Read before what else a wait is for: who gives the last piece back says the rest after it, then looks for who waits.</summary>
+    private bool IsLentBack => _lent is null || _lent.IsBack;
+
+    /// <summary>Whether the flush that waits is over. While memory of the application is lent, nothing but its return ends it.</summary>
+    private bool IsFlushed => IsLentBack && (HasNews || HasRoom);
 
     /// <summary>Whether the peer took enough for the writer to go on.</summary>
     private bool HasRoom => _written - Volatile.Read(ref _sent) <= (_lends ? 0 : limit / 2);
@@ -550,7 +675,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     {
         if (token != _version)
             ThrowMisuse();
-        return HasNews || HasRoom ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
+        return IsFlushed ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
     }
 
     void IValueTaskSource<FlushResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
@@ -566,12 +691,15 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         TokenOfWait? watched = null;
         if (_token.CanBeCanceled)
         {
-            watched = _tokenOfWait = new TokenOfWait(this, wait);
+            watched = _tokenOfWait = new TokenOfWait(this, wait, _cuts);
             _registration = _token.UnsafeRegister(static s => ((TokenOfWait)s!).Cancel(), watched);
         }
 
         Interlocked.Exchange(ref _isWaiting, wait); // a full fence before the sender's count is looked at again: one side sees the other
-        if ((HasNews || HasRoom || (watched is not null && Volatile.Read(ref watched.Cancelled))) && Interlocked.CompareExchange(ref _isWaiting, 0, wait) == wait)
+        bool isGivenUp = watched is not null && watched.IsCancelled;
+        if (isGivenUp && _cuts)
+            GiveUp(); // before it waited, which the token did not see
+        if ((IsFlushed || (isGivenUp && !_cuts)) && Interlocked.CompareExchange(ref _isWaiting, 0, wait) == wait)
             ResumeOnPool(); // never from here: the writer is still on the stack
     }
 
@@ -579,13 +707,14 @@ internal sealed class RingOutput(RingConnection connection, long limit)
 
     FlushResult IValueTaskSource<FlushResult>.GetResult(short token)
     {
-        if (token != _version)
+        if (token != _version || !IsLentBack) // asked too early, it would say that the memory is free
             ThrowMisuse();
         _version++;
         if (_waited)
             connection.TookThread();
         _waited = false;
         _lends = false;
+        LetGo();
         if (_token.CanBeCanceled)
             EndToken();
         return Result();
@@ -594,19 +723,29 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private void EndToken()
     {
         CancellationToken asked = _token;
-        bool cancelled = _tokenOfWait is { } wait && Volatile.Read(ref wait.Cancelled);
+        bool cancelled = _tokenOfWait is { } wait && wait.IsCancelled;
         _registration.Unregister(); // not Dispose, which waits for a callback that runs
         _registration = default;
         _token = default;
         _tokenOfWait = null;
-        if (cancelled)
-            throw new OperationCanceledException(asked);
+        if (!cancelled)
+            return;
+        if (_cuts)
+            GiveUp(); // cancelled as it ended: who is told that it was given up finds the connection cut, always
+        throw new OperationCanceledException(asked);
     }
 
-    /// <summary>Any thread: the writer goes on, if it waits.</summary>
+    /// <summary>
+    /// Any thread: the writer goes on, if it waits, for something that is said already. That wait and no other: the next one may be for memory that is lent. If that is what
+    /// this one waits for, whoever gives the last of it back comes here after that.
+    /// </summary>
     private void ResumeWriter()
     {
-        if (Volatile.Read(ref _isWaiting) != 0 && Interlocked.Exchange(ref _isWaiting, 0) != 0)
+        int wait = Volatile.Read(ref _isWaiting);
+        if (wait == 0 || !IsLentBack)
+            return;
+        RaceWindow.At(RaceWindow.WriterFound);
+        if (Interlocked.CompareExchange(ref _isWaiting, 0, wait) == wait)
             Resume();
     }
 
@@ -719,7 +858,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private void ResumeWriterIfRoom()
     {
         int wait = Volatile.Read(ref _isWaiting);
-        if (wait == 0 || !HasRoom)
+        if (wait == 0 || !IsLentBack || !HasRoom)
             return;
         RaceWindow.At(RaceWindow.RoomFound);
         if (Interlocked.CompareExchange(ref _isWaiting, 0, wait) == wait)

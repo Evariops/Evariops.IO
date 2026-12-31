@@ -23,6 +23,8 @@ public sealed class RefusalTests : IDisposable
         RaceWindow.AnswerHook = null;
         RaceWindow.CallHook = null;
         RaceWindow.BuffersHook = null;
+        RaceWindow.MissesHook = null;
+        RaceWindow.Hook = null;
     }
 
     private static async Task Until(Func<bool> condition, string otherwise)
@@ -109,6 +111,438 @@ public sealed class RefusalTests : IDisposable
         await Task.WhenAll(serving).WaitAsync(s_guard);
         await listener.UnbindAsync();
         await accepting.WaitAsync(s_guard);
+    }
+
+    /// <summary>
+    /// The peer has reset the connection, and a send is the first to be told. Who reads sees a client that left, as when the receive is told first: it had an exception, for the same thing.
+    /// </summary>
+    [UringTheory]
+    [InlineData(ECONNRESET, false)]
+    [InlineData(ECONNRESET, true)]
+    [InlineData(EPIPE, false)]
+    [InlineData(EPIPE, true)]
+    public async Task A_reset_that_a_send_is_told_of_is_read_as_an_end(int error, bool onRing)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        RaceWindow.AnswerHook = (op, result, _) => op == StreamOp.Send ? -error : result;
+        RaceWindow.CallHook = () => error; // the ring may send what another thread writes
+        await client.SendAsync("asked"u8.ToArray());
+        ReadResult read = await server.Input.ReadAsync().AsTask().WaitAsync(s_guard);
+        server.Input.AdvanceTo(read.Buffer.End);
+        Task<ReadResult> reading = server.Input.ReadAsync().AsTask();
+        if (onRing)
+        {
+            var written = new TaskCompletionSource<bool>();
+            Assert.True(((RingConnection)server).Ring.TryPost(new OnRing(() => written.SetResult(Write()))));
+            await written.Task.WaitAsync(s_guard);
+        }
+        else
+        {
+            Write();
+        }
+
+        read = await reading.WaitAsync(s_guard);
+        Assert.True(read.IsCompleted && read.Buffer.IsEmpty);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        bool Write()
+        {
+            server.Output.Write("answer"u8);
+            _ = server.Output.FlushAsync();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A connection is asked to live on another ring, which nobody wakes its own for, then to do something that does not wait: the ring slept on until something else woke it, for up to a second.
+    /// </summary>
+    [UringTheory]
+    [InlineData(false)]
+    [InlineData(true)] // it is asked before the connection is posted for the first
+    public async Task What_is_asked_of_a_connection_that_is_to_move_does_not_wait(bool inBetween)
+    {
+        const int Rounds = 10;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var took = TimeSpan.Zero;
+        for (int round = 0; round < Rounds; round++)
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            await Task.Delay(20);
+            await Until(() => server.Ring.IsAsleep, "The ring does not sleep");
+            RingThread other = pool.CodeRings.First(r => r != server.Ring);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (inBetween)
+            {
+                RaceWindow.Hook = site =>
+                {
+                    if (site != RaceWindow.AskedQuietly)
+                        return;
+                    RaceWindow.Hook = null;
+                    ((IRingConnection)server).Abort("enough");
+                    SpinWait.SpinUntil(() => false, 5); // the ring that this woke finds nothing, and sleeps again
+                };
+                server.MoveTo(other);
+            }
+            else
+            {
+                server.MoveTo(other);
+                ((IRingConnection)server).Abort("enough");
+            }
+
+            await server.EndedForServer.WaitAsync(s_guard);
+            took += System.Diagnostics.Stopwatch.GetElapsedTime(start);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+
+        Assert.True(took < TimeSpan.FromSeconds(2), $"{Rounds} connections took {took.TotalSeconds:n1} s to end"); // a second each, before
+    }
+
+    /// <summary>
+    /// A server answers each client from one buffer, that it writes over as soon as an answer ended, and gives some answers up. Whatever fails, and whenever, no client gets a byte that is not of its answer.
+    /// </summary>
+    [UringTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Memory_that_came_back_is_never_sent(int seed)
+    {
+        const int Clients = 12, OneIn = 40, Most = 12 << 20; // the kernel takes 2.6 MiB of a local connection at once
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = new ConcurrentBag<Task>();
+        int random = seed, failed = 0, givenUp = 0;
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+                serving.Add(AnswerAsync(connection));
+        });
+
+        int Next(int below) => (int)((uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8) % below;
+        bool Fails() => Next(OneIn) == 0 && Interlocked.Increment(ref failed) > 0;
+        RaceWindow.RefusesHook = _ => Fails();
+        RaceWindow.CallHook = () => Fails() ? new[] { ENOMEM, EPIPE, ECONNRESET, ETIMEDOUT }[Next(4)] : 0;
+        RaceWindow.AnswerHook = (op, result, flags) => op == StreamOp.Accept || (flags & 3) != 0 || (op == StreamOp.Receive && result > 0) || !Fails() ? result : -new[] { ENOMEM, EIO, ECONNRESET }[Next(3)];
+
+        int right = 0, cut = 0;
+        await Task.WhenAll(Enumerable.Range(0, Clients).Select(c => Task.Run(async () =>
+        {
+            var its = new Random(seed * 1000 + c);
+            var buffer = new byte[256 * 1024];
+            for (int round = 0; round < 8; round++)
+            {
+                using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+                    for (int answer = 0; answer < 4; answer++)
+                    {
+                        byte what = (byte)(1 + its.Next(250));
+                        int size = its.Next(3) == 0 ? its.Next(200_000) : its.Next(Most);
+                        await client.SendAsync(new[] { what, (byte)size, (byte)(size >> 8), (byte)(size >> 16) });
+                        for (int left = size; left > 0;)
+                        {
+                            int n = await client.ReceiveAsync(buffer.AsMemory(0, Math.Min(left, buffer.Length))).AsTask().WaitAsync(s_guard);
+                            if (n == 0)
+                                throw new SocketException(ECONNRESET);
+                            Assert.Equal(-1, buffer.AsSpan(0, n).IndexOfAnyExcept(what));
+                            left -= n;
+                        }
+
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (SocketException)
+                {
+                    Interlocked.Increment(ref cut);
+                }
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+        Heal();
+        Assert.True(failed > 10 && givenUp > 0 && right > 0 && cut > 0, $"{failed} failures, {givenUp} given up, {right} right, {cut} cut");
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+        await Task.WhenAll(serving).WaitAsync(s_guard);
+        await listener.UnbindAsync();
+        await accepting.WaitAsync(s_guard);
+
+        async Task AnswerAsync(IRingConnection connection)
+        {
+            const byte Later = 0xFF; // nobody asks for it
+            var its = new byte[Most];
+            await using (connection)
+            {
+                try
+                {
+                    while (true)
+                    {
+                        ReadResult read = await connection.Input.ReadAsync();
+                        if (read.Buffer.Length < 4)
+                        {
+                            connection.Input.AdvanceTo(read.Buffer.Start, read.Buffer.End);
+                            if (read.IsCompleted)
+                                return;
+                            continue;
+                        }
+
+                        var asked = new byte[4];
+                        read.Buffer.Slice(0, 4).CopyTo(asked);
+                        connection.Input.AdvanceTo(read.Buffer.GetPosition(4));
+                        Memory<byte> answer = its.AsMemory(0, asked[1] | (asked[2] << 8) | (asked[3] << 16));
+                        answer.Span.Fill(asked[0]);
+                        int half = answer.Length / 2;
+                        using var token = new CancellationTokenSource();
+                        ValueTask<FlushResult> writing = Next(2) == 0 ? connection.WriteLentAsync(answer, token.Token) : connection.WriteLentAsync([answer[..half], answer[half..]], token.Token);
+                        if (Next(12) == 0)
+                            await token.CancelAsync();
+                        try
+                        {
+                            if ((await writing).IsCompleted)
+                                return;
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            Interlocked.Increment(ref givenUp);
+                            return;
+                        }
+                        finally
+                        {
+                            answer.Span.Fill(Later);
+                        }
+                    }
+                }
+                catch (Exception e) when (e is IOException or OperationCanceledException)
+                {
+                    // What failed
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The kernel does not find an operation that it is asked to end when that one is between two tries, and says so. It is asked again: a connection that was cut, an address that was left, waited for good.
+    /// </summary>
+    [UringTheory]
+    [InlineData("receive")]
+    [InlineData("room")]
+    [InlineData("accept")]
+    [InlineData("datagrams")]
+    public async Task What_the_kernel_misses_is_ended_all_the_same(string what)
+    {
+        StreamOp op = what switch { "room" => StreamOp.Room, "accept" => StreamOp.Accept, _ => StreamOp.Receive };
+        int missed = 0;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        var transport = new RingTransport(new RingTransportOptions { Pool = pool });
+        if (what == "datagrams")
+        {
+            IRingDatagramEndpoint endpoint = transport.Bind(new IPEndPoint(IPAddress.Loopback, 0), new Answers(1, 1, onRing: true));
+            await Task.Delay(20); // it receives
+            RaceWindow.MissesHook = Misses;
+            await endpoint.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+        else
+        {
+            await using IRingListener listener = transport.Listen(new IPEndPoint(IPAddress.Loopback, 0));
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            Task<FlushResult> writing = what == "room" ? server.WriteLentAsync(new byte[32 << 20]).AsTask() : Task.FromResult(default(FlushResult)); // the client takes nothing
+            await Task.Delay(20);
+            RaceWindow.MissesHook = Misses;
+            if (what == "accept")
+                await listener.UnbindAsync().AsTask().WaitAsync(s_guard);
+            ((IRingConnection)server).Abort("enough");
+            await writing.WaitAsync(s_guard);
+            await server.EndedForServer.WaitAsync(s_guard);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+
+        Assert.True(missed >= 3, $"It missed {missed}");
+
+        bool Misses(StreamOp asked) => asked == op && ++missed <= 3;
+    }
+
+    /// <summary>An operation that has ended, or never was, is not asked to end: the kernel, which finds none, would be asked again for good.</summary>
+    [UringFact]
+    public async Task What_has_ended_is_not_asked_to_end()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        int asked = 0;
+        RaceWindow.MissesHook = _ => ++asked < 0;
+        var stream = new Awaits(server.Ring, (int)client.SafeHandle.DangerousGetHandle());
+        Assert.True(server.Ring.TryPost(new OnRing(stream.Begin)));
+        Assert.Equal((false, false, 0), await stream.Done.WaitAsync(s_guard)); // it was asked nothing, for an operation that never was, nor for one whose completion had come
+        await Task.Delay(50);
+        Assert.Equal(0, asked);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        // and one that ends by itself as it is asked to
+        asked = 0;
+        stream = new Awaits(server.Ring, (int)client.SafeHandle.DangerousGetHandle()) { AsksAtOnce = true };
+        Assert.True(server.Ring.TryPost(new OnRing(stream.Begin)));
+        await stream.Done.WaitAsync(s_guard);
+        await Task.Delay(50);
+        Assert.InRange(asked, 0, 2);
+    }
+
+    /// <summary>Awaits room in a socket that has some: it ends at once.</summary>
+    private sealed class Awaits(RingThread ring, int descriptor) : IRingStream
+    {
+        private readonly TaskCompletionSource<(bool, bool, int)> _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _id;
+        private bool _before;
+
+        public bool AsksAtOnce { get; init; }
+
+        public Task<(bool Before, bool After, int Result)> Done => _done.Task;
+
+        public void Begin()
+        {
+            _id = ring.AddStream(this);
+            _before = ring.Uring!.Cancel(_id, StreamOp.Room);
+            Assert.True(ring.Uring!.AwaitRoom(descriptor, _id));
+            if (AsksAtOnce)
+                ring.Uring!.Cancel(_id, StreamOp.Room);
+        }
+
+        public void Completed(StreamOp op, int result, uint flags)
+        {
+            bool after = ring.Uring!.Cancel(_id, StreamOp.Room);
+            ring.RemoveStream(_id);
+            _done.SetResult((_before, after, Math.Min(result, 0)));
+        }
+
+        public void RingStopping()
+        {
+        }
+    }
+
+    /// <summary>
+    /// A server receives what each client sends into one buffer, that it takes for something else as soon as a read ended, and gives some reads up. Whatever fails, and whenever, every byte that it gets is that client's, in
+    /// its place, and nothing is written there afterwards.
+    /// </summary>
+    [UringTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Nothing_is_written_to_memory_that_came_back(int seed)
+    {
+        const int Clients = 12, OneIn = 40, Most = 3 << 20;
+        const byte Later = 0xFF;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = new ConcurrentBag<Task>();
+        int random = seed, failed = 0, givenUp = 0, right = 0, wrong = 0;
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+                serving.Add(TakeAsync(connection));
+        });
+
+        int Next(int below) => (int)((uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8) % below;
+        bool Fails() => Next(OneIn) == 0 && Interlocked.Increment(ref failed) > 0;
+        RaceWindow.RefusesHook = _ => Fails();
+        RaceWindow.MissesHook = _ => Next(3) == 0;
+        RaceWindow.AnswerHook = (op, result, flags) => op == StreamOp.Accept || (flags & 3) != 0 || (op == StreamOp.Receive && result > 0) || !Fails() ? result : -new[] { ENOMEM, EIO, ECONNRESET }[Next(3)];
+
+        await Task.WhenAll(Enumerable.Range(0, Clients).Select(c => Task.Run(async () =>
+        {
+            var its = new Random(seed * 1000 + c);
+            byte[] all = new byte[12 << 20];
+            for (int round = 0; round < 8; round++)
+            {
+                byte first = (byte)its.Next(251);
+                for (int i = 0; i < all.Length; i++)
+                    all[i] = (byte)((first + i) % 251); // each byte says where it belongs
+                using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+                    for (int at = 0; at < all.Length;)
+                    {
+                        at += await client.SendAsync(all.AsMemory(at, Math.Min(all.Length - at, 1 + its.Next(400_000)))).AsTask().WaitAsync(s_guard);
+                        if (its.Next(8) == 0)
+                            await Task.Delay(1);
+                    }
+
+                    client.Shutdown(SocketShutdown.Send);
+                    await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard); // until the server is done with it
+                }
+                catch (SocketException)
+                {
+                    // It was cut
+                }
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+        Heal();
+        Assert.Equal(0, wrong);
+        Assert.True(failed > 5 && givenUp > 5 && right > 20, $"{failed} failures, {givenUp} given up, {right} right");
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+        await Task.WhenAll(serving).WaitAsync(s_guard);
+        await listener.UnbindAsync();
+        await accepting.WaitAsync(s_guard);
+
+        async Task TakeAsync(IRingConnection connection)
+        {
+            var its = new byte[Most];
+            long at = 0;
+            int first = -1;
+            await using (connection)
+            {
+                try
+                {
+                    while (true)
+                    {
+                        Assert.Equal(-1, its.AsSpan().IndexOfAnyExcept((byte)0, Later)); // since the last read ended
+                        int length = 1 + Next(Next(3) == 0 ? 100_000 : Most), count;
+                        using var token = new CancellationTokenSource();
+                        ValueTask<int> reading = connection.ReadIntoAsync(its.AsMemory(0, length), token.Token);
+                        if (Next(6) == 0)
+                            await token.CancelAsync();
+                        try
+                        {
+                            count = await reading;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            Interlocked.Increment(ref givenUp);
+                            its.AsSpan().Fill(Later);
+                            continue;
+                        }
+
+                        if (count > 0 && first < 0)
+                            first = its[0];
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (its[i] != (byte)((first + at + i) % 251))
+                            {
+                                Interlocked.Increment(ref wrong);
+                                return;
+                            }
+                        }
+
+                        at += count;
+                        its.AsSpan().Fill(Later);
+                        if (count < length)
+                            return;
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (Exception e) when (e is IOException or OperationCanceledException)
+                {
+                    // What failed
+                }
+            }
+        }
     }
 
     /// <summary>The kernel has no memory for the operation that accepts: it is said, and asked again.</summary>

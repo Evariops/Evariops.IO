@@ -83,6 +83,10 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   buffer of its slab. While a ring carries any, it handles at most eight batches of completions before the rest of its turn.
   The requests of these sockets run under a context of their own: they come back to their ring after an `await`, and one
   that blocks leaves the ring at work ([kestrel.md](kestrel.md#where-a-request-runs)).
+- **Memory of the application** that a connection sends from, or receives into (`WriteLentAsync`, `ReadIntoAsync`): the call ends once the kernel has let go of it, whatever became of the connection. For a send, the
+  connection's own wait is held back until the last piece has come home, so that no path can end it early. A receive is the ring's alone from when it begins: it copies what had come, ends the receive that fills its own
+  buffers, has the kernel write the rest where it goes, and starts the other again. Whoever gives it up asks the ring. Lent from 128 KiB on, received from 64 KiB on: below, a copy costs less.
+- **An operation that is to end**: the kernel does not find one that is between two tries, and says so. The engine knows which operations of a socket the kernel has, and asks again until that one has ended.
 - **Three packages**: Evariops.IO.Rings has the rings, and files on them (`Files/`); Evariops.IO.Rings.Network has the network, and Evariops.IO.Rings.Kestrel gives its
   connections to ASP.NET Core. The files are not in a package of their own: a server that sends one reads it with a `RingFile`, so that nobody would do without that package,
   and the rings alone would have nothing to offer. They can still be told apart later, the rings in a package below this one, without a change for who uses it.

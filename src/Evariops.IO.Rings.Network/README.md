@@ -49,6 +49,42 @@ static async Task Echo(IRingConnection connection)
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
+## Sending memory without a copy
+
+What is written to `Output` is copied, then sent. A large answer that is in memory already leaves from there with `WriteLentAsync`:
+
+```csharp
+connection.Output.Write(head);
+await connection.WriteLentAsync(body); // the head and the body leave together. The body is yours again here
+await connection.WriteLentAsync([frame1, data1, frame2, data2]); // or several pieces, one behind the other
+```
+
+- **It ends once nobody reads that memory any more, and never before**, however the connection ends meanwhile. Until then, leave it alone, as for any write that is awaited.
+- **Giving it up cuts the connection**: its client has a part of the answer by then, and would take what comes next for the rest.
+- **Below 128 KiB a copy costs less** than to wait for the socket: the library copies by itself. Several pieces are copied too if they have less than 4 KiB each as a mean.
+- **It makes no object** for a write of one piece.
+
+Answers of 1 MiB to eight clients on two rings, against a copy: 17 % less processor time, and 19 % more of them (.NET 11, Linux 7.3, loopback). At 256 KiB, 16 and 18 %; at 128 KiB, 13 and 11 %.
+In frames of 16 KiB, each behind its head of 9 bytes, 15 and 18 %.
+
+## Receiving where you want it
+
+A body whose length is known goes straight to your memory with `ReadIntoAsync`: what had come already is copied there, and the kernel writes the rest.
+
+```csharp
+int count = await connection.ReadIntoAsync(body); // all of it, or less if the client ended its side before
+ReadResult next = await connection.Input.ReadAsync(); // and what follows is read as before
+```
+
+- **It ends once nobody writes there any more, and never before**, however the connection ends meanwhile.
+- **Giving it up loses nothing**: what had come is read again, by the next read. That costs a copy.
+- **A slow client is not a silent one**: while it waits, `BytesReceived` grows for the first, and not for the second.
+- **It is a read**: let go of what the last one gave (`AdvanceTo`) before, and read nothing else until it ends.
+- **Below 64 KiB left to come, it copies**: to have the kernel write elsewhere costs as much. It makes no object, once a connection has made its first, for a reader that follows its client.
+
+Bodies of 1 MiB from eight clients on two rings, against a copy out of `Input`: 15 % less processor time, which is what not to keep the body at all would save. At 256 KiB, 12 %; at 128 KiB, 11 %
+(.NET 11, Linux 7.3, loopback).
+
 ## Sending files
 
 A server often answers with a file. `RingFileSource` streams one to a client, by pieces of 1 MiB at the most: a large one is never whole in the server's memory.
@@ -113,6 +149,7 @@ port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => 
 - **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once. The bytes are yours again as soon as it returns.
 - **Nothing of one client gets to another.** The memory that datagrams leave from is never in the application's hands. To write there rather than to have your bytes copied, give `Send` a
   function: it gets a span of zeros, for as long as it runs.
+- **Where to may be told last**: a function that is given the room alone says where the datagrams go, and with which mark, once it has written them.
 - **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.

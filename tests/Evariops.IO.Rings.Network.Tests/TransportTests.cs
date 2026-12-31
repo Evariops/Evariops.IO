@@ -86,7 +86,7 @@ public sealed class TransportTests
         const string Wait = "whoever waits, before it says so by an exchange; then whoever ends that wait", Setting = "the application, before it listens";
         IEnumerable<string> found = TornFields.In(typeof(RingTransport).Assembly,
             ("RingInput._awaiter", Wait), ("RingInput._registration", Wait), ("RingOutput._awaiter", Wait), ("RingOutput._registration", Wait),
-            ("RingListener._awaiter", Wait), ("DatagramRoom.Path", "whoever sends them until they are posted, then the ring"),
+            ("RingListener._awaiter", Wait), ("DirectRead._awaiter", Wait), ("DirectRead._registration", "the reader"), ("DirectRead._pin", "the reader; then, once the read is over, whoever puts _isPinned back to 0"), ("DatagramRoom.Path", "whoever sends them until they are posted, then the ring"),
             ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting),
             ("RingTransportOptions.MaxUnsentSize", Setting), ("RingTransportOptions.MaxDatagramPorts", Setting), ("RingTransportOptions.CloseTimeout", Setting));
         Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
@@ -273,6 +273,43 @@ public sealed class TransportTests
         }
     }
 
+    /// <summary>A read waits as long for a client that sends slowly as for one that sends nothing, and says nothing before all of it came: what came to the kernel tells them apart. By the ring's buffers, and straight to the application's memory.</summary>
+    [UringTheory]
+    [InlineData(10_000)]
+    [InlineData(1_000_000)]
+    public async Task What_a_client_sends_is_seen_while_a_read_waits(int length)
+    {
+        const int Pieces = 20;
+        await using IRingListener listener = Listen();
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        Assert.Equal(0, server.BytesReceived);
+        var got = new byte[length];
+        byte[] sent = Bytes(length);
+        Task<int> reading = server.ReadIntoAsync(got).AsTask();
+        for (int at = 0; at < length; at += length / Pieces)
+        {
+            Assert.False(reading.IsCompleted);
+            await client.SendAsync(sent.AsMemory(at, length / Pieces));
+            for (long end = Environment.TickCount64 + 20_000; server.BytesReceived < at + (length / Pieces); await Task.Delay(1))
+                Assert.True(Environment.TickCount64 < end, "What came is not counted");
+            await Task.Delay(at == 0 ? 100 : 1);
+            Assert.Equal(at + (length / Pieces), server.BytesReceived); // it sends nothing meanwhile
+        }
+
+        Assert.Equal(length, await reading.WaitAsync(s_guard));
+        Assert.True(sent.AsSpan().SequenceEqual(got));
+
+        await client.SendAsync(sent.AsMemory(0, 100)); // nobody reads it: it came all the same
+        for (long end = Environment.TickCount64 + 20_000; server.BytesReceived < length + 100; await Task.Delay(1))
+            Assert.True(Environment.TickCount64 < end, "What nobody read is not counted");
+        client.Shutdown(SocketShutdown.Send);
+        await Task.Delay(20);
+        Assert.InRange(server.BytesReceived ?? -1, length + 100, length + 101);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        Assert.Null(server.BytesReceived);
+    }
+
     /// <summary>It is asked from any thread, whatever becomes of the connection meanwhile: the descriptor of one that is closed may be that of another.</summary>
     [UringFact]
     public async Task A_connection_that_ends_may_be_asked_all_along()
@@ -285,9 +322,17 @@ public sealed class TransportTests
             {
                 long last = 0;
                 while (server.BytesAcknowledged is { } now)
+                {
                     last = now;
+                    if (server.BytesReceived is not (null or 0 or 7 or 8)) // the same
+                        return -1;
+                }
+
                 return last;
             });
+            await client.SendAsync(new byte[7]);
+            ReadResult read = await server.Input.ReadAsync().AsTask().WaitAsync(s_guard);
+            server.Input.AdvanceTo(read.Buffer.End);
             await server.Output.WriteAsync(new byte[1000]);
             await server.DisposeAsync().AsTask().WaitAsync(s_guard);
             Assert.InRange(await asking.WaitAsync(s_guard), 0, 1002); // the end may count for one too

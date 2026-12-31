@@ -30,6 +30,8 @@ internal static class RaceWindow
     public const int SenderLeft = 22;                           // a connection's sender found nothing more to send, and another may take its place (RingOutput)
     public const int ChainHandedOver = 23;                      // a connection's writer is about to give its sender a chain, which may be the one that cuts it (RingOutput)
     public const int RoomFound = 24;                            // a connection's sender found room for what its writer waits with, and is about to end that wait (RingOutput)
+    public const int AskedQuietly = 30;                         // something that is in no hurry was asked of a connection, which is about to be posted to its ring without waking it (RingConnection)
+    public const int WriterFound = 29;                          // whoever has something to say to a connection's writer found it waiting, and is about to end that wait (RingOutput)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
@@ -53,6 +55,9 @@ internal static class RaceWindow
     /// <summary>Whether an operation of a socket is refused as it is given to the ring: the kernel takes nothing more.</summary>
     public static Func<StreamOp, bool>? RefusesHook;
 
+    /// <summary>Whether the kernel misses an operation of a socket that it is asked to end, as when that one is between two tries.</summary>
+    public static Func<StreamOp, bool>? MissesHook;
+
     /// <summary>What an operation of a socket ends with, for what the kernel said (its result, and its flags).</summary>
     public static Func<StreamOp, int, uint, int>? AnswerHook;
 
@@ -63,7 +68,10 @@ internal static class RaceWindow
     public static Func<bool>? BuffersHook;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && hook(UringEngine.OpOf(userData));
+    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && (userData & UringEngine.CancelMark) == 0 && hook(UringEngine.OpOf(userData));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool Misses(StreamOp op) => Enabled && MissesHook is { } hook && hook(op);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Answer(StreamOp op, int result, uint flags) => Enabled && AnswerHook is { } hook ? hook(op, result, flags) : result;

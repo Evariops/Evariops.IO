@@ -383,6 +383,43 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
             Send(room, written, size, to, mark);
     }
 
+    /// <summary>
+    /// Sends datagrams that <paramref name="write"/> writes where they leave from, and of which it then says where they go. Any thread, as the others.
+    /// </summary>
+    /// <typeparam name="TState">What the function needs.</typeparam>
+    /// <param name="length">The most that it writes: 64 KiB at the most.</param>
+    /// <param name="size">The bytes of each, but for the last, which may have less.</param>
+    /// <param name="state">What it is given.</param>
+    /// <param name="write">Writes them, before this returns, and tells where to, and how many bytes there are.</param>
+    public void Send<TState>(int length, int size, TState state, RingAddressedDatagramWriter<TState> write)
+        where TState : allows ref struct
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)DatagramRoom.Capacity, nameof(length));
+        ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
+        DatagramRoom room = Rent();
+        bool leaves = false;
+        try
+        {
+            Span<byte> bytes = room.Bytes[..length];
+            bytes.Clear(); // as above. What the last one wrote may be more than it said: its count would not do
+            int written = write(bytes, state, out RingDatagramPath to, out RingDatagramMark mark);
+            if ((uint)written > (uint)length)
+                throw new InvalidOperationException($"{written} bytes cannot have been written: there was room for {length}.");
+            if (written == 0)
+                return;
+            if (to.Remote.IsEmpty)
+                throw new InvalidOperationException("It was not told where the datagrams go.");
+            leaves = true;
+            Send(room, written, size, to, mark);
+        }
+        finally
+        {
+            if (!leaves)
+                Return(room);
+        }
+    }
+
     private void Send(DatagramRoom room, int length, int size, in RingDatagramPath to, RingDatagramMark mark)
     {
         room.Prepare(length, size, to, mark);
