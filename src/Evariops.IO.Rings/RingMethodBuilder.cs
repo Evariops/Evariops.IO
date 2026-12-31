@@ -274,33 +274,33 @@ internal static class RingBoxes
 /// result, whoever took it. With as many as a ring's, a hundred threads that had each read 256 results of one small method held 5.6 MB for as long as they lived. Flows that go from thread to thread
 /// of the pool allocate no more than before.
 /// </summary>
-internal static class BoxStock<TBox> where TBox : class, IRingBox
+internal sealed class BoxStock<TBox>(int places) where TBox : class, IRingBox
 {
     private const int KeptByRing = 256, KeptElsewhere = 8;
 
     [ThreadStatic]
-    private static TBox?[]? t_kept;
+    private static BoxStock<TBox>? t_own;
 
-    [ThreadStatic]
-    private static int t_count;
+    private readonly TBox?[] _kept = new TBox?[places];
+    private int _count;
 
     /// <summary>Null when this thread keeps none.</summary>
     public static TBox? Take()
     {
-        if (t_kept is not { } kept || t_count == 0)
+        if (t_own is not { _count: > 0 } own)
             return null;
-        int last = --t_count;
-        TBox? box = kept[last];
-        kept[last] = null;
+        int last = --own._count;
+        TBox? box = own._kept[last];
+        own._kept[last] = null;
         return box;
     }
 
     /// <summary>One that nothing refers to any more, and that refers to nothing of its flow.</summary>
     public static void GiveBack(TBox box)
     {
-        TBox?[] kept = t_kept ??= new TBox?[RingThread.Current is null ? KeptElsewhere : KeptByRing];
-        if (t_count < kept.Length)
-            kept[t_count++] = box;
+        BoxStock<TBox> own = t_own ??= new BoxStock<TBox>(RingThread.Current is null ? KeptElsewhere : KeptByRing);
+        if (own._count < own._kept.Length)
+            own._kept[own._count++] = box;
     }
 }
 
