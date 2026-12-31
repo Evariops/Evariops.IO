@@ -89,6 +89,7 @@ public sealed class TransportTests
         IEnumerable<string> found = TornFields.In(typeof(RingTransport).Assembly,
             ("RingInput._awaiter", Wait), ("RingInput._registration", Wait), ("RingOutput._awaiter", Wait), ("RingOutput._registration", Wait),
             ("RingListener._awaiter", Wait), ("DirectRead._awaiter", Wait), ("DirectRead._registration", "the reader"), ("DirectRead._pin", "the reader; then, once the read is over, whoever puts _isPinned back to 0"), ("DatagramRoom.Path", "whoever sends them until they are posted, then the ring"),
+            ("DatagramRoom._pinned", "whoever has the room, one thread at a time: who sends, then the ring once it is posted there, until the queue that keeps it"),
             ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting),
             ("RingTransportOptions.MaxUnsentSize", Setting), ("RingTransportOptions.MaxDatagramPorts", Setting), ("RingTransportOptions.CloseTimeout", Setting));
         Assert.True(!found.Any(), string.Join(Environment.NewLine, found));

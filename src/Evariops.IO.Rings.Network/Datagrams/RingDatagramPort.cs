@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Buffers;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
@@ -25,7 +25,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     private readonly IRingDatagramReceiver _receiver;
     private readonly ConnectionHost _host;
     private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentQueue<DatagramRoom> _rooms = new();
+    private readonly RoomStock _rooms = new(hasBytes: true), _heads = new(hasBytes: false); // for bytes that are copied, and for memory that is given
     private readonly byte[] _message = GC.AllocateArray<byte>(Unsafe.SizeOf<MsgHdr>(), pinned: true); // the kernel looks at it as long as it receives
     private volatile bool _sendsTogether = true;
 
@@ -33,7 +33,6 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     private int _stream;
     private DatagramBuffers? _buffers;
     private readonly List<DatagramRoom> _onRing = []; // the rooms that have a place among its streams: for as long as they are kept, and not at each datagram (200 instructions)
-    private int _leaving, _mostLeaving;               // of those, the kernel has; the most at once, since the last look
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
 
     internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
@@ -262,12 +261,22 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         set => _sendsTogether = value;
     }
 
-    private DatagramRoom Rent() => _rooms.TryDequeue(out DatagramRoom? room) ? room : new DatagramRoom(this);
+    /// <summary>Any thread, once for each room: nobody reads its bytes any more, whether they left or not.</summary>
+    internal void Return(DatagramRoom room)
+    {
+        try
+        {
+            room.Release();
+        }
+        catch (Exception e)
+        {
+            _host.CallbackFailed(e); // the memory is the application's. An exception here would end the process: this may be a ring's thread
+        }
 
-    internal void Return(DatagramRoom room) => _rooms.Enqueue(room);
+        room.Stock.Return(room);
+    }
 
     // ---- The rooms that nobody needs any more ----
-    // As many are kept as leave at once. A fixed number (64) had a port with more than that on their way make 64 KiB anew for each datagram
 
     private static readonly long s_trimEvery = Stopwatch.Frequency * 10;
     private long _nextTrim = Stopwatch.GetTimestamp() + s_trimEvery;
@@ -295,7 +304,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         if (now < _nextTrim)
             return;
         _nextTrim = now + s_trimEvery;
-        if (!_rooms.IsEmpty)
+        if (RoomsKept > 0)
             _ = LetGoAsync();
     }
 
@@ -350,12 +359,13 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         return _ring.TryPost(trim) ? trim.Done.Task : Task.CompletedTask;
     }
 
-    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector. A thread that sends by itself makes its one again.</summary>
+    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector.</summary>
     private void LetGo()
     {
-        for (int over = _rooms.Count + _leaving - _mostLeaving; over > 0 && _rooms.TryDequeue(out DatagramRoom? room); over--)
+        while (_rooms.LetGo() is { } room)
             Forget(room);
-        _mostLeaving = _leaving;
+        while (_heads.LetGo() is { } head)
+            Forget(head);
     }
 
     /// <summary>Ring thread: a room that is kept no more gives its place back.</summary>
@@ -378,7 +388,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     }
 
     /// <summary>The rooms kept for the next datagrams (tests).</summary>
-    internal int RoomsKept => _rooms.Count;
+    internal int RoomsKept => _rooms.Kept + _heads.Kept;
 
     /// <summary>The places taken among the streams of its ring, by it and by others (tests).</summary>
     internal int StreamsOfRing => _ring.StreamCount;
@@ -398,82 +408,53 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     {
         ArgumentOutOfRangeException.ThrowIfGreaterThan(datagrams.Length, DatagramRoom.Capacity, nameof(datagrams));
         ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
-        DatagramRoom room = Rent();
+        ThrowIfToNobody(to);
+        DatagramRoom room = _rooms.Rent(this);
         datagrams.CopyTo(room.Bytes);
         Send(room, datagrams.Length, size, to, mark);
     }
 
     /// <summary>
-    /// Sends datagrams that <paramref name="write"/> writes where they leave from, one behind the other: it spares a copy to who makes them. Any thread, as the other.
+    /// Sends datagrams from the memory that they were made in, one behind the other, without a copy. <b>That memory is given, not lent</b>: whoever sends it does not touch it any more, nor disposes it. The port
+    /// disposes it once, when nobody reads it any more, whether the datagrams left or not: at once for a thread that sends by itself, later on the ring. If this throws, it was disposed too. Any thread, as the other.
     /// </summary>
-    /// <typeparam name="TState">What the function needs.</typeparam>
-    /// <param name="length">The most that it writes: 64 KiB at the most.</param>
-    /// <param name="size">The bytes of each, but for the last, which may have less.</param>
+    /// <remarks>
+    /// Nothing of another client can be in it, for it was never the library's. It is worth it for whoever makes many datagrams at once: to copy 300 bytes takes a few nanoseconds.
+    /// </remarks>
+    /// <param name="memory">The datagrams, from its first byte on. Its <see cref="IDisposable.Dispose"/> may run on a ring: it does not block. If it throws, <see cref="RingTransportOptions.Failed"/> is told.</param>
+    /// <param name="length">Their bytes: 64 KiB at the most. What is behind is not sent.</param>
+    /// <param name="size">Those of each, but for the last, which may have less.</param>
     /// <param name="to">Where to, and from where: as it came with those that they answer.</param>
     /// <param name="mark">What each says to routers.</param>
-    /// <param name="state">What it is given.</param>
-    /// <param name="write">Writes them, before this returns, and tells how many bytes there are.</param>
-    public void Send<TState>(int length, int size, in RingDatagramPath to, RingDatagramMark mark, TState state, RingDatagramWriter<TState> write)
-        where TState : allows ref struct
+    public void Send(IMemoryOwner<byte> memory, int length, int size, in RingDatagramPath to, RingDatagramMark mark)
     {
-        ArgumentNullException.ThrowIfNull(write);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)DatagramRoom.Capacity, nameof(length));
-        ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
-        DatagramRoom room = Rent();
-        int written = -1;
+        ArgumentNullException.ThrowIfNull(memory);
+        DatagramRoom room;
+        MemoryHandle pinned = default;
         try
         {
-            Span<byte> bytes = room.Bytes[..length];
-            bytes.Clear(); // a count too high sends zeros, and never what another client was sent
-            written = write(bytes, state);
-            if ((uint)written > (uint)length)
-                throw new InvalidOperationException($"{written} bytes cannot have been written: there was room for {length}.");
+            Memory<byte> all = memory.Memory;
+            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)Math.Min(all.Length, DatagramRoom.Capacity), nameof(length));
+            ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
+            ThrowIfToNobody(to);
+            pinned = all.Pin();
+            room = _heads.Rent(this);
         }
-        finally
+        catch
         {
-            if ((uint)written - 1 >= (uint)length) // it failed, or wrote nothing
-                Return(room);
+            pinned.Dispose();
+            memory.Dispose();
+            throw;
         }
 
-        if (written > 0)
-            Send(room, written, size, to, mark);
+        room.Take(memory, pinned);
+        Send(room, length, size, to, mark);
     }
 
-    /// <summary>
-    /// Sends datagrams that <paramref name="write"/> writes where they leave from, and of which it then says where they go. Any thread, as the others.
-    /// </summary>
-    /// <typeparam name="TState">What the function needs.</typeparam>
-    /// <param name="length">The most that it writes: 64 KiB at the most.</param>
-    /// <param name="size">The bytes of each, but for the last, which may have less.</param>
-    /// <param name="state">What it is given.</param>
-    /// <param name="write">Writes them, before this returns, and tells where to, and how many bytes there are.</param>
-    public void Send<TState>(int length, int size, TState state, RingAddressedDatagramWriter<TState> write)
-        where TState : allows ref struct
+    private static void ThrowIfToNobody(in RingDatagramPath to)
     {
-        ArgumentNullException.ThrowIfNull(write);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)DatagramRoom.Capacity, nameof(length));
-        ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
-        DatagramRoom room = Rent();
-        bool leaves = false;
-        try
-        {
-            Span<byte> bytes = room.Bytes[..length];
-            bytes.Clear(); // as above. What the last one wrote may be more than it said: its count would not do
-            int written = write(bytes, state, out RingDatagramPath to, out RingDatagramMark mark);
-            if ((uint)written > (uint)length)
-                throw new InvalidOperationException($"{written} bytes cannot have been written: there was room for {length}.");
-            if (written == 0)
-                return;
-            if (to.Remote.IsEmpty)
-                throw new InvalidOperationException("It was not told where the datagrams go.");
-            leaves = true;
-            Send(room, written, size, to, mark);
-        }
-        finally
-        {
-            if (!leaves)
-                Return(room);
-        }
+        if (to.Remote.IsEmpty)
+            throw new ArgumentException("It does not say where the datagrams go.", nameof(to));
     }
 
     private void Send(DatagramRoom room, int length, int size, in RingDatagramPath to, RingDatagramMark mark)
@@ -585,16 +566,16 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
             Lost(room.Count);
             Return(room);
         }
-        else if (++_leaving > _mostLeaving)
+        else
         {
-            _mostLeaving = _leaving;
+            room.Stock.Leaves();
         }
     }
 
     /// <summary>Ring thread: the kernel has done with it.</summary>
     internal void Sent(DatagramRoom room, int result)
     {
-        _leaving--;
+        room.Stock.Left();
         if (IsNotTogether(-result, room))
             SendEach(room, room.Path);
         else if (result < 0)
@@ -639,7 +620,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 
     private void EndWhenAllLeft()
     {
-        if (_isReceiving || _leaving > 0 || _isOver)
+        if (_isReceiving || _rooms.Leaving + _heads.Leaving > 0 || _isOver)
             return;
         _isOver = true;
         _ring.Pool.RemoveWatched(this);

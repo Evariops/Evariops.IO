@@ -29,24 +29,3 @@ public interface IRingDatagramReceiver
     /// <param name="port">The port.</param>
     void EndReceive(RingDatagramPort port);
 }
-
-/// <summary>
-/// Writes datagrams where they leave from (<see cref="RingDatagramPort.Send{TState}(int, int, in RingDatagramPath, RingDatagramMark, TState, RingDatagramWriter{TState})"/>). The room is there while this runs, and for this alone: nothing keeps a <see cref="Span{T}"/> longer, so that no
-/// byte of one client can get to another.
-/// </summary>
-/// <typeparam name="TState">What it needs.</typeparam>
-/// <param name="room">Zeros, for as many bytes as were asked for.</param>
-/// <param name="state">What was given with it.</param>
-/// <returns>The bytes written, from the first on. None: nothing is sent.</returns>
-public delegate int RingDatagramWriter<TState>(Span<byte> room, TState state) where TState : allows ref struct;
-
-/// <summary>
-/// The same, for who knows where the datagrams go only once they are written: a path that changes, a mark that depends on what is in them.
-/// </summary>
-/// <typeparam name="TState">What it needs.</typeparam>
-/// <param name="room">Zeros, for as many bytes as were asked for.</param>
-/// <param name="state">What was given with it.</param>
-/// <param name="to">Where to, and from where. It is looked at only if something was written.</param>
-/// <param name="mark">What each says to routers.</param>
-/// <returns>The bytes written, from the first on. None: nothing is sent.</returns>
-public delegate int RingAddressedDatagramWriter<TState>(Span<byte> room, TState state, out RingDatagramPath to, out RingDatagramMark mark) where TState : allows ref struct;

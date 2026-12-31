@@ -146,8 +146,10 @@ sealed class Echo : IRingDatagramReceiver
 ```
 
 ```csharp
-// A string of 9,000 bytes at the most, in datagrams of 1,200, encoded where it leaves from: the function tells how many bytes there are
-port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => Encoding.UTF8.GetBytes(text, room));
+// Many datagrams made at once, of 1,200 bytes each: they leave from the memory that they were made in, which is the port's from there on
+IMemoryOwner<byte> memory = MemoryPool<byte>.Shared.Rent(64 * 1024);
+int length = Encrypt(memory.Memory.Span);
+port.Send(memory, length, 1200, from, RingDatagramMark.None);
 ```
 
 - **Each ring has a port of its own at the address**, and the kernel shares the clients among them: what one sends always comes to the same ring.
@@ -155,9 +157,9 @@ port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => 
   last. Where it cannot, they leave one by one.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
 - **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once. The bytes are yours again as soon as it returns.
-- **Nothing of one client gets to another.** The memory that datagrams leave from is never in the application's hands. To write there rather than to have your bytes copied, give `Send` a
-  function: it gets a span of zeros, for as long as it runs.
-- **Where to may be told last**: a function that is given the room alone says where the datagrams go, and with which mark, once it has written them.
+- **Memory may be given rather than copied.** `Send` then takes an `IMemoryOwner<byte>`, and disposes it once, when nobody reads it any more, whether the datagrams left or not: at once for a thread that
+  sends by itself, later on the ring. Do not touch it after that call, nor dispose it. It is worth it for many datagrams made at once: 300 bytes are copied in a few nanoseconds.
+- **Nothing of one client gets to another.** The library shows none of its own memory: bytes that are copied, or memory that is yours, and nothing past the length that you say.
 - **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
