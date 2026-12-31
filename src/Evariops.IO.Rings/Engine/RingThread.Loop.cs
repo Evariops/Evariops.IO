@@ -414,6 +414,8 @@ internal sealed partial class RingThread
             Volatile.Write(ref Turns, Turns + 1);
             Volatile.Write(ref _shared.IdleSince, 0);
             Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (t1 - t0));
+            if (t1 - t0 > s_baselineTicks)
+                (_lastInlined, _mover) = (null, null); // nothing keeps the code of a flow that is over: a ring at rest wakes once a second
         }
 
         if (_handedOver != _shedRunSeen)

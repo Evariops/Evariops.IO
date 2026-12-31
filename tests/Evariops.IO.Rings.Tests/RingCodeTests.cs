@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings.Tests;
@@ -863,6 +864,62 @@ public sealed class HeldRingTests : IAsyncLifetime
                 lock (Held)
                     Held.Add($"{e.Payload![3]}|{e.Payload[4]}|{e.Payload[2]:F0}");
             }
+        }
+    }
+
+    /// <summary>
+    /// A ring knows what it runs, to name it if it is held. Once that has returned, a ring with nothing more to run knew it still: what the last piece had made lived for as long as the ring slept,
+    /// as did the connection of an answer that nobody disposed.
+    /// </summary>
+    [Theory]
+    [InlineData("ordinary code")]
+    [InlineData("ring code")]
+    [InlineData("a request")]
+    public async Task A_ring_at_rest_keeps_nothing_of_the_code_it_ran(string kind)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        using RingFile file = RingFile.Open(_path, pool: pool);
+        var made = new List<WeakReference>();
+        for (int i = 0; i < 20; i++) // ordinary code may go to the thread pool: one of them ends on the ring
+            made.Add(await Task.Run(() => Run(pool, file, kind)));
+        Assert.True(await Eventually.Until(() =>
+        {
+            GC.Collect();
+            return made.TrueForAll(m => !m.IsAlive);
+        }, TimeSpan.FromSeconds(10)), $"{made.Count(m => m.IsAlive)} of what the code made is still there");
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static async Task<WeakReference> Run(RingPool pool, RingFile file, string kind)
+        {
+            WeakReference? made = null;
+            if (kind == "ordinary code")
+                made = new WeakReference(await Make(file));
+            else if (kind == "ring code")
+                await pool.Run(async () => { made = new WeakReference(await Make(file)); });
+            else
+                await pool.Run(() => // as the code of a request, once what made it due is over
+                {
+                    made = RunSoon();
+                    return ValueTask.CompletedTask;
+                });
+            return made!;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference RunSoon()
+        {
+            object state = new();
+            RingThread.Current!.RunSoon(static (object? _) => { }, state, null, request: true);
+            return new WeakReference(state);
+        }
+
+        static async Task<object> Make(RingFile file)
+        {
+            using (IoLease lease = await file.ReadAsync(0, 4096))
+            {
+            }
+
+            return new object();
         }
     }
 
