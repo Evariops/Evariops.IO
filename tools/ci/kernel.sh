@@ -29,8 +29,9 @@ tar -xf "$work/kernel.data" --to-stdout --wildcards './boot/vmlinuz-*' > "$work/
 # A disk with what is built, and what runs it
 dotnet=${DOTNET_ROOT:-$(dirname "$(readlink -f "$(command -v dotnet)")")}
 tar --exclude=.git --exclude=./reports --exclude=./artifacts --exclude=./bench --exclude=TestResults --exclude=net10.0 --exclude=rtasync -cf - . | tar -xf - -C "$work/disk/repo"
-mkdir -p "$work/disk/dotnet"
-cp -a "$dotnet/dotnet" "$dotnet/host" "$dotnet/shared" "$dotnet/sdk" "$work/disk/dotnet/"
+mkdir -p "$work/disk/dotnet/sdk"
+cp -a "$dotnet/dotnet" "$dotnet/host" "$dotnet/shared" "$work/disk/dotnet/"
+cp -a "$dotnet/sdk/$(dotnet --version)" "$work/disk/dotnet/sdk/" # a machine of CI has several
 cat > "$work/disk/run.sh" <<'RUN'
 #!/bin/bash
 # As an ordinary user, with the locked memory that one has; the machine has no data on cultures, and the tests need their names alone
@@ -46,7 +47,7 @@ FILTER=$(cat /disk/filter) NO_BUILD=1 ENGINES=uring /disk/repo/tools/linux/test.
 RUN
 chmod +x "$work/disk/run.sh"
 printf '%s' "${FILTER:-}" > "$work/disk/filter"
-truncate --size=6G "$work/disk.img"
+truncate --size=16G "$work/disk.img" # which takes what is written to it alone
 mkfs.ext4 -q -F -d "$work/disk" "$work/disk.img"
 
 # systemd runs one command, then turns the machine off. What else the system would mount or set up needs modules, or a network
