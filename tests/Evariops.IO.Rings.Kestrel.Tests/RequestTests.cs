@@ -18,7 +18,7 @@ public class RequestTests
     /// A server on one ring, and two connections whose requests it serves there. /block runs what is given, at most once on the
     /// ring: code that blocked goes to the thread pool for a while.
     /// </summary>
-    private static async Task<(Served Server, Socket Quick, Socket Blocked)> StartWarm(Func<HttpContext, Task> block, Action<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>? kestrel = null, RingPool? pool = null)
+    internal static async Task<(Served Server, Socket Quick, Socket Blocked)> StartWarm(Func<HttpContext, Task> block, Action<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>? kestrel = null, RingPool? pool = null)
     {
         Served server = await Start(context =>
         {
@@ -350,7 +350,7 @@ public class RequestTests
     }
 
     // Asked until it began on the ring, which the compilation of what serves it may hold
-    private static async Task Retry(Func<Task<bool>> attempt)
+    internal static async Task Retry(Func<Task<bool>> attempt)
     {
         for (int i = 0; !await attempt(); i++)
             Assert.True(i < 20, "The request that blocks never began on the ring");

@@ -134,13 +134,13 @@ internal sealed class RingRequestContext : SynchronizationContext
 
     public override int Wait(nint[] waitHandles, bool waitAll, int millisecondsTimeout)
     {
-        SetSynchronizationContext(null); // the ring's own work below tells nobody
+        RingThread ring = Ring;
+        if ((waitAll && waitHandles.Length > 1) || !ring.IsCurrent)
+            return WaitHelper(waitHandles, waitAll, millisecondsTimeout);
+        SetSynchronizationContext(ring.AboveAWait); // the ring's own work, from inside the wait
         try
         {
-            bool any = !waitAll || waitHandles.Length == 1;
-            return any && Ring is { IsCurrent: true } ring
-                ? ring.ServeWhileBlocked(waitHandles, millisecondsTimeout)
-                : WaitHelper(waitHandles, waitAll, millisecondsTimeout);
+            return ring.ServeWhileBlocked(waitHandles, millisecondsTimeout);
         }
         finally
         {
@@ -180,10 +180,33 @@ internal sealed class RingRequestContext : SynchronizationContext
     /// <summary>The application's own wait, as the runtime would have done it: the index of what was signaled, or <see cref="TimedOut"/>.</summary>
     public static int WaitForAny(nint[] handles, int milliseconds) => WaitHelper(handles, waitAll: false, milliseconds);
 
+    /// <summary>The same, for one of them or for all.</summary>
+    public static int WaitFor(nint[] handles, bool waitAll, int milliseconds) => WaitHelper(handles, waitAll, milliseconds);
+
     public const int TimedOut = 258; // WaitHandle.WaitTimeout
 
     private sealed class Posted(RingRequestContext context, SendOrPostCallback d, object? state) : RingWorkItem
     {
         public override void Execute() => RingThread.Current!.RunSoon(d, state, context, request: true); // the ring it was posted to: the connection may live on another since
     }
+}
+
+/// <summary>
+/// The context of a ring that serves from inside a wait of its code: the runtime tells it when what is served is about to wait as well (<see cref="RingThread.WaitAbove"/>). What
+/// awaits there goes on on the thread pool, as without a context.
+/// </summary>
+internal sealed class RingWaitContext : SynchronizationContext
+{
+    private readonly RingThread _ring;
+
+    public RingWaitContext(RingThread ring)
+    {
+        _ring = ring;
+        SetWaitNotificationRequired();
+    }
+
+    public override SynchronizationContext CreateCopy() => this;
+
+    public override int Wait(nint[] waitHandles, bool waitAll, int millisecondsTimeout) =>
+        _ring.IsCurrent ? _ring.WaitAbove(waitHandles, waitAll, millisecondsTimeout) : WaitHelper(waitHandles, waitAll, millisecondsTimeout);
 }

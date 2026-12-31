@@ -555,6 +555,8 @@ The third is the names of the runtime's own waits (`RingRequestContext.WaitMayMo
 whether the wait is a lock's or a task's, which another thread may do in its place, or a handle of the application's, which may be a
 mutex. A name that changes makes the ring wait itself, in short turns: slower, never wrong.
 
+The fourth is that those waits are for events, whose handle the runtime gives to the context: one that came for code that cannot go on yet is signaled again (`Attendant.GiveBack`).
+
 ## How the code is checked
 
 - **Allocation**: tests run a steady stream of reads, scans and appends and fail if they allocate.
