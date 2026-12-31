@@ -3,7 +3,7 @@
 ## Building and testing
 
 You need the .NET 11 SDK (see `global.json`) and the .NET 10 runtime, since the library targets both. The tests run the
-rings for real, so they need a system that has them: Linux 6.1 or later, or Windows 11 24H2 or Windows Server 2025.
+rings for real, so they need a system that has them: Linux 6.18 or later, or Windows 11 24H2 or Windows Server 2025.
 
 macOS is not a target. The library runs there in a compatibility mode (worker threads, no I/O ring), which lets you build and
 test on a Mac with Apple silicon, from macOS 14.4: `tools/linux/test.sh` runs the suites, and skips what concerns io_uring,
@@ -42,9 +42,9 @@ Give the pull request a [Conventional Commits](https://www.conventionalcommits.o
 minor version, and so does a breaking change until 1.0; anything else moves the patch. The `skip-changelog` label leaves
 a pull request out of the notes.
 
-CI builds everything and runs the tests on Linux x64 and arm64 (on io_uring, on the worker-thread engine, and with runtime async), on Alpine,
-and on Windows (on the I/O ring), then packs the libraries and checks the packages. It does not run the
-benchmarks, whose figures mean nothing on a shared runner.
+CI builds everything and runs the tests on Linux x64 and arm64 (on io_uring, on the worker-thread engine, and with runtime async), on Alpine, on Linux 6.18
+and on the last stable one in a virtual machine (`tools/ci/kernel.sh`), and on Windows (on the I/O ring). It puts Kestrel on the rings under a load whose every byte is checked (`tools/ci/load.sh`), then packs the
+libraries and checks the packages. It does not run the benchmarks, whose figures mean nothing on a shared runner.
 
 ## Releases
 

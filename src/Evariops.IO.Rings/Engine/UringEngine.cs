@@ -6,7 +6,7 @@ using static Evariops.IO.Rings.Interop.Linux;
 namespace Evariops.IO.Rings;
 
 /// <summary>
-/// Linux io_uring (6.1+), through raw system calls and the rings mapped into the process. The ring thread sleeps
+/// Linux io_uring (6.18+), through raw system calls and the rings mapped into the process. The ring thread sleeps
 /// in io_uring_enter until a completion arrives, and submits what it built in the same call; other threads wake
 /// it through an eventfd watched by a multishot poll that stays in the ring.
 /// </summary>
@@ -32,8 +32,6 @@ internal sealed partial class UringEngine : RingEngine
     private uint _enterFlags;    // IORING_ENTER_REGISTERED_RING once registered
     private bool _ringRegistered;
     private readonly int _eventFd = -1;
-    private readonly uint _setupFlags;
-    private readonly bool _taskrunFlag;   // the kernel tells us (IORING_SQ_TASKRUN) when completions wait for a system call
     private readonly bool _registerBuffers;
     private int _buffersPerChunk;         // slab buffers per registered region; 0 while the slab is not registered
     private bool _multishotWake = true;   // a multishot poll on the eventfd; a re-armed read if the kernel refuses it
@@ -69,27 +67,11 @@ internal sealed partial class UringEngine : RingEngine
         uint entries = (uint)submissionQueueSize + 2; // + the wake-up request and its cancellation
         if (streams)
             entries = Math.Max(entries, StreamSubmissions);
-        io_uring_params p = default;
-        int errno = 0;
-        foreach (uint flags in SetupCandidates)
-        {
-            p = default;
-            p.flags = flags | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP;
-            p.cq_entries = Math.Max(entries * 2, streams ? StreamCompletions : 0);
-            _fd = io_uring_setup(entries, ref p);
-            if (_fd >= 0)
-            {
-                _setupFlags = flags;
-                break;
-            }
-
-            errno = Marshal.GetLastPInvokeError();
-            if (errno != EINVAL)
-                break; // EINVAL: a flag this kernel does not know, try the next set
-        }
-
+        io_uring_params p = new() { flags = Setup | IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP, cq_entries = Math.Max(entries * 2, streams ? StreamCompletions : 0) };
+        _fd = io_uring_setup(entries, ref p);
         if (_fd < 0)
         {
+            int errno = Marshal.GetLastPInvokeError();
             FreeSlab();
             throw new UringUnavailableException(SetupFailure(errno));
         }
@@ -104,15 +86,10 @@ internal sealed partial class UringEngine : RingEngine
             throw new ArgumentOutOfRangeException(nameof(submissionQueueSize), submissionQueueSize, $"The kernel's submission queues hold at most {p.sq_entries} entries.");
         }
 
-        _taskrunFlag = (_setupFlags & IORING_SETUP_TASKRUN_FLAG) != 0;
         _registerBuffers = options.RegisteredBuffers;
         try
         {
-            if ((p.features & IORING_FEAT_SINGLE_MMAP) == 0)
-                throw new UringUnavailableException("the kernel is too old (IORING_FEAT_SINGLE_MMAP: Linux 5.4).");
-
-            bool noSqArray = (_setupFlags & IORING_SETUP_NO_SQARRAY) != 0;
-            uint sqRing = noSqArray ? p.sq_off.flags + 4 : p.sq_off.array + p.sq_entries * 4u;
+            uint sqRing = p.sq_off.flags + 4;
             _sqEntries = p.sq_entries;
             unsafe
             {
@@ -126,13 +103,6 @@ internal sealed partial class UringEngine : RingEngine
                 _sqTail = (uint*)(rings + p.sq_off.tail);
                 _sqFlags = (uint*)(rings + p.sq_off.flags);
                 _sqMask = *(uint*)(rings + p.sq_off.ring_mask);
-                if (!noSqArray)
-                {
-                    uint* array = (uint*)(rings + p.sq_off.array);
-                    for (uint i = 0; i < p.sq_entries; i++)
-                        array[i] = i; // SQE i sits in slot i, once and for all
-                }
-
                 _sqLocalTail = *_sqTail;
                 _cqHead = (uint*)(rings + p.cq_off.head);
                 _cqTail = (uint*)(rings + p.cq_off.tail);
@@ -187,6 +157,9 @@ internal sealed partial class UringEngine : RingEngine
     /// <summary>Asks the kernel: null when the calling thread may create a ring and use it.</summary>
     internal static string? Probe(out bool transient)
     {
+        transient = false;
+        if (TooOld(Environment.OSVersion.Version) is { } old)
+            return old;
         io_uring_params p = default;
         int fd = io_uring_setup(1, ref p);
         if (fd < 0)
@@ -202,13 +175,21 @@ internal sealed partial class UringEngine : RingEngine
         }
 
         close(fd);
-        transient = false;
         // The two other calls, on no ring: EBADF when they are allowed. A profile that lets only the first one through (three
         // names to add by hand) built rings that failed on their thread, which ended the process.
         return Forbidden(-io_uring_enter(-1, 0, 0, 0, 0, 0)) || (io_uring_register(-1, 0, Span<int>.Empty) < 0 && Forbidden(Marshal.GetLastPInvokeError()))
             ? "a seccomp profile allows io_uring_setup but not io_uring_enter and io_uring_register: allow the three"
             : null;
     }
+
+    /// <summary>
+    /// The first kernel that the rings run on: one that is maintained for years. It is told by its number, and not by what it can do: a system may bring a part of what is new to an older one, and nobody has
+    /// tested that mix.
+    /// </summary>
+    private static readonly Version s_first = new(6, 18);
+
+    /// <summary>Why the rings do not run on a kernel of that version, or null.</summary>
+    internal static string? TooOld(Version kernel) => kernel >= s_first ? null : $"the kernel is Linux {kernel.Major}.{kernel.Minor}, and the rings need {s_first} or later";
 
     private static bool Forbidden(int errno) => errno is EPERM or EACCES or ENOSYS;
 
@@ -231,10 +212,7 @@ internal sealed partial class UringEngine : RingEngine
         }
     }
 
-    // Linux 6.1 is the floor: SINGLE_ISSUER (6.0) and DEFER_TASKRUN (6.1) are required, NO_SQARRAY (6.6) is used when
-    // the kernel has it. An older kernel refuses them with EINVAL and the pool falls back to blocking calls on worker threads.
-    private const uint Deferred = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED;
-    private static readonly uint[] SetupCandidates = [Deferred | IORING_SETUP_NO_SQARRAY, Deferred];
+    private const uint Setup = IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_R_DISABLED | IORING_SETUP_NO_SQARRAY;
 
     /// <summary>Why io_uring_setup failed, in terms an operator can act on.</summary>
     private static string SetupFailure(int errno) => errno switch
@@ -243,7 +221,7 @@ internal sealed partial class UringEngine : RingEngine
                   "raise it (systemd LimitMEMLOCK=, docker --ulimit memlock=, ulimit -l) or grant CAP_IPC_LOCK.",
         EPERM or EACCES => $"io_uring is disabled for this process ({DisabledBy()}).",
         ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor).",
-        EINVAL => "the kernel is too old for the setup Evariops.IO.Rings needs (Linux 6.1 or later; 6.18 recommended).",
+        EINVAL => "the kernel refuses the setup that Evariops.IO.Rings needs, which Linux has since 6.18.",
         EMFILE => "too many open files (RLIMIT_NOFILE).",
         _ => $"io_uring_setup failed: {ErrorMessage(errno)}.",
     };
@@ -264,8 +242,7 @@ internal sealed partial class UringEngine : RingEngine
     }
 
     public override string Description =>
-        "io_uring (SINGLE_ISSUER | DEFER_TASKRUN"
-        + ((_setupFlags & IORING_SETUP_NO_SQARRAY) != 0 ? ", NO_SQARRAY" : "")
+        "io_uring (SINGLE_ISSUER | DEFER_TASKRUN, NO_SQARRAY"
         + (_ringRegistered ? ", registered ring" : "")
         + (_buffersPerChunk > 0 || _slabPending ? ", registered buffers" : "") // pending: at the first buffer lent
         + (_multishotWake ? "" : ", eventfd read") + ")";
@@ -275,13 +252,9 @@ internal sealed partial class UringEngine : RingEngine
 
     public override void Attach()
     {
-        if ((_setupFlags & IORING_SETUP_R_DISABLED) != 0)
-        {
-            // SINGLE_ISSUER: the thread that enables the ring becomes its only submitter
-            if (io_uring_register(_fd, IORING_REGISTER_ENABLE_RINGS, Span<byte>.Empty) < 0)
-                throw new IoRingException(StatusFromErrno(Marshal.GetLastPInvokeError()), -1);
-        }
-
+        // SINGLE_ISSUER: the thread that enables the ring becomes its only submitter
+        if (io_uring_register(_fd, IORING_REGISTER_ENABLE_RINGS, Span<byte>.Empty) < 0)
+            throw new IoRingException(StatusFromErrno(Marshal.GetLastPInvokeError()), -1);
         _attached = true;
 
         // The ring's descriptor registered with this thread: io_uring_enter skips looking it up (fget/fput) each time.
@@ -325,7 +298,7 @@ internal sealed partial class UringEngine : RingEngine
         int[] empty = new int[FileSlots];
         Array.Fill(empty, -1);
         if (io_uring_register(_fd, IORING_REGISTER_FILES, empty.AsSpan()) != 0)
-            return; // a kernel without sparse tables: descriptors, as before
+            return; // no memory left for it: descriptors, as before
         int[] free = new int[FileSlots];
         for (int i = 0; i < FileSlots; i++)
             free[i] = FileSlots - 1 - i; // the lowest place on top
@@ -408,7 +381,7 @@ internal sealed partial class UringEngine : RingEngine
         // application that never leases (it reads into its own memory) pins no slab, and keeps its locked memory for its
         // own blocks, whose places come after the slab's
         if (io_uring_register(_fd, IORING_REGISTER_BUFFERS, new IoVec[chunks + CallerSlots].AsSpan()) != 0)
-            return; // no registered buffers at all (a kernel without empty entries, or locked memory exhausted)
+            return; // no registered buffers at all (locked memory exhausted)
         _slabTable = regions;
         _slabPerChunk = perChunk;
         _slabPending = chunks > 0;
@@ -664,7 +637,7 @@ internal sealed partial class UringEngine : RingEngine
         if (_unsubmitted == 0)
             return;
         // GETEVENTS with no minimum also posts the completions that wait for this thread (COOP/DEFER_TASKRUN)
-        Submitted(Enter((uint)_unsubmitted, 0, _taskrunFlag ? IORING_ENTER_GETEVENTS : 0));
+        Submitted(Enter((uint)_unsubmitted, 0, IORING_ENTER_GETEVENTS));
     }
 
     /// <summary>Submits and waits a second at most for one completion (closing the ring).</summary>
@@ -696,7 +669,7 @@ internal sealed partial class UringEngine : RingEngine
         uint tail = Volatile.Read(ref *_cqTail);
         if (head == tail)
         {
-            if (!_taskrunFlag || (Volatile.Read(ref *_sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0)
+            if ((Volatile.Read(ref *_sqFlags) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW)) == 0) // the kernel tells when completions wait for a system call
                 return 0;
             // A code ring also submits there a batch that pays for its call, once the device holds no more of its
             // operations than wait to be submitted. With sockets, always: what they send has a peer that waits for it
@@ -760,7 +733,7 @@ internal sealed partial class UringEngine : RingEngine
     }
 
     public override unsafe bool HasCompletions =>
-        *_cqHead != Volatile.Read(ref *_cqTail) || (_taskrunFlag && (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0);
+        *_cqHead != Volatile.Read(ref *_cqTail) || (Volatile.Read(ref *_sqFlags) & IORING_SQ_TASKRUN) != 0;
 
     protected override void SendWake() => SignalEventFd(_eventFd);
 

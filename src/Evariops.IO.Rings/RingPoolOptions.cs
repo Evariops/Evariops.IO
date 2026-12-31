@@ -134,7 +134,7 @@ public sealed record RingPoolOptions
     internal ThreadPriority Priority { get; init; } = ThreadPriority.AboveNormal;
 
     /// <summary>
-    /// Linux 6.12 and later: the scheduler slice a ring thread asks for (zero: the system's, 2.8 ms here). No privilege is
+    /// Linux: the scheduler slice a ring thread asks for (zero: the system's, 2.8 ms here). No privilege is
     /// needed, unlike a higher priority (nice below 0, refused to an ordinary user): a thread with a shorter slice than the
     /// running one preempts it when it wakes, and a ring wakes at each completion. Bare metal, ordinary user: 64 callers next
     /// to a busy thread pool 754K → 1.03M reads/s at 30 instead of 42 µs of CPU per read; 256 flows next to two busy loops per

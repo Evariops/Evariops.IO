@@ -731,6 +731,8 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             long asked = block.End - block.Start;
             if (block.Lent is { IsBack: true })
                 return ECANCELED; // taken back: what follows it would come in its place
+            if (RaceWindow.CallError() is > 0 and var refused)
+                return refused;
             if (block.IsFile)
             {
                 sent = SendFile(block, asked);

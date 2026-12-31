@@ -78,6 +78,9 @@ public sealed class TransportTests
     }
 
     [Fact]
+    public void No_connection_has_a_timer() => Assert.Empty(NoLocks.TimersIn(typeof(RingTransport).Assembly));
+
+    [Fact]
     public void No_field_is_read_while_half_of_it_is_written()
     {
         const string Wait = "whoever waits, before it says so by an exchange; then whoever ends that wait", Setting = "the application, before it listens";

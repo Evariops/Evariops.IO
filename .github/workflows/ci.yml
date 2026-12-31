@@ -88,6 +88,32 @@ jobs:
       - *dotnet
       - run: tools/ci/alpine.sh
 
+  kernels:
+    name: Linux ${{ matrix.kernel }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ["6.18", "7.3"] # the first that the rings run on, and the last stable one: the other jobs have that of Ubuntu, in between
+    steps:
+      - *checkout
+      - *dotnet
+      - run: sudo apt-get update --quiet=2 && sudo apt-get install --yes --quiet=2 --no-install-recommends binutils qemu-system-x86 qemu-utils zstd
+      - run: sudo chmod 666 /dev/kvm
+      - run: tools/ci/kernel.sh "$KERNEL"
+        env:
+          KERNEL: ${{ matrix.kernel }}
+
+  load:
+    name: Load
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *dotnet
+      - run: tools/ci/load.sh
+
   windows:
     name: windows-2025${{ matrix.runtime-async && ', runtime async' || '' }}
     runs-on: windows-2025 # the first with version 4 of the I/O ring
@@ -109,7 +135,7 @@ jobs:
   ci: # the one check that main requires, and what a release waits for: a new job goes into its needs
     name: CI
     if: always()
-    needs: [hooks, package, linux, container, alpine, windows]
+    needs: [hooks, package, linux, container, alpine, kernels, load, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

@@ -73,8 +73,7 @@ when it has bytes to put there, among those the ring lends to all its connection
   of the transport's.
 - **Kestrel reads where the kernel wrote.** Nothing is copied, except the start of a request that waits for its end: it
   moves to memory of the connection's own, so that a slow client keeps no shared buffer.
-- **From Linux 6.12 a 64 KiB buffer is filled by one receive after the other**: small requests lie side by side in a few
-  buffers, which stay in the processor's cache. Before, each receive takes a 16 KiB buffer.
+- **A buffer of 64 KiB is filled by one receive after the other**: small requests lie side by side in a few buffers, which stay in the processor's cache.
 - **How many buffers a ring lends follows the need**, from 2 (128 KiB) to 256 (16 MiB): it doubles when the kernel ran
   out. When every one is being read, a connection receives into a block of its own rather than wait: once it has bytes to receive,
   and one receive behind the other in the same block for as long as its reader does not follow.
@@ -261,7 +260,7 @@ that lives on the ring of the request: its bytes arrive where the request goes o
   (`ConfigureAwait(false)`) uses it too, even on its own ring: it could block there without the ring being told, on an answer that this
   ring would have to receive, and wait for good.
 - **A call that is given up closes its connection from another thread**, under the read or the write at work: that one ends its side
-  as it leaves, and fails. What was written before an orderly close is still sent, for 5 seconds at most.
+  as it leaves, and fails. What was written before an orderly close is still sent, for as long as the server goes on taking it: one that takes nothing for 5 seconds is cut.
 - **An answer that nobody disposes** has its connection closed once the garbage collector finds it, as with a socket.
 - **`HttpClient.Send`**, without await, keeps .NET's sockets, whose thread waits in the kernel.
 

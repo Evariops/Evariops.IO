@@ -11,7 +11,7 @@ dotnet add package Evariops.IO.Rings
 dotnet add package Evariops.IO.Rings.Kestrel
 ```
 
-**It needs** Linux 6.1 or later (glibc or musl, x64 or arm64), or Windows 11 24H2 or Windows Server 2025. Where io_uring is refused, as in a container by default, the
+**It needs** Linux 6.18 or later (glibc or musl, x64 or arm64), or Windows 11 24H2 or Windows Server 2025. Where io_uring is refused, as in a container by default, the
 files are read by worker threads and Kestrel keeps its own sockets: the same program runs, and says why.
 
 **This is a preview.** The API may change before 1.0: a change that breaks is told in the notes, and moves the minor version. Windows runs the test suite, and its performance is not

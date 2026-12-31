@@ -113,4 +113,4 @@ port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => 
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 
-Requirements: Linux 6.1 or later (glibc or musl), .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.
+Requirements: Linux 6.18 or later (glibc or musl), .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.

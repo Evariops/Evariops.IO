@@ -336,7 +336,7 @@ internal sealed partial class RingThread
             Marshal.SetLastPInvokeError(0);
             int current = Linux.getpriority(Linux.PRIO_PROCESS, (uint)_tid);
             if (current != -1 || Marshal.GetLastPInvokeError() == 0)
-                Linux.SetFairSlice(_tid, _sliceNanoseconds, current); // its nice value kept; ignored before Linux 6.12
+                Linux.SetFairSlice(_tid, _sliceNanoseconds, current); // its nice value kept
         }
     }
 

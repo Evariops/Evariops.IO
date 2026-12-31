@@ -30,6 +30,9 @@ internal sealed class RingLoads(RingPool pool, Action<string>? carriesNone = nul
 
     public RingPool Pool => pool;
 
+    /// <summary>The connections of each ring, then those of all of them (tests).</summary>
+    internal int[] Carried => [.. Enumerable.Range(0, pool.CodeRingCount).Select(i => Volatile.Read(ref _counts[i * Spacing])), Volatile.Read(ref _total.Value)];
+
     /// <summary>
     /// The ring of a new connection, which counts there from now on. <paramref name="accepting"/>: whose thread this is.
     /// <paramref name="listening"/>, which carries the socket that listens, takes it when another ring cannot be made: the pool is being

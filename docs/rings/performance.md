@@ -117,7 +117,7 @@ locked-memory limit of common distributions (8 MiB) and with the test bed's (4 G
 Within the noise wherever the rings are not short of processors. Next to a busy thread pool an unprivileged process
 loses 12 to 34 %: its ring threads cannot be given a higher priority than the pool's (`CAP_SYS_NICE`). At 8 MiB some
 rings of that case could not register their buffers, which the 4 GiB column rules out as the cause. On the device
-without latency, 5 to 10 %. On Linux 6.12 and later, since `14900d8`, ring threads ask the scheduler for slices of
+without latency, 5 to 10 %. On Linux, since `14900d8`, ring threads ask the scheduler for slices of
 200 µs instead, which needs no privilege: on bare metal as an ordinary user, this case went from 754K to 1.03M reads/s
 at 30 instead of 42 µs of CPU per read (.NET: 0.89M to 0.93M; `ResumeMode.ThreadPool` 71K to 241K).
 

@@ -53,6 +53,24 @@ public sealed class EngineTests : IAsyncLifetime
         return path;
     }
 
+    // ---- Which kernels --------------------------------------------------------------------------
+
+    /// <summary>By its number: an older one that was given a part of what is new was tested by nobody. The rings then run on worker threads, and say why.</summary>
+    [Theory]
+    [InlineData("5.14.0", false)]  // RHEL 9
+    [InlineData("6.12.124", false)]
+    [InlineData("6.17.9", false)]
+    [InlineData("6.18.0", true)]
+    [InlineData("6.18.71", true)]
+    [InlineData("7.0.0", true)]
+    public void The_rings_run_on_Linux_6_18_or_later(string kernel, bool runs)
+    {
+        string? why = UringEngine.TooOld(Version.Parse(kernel));
+        Assert.Equal(runs, why is null);
+        if (!runs)
+            Assert.Equal($"the kernel is Linux {string.Join('.', kernel.Split('.')[..2])}, and the rings need 6.18 or later", why);
+    }
+
     // ---- Flows of one operation from the thread pool do not pile operations up ------------------
 
     [Fact]
