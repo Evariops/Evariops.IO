@@ -27,25 +27,40 @@ internal sealed class RingRequests : IStartupFilter
             : HttpProtocol.IsHttp2(context.Request.Protocol) || HttpProtocol.IsHttp3(context.Request.Protocol) ? application(context)
             : ServeElsewhere(application, context);
 
-    /// <summary>The context of the connection that a request of HTTP/1 came by; null when it does not serve on a ring.</summary>
+    /// <summary>The connection that a request of HTTP/1 came by; null on Kestrel's own sockets.</summary>
     [SupportedOSPlatform("linux")]
-    private static RingRequestContext? Find(HttpContext context)
+    private static RingConnection? Find(HttpContext context) => (context.Features.Get<IRingConnectionFeature>() as KestrelConnection)?.Connection;
+
+    /// <summary>The context of its requests; null when it does not serve on a ring.</summary>
+    [SupportedOSPlatform("linux")]
+    private static RingRequestContext? RequestsOf(RingConnection? connection, HttpContext context)
     {
-        if (context.Features.Get<IRingConnectionFeature>() is not KestrelConnection { Connection: { ServesOnRing: true } connection })
+        if (connection is not { ServesOnRing: true })
             return null;
         connection.Requests.Server = context.Features;
         return connection.Requests;
     }
 
+    // ---- The turn of a connection on the thread pool ----------------------------------------------------
+    // Where processors are few, a peer sends its next request before the thread that answered has gone back to the pool: the ring received it, the server finds it there, and goes on. Requests that
+    // block followed each other so on the only thread of a small container, and the other connections waited until the pool made another (0.6 s; 0.1 s with Kestrel's sockets, which receive on
+    // the pool itself). A connection that had its turn queues behind the others before its next request
+
+    /// <summary>In milliseconds, by the system's coarse clock. Most requests take a hundredth of it: they never queue again.</summary>
+    private const int Turn = 10;
+
     [SupportedOSPlatform("linux")]
     private static Task ServeElsewhere(RequestDelegate application, HttpContext context)
     {
-        RingRequestContext? requests = Find(context);
+        if (Find(context) is not { } connection)
+            return application(context);
+        RingRequestContext? requests = RequestsOf(connection, context);
         requests?.Begin();
         Task? request = null;
         try
         {
-            request = PoolTurn.IsOver(context.Features) ? ServeAfterOthers(application, context) : application(context);
+            long since = connection.ThreadSince();
+            request = Environment.TickCount64 - since > Turn ? ServeAfterOthers(connection, application, context) : ServeInTurn(since, connection, application, context);
         }
         finally
         {
@@ -55,11 +70,28 @@ internal sealed class RingRequests : IStartupFilter
         return request;
     }
 
+    /// <summary>On this thread, which the connection has had from <paramref name="since"/> on.</summary>
     [SupportedOSPlatform("linux")]
-    private static async Task ServeAfterOthers(RequestDelegate application, HttpContext context)
+    private static Task ServeInTurn(long since, RingConnection connection, RequestDelegate application, HttpContext context)
     {
-        await PoolTurn.Queue();
-        await application(context);
+        Task? request = null;
+        try
+        {
+            return request = application(context);
+        }
+        finally
+        {
+            if (request is null or { IsCompleted: true }) // otherwise it left this thread, and may go on on another already
+                connection.KeptThread(since);
+        }
+    }
+
+    /// <summary>It goes on once the pool has taken what was queued before.</summary>
+    [SupportedOSPlatform("linux")]
+    private static async Task ServeAfterOthers(RingConnection connection, RequestDelegate application, HttpContext context)
+    {
+        await Task.Yield(); // at the end of the pool's queue: there is no context here
+        await ServeInTurn(Environment.TickCount64, connection, application, context);
     }
 
     [SupportedOSPlatform("linux")]
@@ -68,7 +100,7 @@ internal sealed class RingRequests : IStartupFilter
         SynchronizationContext? outer = SynchronizationContext.Current;
         // The features of HTTP/1 are what serves the connection: its requests all have the same
         // That of its connection, which may live on another ring: this one then serves it as a guest, with a context of its own
-        RingRequestContext requests = ring.Serving is { } serving && serving.Server == context.Features ? serving : Find(context) ?? ring.RequestContext;
+        RingRequestContext requests = ring.Serving is { } serving && serving.Server == context.Features ? serving : RequestsOf(Find(context), context) ?? ring.RequestContext;
         SynchronizationContext.SetSynchronizationContext(ring.ContextFor(requests));
         Task? request = null;
         requests.Begin();

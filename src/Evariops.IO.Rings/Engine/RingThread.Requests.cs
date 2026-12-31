@@ -89,14 +89,7 @@ internal sealed partial class RingThread
     // 685 bytes per message and not 117, and 25 % fewer messages).
     private const int MostFollowing = 8;
 
-    private static void RunOnPool(DueCode due) => ThreadPool.UnsafeQueueUserWorkItem(
-        static d =>
-        {
-            PoolTurn.Begin();
-            d.Run();
-            PoolTurn.End();
-        },
-        due, preferLocal: false);
+    private static void RunOnPool(DueCode due) => ThreadPool.UnsafeQueueUserWorkItem(static d => d.Run(), due, preferLocal: false);
 
     /// <summary>
     /// Runs what was due so far, each piece with what follows from it (<see cref="MostFollowing"/>); false when nothing was. What

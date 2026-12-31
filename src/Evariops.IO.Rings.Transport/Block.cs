@@ -220,6 +220,7 @@ internal static class BlockStock
 
     private const int Apart = 128 / 8; // references between two processors' places: they share no line, nor a pair that the processor fetches together
 
+    /// <summary>A ring's own: a ring is a thread, and they go with it. Not a field of the ring, whose library knows no <see cref="Block"/>: it would have no type there.</summary>
     [ThreadStatic]
     private static Kept? t_ofRing;
 

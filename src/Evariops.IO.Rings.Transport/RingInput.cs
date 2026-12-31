@@ -67,6 +67,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     private Wait? _wait;                // the mark of a read whose token can be cancelled
     private Wait? _spareWait;           // the last one, when its token can cancel it no more
     private short _version;
+    private bool _waited;               // the reader left its thread, unless what it asked for came at once
 
     /// <summary>The bytes received so far (any thread).</summary>
     public long Received => Volatile.Read(ref _received);
@@ -269,6 +270,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         if (_tail is { Borrows: true })
             KeepOwnCopy();
         _awaiter.Set(continuation, state, flags);
+        _waited = true;
         _waiter = connection.Waiter;
         Wait wait = s_waiting;
         if (_token.CanBeCanceled)
@@ -296,6 +298,9 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         if (token != _version)
             ThrowMisuse();
         _version++;
+        if (_waited)
+            connection.TookThread();
+        _waited = false;
         if (_token.CanBeCanceled)
             EndToken();
         return Result();

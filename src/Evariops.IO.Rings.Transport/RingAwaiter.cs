@@ -36,7 +36,7 @@ internal struct RingAwaiter
         ring.RunSoon(continuation, state, requests, request);
     }
 
-    /// <summary>A thread of the pool: it goes on here, in the context it flows if it flows one, and the turn of its connection begins.</summary>
+    /// <summary>A thread of the pool: it goes on here, in the context it flows if it flows one.</summary>
     public void RunOnPool()
     {
         Action<object?> continuation = _continuation!;
@@ -45,7 +45,6 @@ internal struct RingAwaiter
         _continuation = null;
         _state = null;
         _context = null;
-        PoolTurn.Begin();
         if (context is null)
             continuation(state);
         else
@@ -54,6 +53,5 @@ internal struct RingAwaiter
                 var (continuation, state) = ((Action<object?>, object?))s!;
                 continuation(state);
             }, (continuation, state));
-        PoolTurn.End();
     }
 }

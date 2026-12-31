@@ -159,6 +159,7 @@ pool for up to half a second: 14 to 18 % of the time under a load that allocates
 near client is there before the thread has gone back, and is served next. Requests that block followed each other so on
 the only thread of a small container. A connection that has kept its thread for 10 ms queues behind the others before its next
 request: with one connection whose requests sleep for 100 ms, on one processor, the others wait for 100 ms at most and not 600.
+The time that a request awaits does not count, nor what it does after it awaited something other than its client.
 
 **A ring that code holds keeps no new connection waiting.** Another ring accepts in its place, and new connections go to the
 rings that are free: after 25 to 35 ms while another ring works, within a second when all of them sleep. Those that already live on the held ring wait for the end of that code: a connection [moves](#where-a-connection-lives) between two pieces of code only.

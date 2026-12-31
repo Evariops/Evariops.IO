@@ -122,9 +122,6 @@ internal sealed partial class ThreadEngine
         private static readonly int MaxThreads = Math.Clamp(Environment.ProcessorCount * 8, 32, 512);
         private static long s_idleTicks = 20 * Stopwatch.Frequency;
 
-        [ThreadStatic]
-        private static int t_cursor;
-
         public static void Register(Submissions queue)
         {
             for (int i = 0; i < MaxQueues; i++)
@@ -149,16 +146,16 @@ internal sealed partial class ThreadEngine
 
         public static void Unregister(Submissions queue) => Volatile.Write(ref s_queues[queue.Slot], null);
 
-        private static Work? TakeAny()
+        private static Work? TakeAny(ref int cursor)
         {
             int count = Volatile.Read(ref s_queueCount);
-            int start = t_cursor;
+            int start = cursor;
             for (int k = 0; k < count; k++)
             {
                 int i = (int)((uint)(start + k) % (uint)count);
                 if (Volatile.Read(ref s_queues[i])?.TryTake() is { } work)
                 {
-                    t_cursor = i + 1; // the next search starts after this queue: every ring gets its turn
+                    cursor = i + 1; // the next search starts after this queue: every ring gets its turn
                     return work;
                 }
             }
@@ -250,9 +247,10 @@ internal sealed partial class ThreadEngine
         private static void RunHere()
         {
             Interlocked.Add(ref State, OneFree); // counted as a worker for as long as it claims as one
+            int cursor = 0;
             while (true)
             {
-                while (TryRunOne())
+                while (TryRunOne(ref cursor))
                 {
                 }
 
@@ -265,8 +263,8 @@ internal sealed partial class ThreadEngine
             }
         }
 
-        /// <summary>Claims an item, if there is one, and runs it.</summary>
-        private static bool TryRunOne()
+        /// <summary>Claims an item, if there is one, and runs it. <paramref name="cursor"/>: the queue to look at first, which this thread keeps from one to the next.</summary>
+        private static bool TryRunOne(ref int cursor)
         {
             while (true)
             {
@@ -280,7 +278,7 @@ internal sealed partial class ThreadEngine
                 // Claimed: the count goes up once an item is published, and every taker holds a claim, so one is
                 // there for us. Should the search still miss it, give the claim back and start over.
                 RaceWindow.At(RaceWindow.WorkerTaking);
-                if (TakeAny() is not { } work)
+                if (TakeAny(ref cursor) is not { } work)
                 {
                     Interlocked.Add(ref State, 1 + OneFree);
                     continue;
@@ -308,10 +306,11 @@ internal sealed partial class ThreadEngine
 
         private static void Loop()
         {
+            int cursor = 0;
             long idleSince = 0; // since when it found nothing to claim (0: it just ran something)
             while (true)
             {
-                if (TryRunOne())
+                if (TryRunOne(ref cursor))
                 {
                     idleSince = 0;
                     continue;

@@ -118,7 +118,67 @@ public sealed class RingMethodBuilderTests
     }
 
     [Fact]
-    public Task A_thread_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight() => Task.Run(TakesBack);
+    public async Task A_ring_takes_back_the_boxes_it_gave_back_even_with_many_flows_in_flight()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await pool.Run(static () =>
+        {
+            TakesBack(50);
+            return ValueTask.CompletedTask;
+        });
+    }
+
+    /// <summary>Another thread keeps a few: enough for what it has in flight, most often.</summary>
+    [Fact]
+    public Task A_thread_that_is_no_ring_takes_back_a_few() => Task.Run(static () => TakesBack(8));
+
+    private static async RingTask<int> ReadElsewhere(Gate gate) => await gate.Wait().ConfigureAwait(false); // of this test alone: the boxes are kept by method
+
+    /// <summary>
+    /// A box goes to the thread that reads the result, and there may be hundreds of those: with as many boxes as a ring keeps, each held 256 of each method that it had read results of.
+    /// </summary>
+    [Fact]
+    public void Threads_that_are_no_rings_keep_a_few_boxes_each()
+    {
+        const int Threads = 20, Results = 256;
+        using var over = new ManualResetEventSlim();
+        using var read = new CountdownEvent(Threads);
+        var boxes = new System.Collections.Concurrent.ConcurrentBag<WeakReference>();
+        Thread[] threads = [.. Enumerable.Range(0, Threads).Select(_ => new Thread(() =>
+        {
+            Read(boxes);
+            read.Signal();
+            over.Wait(); // it lives on, as a worker of the thread pool does
+        }))];
+        Array.ForEach(threads, static t => t.Start());
+        Assert.True(read.Wait(Eventually.Guard));
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+        int kept = boxes.Count(static b => b.IsAlive);
+        over.Set();
+        Array.ForEach(threads, static t => t.Join());
+        Assert.Equal(Threads * Results, boxes.Count);
+        Assert.InRange(kept, 1, Threads * 8);
+
+        [MethodImpl(MethodImplOptions.NoInlining)] // nothing of it is on the stack once it returned
+        static void Read(System.Collections.Concurrent.ConcurrentBag<WeakReference> boxes)
+        {
+            FieldInfo box = typeof(ValueTask<int>).GetField("_obj", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Gate[] gates = [.. Enumerable.Range(0, Results).Select(static _ => new Gate())];
+            RingTask<int>[] flows = [.. gates.Select(ReadElsewhere)];
+            for (int i = 0; i < Results; i++)
+            {
+                boxes.Add(new WeakReference(box.GetValue(flows[i].AsValueTask())));
+                gates[i].Open(i);
+            }
+
+            for (int i = 0; i < Results; i++)
+#pragma warning disable EVA1001 // completed: read once, as an await would
+                Assert.Equal(i, flows[i].GetAwaiter().GetResult());
+#pragma warning restore EVA1001
+        }
+    }
 
     // What each round allocates is in each of the five measures. A few KB that came once (3,000 bytes, on a thread of the pool)
     // are in one
@@ -138,11 +198,11 @@ public sealed class RingMethodBuilderTests
         return least;
     }
 
-    private static void TakesBack()
+    private static void TakesBack(int many)
     {
-        // Fifty flows of one method in flight on this thread, then their results read: their boxes kept by the thread, and
-        // the next fifty allocate none (the runtime's pooled builder keeps one a thread and one a core)
-        var gates = Enumerable.Range(0, 50).Select(_ => new Gate()).ToArray();
+        // That many flows of one method in flight on this thread, then their results read: their boxes kept by the thread, and
+        // the next ones allocate none (the runtime's pooled builder keeps one a thread and one a core)
+        var gates = Enumerable.Range(0, many).Select(_ => new Gate()).ToArray();
         var flows = new RingTask<int>[gates.Length];
         void Round()
         {
@@ -161,7 +221,7 @@ public sealed class RingMethodBuilderTests
         }
 
         long allocated = LeastAllocatedByTwenty(Round);
-        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 suspensions whose boxes the thread had kept");
+        Assert.True(allocated < 1024, $"{allocated} bytes allocated by {20 * many} suspensions whose boxes the thread had kept");
     }
 
     // ---- Callers that live on a ring ---------------------------------------------------------------------
@@ -293,9 +353,19 @@ public sealed class RingMethodBuilderTests
     }
 
     [Fact]
-    public Task A_detached_flow_gives_its_box_back_when_it_ends() => Task.Run(() =>
+    public async Task A_detached_flow_gives_its_box_back_when_it_ends()
     {
-        // Nobody awaits a RingFlow: its box goes back as it ends, and the next flows of the thread allocate none
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await pool.Run(static () =>
+        {
+            Detaches();
+            return ValueTask.CompletedTask;
+        });
+    }
+
+    private static void Detaches()
+    {
+        // Nobody awaits a RingFlow: its box goes back as it ends, and the next flows of the ring allocate none
         var gates = Enumerable.Range(0, 50).Select(_ => new Gate()).ToArray();
         void Round()
         {
@@ -309,8 +379,8 @@ public sealed class RingMethodBuilderTests
         long allocated = LeastAllocatedByTwenty(Round);
         if (s_flowSum != 102 * 50)
             throw new InvalidOperationException($"{s_flowSum} flows ended");
-        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 detached flows whose boxes the thread had kept");
-    });
+        Assert.True(allocated < 1024, $"{allocated} bytes allocated by 1,000 detached flows whose boxes the ring had kept");
+    }
 
     private static async RingTask CancelledAtOnce(CancellationToken token)
     {

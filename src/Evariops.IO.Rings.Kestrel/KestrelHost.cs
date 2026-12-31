@@ -22,6 +22,9 @@ internal sealed partial class KestrelListenerHost(MemoryPool<byte> memory, ILogg
 {
     public MemoryPool<byte> Memory => memory;
 
+    /// <summary>Its connections take turns on the thread pool (<see cref="RingRequests"/>).</summary>
+    public override bool CountsThreadTime => true;
+
     public override void CallbackFailed(Exception failure) => ClosedCallbackFailed(log, failure);
 
     public override void Refused(EndPoint endPoint, string reason, double milliseconds) => Refused(log, endPoint, reason, milliseconds);

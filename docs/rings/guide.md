@@ -328,7 +328,7 @@ then wakes for nothing); one of a ring that stops never runs.
 The async methods that ring code calls return a `RingTask` (or `RingTask<T>`) when their caller awaits them, and a
 `RingFlow` when it starts them and leaves them: `async RingTask<int> ReadRecordAsync(...)`. Their builder takes each
 method's box from its thread's own stock and gives it back when the result is read, so a ring that carries dozens of
-flows of one method allocates none, and it completes the caller in line, on the ring. That holds under runtime async
+flows of one method allocates none, and it completes the caller in line, on the ring. A thread that is no ring keeps only a few. That holds under runtime async
 too, which leaves a method that returns a `Task` or a `ValueTask` to the runtime whatever builder it names. Await a
 `RingTask` once, as a `ValueTask`; `AsValueTask()` gives one to code that needs it, and blocking on it is reported as
 on an operation of the library (`EVA1001`). A `RingFlow` method handles its own failures: one that escapes ends the

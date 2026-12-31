@@ -10,6 +10,9 @@ internal class ConnectionHost(Action<Exception>? failed) : IDisposable
     /// <summary>Whether a peer that resets its connection is read as one that closes it, unless the connection says otherwise (<see cref="RingConnection.EndsOnReset"/>).</summary>
     public virtual bool EndsOnReset => true;
 
+    /// <summary>Whether it asks its connections how long they have kept their thread (<see cref="RingConnection.ThreadSince"/>).</summary>
+    public virtual bool CountsThreadTime => false;
+
     /// <summary>A callback of the application on the end of a connection threw. The connection ends all the same.</summary>
     public virtual void CallbackFailed(Exception failure) => Tell(failure);
 
