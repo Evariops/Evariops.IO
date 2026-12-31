@@ -19,6 +19,13 @@ using Microsoft.AspNetCore.SignalR;
 // rings whose thread pool does not spin as it waits (the environment compare.py sets); rings-max, rings that look for work
 // before they sleep (RingPoolOptions.MaxPerformance); ring-calls, Kestrel's sockets, and the
 // rings for the calls to another server only.
+// `soak` measures nothing: it checks every byte of what clients of all kinds get (Soak.cs).
+if (args is ["soak", ..])
+{
+    using X509Certificate2 its = Certificate();
+    return await Soak.RunAsync(args[1..], its);
+}
+
 string transport = args[0];
 int port = int.Parse(args[1], CultureInfo.InvariantCulture);
 
@@ -256,8 +263,8 @@ async Task Converse(HttpContext context)
 
 static X509Certificate2 Certificate()
 {
-    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-    var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256);
+    using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+    var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA384);
     using X509Certificate2 made = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(30));
     return X509CertificateLoader.LoadPkcs12(made.Export(X509ContentType.Pfx), null);
 }

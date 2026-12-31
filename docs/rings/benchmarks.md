@@ -135,6 +135,11 @@ to find a culprit (it found the cancellation of one ring's operation aborting an
 `bench/Evariops.IO.Rings.Kestrel.Bench/compare.py` runs the same server on Kestrel's sockets and on the rings, and measures
 them in turn: [kestrel.md](kestrel.md#comparing-it-with-kestrels-sockets).
 
+`Evariops.IO.Rings.Kestrel.Bench soak [--seconds 60] [--seed N] [--on rings|rings-pool|sockets] [--dir D]` measures nothing: it has clients of all kinds at once, over HTTP/1.1, HTTP/2 and TLS, and
+checks every byte of what they get. Some give up, reset, or close halfway; the files leave the system's cache now and then; the server's code yields, blocks or sleeps. It fails, with the seed to
+replay, on a wrong byte, a request that fails or lasts more than a minute, a server that does not stop, or descriptors that stay open. `tools/ci/load.sh` runs it as it is, with the requests on the
+thread pool, and over a network that loses, delays and reorders packets.
+
 ## Pitfalls
 
 - **Run alone.** Another process using CPU skews everything.
