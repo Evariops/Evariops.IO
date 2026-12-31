@@ -99,12 +99,13 @@ public sealed class LendingTests : IDisposable
             long[] offsets = [.. Enumerable.Range(0, 64).Select(static i => i * 4096L)];
             await foreach (IoBlock block in scan ? file.ScanAsync(0, 64 * 4096, chunkSize: 4096) : file.ReadManyAsync(offsets, 4096))
             {
-                // Off the ring, the last one is its consumer's until the ring takes it back: its bytes until then, and never another's
+                // Off the ring, the last one is its consumer's until the ring takes it back: its bytes until then, and never another's. The ring may take it back between the span and its first
+                // byte, which a span cannot tell: what was read counts if the block is still lent afterwards
                 foreach ((IoBlock before, ReadOnlyMemory<byte> memory) in kept)
                 {
                     int own = (int)(before.Offset / 4096 + 1);
-                    Assert.Contains(Seen(() => before.Span[0]), new int?[] { null, own });
-                    Assert.Contains(Seen(() => memory.Span[0]), new int?[] { null, own });
+                    Assert.Contains(Seen(() => before.Span[0], () => _ = before.Span), new int?[] { null, own });
+                    Assert.Contains(Seen(() => memory.Span[0], () => _ = memory.Span), new int?[] { null, own });
                 }
 
                 Assert.Equal(block.Offset / 4096 + 1, block.Span[0]);
@@ -138,12 +139,15 @@ public sealed class LendingTests : IDisposable
             await Keeps();
     }
 
-    /// <summary>What it reads, or null when it is refused.</summary>
-    private static int? Seen(Func<byte> read)
+    /// <summary>What it reads, or null when it is refused: then, or once it is read.</summary>
+    private static int? Seen(Func<byte> read, Action isLent)
     {
         try
         {
-            return read();
+            byte seen = read();
+            Interlocked.MemoryBarrier(); // read before the lending is looked at again
+            isLent();
+            return seen;
         }
         catch (ObjectDisposedException)
         {
