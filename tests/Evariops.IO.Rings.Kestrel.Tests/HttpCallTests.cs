@@ -24,6 +24,7 @@ public class HttpCallTests
         public required Served Front;
         public required Served Back;
         public required HttpClient Http;
+        public required RingHttpHandler Handler;
         public required Socket Client;
 
         public RingThread Ring => Front.Pool.CodeRings.Single();
@@ -35,12 +36,13 @@ public class HttpCallTests
             Action<SocketsHttpHandler>? configure = null, Action<ListenOptions>? listen = null)
         {
             Served served = await Served.Start(back, listen);
-            var http = new HttpClient(new RingHttpHandler(configure)) { BaseAddress = served.Url };
+            var handler = new RingHttpHandler(configure);
+            var http = new HttpClient(handler) { BaseAddress = served.Url };
             Served server = await Served.Start(context => context.Request.Path == "/where"
                     ? context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring")
                     : front(http, context),
                 kestrel: k => k.AllowSynchronousIO = true, pool: new RingPool(new RingPoolOptions { Rings = 1, InlineBackoffFactor = 2 }));
-            var gateway = new Gateway { Front = server, Back = served, Http = http, Client = await server.Connect() };
+            var gateway = new Gateway { Front = server, Back = served, Http = http, Handler = handler, Client = await server.Connect() };
             await gateway.OnRing();
             return gateway;
         }
@@ -72,8 +74,6 @@ public class HttpCallTests
             await Back.DisposeAsync();
         }
     }
-
-    private static int OnRingsApart => RingHttpHandler.Apart.Rings!.CodeRings.Sum(r => r.StreamCount);
 
     private static string Text(byte[] bytes) => Encoding.UTF8.GetString(bytes);
 
@@ -165,7 +165,6 @@ public class HttpCallTests
     [InlineData("sync")]
     public async Task A_call_from_elsewhere_takes_none_of_the_rings_connections(string from)
     {
-        await Until(() => OnRingsApart == 0, "The connections of another test stay on the ring apart");
         await using Gateway gateway = await Gateway.Start(
             context => context.Response.WriteAsync("from behind"),
             async (http, context) =>
@@ -185,7 +184,7 @@ public class HttpCallTests
         }
 
         Assert.Equal(0, gateway.Made);
-        Assert.Equal(from == "sync" ? 0 : 1, OnRingsApart);
+        Assert.Equal(from != "sync", gateway.Handler.HasCalledFromApart); // without await, a call goes over .NET's sockets
 
         static async Task<string> Left(HttpClient http)
         {
