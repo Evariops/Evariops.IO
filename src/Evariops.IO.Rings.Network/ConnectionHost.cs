@@ -23,6 +23,13 @@ internal class ConnectionHost(Action<Exception>? failed) : IDisposable
     public virtual void NotJoined(EndPoint endPoint, Exception cause) =>
         Tell(new IOException($"No other ring could join those that accept the connections to {endPoint}, which go on without it: {cause.Message}", cause));
 
+    /// <summary>
+    /// Code held a ring for long, or still does: it computes, or waits where no ring can know. The connections that live there wait with it, for good perhaps. On the thread pool: that
+    /// code may have the lock that a log needs, and the ring that saw it would wait as well.
+    /// </summary>
+    public virtual void RingHeld(int ring, TimeSpan held, string? code, object? request, bool isOver) =>
+        Tell(new TimeoutException($"Code{(code is null ? "" : $" in {code}")} {(isOver ? "held" : "has held")} ring {ring} for {held.TotalMilliseconds:F0} ms{(isOver ? ": its connections waited meanwhile" : ", and still does: its connections wait")}."));
+
     /// <summary>The connection was cut from this side: what its reader gets.</summary>
     public virtual Exception Cut(string reason) => new ConnectionCutException(reason);
 

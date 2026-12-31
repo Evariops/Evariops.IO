@@ -16,6 +16,13 @@ internal interface IWatched
 {
     /// <summary>On the ring that watches, every 10 ms while one works, and once a second otherwise.</summary>
     void Watch(long now);
+
+    /// <summary>
+    /// Code holds ring <paramref name="ring"/> for long: on another ring, that sees it, or on that one once the code has returned (<paramref name="isOver"/>). Told once for each such piece, until
+    /// one says that its application knows. <paramref name="code"/>: its name, if it is the application's and is known. <paramref name="request"/>: that of the request that it serves, or what
+    /// the server serves its connection with (<see cref="RingRequestContext.Server"/>); null, it serves none.
+    /// </summary>
+    bool SayHeld(int ring, TimeSpan held, string? code, object? request, bool isOver) => false;
 }
 
 internal sealed partial class RingThread
@@ -23,6 +30,7 @@ internal sealed partial class RingThread
     // The thresholds of a hold (their values: Tuning), each one its own decision
     private static readonly long s_holdTicks = Tuning.Ticks(Tuning.HoldCountMicroseconds / 1000);           // counted: what an overrun was before the code rings
     internal static readonly long ReportTicks = Tuning.Ticks(Tuning.HoldReportMilliseconds);                // reported: the default of Seastar's stall detector
+    private static readonly long s_saidTicks = Tuning.Ticks(Tuning.HoldSaidMilliseconds);                   // told to the application (IWatched.SayHeld)
     internal static readonly long BypassTicks = Tuning.Ticks(Tuning.HeldBypassMilliseconds);                // a held service ring is routed around (RingPool.WatchServiceRing)
     private static readonly long s_faultyTicks = Tuning.Ticks(Tuning.FaultyHoldMilliseconds);               // an overrun marks its async method faulty (NoteOverrun)
     private static readonly long s_forgivenTicks = Tuning.Ticks(Tuning.ForgivenCollectionMilliseconds);     // an overrun that met a collection is forgiven below it (NoteOverrun)
@@ -184,9 +192,10 @@ internal sealed partial class RingThread
         long now = Stopwatch.GetTimestamp();
         _codeStamp = _lastStamp = now;
         _stampedTurn = Turns;
+        long since = _shared.HeldSince;
         Volatile.Write(ref _shared.HeldSince, 0);
         if (now - _pieceStart > s_holdTicks)
-            NoteHold(_pieceStart, now);
+            NoteHold(_pieceStart, now, seenSince: since);
         _shared.HeldBy = null; // a ring with nothing more to run would keep what that piece had in hand: the answer of a call that nobody disposed, and its connection with it
     }
 
@@ -210,13 +219,15 @@ internal sealed partial class RingThread
             _pieceStart += Stopwatch.GetTimestamp() - since;
     }
 
-    /// <summary>A piece of ring code held this ring longer than the threshold: counted, and reported if it was long.</summary>
+    /// <summary>A piece of ring code held this ring longer than the threshold: counted, and reported if it was long. <paramref name="seenSince"/>: when it began, for the rings that watch.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void NoteHold(long since, long now)
+    private void NoteHold(long since, long now, long seenSince)
     {
         // A collection, a compilation, a thread kept from the processor (since the last regulation, which may be a little
         // older than the piece) are not the code's time
         long held = now - since - NotTheCodes(out _);
+        string? request = _heldFor;
+        _heldFor = null;
         if (held <= s_holdTicks)
             return;
 
@@ -225,7 +236,28 @@ internal sealed partial class RingThread
         Volatile.Write(ref HeldTicks, HeldTicks + held);
         if (held > ReportTicks)
             ReportHold(since, now, ongoing: false, _shared.HeldBy);
+        // The others look once a second when they have nothing to do: they missed most of those that last for a second or two
+        if (held > s_saidTicks && Interlocked.Exchange(ref _saidSince, seenSince) != seenSince)
+            Pool.SayHeld(Index, Stopwatch.GetElapsedTime(0, held), _shared.HeldBy, request, isOver: true);
     }
+
+    // The request that made the piece at hand a long one. Once that piece has returned it is too late to ask: the server goes on with the next request within it
+
+    private string? _heldFor;
+    private bool _beganInRequest; // the piece goes on with a request that waited: that one may have held the ring, and not those that the server begins after it
+
+    /// <summary>
+    /// Ring thread, as the first part of a request returns: whether it made the piece at hand so long that the application is to be told, with its name (<see cref="HeldFor"/>). By the system's
+    /// coarse clock: 4 ns, for each request.
+    /// </summary>
+    internal bool AsksWhatHeldIt =>
+        _shared.HeldSince is var since && Environment.TickCount64 - since / s_ticksOfMillisecond > s_saidMilliseconds && since != 0 && _heldFor is null && !_beganInRequest;
+
+    /// <summary>Ring thread: that request.</summary>
+    internal void HeldFor(string request) => _heldFor = request;
+
+    private static readonly long s_ticksOfMillisecond = Stopwatch.Frequency / 1000;
+    private static readonly long s_saidMilliseconds = (long)Tuning.HoldSaidMilliseconds - 20; // the coarse clock is late by a few of them
 
     /// <summary>Whether a piece of ring code has held this code ring for longer than the counting threshold (any thread: approximate).</summary>
     internal bool IsHeld
@@ -262,15 +294,32 @@ internal sealed partial class RingThread
         long now = Stopwatch.GetTimestamp();
         if (now - since <= ReportTicks || Volatile.Read(ref _shared.ReportedSince) == since)
             return;
-        // The collector's pauses, and a thread kept from the processor (a CPU quota, an overloaded host), are not the code
-        long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
-        if (held > ReportTicks)
-            held -= WaitedSinceSample();
-        object? what = Volatile.Read(ref _shared.HeldBy);
-        if (Volatile.Read(ref _shared.HeldSince) != since)
-            return; // the piece returned meanwhile, and was judged there
-        if (held > ReportTicks && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
+        if (IsStillHeld(since, now, ReportTicks, out object? what) && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
             ReportHold(since, now, ongoing: true, what);
+    }
+
+    private long _saidSince; // the start of the last piece that the application was told of, by whoever saw it first: a ring that watches, or this one as the piece returns
+
+    /// <summary>
+    /// The ring that watches: whether a piece of ring code has held this code ring for so long that the application should know, once for each piece. What blocks and says so holds no ring
+    /// (<see cref="ServeWhileBlocked"/>): this one computes, or waits where nobody could tell.
+    /// </summary>
+    internal bool HasNewsOfAHold(long now, out TimeSpan held, out object? what)
+    {
+        long since = Volatile.Read(ref _shared.HeldSince);
+        (held, what) = (Stopwatch.GetElapsedTime(since, now), null);
+        return since != 0 && now - since > s_saidTicks && Volatile.Read(ref _saidSince) != since
+            && IsStillHeld(since, now, s_saidTicks, out what) && Interlocked.Exchange(ref _saidSince, since) != since;
+    }
+
+    /// <summary>Any thread: whether the piece that began at <paramref name="since"/> has held the ring for longer than that. The collector's pauses, and a thread kept from the processor (a CPU quota, an overloaded host), are not the code.</summary>
+    private bool IsStillHeld(long since, long now, long ticks, out object? what)
+    {
+        long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
+        if (held > ticks)
+            held -= WaitedSinceSample();
+        what = Volatile.Read(ref _shared.HeldBy);
+        return held > ticks && Volatile.Read(ref _shared.HeldSince) == since; // or it returned meanwhile, and was judged there
     }
 
     /// <summary>Reports a hold (whoever sees it: the ring when the piece returned, or another thread while it lasts).</summary>

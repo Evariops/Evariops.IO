@@ -120,6 +120,7 @@ internal sealed partial class RingThread
                 _qualifiedHold = _blockedFor = 0;
                 OuterPiece outer = EnterCode(due.State);
                 _serving = due.Context;
+                _beganInRequest = due.Request;
                 SynchronizationContext.SetSynchronizationContext(due.Request ? ContextFor(due.Context) : null);
                 due.Run();
                 LeaveCode(outer);

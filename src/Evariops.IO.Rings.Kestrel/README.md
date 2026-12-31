@@ -68,7 +68,10 @@ After either, the ring hands its requests to the thread pool for a hundred times
 a few milliseconds once in a while (10 ms per second at most) stays on the ring.
 
 **One wait does not end**: a loop that only spins or sleeps (`SpinWait`, `Thread.Sleep`) until another piece of the *same request*,
-started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`.
+started just before, has run. That piece waits for the thread the loop holds. Await it, or block on it with `.Wait()`. Nor does that of code which
+[takes its context off and blocks right there](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/kestrel.md#where-a-request-runs), as some libraries do.
+
+**The log says when code held a ring for a second or more**, or still does.
 
 **The code around a connection is not helped so**: a connection middleware (`listenOptions.Use(...)`) that waits synchronously for
 bytes of its connection waits for its own ring, which stops for good, with every connection it serves. Await there.

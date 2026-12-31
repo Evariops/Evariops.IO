@@ -330,6 +330,12 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
                 StandIn();
         }
 
+        bool IWatched.SayHeld(int ring, TimeSpan held, string? code, object? request, bool isOver)
+        {
+            _listener.Host.RingHeld(ring, held, code, request, isOver);
+            return true;
+        }
+
         private void StandIn()
         {
             if (!_ring.IsStuck(Stopwatch.GetTimestamp()) || !TakeWaiting())

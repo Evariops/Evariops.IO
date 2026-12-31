@@ -137,11 +137,37 @@ internal sealed class RingEvents : EventSource
         Action { Target: IRingBox box } => Describe(box),
         Delegate d => $"{d.Method.DeclaringType?.FullName}.{d.Method.Name}",
         RingWorkItem item => item.Describe(),
-        // The box of an async method that awaited (the runtime's AsyncStateMachineBox<TResult, TStateMachine>, the library's RingMethodBox)
-        _ when what.GetType().IsGenericType && what.GetType().GetGenericArguments().LastOrDefault() is { } machine
-            && typeof(IAsyncStateMachine).IsAssignableFrom(machine) => MethodOf(machine),
+        _ when MachineOf(what) is { } machine => MethodOf(machine),
+        Task => "async code whose method is not known", // built with runtime async, as .NET 11's own: there is no state machine to tell it
         _ => what.GetType().FullName ?? what.GetType().Name,
     };
+
+    /// <summary>The state machine in the box of an async method that awaited (the runtime's AsyncStateMachineBox&lt;TResult, TStateMachine&gt;, the library's RingMethodBox).</summary>
+    private static Type? MachineOf(object box) =>
+        box.GetType() is { IsGenericType: true } type && type.GetGenericArguments()[^1] is var machine && typeof(IAsyncStateMachine).IsAssignableFrom(machine) ? machine : null;
+
+    /// <summary>
+    /// The same, for the application's log: null when it is not the application's, nor that of a library it uses. A request that has awaited nothing yet runs in the server's own method, whose
+    /// name says nothing of what holds the ring.
+    /// </summary>
+    internal static string? NameOfApplications(object? what)
+    {
+        if (what is RingWorkItem item)
+            return item.Describe() is var name && name.Contains('.') ? name : null; // of a body or a callback that it was given; otherwise the library's own
+        Type? writtenIn = what switch
+        {
+            null => null,
+            Action { Target: IRingBox box } => MachineOf(box),
+            Delegate d => d.Method.DeclaringType,
+            _ => MachineOf(what),
+        };
+        return writtenIn is null || IsOfTheServer(writtenIn.Assembly) ? null : Describe(what);
+    }
+
+    private static bool IsOfTheServer(System.Reflection.Assembly assembly) =>
+        assembly == typeof(RingEvents).Assembly || (assembly.GetName().Name is { } name
+            && (name is "Evariops.IO.Rings.Network" or "Evariops.IO.Rings.Kestrel" || name.StartsWith("System.", StringComparison.Ordinal)
+                || name.StartsWith("Microsoft.AspNetCore.", StringComparison.Ordinal) || name.StartsWith("Microsoft.Extensions.", StringComparison.Ordinal)));
 
     /// <summary>
     /// The async method of a compiler-generated state machine: <c>Type.Method</c> from <c>&lt;Method&gt;d__N</c>, the local

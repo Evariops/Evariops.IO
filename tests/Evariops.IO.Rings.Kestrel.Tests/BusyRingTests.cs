@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
@@ -103,6 +106,234 @@ public sealed class BusyRingTests : IDisposable
             }
 
             await holding!;
+        }
+    }
+
+    /// <summary>
+    /// Code that waits without the ring being told (it put its context aside) or computes for long stops the connections of its ring, for good perhaps. Nobody could see it without a tool:
+    /// the application's own log says it, once, and which ring. What waits and says so holds none.
+    /// </summary>
+    [RingsFact]
+    public async Task The_log_says_once_that_code_holds_a_ring_for_long()
+    {
+        using var release = new ManualResetEventSlim();
+        RingThread? held = null, waited = null;
+        await using Served server = await Served.Start(context =>
+        {
+            if (context.Request.Path == "/waits" && RingThread.Current is { } told)
+            {
+                Volatile.Write(ref waited, told);
+                Task.Delay(1500).Wait();
+            }
+            else if (context.Request.Path == "/hold" && RingThread.Current is { } ring)
+            {
+                Volatile.Write(ref held, ring);
+                SynchronizationContext? own = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                release.Wait(Served.Guard);
+                SynchronizationContext.SetSynchronizationContext(own);
+            }
+
+            return context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring");
+        }, pool: new RingPool(new RingPoolOptions { Rings = 2, InlineBackoffFactor = 4 }));
+        await Ask("/waits", () => waited is not null);
+        Assert.DoesNotContain("held ring", server.Log.ToString());
+        Task holding = Ask("/hold", () => held is not null);
+        try
+        {
+            await Wire.Until(() => Count(server.Log.ToString()) > 0, "Nothing is said");
+            for (int i = 0; i < 100; i++) // the other ring looks at it again and again
+            {
+                using Socket other = await server.Connect();
+                await other.Get();
+                await other.Answer();
+            }
+
+            Assert.Equal(1, Count(server.Log.ToString()));
+            Assert.Contains($"Code for the request GET /hold has held ring {held!.Index} for", server.Log.ToString()); // asked by another ring, while the request runs
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await holding;
+        await Task.Delay(100); // the ring says nothing more as that code returns
+        Assert.Equal(1, Count(server.Log.ToString()));
+
+        static int Count(string log) => log.Split("held ring").Length - 1;
+
+        async Task Ask(string path, Func<bool> onRing)
+        {
+            for (int attempt = 0; !onRing(); attempt++)
+            {
+                Assert.True(attempt < 200, $"{path} is never served on a ring");
+                using Socket client = await server.Connect();
+                await client.Get();
+                await client.Answer();
+                await client.Get(path);
+                await client.Answer().WaitAsync(Served.Guard);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The rings of a quiet server sleep, and look at the others once a second: most of the code that held one for a second or two was never said. The ring that it held says it, and which: the request, by
+    /// its endpoint, or by its path without one; or the method, once that has awaited something. Until then it runs in the server's own, whose name led nowhere.
+    /// </summary>
+    [RingsTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Code_that_held_a_ring_and_has_returned_is_said_too(bool hasAwaited, bool hasEndpoint)
+    {
+        RingThread? held = null;
+        long before = 0;
+        async Task Serves(HttpContext context)
+        {
+            if (context.Request.Path.StartsWithSegments("/hold"))
+            {
+                if (hasAwaited)
+                    await Task.Yield();
+                if (RingThread.Current is { } ring)
+                {
+                    before = ring.HeldTicks;
+                    Volatile.Write(ref held, ring);
+                    Thread.Sleep(1100);
+                }
+            }
+
+            await context.Response.WriteAsync("ok");
+        }
+
+        await using Served server = await Served.Start(Serves, pool: new RingPool(new RingPoolOptions { Rings = 4, InlineBackoffFactor = 4 }), services: static b => b.Services.AddRouting(), pipeline: app =>
+        {
+            if (hasEndpoint)
+                app.UseRouting().UseEndpoints(e => e.MapGet("/hold/{id}", (RequestDelegate)Serves).WithDisplayName("The held one"));
+        });
+        int sure = 0, doubtful = 0; // the ring takes off the time that its thread waited for a processor: on a machine at work, one may have been shorter for it
+        for (long start = Environment.TickCount64; sure < 3; await Task.Delay(5)) // a ring that was held takes no such code for some seconds
+        {
+            Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds a ring");
+            using Socket client = await server.Connect();
+            await client.Get();
+            await client.Answer();
+            await client.Get("/hold/1");
+            await client.Answer().WaitAsync(Served.Guard);
+            if (Interlocked.Exchange(ref held, null) is not { } ring)
+                continue;
+            long counted = 0;
+            for (int i = 0; i < 100 && (counted = Volatile.Read(ref ring.HeldTicks) - before) < Stopwatch.Frequency / 2; i++)
+                await Task.Delay(10); // it counts once the answer has left; on a machine at work, perhaps nothing
+            if (counted > Stopwatch.Frequency * 1.05)
+                sure++;
+            else if (counted > Stopwatch.Frequency * 0.95)
+                doubtful++;
+        }
+
+        await Wire.Until(() => Lines().Length >= sure, $"Fewer than {sure} are said");
+        await Task.Delay(100);
+        Assert.InRange(Lines().Length, sure, sure + doubtful);
+        // Once code that had awaited has returned, the server has gone on: its method alone is known, if it has a state machine to tell it. While it still holds the ring, another one reads the request, unless
+        // its connection has gone to live elsewhere
+        string request = $"for the request {(hasEndpoint ? "The held one" : "GET /hold/1")}", method = $"in {typeof(BusyRingTests).FullName}.";
+        Assert.All(Lines(), line =>
+        {
+            bool isNamed = line.Contains(request, StringComparison.Ordinal);
+            Assert.Equal(isNamed, line.Contains("for the request", StringComparison.Ordinal)); // its own, and no other
+            Assert.True(hasAwaited ? !isNamed || line.Contains("has held", StringComparison.Ordinal) : isNamed, line);
+#if !RUNTIME_ASYNC
+            Assert.Equal(hasAwaited, line.Contains(method, StringComparison.Ordinal));
+#endif
+        });
+
+        string[] Lines() => AboutHolds(server);
+    }
+
+    private static string[] AboutHolds(Served server) => [.. server.Log.ToString().Split('\n').Where(static l => l.Contains("held ring", StringComparison.Ordinal))];
+
+    /// <summary>A client sends two requests at once. The first held the ring after an await, and the second follows it there, in the same piece: it is not the one to name.</summary>
+    [RingsFact]
+    public async Task A_request_is_not_named_for_what_the_one_before_it_did()
+    {
+        RingThread? held = null;
+        await using Served server = await Served.Start(async context =>
+        {
+            if (context.Request.Path == "/first")
+            {
+                await Task.Yield();
+                if (RingThread.Current is { } ring)
+                {
+                    Volatile.Write(ref held, ring);
+                    Thread.Sleep(1200);
+                }
+            }
+
+            await context.Response.WriteAsync("ok");
+        }, pool: new RingPool(new RingPoolOptions { Rings = 4, InlineBackoffFactor = 4 }));
+        for (long start = Environment.TickCount64; Volatile.Read(ref held) is null; await Task.Delay(5))
+        {
+            Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds a ring");
+            using Socket client = await server.Connect();
+            await client.Get();
+            await client.Answer();
+            await client.Write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\n\r\n");
+            await client.Exactly(2 * "HTTP/1.1 200 OK\r\n".Length).WaitAsync(Served.Guard);
+            await Task.Delay(20);
+        }
+
+        await Wire.Until(() => server.Log.ToString().Contains("held ring", StringComparison.Ordinal), "Nothing is said");
+        Assert.DoesNotContain("/second", string.Join('\n', AboutHolds(server)), StringComparison.Ordinal);
+    }
+
+    /// <summary>One after the other on the same ring: each hold has the name of its own request.</summary>
+    [RingsFact]
+    public async Task Each_hold_of_a_ring_names_its_own_request()
+    {
+        bool isHeld = false;
+        await using Served server = await Served.Start(context =>
+        {
+            if (context.Request.Path.StartsWithSegments("/hold") && RingThread.Current is not null)
+            {
+                Volatile.Write(ref isHeld, true);
+                Thread.Sleep(1200);
+            }
+
+            return context.Response.WriteAsync("ok");
+        }, pool: new RingPool(new RingPoolOptions { Rings = 1, InlineBackoffFactor = 2 }));
+        foreach (string path in (string[])["/hold/a", "/hold/b"])
+        {
+            isHeld = false;
+            for (long start = Environment.TickCount64; !Volatile.Read(ref isHeld); await Task.Delay(5))
+            {
+                Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds the ring");
+                using Socket client = await server.Connect();
+                await client.Get();
+                await client.Answer();
+                await client.Get(path);
+                await client.Answer().WaitAsync(Served.Guard);
+            }
+
+            await Wire.Until(() => AboutHolds(server) is [.., var last] && last.Contains($"GET {path} ", StringComparison.Ordinal), $"{path} is not said");
+        }
+    }
+
+    /// <summary>A path is a client's: it writes no line of its own in the log, and does not fill it.</summary>
+    [Fact]
+    public void What_a_client_sent_is_cleaned_before_it_goes_to_the_log()
+    {
+        Assert.Equal("GET /a??Error: b?", Name("/a\r\nError: b\u2028"));
+        Assert.Equal("GET /" + new string('x', 99) + "…", Name("/" + new string('x', 5000)));
+        Assert.Null(Name("")); // between two requests, the server has none
+        Assert.Null(KestrelListenerHost.NameOf(null));
+        Assert.Null(KestrelListenerHost.NameOf(new object()));
+
+        static string? Name(string path)
+        {
+            var features = new FeatureCollection();
+            features.Set<IHttpRequestFeature>(new HttpRequestFeature { Method = "GET", Path = path });
+            return KestrelListenerHost.NameOf(features);
         }
     }
 
