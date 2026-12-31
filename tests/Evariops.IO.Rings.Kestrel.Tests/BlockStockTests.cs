@@ -4,6 +4,7 @@ using Microsoft.Win32.SafeHandles;
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
 /// <summary>The memory that waits to be used again (BlockStock): as little as serves, whatever the threads, and none for long.</summary>
+[Collection("Alone")] // the stock is everybody's: those that run beside keep some of its blocks
 public sealed class BlockStockTests
 {
     // Each thread that had served once kept a set of its own, 460 KB, for as long as it lived

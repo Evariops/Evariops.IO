@@ -1238,15 +1238,15 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         await bad;
         done.SetResult();
         await keepBusy;
-        for (int wait = 0; wait < 100 && pool.HeldServiceRings != 0; wait++)
-            await Task.Delay(10);
-
         Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
-        Assert.Equal(0, pool.HeldServiceRings);
-        lock (listener.Held)
+        Assert.True(await Eventually.Until(() => pool.HeldServiceRings == 0), "The ring is held still");
+        Assert.True(await Eventually.Until(() => Reported(ongoing: true)), "It is not reported while it lasts"); // by a peer, named
+        Assert.True(await Eventually.Until(() => Reported(ongoing: false)), "It is not reported as it returns"); // which the ring does once it says that it is free
+
+        bool Reported(bool ongoing)
         {
-            Assert.Contains(listener.Held, h => h.Ongoing && h.Code.Contains("HoldsItsServiceRing"));  // while it lasted, by a peer, named
-            Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsItsServiceRing")); // and named when it returned
+            lock (listener.Held)
+                return listener.Held.Exists(h => h.Ongoing == ongoing && h.Code.Contains("HoldsItsServiceRing"));
         }
     }
 

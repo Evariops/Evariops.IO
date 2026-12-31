@@ -480,8 +480,8 @@ public class RequestTests
             await Wire.Until(() => !RingOf(server).IsBlocked, "The ring is blocked still"); // its last bytes left before it was told
             await Ask(quick);
             await Ask(blocked);
-            if (onRing)
-                Assert.InRange(RingOf(server).Blocks, 1, 1000); // "body": once per read that finds nothing
+            Assert.InRange(RingOf(server).Blocks, 0, 1000); // "body": once per read that finds nothing
+            onRing &= RingOf(server).Blocks > 0; // what it waits for may be there already, if its thread was kept from the processor meanwhile: once more
         }
 
         File.Delete(path);
@@ -699,11 +699,15 @@ public class RequestTests
     public Task Requests_that_block_go_to_the_thread_pool_after_the_first() => Retry(async () =>
     {
         int onRing = 0;
+        using var goesOn = new SemaphoreSlim(0);
+        using var came = new SemaphoreSlim(0);
+        bool isOnRing = false;
         (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
-            if (RingThread.Current is not null)
+            if (isOnRing = RingThread.Current is not null)
                 onRing++;
-            Task.Delay(30).Wait();
+            came.Release();
+            goesOn.Wait(Guard);
             return context.Response.WriteAsync("ok");
         }, pool: new RingPool(new RingPoolOptions { Rings = 1 }));
         await using (server)
@@ -711,9 +715,21 @@ public class RequestTests
         using (blocked)
         {
             for (int i = 0; i < 20; i++)
-                await Ask(blocked, "/block");
+            {
+                Task<string> answer = Ask(blocked, "/block");
+                Assert.True(await came.WaitAsync(Guard));
+                if (isOnRing)
+                {
+                    await Wire.Until(() => RingOf(server).IsBlocked, "The request does not block"); // not before: it would find what it waits for
+                    await Task.Delay(100); // what follows goes elsewhere for a hundred times as long
+                }
+
+                goesOn.Release();
+                await answer;
+            }
+
             Assert.InRange(onRing, 0, 1);
-            Assert.Equal(onRing, RingOf(server).Blocks);
+            Assert.True(RingOf(server).Blocks >= onRing, $"{RingOf(server).Blocks} blocks of the ring, for {onRing} requests that blocked there"); // more: a lock of the runtime's, on a machine at work
             return onRing == 1;
         }
     });

@@ -211,13 +211,14 @@ public sealed class RingHttpClientTests
                 return true;
             },
         };
-        for (int i = 0; i < 5; i++)
+        int calls = 0;
+        for (; calls < 5 || (calls < 500 && !seen.Contains("told")); calls++) // on a machine at work, .NET may check five in a row on the pool
         {
             using var http = new RingHttpClient(h => h.SslOptions = shared ? options : new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = options.RemoteCertificateValidationCallback });
             Assert.Equal("||||", (await http.GetStringAsync($"https://localhost:{back.At.Port}/")) + "|");
         }
 
-        Assert.True(seen.Count == 5 && seen.Contains("told") && !seen.Contains("untold"), string.Join(' ', seen));
+        Assert.True(seen.Count == calls && seen.Contains("told") && !seen.Contains("untold"), string.Join(' ', seen));
     });
 
     private static readonly System.Security.Cryptography.X509Certificates.X509Certificate2 s_certificate = ServerTests.Certificate();

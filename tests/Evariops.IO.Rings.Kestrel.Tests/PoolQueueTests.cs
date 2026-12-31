@@ -24,6 +24,7 @@ public class PoolQueueTests
         using var free = new ManualResetEventSlim();
         ThreadPool.GetMinThreads(out int least, out int leastIo);
         ThreadPool.GetMaxThreads(out int most, out int mostIo);
+        int threads = Math.Max(Environment.ProcessorCount, 4); // what runs the tests keeps two of them: with no other, on two processors, nobody was left to answer
         bool onRing = false;
         (Served server, Socket quick, Socket blocked) = await StartWarm(context =>
         {
@@ -31,7 +32,7 @@ public class PoolQueueTests
             if (!onRing)
                 return context.Response.WriteAsync("elsewhere");
             int busy = 0;
-            for (int i = 0; i < Environment.ProcessorCount; i++)
+            for (int i = 0; i < threads; i++)
             {
                 ThreadPool.UnsafeQueueUserWorkItem(_ =>
                 {
@@ -62,8 +63,8 @@ public class PoolQueueTests
         using (blocked)
         {
             // Threads of their own from here on: the pool has none left
-            ThreadPool.SetMinThreads(Environment.ProcessorCount, leastIo);
-            ThreadPool.SetMaxThreads(Environment.ProcessorCount, mostIo);
+            ThreadPool.SetMinThreads(threads, leastIo);
+            ThreadPool.SetMaxThreads(threads, mostIo);
             try
             {
                 string? answer = null, other = null;

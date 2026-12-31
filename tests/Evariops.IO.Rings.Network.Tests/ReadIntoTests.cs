@@ -390,6 +390,17 @@ public sealed class ReadIntoTests : IAsyncLifetime
     [InlineData(4)]
     public async Task A_read_that_is_given_up_loses_nothing(int seed)
     {
+        int forSure = 0;
+        for (int round = 0; forSure < 3; round++) // how often one asks for more than was sent, the machine decides
+        {
+            Assert.True(round < 50, $"{forSure} given up for sure: this test says nothing");
+            forSure += await GivesUp(seed + 1000 * round);
+        }
+    }
+
+    /// <summary>Returns the reads that could not end by themselves.</summary>
+    private async Task<int> GivesUp(int seed)
+    {
         (Socket client, RingConnection server) = await PairAsync();
         using Socket _ = client;
         byte[] all = Bytes(20_000_000, seed), got = new byte[all.Length], buffer = new byte[600_000];
@@ -458,9 +469,9 @@ public sealed class ReadIntoTests : IAsyncLifetime
         }
 
         Same(all, got);
-        Assert.True(askedTooMuch > 2, $"{askedTooMuch} given up for sure");
         await sending.WaitAsync(s_guard);
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        return askedTooMuch;
     }
 
     /// <summary>The ring had stopped receiving, for the reader was behind, and the read finds all that it wants in what had come: the ring receives again.</summary>

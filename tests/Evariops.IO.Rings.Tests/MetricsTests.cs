@@ -1,4 +1,5 @@
 using System.Diagnostics.Metrics;
+using Xunit.Abstractions;
 
 namespace Evariops.IO.Rings.Tests;
 
@@ -8,7 +9,7 @@ namespace Evariops.IO.Rings.Tests;
 /// 763 registrations of a test that counts one (the table full).
 /// </summary>
 [Collection("Alone")]
-public sealed class MetricsTests : IAsyncLifetime
+public sealed class MetricsTests(ITestOutputHelper output) : IAsyncLifetime
 {
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "evariops-io-tests-" + Guid.NewGuid().ToString("N"));
 
@@ -302,11 +303,64 @@ public sealed class MetricsTests : IAsyncLifetime
         public override void Execute() => ran.SetResult();
     }
 
-    private static bool RoomToPin(long bytes) => LockLimit() is var limit && (limit < 0 || Pinned() + bytes <= limit);
+    private static bool RoomToPin(long bytes) => LockLimit() is var limit && (limit < 0 || Pinned() + PinnedByOthers() + bytes <= limit);
+
+    /// <summary>Linux: what the other processes of this user have pinned. The kernel counts it with this one's: another run of these tests, on a developer's machine, takes all the room.</summary>
+    private static long PinnedByOthers()
+    {
+        long sum = 0;
+        string[] mine = Fields("self", "Uid:");
+        foreach (string process in Directory.EnumerateDirectories("/proc").Select(static d => Path.GetFileName(d)!).Where(static d => char.IsAsciiDigit(d[0]) && d != $"{Environment.ProcessId}"))
+        {
+            if (Fields(process, "Uid:").SequenceEqual(mine) && Fields(process, "VmPin:") is [var kilobytes, ..])
+                sum += long.Parse(kilobytes, System.Globalization.CultureInfo.InvariantCulture) * 1024;
+        }
+
+        return sum;
+
+        static string[] Fields(string process, string name)
+        {
+            try
+            {
+                return File.ReadLines($"/proc/{process}/status").FirstOrDefault(l => l.StartsWith(name, StringComparison.Ordinal))?[name.Length..].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) ?? [];
+            }
+            catch (IOException)
+            {
+                return []; // it ended meanwhile
+            }
+        }
+    }
+
+    /// <summary>
+    /// A test that needs that much locked memory: once there is room for it, and once more if another process took some meanwhile. Without a result if others keep it all: there is none on the machines of CI.
+    /// </summary>
+    private async Task WithRoomToPin(long bytes, Func<Task> test)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            if (!await Eventually.Until(() => RoomToPin(bytes)))
+            {
+                long others = PinnedByOthers();
+                Assert.True(others > 0, $"no room to pin {bytes} bytes in {Eventually.Guard.TotalSeconds:N0} s: {Pinned()} pinned by the process, limit {LockLimit()}");
+                output.WriteLine($"Not run: other processes of this user keep {others} bytes of locked memory, of the {LockLimit()} that they all may have.");
+                return;
+            }
+
+            try
+            {
+                await test();
+                return;
+            }
+            catch (Xunit.Sdk.XunitException) when (attempt < 20 && PinnedByOthers() > 0)
+            {
+                await Task.Delay(Random.Shared.Next(50, 500)); // two runs that wait for each other do not go on together
+            }
+        }
+    }
 
     // Linux, io_uring: a ring registers 1,024 RingMemory blocks; the next is refused, counted, and said once
     [LinuxFact]
-    public async Task A_registration_refused_is_counted_and_said_once()
+    public Task A_registration_refused_is_counted_and_said_once() => WithRoomToPin(1025 * 4096L, async () =>
     {
         string path = Path.Combine(_dir, "data.bin");
         File.WriteAllBytes(path, new byte[1 << 20]);
@@ -315,8 +369,7 @@ public sealed class MetricsTests : IAsyncLifetime
         // The 1,024 blocks pinned need half of a locked-memory limit of 8 MiB (here and on the CI runners), which the
         // rings of the pools of the tests before still held: the kernel tears a ring down after its pool is disposed,
         // in the background (90 refusals once, the test alone; and a ring created with no room left registers nothing,
-        // which ended the test before it checked anything, 2 runs in 5). Started once the process has room for them.
-        Assert.True(await Eventually.Until(() => RoomToPin(1025 * 4096L)), $"no room to pin 4 MiB in {Eventually.Guard.TotalSeconds:N0} s: {Pinned()} bytes pinned by the process, limit {LockLimit()}");
+        // which ended the test before it checked anything, 2 runs in 5). Started once there is room for them.
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
         await Attached(pool);
         if (!pool.Backend.StartsWith("io_uring", StringComparison.Ordinal) || !pool.Backend.Contains("registered buffers", StringComparison.Ordinal))
@@ -354,18 +407,17 @@ public sealed class MetricsTests : IAsyncLifetime
         for (int i = 0; i < 100 && Collect(pool)["evariops.io.rings.memory.registered"] != 0; i++)
             await Task.Delay(10);
         Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registered"]);
-    }
+    });
 
     // Linux, io_uring: an application that reads only into its own memory pins no slab; the first buffer a ring lends
     // registers its slab, and reads into the slab use it from then on
     [LinuxFact]
-    public async Task A_ring_registers_its_slab_when_it_lends_its_first_buffer()
+    public Task A_ring_registers_its_slab_when_it_lends_its_first_buffer() => WithRoomToPin(32 * 64 * 1024, async () =>
     {
         string path = Path.Combine(_dir, "data.bin");
         byte[] data = new byte[1 << 20];
         Random.Shared.NextBytes(data);
         File.WriteAllBytes(path, data);
-        Assert.True(await Eventually.Until(() => RoomToPin(32 * 64 * 1024)), $"no room to pin the slab in {Eventually.Guard.TotalSeconds:N0} s: {Pinned()} bytes pinned by the process, limit {LockLimit()}");
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Buffers = 32, BufferSize = 64 * 1024 });
         await Attached(pool);
         if (!pool.Backend.StartsWith("io_uring", StringComparison.Ordinal) || !pool.Backend.Contains("registered buffers", StringComparison.Ordinal))
@@ -388,7 +440,7 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Equal(32L * 64 * 1024, Collect(pool)["evariops.io.rings.memory.registered"]);
         Assert.Equal(32L * 64 * 1024, pool.AllRings.Sum(r => r.RegisteredSlabBytes));
         Assert.Equal(0, Collect(pool)["evariops.io.rings.memory.registrations_refused"]);
-    }
+    });
 
     [Fact]
     public async Task Submissions_kernel_calls_and_direct_calls_are_published_as_the_rings_count_them()
