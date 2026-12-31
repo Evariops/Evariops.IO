@@ -148,6 +148,7 @@ port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => 
 - **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once. The bytes are yours again as soon as it returns.
 - **Nothing of one client gets to another.** The memory that datagrams leave from is never in the application's hands. To write there rather than to have your bytes copied, give `Send` a
   function: it gets a span of zeros, for as long as it runs.
+- **Where to may be told last**: a function that is given the room alone says where the datagrams go, and with which mark, once it has written them.
 - **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.

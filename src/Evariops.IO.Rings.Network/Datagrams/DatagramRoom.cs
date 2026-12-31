@@ -7,7 +7,7 @@ using static Evariops.IO.Rings.Interop.Linux;
 namespace Evariops.IO.Rings.Network;
 
 /// <summary>
-/// Room for datagrams that are to leave, of a port. The application never holds one: it gives bytes, or writes them while <see cref="RingDatagramPort.Send{TState}"/> runs. Held by
+/// Room for datagrams that are to leave, of a port. The application never holds one: it gives bytes, or writes them while <see cref="RingDatagramPort.Send{TState}(int, int, in RingDatagramPath, RingDatagramMark, TState, RingDatagramWriter{TState})"/> runs. Held by
 /// it, a room that was disposed after it was sent went to two clients at once, and one of them got the other's bytes.
 /// </summary>
 [SupportedOSPlatform("linux")]
