@@ -19,6 +19,8 @@ internal static class RaceWindow
     public const int WakeTaken = 14;                            // a thread took the right to wake a sleeping ring, before it does
     public const int DrainerStarting = 18;                      // a drainer is about to start (failures injected)
     public const int DrainerSleeping = 25;                      // a drainer said that it sleeps, and is about to look at what is kept once more
+    public const int AttendantWoken = 27;                       // what a ring's code waits for has come to the thread that waits for it, which is about to tell the ring (Attendant)
+    public const int AttendantGaveBack = 28;                    // that thread gave it back, for the ring waits for something else, and is about to tell the ring
     public const int DrainerWake = 26;                          // a thread took the right to wake the drainer that sleeps, before it does
     public const int WorkerStarting = 15;                       // a worker of the fallback engine is about to start (failures injected)
     public const int RingStarting = 16;                         // the pool is about to start a ring's thread (failures injected)

@@ -192,6 +192,11 @@ internal sealed partial class RingThread
     // The ring's thread is not the application's to block all the same: it is paid for as code that holds the ring, and what
     // follows goes to the thread pool for a hundred times as long.
 
+    private RingWaitContext? _aboveAWait;
+
+    /// <summary>Ring thread: the context of what is served from inside a wait.</summary>
+    internal RingWaitContext AboveAWait => _aboveAWait ??= new RingWaitContext(this);
+
     private long _blockedFor; // how long the piece that runs now waited so
     private Attendant? _attendant;
     private RingWorkItem? _asideFirst, _asideLast; // code of the ring's own that waits for the end of the block, in order
@@ -279,7 +284,7 @@ internal sealed partial class RingThread
         if (milliseconds > 0)
             milliseconds -= brief;
         if (IsBlocked || _broken is not null)
-            return RingRequestContext.WaitForAny(handles, milliseconds);
+            return WaitAbove(handles, waitAll: false, milliseconds);
 
         long since = Stopwatch.GetTimestamp();
         long takesCodeAfter = _streamCodeAfter;
@@ -317,6 +322,24 @@ internal sealed partial class RingThread
         }
     }
 
+    /// <summary>
+    /// Ring thread, serving while a piece of code waits below on its stack: what it serves is about to wait too. It is the runtime's own lock most often, as that of the thread pool's
+    /// queue, or one of the application's logger. The code below cannot go on until that is over: what comes for it meanwhile is left to others (<see cref="Attendant.StepAside"/>).
+    /// </summary>
+    internal int WaitAbove(nint[] handles, bool waitAll, int milliseconds)
+    {
+        bool stepsAside = _attendant is { } attendant && attendant.StepAside();
+        try
+        {
+            return RingRequestContext.WaitFor(handles, waitAll, milliseconds);
+        }
+        finally
+        {
+            if (stepsAside)
+                _attendant!.StepBack();
+        }
+    }
+
     /// <summary>Another thread waits, and this one is the ring's as ever. Null when there is none to do it.</summary>
     private int? WaitByAttendant(nint[] handles, int milliseconds)
     {
@@ -337,6 +360,7 @@ internal sealed partial class RingThread
             throw;
         }
 
+        attendant.Done();
         return attendant.Outcome;
     }
 

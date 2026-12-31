@@ -12,13 +12,16 @@ internal static class NoLocks
     private static readonly string[] s_forbiddenTypes =
     [
         "System.Threading.Monitor", "System.Threading.Lock", "System.Threading.SpinLock", "System.Threading.SpinWait",
-        "System.Threading.SemaphoreSlim", "System.Threading.Semaphore", "System.Threading.Mutex", "System.Threading.WaitHandle",
-        "System.Threading.EventWaitHandle", "System.Threading.ManualResetEvent", "System.Threading.ManualResetEventSlim",
+        "System.Threading.SemaphoreSlim", "System.Threading.Semaphore", "System.Threading.Mutex", "System.Threading.ManualResetEvent", "System.Threading.ManualResetEventSlim",
         "System.Threading.AutoResetEvent", "System.Threading.ReaderWriterLock", "System.Threading.ReaderWriterLockSlim",
         "System.Threading.Barrier", "System.Threading.CountdownEvent", "System.Threading.LazyInitializer", "System.Lazy`1",
         "System.Threading.ThreadLocal`1", "System.Threading.Timer", "System.Threading.PeriodicTimer", "System.Threading.Tasks.Parallel",
         "System.Runtime.CompilerServices.ConditionalWeakTable`2", "System.Buffers.ArrayPool`1",
     ];
+
+    // An event may be signaled, which waits for nobody (Attendant gives one back): all else that these offer is a wait
+    private static readonly string[] s_eventTypes = ["System.Threading.WaitHandle", "System.Threading.EventWaitHandle"];
+    private static readonly string[] s_signals = [".ctor", "Set", "set_SafeWaitHandle"];
 
     // Native locks a P/Invoke could bring in (the waits on the kernel for work or I/O are not locks: events, futex, io_uring_enter)
     private static readonly string[] s_forbiddenImports =
@@ -82,7 +85,7 @@ internal static class NoLocks
                 _ => null,
             };
             string name = $"{parent}.{metadata.GetString(member.Name)}";
-            if (s_forbiddenMembers.Contains(name))
+            if (s_forbiddenMembers.Contains(name) || (s_eventTypes.Contains(parent) && !s_signals.Contains(metadata.GetString(member.Name))))
                 found.Add(name);
             if (name == "System.Threading.Thread.SpinWait")
                 pauses.Add(MetadataTokens.GetToken(handle));
