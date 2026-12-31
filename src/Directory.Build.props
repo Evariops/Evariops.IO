@@ -9,9 +9,13 @@
     <EnablePackageValidation>true</EnablePackageValidation>
   </PropertyGroup>
 
-  <!-- Each has its own readme on its page, the repository's covers them all, and declares every change of its public API -->
+  <!-- Each has its own readme on its page, the repository's covers them all -->
   <ItemGroup Condition="'$(IsPackable)' == 'true'">
     <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <!-- Once it is published, each declares every change of its public API: the first release makes these files (tools/after-release.sh) -->
+  <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/PublicAPI.Shipped.txt')">
     <PackageReference Include="Microsoft.CodeAnalysis.PublicApiAnalyzers" PrivateAssets="all" />
     <AdditionalFiles Include="PublicAPI.Shipped.txt" />
     <AdditionalFiles Include="PublicAPI.Unshipped.txt" />
