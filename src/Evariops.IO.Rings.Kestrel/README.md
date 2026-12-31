@@ -178,7 +178,7 @@ connection on the rings, counts its bytes and tells when it ended.
 - To run on io_uring: Linux 6.18 or later (glibc or musl). Up to 7.3 each ring counts against `RLIMIT_MEMLOCK`, which the processes of a user share: when some rings are refused, the others carry
   their connections, and the log says so. Raise the limit then (`LimitMEMLOCK=` in systemd, `--ulimit memlock=` in Docker). Docker's and
   Podman's default seccomp profiles refuse io_uring: allow its three system calls (`io_uring_setup`, `io_uring_enter`,
-  `io_uring_register`) in a profile of your own.
+  `io_uring_register`) in [a profile of your own](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#in-a-container).
 - Elsewhere (an older Linux, Windows, and macOS in the compatibility mode of Evariops.IO.Rings), the same program runs on Kestrel's own sockets.
 
 The package depends on the versions of Evariops.IO.Rings and Evariops.IO.Rings.Network released with it, and on no others.

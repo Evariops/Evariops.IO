@@ -11,6 +11,7 @@ published.
 - [Where your code runs](#where-your-code-runs)
 - [Under pressure](#under-pressure)
 - [Synchronous callers](#synchronous-callers)
+- [In a container](#in-a-container)
 - [Options](#options) · [Monitoring](#monitoring)
 - [Checklist](#checklist)
 
@@ -434,6 +435,24 @@ of the solution from `Directory.Build.props`, or a synchronous wait in a test fi
 A wait on a task of your own that awaits an operation (`MyStore.OpenAsync(...).GetAwaiter().GetResult()`) is not
 seen by `EVA1001`: it blocks as surely. A rule of your own over every task, as some applications write, catches it.
 
+## In a container
+
+The default seccomp profiles of Docker and Podman refuse io_uring. The library then runs on worker threads, Kestrel keeps its own sockets, and `RingPool.Backend` says why.
+To have the rings, allow their three system calls in a copy of the default profile:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/moby/profiles/main/seccomp/default.json |
+  jq '.syscalls += [{"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"}]' > io_uring.json
+
+docker run --security-opt seccomp=io_uring.json ...
+```
+
+With Podman, start from its own: `/usr/share/containers/seccomp.json`.
+
+- **The rings need nothing more**: neither a capability, nor root, nor a writable file system.
+- **The kernel is that of the host**, whatever the image: Linux 6.18 or later.
+- **The default profiles refuse io_uring for a reason**: flaws in it have let processes out of their container. Allow it for code that you trust, and keep the kernel of the host up to date.
+
 ## Options
 
 Every default was chosen by measuring it against the scenarios it could affect. Change one when you have measured
@@ -560,8 +579,8 @@ With no listener at all, a dump shows the same: a thread named `Evariops.IO ring
   (dotnet-counters, OpenTelemetry, an `EventListener`), nothing of this is seen.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
   `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
-  to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,
-  `io_uring_enter` and `io_uring_register` to get the rings.
+  to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and
+  [allow its system calls](#in-a-container) to get the rings.
 - Linux, locked memory: each ring pins its buffers (`Buffers` × `BufferSize`, 2 MiB by default) when it lends the
   first of them, and the `RingMemory` blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
   without registration (`RingPool.Backend` says "registered buffers" when it has them), and its reads cost a little
