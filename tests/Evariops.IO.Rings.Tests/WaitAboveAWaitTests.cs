@@ -6,6 +6,7 @@ namespace Evariops.IO.Rings.Tests;
 /// A ring serves while its code waits, on the same thread: what it serves may have to wait too, above that code on the stack. What wakes the code below cannot be used until
 /// then, and is given back: kept, a lock that was free for good had its next owner asleep, and the ring never answered again.
 /// </summary>
+[Collection("Alone")] // it holds the threads that wait for any ring (RaceWindow)
 public class WaitAboveAWaitTests
 {
     private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(10);
