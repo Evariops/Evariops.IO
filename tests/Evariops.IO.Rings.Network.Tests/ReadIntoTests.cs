@@ -222,33 +222,36 @@ public sealed class ReadIntoTests : IAsyncLifetime
     [InlineData(2)]
     public async Task A_connection_that_moves_loses_nothing(int seed)
     {
-        (Socket client, RingConnection server) = await PairAsync();
-        using Socket _ = client;
-        byte[] all = Bytes(60 << 20), got = new byte[all.Length];
-        Task sending = Task.Run(() => SendAll(client, all));
-        RingThread[] rings = [.. _pool.CodeRings];
-        Assert.True(rings.Length > 1);
-        RingThread last = server.Ring;
-        int moves = 0;
         var its = new Random(seed);
-        for (int at = 0; at < got.Length;)
+        int moves = 0;
+        for (int round = 0; moves < 10; round++) // it goes only when nothing comes: how often that is, is the machine's business
         {
-            server.MoveTo(rings.First(r => r != server.Ring));
-            if (its.Next(3) == 0)
-                await Task.Delay(1);
-            else
-                Thread.SpinWait(its.Next(3_000));
-            int length = Math.Min(got.Length - at, its.Next(300_000));
-            Assert.Equal(length, await server.ReadIntoAsync(got.AsMemory(at, length)).AsTask().WaitAsync(s_guard));
-            at += length;
-            if (server.Ring != last)
-                (last, moves) = (server.Ring, moves + 1);
-        }
+            Assert.True(round < 200, $"It moved {moves} times: this test says nothing");
+            (Socket client, RingConnection server) = await PairAsync();
+            using Socket _ = client;
+            byte[] all = Bytes(6 << 20), got = new byte[all.Length];
+            Task sending = Task.Run(() => SendAll(client, all));
+            RingThread[] rings = [.. _pool.CodeRings];
+            Assert.True(rings.Length > 1);
+            RingThread last = server.Ring;
+            for (int at = 0; at < got.Length;)
+            {
+                server.MoveTo(rings.First(r => r != server.Ring));
+                if (its.Next(3) == 0)
+                    await Task.Delay(1);
+                else
+                    Thread.SpinWait(its.Next(3_000));
+                int length = Math.Min(got.Length - at, its.Next(300_000));
+                Assert.Equal(length, await server.ReadIntoAsync(got.AsMemory(at, length)).AsTask().WaitAsync(s_guard));
+                at += length;
+                if (server.Ring != last)
+                    (last, moves) = (server.Ring, moves + 1);
+            }
 
-        Same(all, got);
-        Assert.True(moves > 2, $"It moved {moves} times: this test says nothing");
-        await sending.WaitAsync(s_guard);
-        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            Same(all, got);
+            await sending.WaitAsync(s_guard);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
     }
 
     // ---- The end of the peer ------------------------------------------------------------------------------------

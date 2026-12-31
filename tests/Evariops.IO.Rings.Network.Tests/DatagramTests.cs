@@ -400,7 +400,8 @@ public sealed class DatagramTests
                     _ = Task.Run(() => Rushes(path));
             },
         };
-        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }); // its own: what other tests had on the shared rings may leave them as this one counts
+        await using IRingDatagramEndpoint endpoint = Bind(receiver, options: new RingTransportOptions { Pool = pool });
         using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
         await client.SendAsync(new byte[1]);
         await ReceiveAsync(client);
