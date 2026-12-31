@@ -236,7 +236,8 @@ public sealed class ReadIntoTests : IAsyncLifetime
             RingThread last = server.Ring;
             for (int at = 0; at < got.Length;)
             {
-                server.MoveTo(rings.First(r => r != server.Ring));
+                RingThread here = server.Ring; // read once: it may be on its way
+                server.MoveTo(rings.First(r => r != here));
                 if (its.Next(3) == 0)
                     await Task.Delay(1);
                 else

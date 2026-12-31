@@ -788,7 +788,8 @@ public class ConnectionTests
     [RingsFact]
     public async Task Room_found_for_one_flush_does_not_end_the_next()
     {
-        await using Pair pair = await Pair.Make(o => o.ResumeOnThreadPool = true);
+        // There is room once all has left, and not before: the ring, which stops there, would keep what is left from the client
+        await using Pair pair = await Pair.Make(o => (o.ResumeOnThreadPool, o.MaxWriteBufferSize) = (true, 1));
         var connection = RingsOf(pair.Server);
         byte[] sent = Bytes(16 << 20), memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // each more than the sockets hold
         RingThread ring = pair.Pool.CodeRings.Single();

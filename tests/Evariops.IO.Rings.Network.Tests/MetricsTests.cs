@@ -159,6 +159,48 @@ public sealed class MetricsTests : IAsyncLifetime
         Assert.Contains("datagrams.lost receive", Collect().Keys); // what is counted stays so once the address is free
     }
 
+    /// <summary>The kernel is asked once a second, and a last time before the address is let go.</summary>
+    [UringFact]
+    public async Task Those_lost_just_before_the_end_are_counted_too()
+    {
+        const int Count = 5_000;
+        long received = 0, lost = 0;
+        for (int round = 0; round < 5; round++)
+        {
+            using var goesOn = new ManualResetEventSlim();
+            var receiver = new Counting { Waits = goesOn };
+            await using IRingDatagramEndpoint endpoint = new RingTransport(new RingTransportOptions { Pool = _pool, MaxDatagramPorts = 1 }).Bind(new IPEndPoint(IPAddress.Loopback, 0), receiver);
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            client.Connect(endpoint.Address);
+            var datagram = new byte[8000];
+            for (int i = 0; i < Count; i++)
+                client.Send(datagram);
+            goesOn.Set();
+            long before = -1;
+            for (long now; (now = Volatile.Read(ref receiver.Came)) != before; await Task.Delay(50))
+                before = now;
+            Assert.InRange(before, 1, Count - 1);
+            (received, lost) = (received + before, lost + Count - before);
+            await endpoint.DisposeAsync();
+            await Are(("datagrams.received", received), ("datagrams.lost receive", lost));
+        }
+    }
+
+    /// <summary>The kernel gives several at once, one behind the other: each is one.</summary>
+    [UringFact]
+    public async Task Datagrams_that_come_together_are_counted_one_by_one()
+    {
+        const int SOL_UDP = 17, UDP_SEGMENT = 103;
+        using var goesOn = new ManualResetEventSlim(true);
+        var receiver = new Counting { Waits = goesOn };
+        await using IRingDatagramEndpoint endpoint = new RingTransport(new RingTransportOptions { Pool = _pool, MaxDatagramPorts = 1 }).Bind(new IPEndPoint(IPAddress.Loopback, 0), receiver);
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        client.Connect(endpoint.Address);
+        client.SetRawSocketOption(SOL_UDP, UDP_SEGMENT, BitConverter.GetBytes(1200));
+        client.Send(new byte[40 * 1200 + 77]);
+        await Are(("datagrams.received", 41));
+    }
+
     private sealed class Counting : IRingDatagramReceiver
     {
         public required ManualResetEventSlim Waits;
