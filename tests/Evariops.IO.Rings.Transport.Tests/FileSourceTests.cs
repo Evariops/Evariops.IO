@@ -1,10 +1,12 @@
+using System.Buffers;
+using System.IO.Pipelines;
 using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings.Transport.Tests;
 
 /// <summary>
-/// Files that a server reads, to encrypt them or to cut them in frames: that needs no connection of the rings. On Linux, with io_uring or without; elsewhere, as Kestrel's library reads the files that an
-/// application keeps open, when it serves with its own sockets.
+/// Files that a server reads, to encrypt them or to cut them in frames: that needs no connection of the rings, nor io_uring, but Linux. And those that an application keeps open: Kestrel's library sends them
+/// wherever the rings run (<c>SendFileAsync</c>).
 /// </summary>
 public sealed class FileSourceTests : IDisposable
 {
@@ -19,10 +21,10 @@ public sealed class FileSourceTests : IDisposable
 
     private RingFile? _opened;
 
-    /// <summary>By its path, on Linux; or one that the application keeps open, wherever the rings run.</summary>
+    /// <summary>By its path, or one that the application keeps open.</summary>
     private RingFileSource Open(string path, bool isKept)
     {
-        if (!isKept && OperatingSystem.IsLinux())
+        if (!isKept)
             return RingFileSource.TryOpen(path)!;
         _opened?.Dispose();
         return new RingFileSource(_opened = RingFile.Open(path, FileMode.Open, FileAccess.Read, buffered: true));
@@ -37,6 +39,8 @@ public sealed class FileSourceTests : IDisposable
     [InlineData((3 << 20) + 12_345, false, true)]
     public async Task A_file_is_read_whole_and_not_past_its_end(int size, bool isMute, bool isKept)
     {
+        if (!OperatingSystem.IsLinux())
+            return;
         byte[] content = TestFile.Bytes(size);
         string path = isMute ? _file.MakeMute(content) : _file.Make(content);
         for (int cold = 0; cold < 2; cold++)
@@ -90,6 +94,8 @@ public sealed class FileSourceTests : IDisposable
     [InlineData(false)]
     public async Task A_piece_of_a_file_is_that_piece(bool isKept)
     {
+        if (!OperatingSystem.IsLinux())
+            return;
         byte[] content = TestFile.Bytes((1 << 20) + 777);
         using RingFileSource file = Open(_file.Make(content), isKept);
         Assert.Equal(content.Length, file.Length);
@@ -98,7 +104,7 @@ public sealed class FileSourceTests : IDisposable
             var read = new byte[length];
             for (long at = 0; at < content.Length; at += 97_003)
             {
-                int most = (int)Math.Min(length, content.Length - at), count = OperatingSystem.IsLinux() ? file.TryRead(at, read) : -1;
+                int most = (int)Math.Min(length, content.Length - at), count = file.TryRead(at, read);
                 Assert.InRange(count, -1, most);
                 if (count > 0)
                     TestFile.Same(content.AsSpan((int)at, count), read.AsSpan(0, count));
@@ -109,19 +115,45 @@ public sealed class FileSourceTests : IDisposable
         }
     }
 
+    /// <summary>One that bypasses the system's cache is read by whole sectors, wherever the part that is sent begins and ends.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_part_of_a_file_that_is_kept_open_is_written_whole(bool isBuffered)
+    {
+        byte[] content = TestFile.Bytes(300_000);
+        using RingFile kept = RingFile.Open(_file.Make(content), FileMode.Open, FileAccess.Read, buffered: isBuffered);
+        foreach ((int offset, int count) in new[] { (0, content.Length), (0, 1), (4096, 8192), (5, 100_000), (99_999, 65_536), (content.Length - 1, 1) })
+        {
+            using var source = new RingFileSource(kept);
+            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 0));
+            for (int at = 0; at < count;)
+            {
+                int length = await source.Write(pipe.Writer, offset + at, count - at, RingFileSource.Piece, default).AsTask().WaitAsync(s_guard);
+                Assert.InRange(length, 1, count - at);
+                at += length;
+                await pipe.Writer.FlushAsync();
+            }
+
+            await pipe.Writer.CompleteAsync();
+            ReadResult read = await pipe.Reader.ReadAtLeastAsync(count).AsTask().WaitAsync(s_guard);
+            TestFile.Same(content[offset..(offset + count)], read.Buffer.ToArray());
+        }
+
+        using var past = new RingFileSource(kept);
+        await Assert.ThrowsAsync<EndOfStreamException>(async () => await past.Write(new Pipe().Writer, content.Length, 10, RingFileSource.Piece, default));
+    }
+
     [Fact]
     public async Task What_is_no_file_is_not_opened_and_what_makes_no_sense_is_not_read()
     {
-        if (OperatingSystem.IsLinux())
-        {
-            Assert.Null(RingFileSource.TryOpen(_file.Folder));
-            Assert.Null(RingFileSource.TryOpen(Path.Combine(_file.Folder, "none")));
-        }
-
+        if (!OperatingSystem.IsLinux())
+            return;
+        Assert.Null(RingFileSource.TryOpen(_file.Folder));
+        Assert.Null(RingFileSource.TryOpen(Path.Combine(_file.Folder, "none")));
         using RingFileSource file = Open(_file.Make(TestFile.Bytes(10)), isKept: false);
         Assert.Throws<ArgumentOutOfRangeException>(() => { file.ReadAsync(-1, new byte[1]); });
-        if (OperatingSystem.IsLinux())
-            Assert.Throws<ArgumentOutOfRangeException>(() => file.TryRead(-1, new byte[1]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => file.TryRead(-1, new byte[1]));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await file.ReadAsync(0, new byte[1], cancellationToken: new CancellationToken(canceled: true)));
     }
 }
