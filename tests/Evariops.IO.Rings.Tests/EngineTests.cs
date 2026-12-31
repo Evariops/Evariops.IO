@@ -218,18 +218,43 @@ public sealed class EngineTests : IAsyncLifetime
         await File.WriteAllBytesAsync(path, new byte[8192]);
         using RingFile file = RingFile.Open(path, pool: pool);
         using RingMemory memory = RingMemory.Allocate(4096);
+        using var silent = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+        silent.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
         int read = await pool.Run(async () =>
         {
             await file.ReadAsync(0, memory.Memory); // the file is known to the ring: the read below is the only entry it builds
             await Task.Yield();
             UringEngine uring = RingThread.Current!.Uring!;
+            var waits = new Waits(RingThread.Current!);
+            Assert.True(uring.AwaitBytes((int)silent.Handle, waits.Id));
             uring.Submit();
             for (int i = 0; i < before; i++)
-                Assert.True(uring.Cancel(int.MaxValue, StreamOp.Receive)); // nothing to cancel: its completion is nobody's
+                Assert.True(uring.Cancel(waits.Id, StreamOp.Bytes)); // asked again and again: each takes a place, and its answer is nobody's
             ValueTask<int> last = file.ReadAsync(4096, memory.Memory);
             return await last;
         }).WaitAsync(Eventually.Guard);
         Assert.Equal(4096, read);
+    }
+
+    /// <summary>A stream that waits for bytes that never come.</summary>
+    private sealed class Waits : IRingStream
+    {
+        private readonly RingThread _ring;
+
+        public Waits(RingThread ring)
+        {
+            _ring = ring;
+            Id = ring.AddStream(this);
+        }
+
+        public int Id { get; }
+
+        public void Completed(StreamOp op, int result, uint flags) => _ring.RemoveStream(Id);
+
+        public void RingStopping()
+        {
+            // It was asked to end already
+        }
     }
 
     [Fact]

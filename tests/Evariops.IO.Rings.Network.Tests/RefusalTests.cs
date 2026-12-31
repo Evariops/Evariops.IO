@@ -23,6 +23,7 @@ public sealed class RefusalTests : IDisposable
         RaceWindow.AnswerHook = null;
         RaceWindow.CallHook = null;
         RaceWindow.BuffersHook = null;
+        RaceWindow.MissesHook = null;
         RaceWindow.Hook = null;
     }
 
@@ -325,6 +326,108 @@ public sealed class RefusalTests : IDisposable
                     // What failed
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// The kernel does not find an operation that it is asked to end when that one is between two tries, and says so. It is asked again: a connection that was cut, an address that was left, waited for good.
+    /// </summary>
+    [UringTheory]
+    [InlineData("receive")]
+    [InlineData("room")]
+    [InlineData("accept")]
+    [InlineData("datagrams")]
+    public async Task What_the_kernel_misses_is_ended_all_the_same(string what)
+    {
+        StreamOp op = what switch { "room" => StreamOp.Room, "accept" => StreamOp.Accept, _ => StreamOp.Receive };
+        int missed = 0;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        var transport = new RingTransport(new RingTransportOptions { Pool = pool });
+        if (what == "datagrams")
+        {
+            IRingDatagramEndpoint endpoint = transport.Bind(new IPEndPoint(IPAddress.Loopback, 0), new Answers(1, 1, onRing: true));
+            await Task.Delay(20); // it receives
+            RaceWindow.MissesHook = Misses;
+            await endpoint.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+        else
+        {
+            await using IRingListener listener = transport.Listen(new IPEndPoint(IPAddress.Loopback, 0));
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            Task<FlushResult> writing = what == "room" ? server.WriteLentAsync(new byte[32 << 20]).AsTask() : Task.FromResult(default(FlushResult)); // the client takes nothing
+            await Task.Delay(20);
+            RaceWindow.MissesHook = Misses;
+            if (what == "accept")
+                await listener.UnbindAsync().AsTask().WaitAsync(s_guard);
+            ((IRingConnection)server).Abort("enough");
+            await writing.WaitAsync(s_guard);
+            await server.EndedForServer.WaitAsync(s_guard);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+
+        Assert.True(missed >= 3, $"It missed {missed}");
+
+        bool Misses(StreamOp asked) => asked == op && ++missed <= 3;
+    }
+
+    /// <summary>An operation that has ended, or never was, is not asked to end: the kernel, which finds none, would be asked again for good.</summary>
+    [UringFact]
+    public async Task What_has_ended_is_not_asked_to_end()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        int asked = 0;
+        RaceWindow.MissesHook = _ => ++asked < 0;
+        var stream = new Awaits(server.Ring, (int)client.SafeHandle.DangerousGetHandle());
+        Assert.True(server.Ring.TryPost(new OnRing(stream.Begin)));
+        Assert.Equal((false, false, 0), await stream.Done.WaitAsync(s_guard)); // it was asked nothing, for an operation that never was, nor for one whose completion had come
+        await Task.Delay(50);
+        Assert.Equal(0, asked);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        // and one that ends by itself as it is asked to
+        asked = 0;
+        stream = new Awaits(server.Ring, (int)client.SafeHandle.DangerousGetHandle()) { AsksAtOnce = true };
+        Assert.True(server.Ring.TryPost(new OnRing(stream.Begin)));
+        await stream.Done.WaitAsync(s_guard);
+        await Task.Delay(50);
+        Assert.InRange(asked, 0, 2);
+    }
+
+    /// <summary>Awaits room in a socket that has some: it ends at once.</summary>
+    private sealed class Awaits(RingThread ring, int descriptor) : IRingStream
+    {
+        private readonly TaskCompletionSource<(bool, bool, int)> _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _id;
+        private bool _before;
+
+        public bool AsksAtOnce { get; init; }
+
+        public Task<(bool Before, bool After, int Result)> Done => _done.Task;
+
+        public void Begin()
+        {
+            _id = ring.AddStream(this);
+            _before = ring.Uring!.Cancel(_id, StreamOp.Room);
+            Assert.True(ring.Uring!.AwaitRoom(descriptor, _id));
+            if (AsksAtOnce)
+                ring.Uring!.Cancel(_id, StreamOp.Room);
+        }
+
+        public void Completed(StreamOp op, int result, uint flags)
+        {
+            bool after = ring.Uring!.Cancel(_id, StreamOp.Room);
+            ring.RemoveStream(_id);
+            _done.SetResult((_before, after, Math.Min(result, 0)));
+        }
+
+        public void RingStopping()
+        {
         }
     }
 

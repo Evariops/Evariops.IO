@@ -55,6 +55,9 @@ internal static class RaceWindow
     /// <summary>Whether an operation of a socket is refused as it is given to the ring: the kernel takes nothing more.</summary>
     public static Func<StreamOp, bool>? RefusesHook;
 
+    /// <summary>Whether the kernel misses an operation of a socket that it is asked to end, as when that one is between two tries.</summary>
+    public static Func<StreamOp, bool>? MissesHook;
+
     /// <summary>What an operation of a socket ends with, for what the kernel said (its result, and its flags).</summary>
     public static Func<StreamOp, int, uint, int>? AnswerHook;
 
@@ -65,7 +68,10 @@ internal static class RaceWindow
     public static Func<bool>? BuffersHook;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && hook(UringEngine.OpOf(userData));
+    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && (userData & UringEngine.CancelMark) == 0 && hook(UringEngine.OpOf(userData));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool Misses(StreamOp op) => Enabled && MissesHook is { } hook && hook(op);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Answer(StreamOp op, int result, uint flags) => Enabled && AnswerHook is { } hook ? hook(op, result, flags) : result;

@@ -697,6 +697,8 @@ internal sealed partial class UringEngine : RingEngine
 
             if (userData >= StreamBase)
             {
+                if (!IsOfStream(userData, res, flags))
+                    continue;
                 completions[n++] = new RingCompletion((nuint)userData, res, (int)flags); // a stream's: as the kernel gives it
                 continue;
             }
@@ -706,6 +708,8 @@ internal sealed partial class UringEngine : RingEngine
         }
 
         Volatile.Write(ref *_cqHead, head); // release: the kernel may reuse the entries
+        if (_missed.Count > 0)
+            AskMissedAgain();
         return n;
     }
 
