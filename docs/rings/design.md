@@ -83,6 +83,9 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   buffer of its slab. While a ring carries any, it handles at most eight batches of completions before the rest of its turn.
   The requests of these sockets run under a context of their own: they come back to their ring after an `await`, and one
   that blocks leaves the ring at work ([kestrel.md](kestrel.md#where-a-request-runs)).
+- **Three packages**: Evariops.IO.Rings has the rings, and files on them (`Files/`); Evariops.IO.Rings.Network has the network, and Evariops.IO.Rings.Kestrel gives its
+  connections to ASP.NET Core. The files are not in a package of their own: a server that sends one reads it with a `RingFile`, so that nobody would do without that package,
+  and the rings alone would have nothing to offer. They can still be told apart later, the rings in a package below this one, without a change for who uses it.
 - **The public surface** holds what an application cannot do without: eighteen types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   and diagnostics are internal: the tests and the benchmark reach them, applications get the measured

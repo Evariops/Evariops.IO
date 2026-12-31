@@ -1,14 +1,15 @@
-The first release of Evariops.IO.Rings: I/O for .NET 10 and 11 on the kernel's I/O rings, io_uring on Linux and IoRing on Windows 11.
+The first release of Evariops.IO.Rings: files and network for .NET 10 and 11 on the kernel's I/O rings: io_uring on Linux, and IoRing on Windows 11 for the files.
 
-| Package | What it does |
-|:--|:--|
-| [Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md) | Asynchronous disk I/O: reads, writes, scans, streams and durable commits, without a thread hop nor an allocation for each |
-| [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md) | Kestrel on io_uring, in one line: `builder.WebHost.UseRings()` |
-| [Evariops.IO.Rings.Network](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Network/README.md) | The same connections, the files they send, and datagrams of UDP, without ASP.NET Core |
+| For | Package | What it does |
+|:--|:--|:--|
+| Files | [Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md) | The rings, and files on them: reads, writes, scans, streams and durable commits, without a thread hop nor an allocation for each |
+| The network, with ASP.NET Core | [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md) | Kestrel's connections on io_uring, in one line: `builder.WebHost.UseRings()` |
+| The network, for a server of one's own | [Evariops.IO.Rings.Network](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Network/README.md) | TCP connections, the files they send, and UDP datagrams on io_uring, without ASP.NET Core |
 
 ```sh
 dotnet add package Evariops.IO.Rings
 dotnet add package Evariops.IO.Rings.Kestrel
+dotnet add package Evariops.IO.Rings.Network
 ```
 
 **It needs** Linux 6.18 or later (glibc or musl, x64 or arm64), or Windows 11 24H2 or Windows Server 2025. Where io_uring is refused, as in a container by default, the

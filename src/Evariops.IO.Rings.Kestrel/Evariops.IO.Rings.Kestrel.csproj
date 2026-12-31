@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Kestrel on io_uring (Linux): the connections of ASP.NET Core accepted, received and sent by the rings of Evariops.IO.Rings, requests served where their bytes arrive, and HttpClient's connections beside them. One line to add; .NET's own sockets where io_uring is not available.</Description>
-    <PackageTags>io_uring;kestrel;aspnetcore;transport;sockets;linux;performance</PackageTags>
+    <Description>Kestrel on io_uring (Linux): the network connections of ASP.NET Core accepted, received and sent by the rings of Evariops.IO.Rings, requests served where their bytes arrive, and HttpClient's connections beside them. One line to add; .NET's own sockets where io_uring is not available.</Description>
+    <PackageTags>io_uring;kestrel;aspnetcore;network;transport;sockets;linux;performance</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>

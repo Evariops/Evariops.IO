@@ -6,11 +6,15 @@
 
 I/O libraries for .NET.
 
-| Library | Package | What it does |
+**Rings** puts files and the network on the kernel's I/O rings: io_uring on Linux, and IoRing on Windows for the files.
+
+| For | Package | What it does |
 |:--|:--|:--|
-| [Rings](src/Evariops.IO.Rings/README.md) | Evariops.IO.Rings | Asynchronous disk I/O on the kernel's I/O rings: io_uring on Linux, IoRing on Windows (macOS: compatibility mode only) |
-| [Rings, for Kestrel](src/Evariops.IO.Rings.Kestrel/README.md) | Evariops.IO.Rings.Kestrel | ASP.NET Core's connections on the same rings: Kestrel on io_uring, in one line |
-| [Rings, for a server of one's own](src/Evariops.IO.Rings.Network/README.md) | Evariops.IO.Rings.Network | The same connections as pipes, the files they send, and datagrams of UDP, without ASP.NET Core |
+| Files | [Evariops.IO.Rings](src/Evariops.IO.Rings/README.md) | The rings, and files on them: asynchronous disk I/O on io_uring and on IoRing (macOS: compatibility mode only) |
+| The network, with ASP.NET Core | [Evariops.IO.Rings.Kestrel](src/Evariops.IO.Rings.Kestrel/README.md) | Kestrel's connections on io_uring, in one line |
+| The network, for a server of one's own | [Evariops.IO.Rings.Network](src/Evariops.IO.Rings.Network/README.md) | TCP connections as pipes, the files they send, and UDP datagrams on io_uring, without ASP.NET Core |
+
+The network runs on the same rings as the files: the two packages for it bring Evariops.IO.Rings with them.
 
 Each library has its own README, documentation and releases; the packages of one library are released together.
 

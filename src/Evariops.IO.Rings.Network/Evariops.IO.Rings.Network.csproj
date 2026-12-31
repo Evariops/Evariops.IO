@@ -1,8 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Connections of TCP, the files that they send, and datagrams of UDP on io_uring (Linux) for a server of one's own: accepted, received and sent by the rings of Evariops.IO.Rings, without ASP.NET Core.</Description>
-    <PackageTags>io_uring;tcp;udp;server;transport;sockets;linux;performance</PackageTags>
+    <Description>The network on io_uring (Linux), for a server of one's own: TCP connections, the files that they send, and UDP datagrams, accepted, received and sent by the rings of Evariops.IO.Rings, without ASP.NET Core.</Description>
+    <PackageTags>io_uring;network;tcp;udp;server;sockets;linux;performance</PackageTags>
   </PropertyGroup>
 
   <ItemGroup>
