@@ -689,6 +689,56 @@ public sealed class ReadIntoTests : IAsyncLifetime
         }
     }
 
+    /// <summary>
+    /// What comes in many pieces before the reader looks at them: each has an object, which serves again. How many come together changes with the speed of the machine, and here it does not.
+    /// </summary>
+    [UringFact]
+    public async Task Pieces_that_wait_for_the_reader_allocate_nothing()
+    {
+        const int Piece = 100, Rounds = 300;
+        int[] pieces = [14, 15, 16, 16]; // as many as a connection keeps, or nearly: given back one by one, or kept by the reader, some were let go and as many made
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = _pool, ResumeOnThreadPool = true }).Listen(new IPEndPoint(IPAddress.Loopback, 0)); // it waits for the ring without await
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        client.Connect(listener.Address);
+        var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        byte[] memory = GC.AllocateArray<byte>((Piece * 16) + 1, pinned: true), piece = new byte[Piece];
+        Task<long> measuring;
+        using (ExecutionContext.SuppressFlow())
+            measuring = Task.Run(Measure);
+        long each = await measuring.WaitAsync(s_guard);
+        Assert.True(each < 40, $"{each} bytes for each read"); // an object is of 88
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        async Task<long> Measure()
+        {
+            long least = long.MaxValue, came = 0;
+            for (int round = 0; round < 10 && least >= 40; round++)
+            {
+                long before = GC.GetTotalAllocatedBytes(precise: true);
+                for (int i = 0; i < Rounds; i++)
+                {
+                    int count = pieces[i % pieces.Length];
+                    for (int p = 0; p < count; p++)
+                    {
+                        client.Send(piece);
+                        came += Piece;
+                        while (server.BytesReceived != came) // apart from the next one
+                            Thread.SpinWait(20);
+                    }
+
+                    ValueTask<int> reading = server.ReadIntoAsync(memory.AsMemory(0, (Piece * count) + 1));
+                    client.Send(piece.AsSpan(0, 1));
+                    came++;
+                    await reading;
+                }
+
+                least = Math.Min(least, (GC.GetTotalAllocatedBytes(precise: true) - before) / Rounds);
+            }
+
+            return least;
+        }
+    }
+
     private static async Task Until(Func<bool> condition, string otherwise)
     {
         for (long end = Environment.TickCount64 + (long)s_guard.TotalMilliseconds; !condition(); await Task.Delay(1))

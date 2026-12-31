@@ -648,14 +648,25 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     private void Bring(DirectRead read)
     {
         int copied = Copy(read.Room, out SequencePosition to);
-        if (copied == 0)
-            return;
-        read.Filled(copied);
-        var last = (InputSegment)to.GetObject()!;
-        Volatile.Write(ref _examined, last.RunningIndex + to.GetInteger());
-        Consume(last, to.GetInteger());
-        if (IsPaused && _received - _examined <= limit / 2)
-            Interlocked.Exchange(ref _paused, 0);
+        if (copied > 0)
+        {
+            read.Filled(copied);
+            var last = (InputSegment)to.GetObject()!;
+            Volatile.Write(ref _examined, last.RunningIndex + to.GetInteger());
+            Consume(last, to.GetInteger());
+            if (IsPaused && _received - _examined <= limit / 2)
+                Interlocked.Exchange(ref _paused, 0);
+        }
+
+        // The segments that the reader keeps until the ring has used those it gave are the ring's too for now: it made others meanwhile
+        while (_read is { } kept)
+        {
+            _read = kept.Below;
+            kept.Below = _spare;
+            _spare = kept;
+        }
+
+        _readCount = 0;
     }
 
     private bool IsClosed => Volatile.Read(ref _stack) == s_closed;

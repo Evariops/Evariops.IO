@@ -80,7 +80,7 @@ ReadResult next = await connection.Input.ReadAsync(); // and what follows is rea
 - **Giving it up loses nothing**: what had come is read again, by the next read. That costs a copy.
 - **A slow client is not a silent one**: while it waits, `BytesReceived` grows for the first, and not for the second.
 - **It is a read**: let go of what the last one gave (`AdvanceTo`) before, and read nothing else until it ends.
-- **Below 64 KiB left to come, it copies**: to have the kernel write elsewhere costs as much. It makes no object, once a connection has made its first.
+- **Below 64 KiB left to come, it copies**: to have the kernel write elsewhere costs as much. It makes no object, once a connection has made its first, for a reader that follows its client.
 
 Bodies of 1 MiB from eight clients on two rings, against a copy out of `Input`: 15 % less processor time, which is what not to keep the body at all would save. At 256 KiB, 12 %; at 128 KiB, 11 %
 (.NET 11, Linux 7.3, loopback).
