@@ -7,6 +7,10 @@ namespace Evariops.IO.Rings.Transport;
 /// A connection on a ring. What it receives is read where the kernel put it, and what is written is sent by the ring, or by the thread that flushes when it
 /// is another. Its code is resumed on the ring when it can be: it does not block there. A peer that resets it is read as one that closes it.
 /// </summary>
+/// <remarks>
+/// Disposing it sends what was written, then ends both sides. That lasts as long as the peer goes on taking what is left; one that takes nothing any more is cut after
+/// <see cref="RingTransportOptions.CloseTimeout"/>, and <see cref="Abort"/> ends it at once.
+/// </remarks>
 public interface IRingConnection : IDuplexPipe, IAsyncDisposable
 {
     /// <summary>The address of this side; null once the peer is gone.</summary>

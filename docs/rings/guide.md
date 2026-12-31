@@ -54,8 +54,25 @@ object once the file is used a lot: writes through a single one serialize in the
   transfer has not started; one that has started completes with its result. The same holds on every platform and
   engine.
 - Dispose each `IoLease` once. A second `Dispose`, of the lease or of a copy, throws `InvalidOperationException` and
-  leaves the buffer to whoever has it now; reading a disposed lease throws `ObjectDisposedException`. A lease still
-  out when its pool is disposed stays readable until it is disposed.
+  leaves the buffer to whoever has it now. A lease still out when its pool is disposed stays readable until it is disposed.
+
+### Memory that the library lends
+
+A lease and a block of a scan go from one reader to the next, and those may serve two clients. No byte of one gets to the other, whatever the code does:
+
+- **Used too late, it throws.** The `Span` and the `Memory` of a lease that was disposed, and those of an `IoBlock` once the enumeration moved on, throw
+  `ObjectDisposedException`. So does a `Memory` that was kept meanwhile.
+- **An operation holds what it was given.** A write that nobody awaited goes on with its bytes though the lease was disposed: the buffer is lent to nobody else
+  before that write ends. This holds for whatever pins the memory, as the operations of the library do.
+- **A socket of .NET does not pin it**: it reads the memory again once its peer has room. Given back meanwhile, that read throws, on a thread of .NET's, and the
+  process ends. Await what you give a lease to, before you dispose it.
+
+`Memory` costs an object for each call, and `Span` nothing.
+
+### What `Open` throws
+
+What .NET's own `File.OpenHandle` does, for the same reasons and on every system: `FileNotFoundException`, `DirectoryNotFoundException`, `UnauthorizedAccessException` (a folder's path too),
+`PathTooLongException`, and `IOException` for the rest. On Linux, a file system that has no unbuffered transfers is one of these: the message says to open the file with `buffered: true`.
 
 ## Reading
 
@@ -74,7 +91,7 @@ object once the file is used a lot: writes through a single one serialize in the
   stop at the first short or empty read.
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
-- **An `IoBlock` is valid until the next iteration.** Copy what must outlive it.
+- **An `IoBlock` is valid until the next iteration**, and throws after it. Copy what must outlive it.
 - **Fewer, larger operations are cheaper.** The kernel path of an operation costs about the same CPU whatever its
   size, so read 64 KiB once rather than 4 KiB sixteen times when you need the range anyway.
 - **Scans adapt to their consumer.** A scan starts with one 128 KiB request in flight. Each time the consumer has
@@ -395,7 +412,7 @@ The package includes an analyzer that reports these at compile time:
 
 | Rule | Severity | Reports |
 |---|---|---|
-| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an Evariops.IO.Rings operation, directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
+| `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an operation of Evariops.IO.Rings or Evariops.IO.Rings.Transport (the pipes of a connection too), directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
 | `EVA1002` | Error | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
 | `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
 

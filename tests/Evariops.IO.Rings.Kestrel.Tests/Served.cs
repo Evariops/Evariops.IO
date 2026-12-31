@@ -65,7 +65,7 @@ internal sealed class Served : IAsyncDisposable
     public Uri Url => new($"http://{At}/");
 
     public static async Task<Served> Start(RequestDelegate serve, Action<ListenOptions>? listen = null, Action<KestrelServerOptions>? kestrel = null,
-        Action<RingTransportOptions>? transport = null, RingPool? pool = null, IPAddress? address = null,
+        Action<RingKestrelOptions>? transport = null, RingPool? pool = null, IPAddress? address = null,
         Action<WebApplicationBuilder>? services = null, Action<WebApplication>? pipeline = null)
     {
         pool ??= new RingPool(new RingPoolOptions { Rings = 2 });

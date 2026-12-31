@@ -132,7 +132,7 @@ internal sealed partial class RingThread
     // kernel looks the target up by that id (and its file) when it gets to the cancellation, which may be after the
     // target completed (Windows IoRing; io_uring when the cancellation goes to a worker). Given meanwhile to a new
     // operation on the same file, the id made the cancellation abort that one: a read nobody cancelled failed with
-    // ERROR_OPERATION_ABORTED (found by the endurance trial, 10 December, within ten seconds).
+    // ERROR_OPERATION_ABORTED (found by the endurance trial, within ten seconds).
     private const byte Pending = 1, Held = 2; // a cancellation names the id; and its operation has completed meanwhile
     private readonly byte[] _cancelPending;
 

@@ -13,7 +13,7 @@ public class FallbackTests
     [Fact]
     public void The_library_references_no_lock_and_no_blocking_wait()
     {
-        IEnumerable<string> found = NoLocks.LocksIn(typeof(RingTransportOptions).Assembly);
+        IEnumerable<string> found = NoLocks.LocksIn(typeof(RingKestrelOptions).Assembly);
         Assert.True(!found.Any(), "Evariops.IO.Rings.Kestrel must not lock: " + string.Join(", ", found));
     }
 
@@ -21,8 +21,9 @@ public class FallbackTests
     public void No_field_is_read_while_half_of_it_is_written()
     {
         const string Setting = "the application, before its server starts";
-        IEnumerable<string> found = TornFields.In(typeof(RingTransportOptions).Assembly,
-            ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting));
+        IEnumerable<string> found = TornFields.In(typeof(RingKestrelOptions).Assembly,
+            ("RingKestrelOptions.MaxReadBufferSize", Setting), ("RingKestrelOptions.MaxWriteBufferSize", Setting),
+            ("RingKestrelOptions.MaxUnsentSize", Setting), ("RingKestrelOptions.CloseTimeout", Setting));
         Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
     }
 

@@ -9,8 +9,8 @@ namespace Evariops.IO.Rings;
 // Direct I/O: single operations issued one after the other on an idle ring run as synchronous calls on a file handle
 // of the ring, the shortest path through the kernel for a dependent flow. Code that lives on a ring makes the call on
 // the ring's thread (it would wait for the operation anyway). Ordinary code resumed on the thread pool
-// (ResumeMode.ThreadPool) made them on its own thread until 10 December: those synchronous calls blocked the pool's
-// workers under load (a journal under a lock at a hundredth of its throughput), and were removed.
+// (ResumeMode.ThreadPool) makes none: on its own thread, those synchronous calls blocked the pool's
+// workers under load (a journal under a lock at a hundredth of its throughput).
 internal sealed partial class RingThread
 {
     private bool TryDirect(IoOp op)

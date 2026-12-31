@@ -287,6 +287,7 @@ public sealed class RingCodeTests : IAsyncLifetime
     public async Task A_pool_has_at_most_64_rings()
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => new RingPool(new RingPoolOptions { Rings = 65 }));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new RingPool(new RingPoolOptions { Rings = -1 }));
         await using var pool = new RingPool(new RingPoolOptions { Rings = 64, Buffers = 0 });
         Assert.Equal(64, pool.RingCount);
     }

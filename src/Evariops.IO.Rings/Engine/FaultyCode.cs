@@ -6,9 +6,9 @@ namespace Evariops.IO.Rings;
 /// <summary>
 /// Async methods whose continuation held a service ring beyond the overrun mark (RingThread.NoteOverrun): until the end
 /// of their backoff, every ring of the pool hands their continuations to the thread pool, and keeps running the others
-/// inline. One table per pool: until 10 December it was the process's, and a method that held a ring of one pool was
+/// inline. One table per pool: with one for the process, a method that held a ring of one pool was
 /// handed over by every other pool for up to 100 times the hold (seen in the benchmark: a whole case handed over without
-/// an overrun of its own). Before that, the backoff was the ring's: the faulty flow, handed over, came back through the round robin and held
+/// an overrun of its own). Nor is the backoff the ring's: the faulty flow, handed over, came back through the round robin and held
 /// the next ring, so that with the default number of rings one blocking method held some ring several times a second,
 /// and each ring that it held stopped inlining everyone's code meanwhile.
 /// </summary>

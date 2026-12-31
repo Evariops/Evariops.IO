@@ -32,6 +32,12 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     // Between the rings and Kestrel's loop: the connections it has not taken, the last on top, or one of the marks
     private object? _box;
 
+    // As many as the kernel is told to keep (Backlog): the rings accept no more until the loop takes these, and the kernel keeps the next ones, then
+    // refuses. None of them receives before it is taken. A server that takes none for a while is not made to hold what every client sends:
+    // two hundred of them cost one 191 MB, with a backlog of 16
+    private readonly int _most;
+    private int _full; // 1: the rings wait for the loop
+
     // Kestrel's loop
     private RingConnection? _taken; // the oldest first
     private RingAwaiter _awaiter;
@@ -43,6 +49,8 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         _options = options;
         Host = host;
         ServesOnRing = !options.ResumeOnThreadPool;
+        _most = options.Backlog > 0 ? options.Backlog : 1;
+        CloseTimeout = options.CloseTimeout is { } time && time > TimeSpan.Zero ? (int)Math.Clamp(time.TotalMilliseconds, 1, int.MaxValue) : 0;
         MaxReadBufferSize = options.MaxReadBufferSize is { } read and > 0 ? read : long.MaxValue / 4;
         MaxWriteBufferSize = options.MaxWriteBufferSize is { } write and > 0 ? write : long.MaxValue / 4;
         EndPoint = socket.LocalEndPoint!;
@@ -51,6 +59,9 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         _acceptors[0] = new Acceptor(this, loads.Pool.NextStreamRing(), socket);
         _acceptors[0]!.Begin();
     }
+
+    /// <summary>Those that were accepted, and that nobody took (tests).</summary>
+    internal int WaitingCount => (Volatile.Read(ref _box) as RingConnection)?.CountBelow ?? 0;
 
     /// <summary>The rings that were made to accept (tests).</summary>
     internal int AcceptorCount => Volatile.Read(ref _joined);
@@ -143,6 +154,30 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         Interlocked.MemoryBarrier(); // against who ends them all, which says so, then looks at the places: one side sees the other
         if (Volatile.Read(ref _ending) != 0)
             acceptor.AskEnd();
+        else
+            acceptor.AskAccept(); // the loop may have asked them all to go on just before this one had its place
+    }
+
+    // ---- When nobody takes the connections --------------------------------------------------------------------
+
+    /// <summary>Whether the rings are to wait until Kestrel's loop takes what they accepted.</summary>
+    private bool IsFull => Volatile.Read(ref _full) != 0;
+
+    /// <summary>A ring's thread, whose connection was one too many. Said with a full fence before the box is looked at again; the loop empties it with one, then looks at what is said.</summary>
+    private void Fill()
+    {
+        Interlocked.Exchange(ref _full, 1);
+        if (Volatile.Read(ref _box) is not RingConnection)
+            GoOn();
+    }
+
+    /// <summary>Whoever emptied the box: the rings go on.</summary>
+    private void GoOn()
+    {
+        if (!IsFull || Interlocked.Exchange(ref _full, 0) == 0)
+            return;
+        for (int i = 0; i < _acceptors.Length; i++)
+            Volatile.Read(ref _acceptors[i])?.AskAccept();
     }
 
     public EndPoint EndPoint { get; }
@@ -161,6 +196,9 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
     public long MaxWriteBufferSize { get; }
 
+    /// <summary>In milliseconds; 0: none.</summary>
+    public int CloseTimeout { get; }
+
     /// <summary>Any thread: a connection ended.</summary>
     public void Left(RingThread ring) => _loads.Remove(ring);
 
@@ -176,12 +214,13 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         private readonly RingThread _ring;
         private readonly Socket _socket;
         private readonly int _descriptor;
-        private readonly Request _begin, _end;
+        private readonly Request _begin, _again, _end;
         private int _over;
 
         // The ring's thread
         private int _stream;
         private bool _accepting; // the kernel holds the operation
+        private bool _pausing;   // it was asked to end, for the listener is full
         private bool _ending;
         private int _accepted;   // since the ring last slept
         private long _sleeps;
@@ -192,8 +231,9 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             _ring = ring;
             _socket = socket;
             _descriptor = (int)socket.Handle;
-            _begin = new Request(this, begin: true);
-            _end = new Request(this, begin: false);
+            _begin = new Request(static a => a.Start(), this);
+            _again = new Request(static a => a.Accept(), this);
+            _end = new Request(static a => a.End(), this);
         }
 
         public RingThread Ring => _ring;
@@ -202,16 +242,17 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
         // ---- Accepting (the ring's thread) ----------------------------------------------------------------------
 
-        private sealed class Request(Acceptor acceptor, bool begin) : RingWorkItem
+        private sealed class Request(Action<Acceptor> does, Acceptor acceptor) : RingWorkItem
         {
-            public int Posted;
+            private int _posted;
+
+            /// <summary>Any thread. False when the ring stopped; true when it is on its way, already perhaps.</summary>
+            public bool TryPost(RingThread ring) => Interlocked.Exchange(ref _posted, 1) != 0 || ring.TryPost(this);
 
             public override void Execute()
             {
-                if (begin)
-                    acceptor.Start();
-                else
-                    acceptor.End();
+                Interlocked.Exchange(ref _posted, 0); // first: whoever asks from here on is to be heard
+                does(acceptor);
             }
         }
 
@@ -230,7 +271,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
         private void Accept()
         {
-            if (_accepting || _ending)
+            if (_accepting || _ending || _listener.IsFull)
                 return;
             _accepting = _ring.Uring!.AcceptAlways(_descriptor, _stream);
             if (!_accepting)
@@ -246,12 +287,17 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             }
 
             if ((flags & IORING_CQE_F_MORE) != 0)
+            {
+                if (_listener.IsFull && !_pausing)
+                    _pausing = _ring.Uring!.Cancel(_stream, StreamOp.Accept); // those that come until then are taken all the same
                 return;
-            _accepting = false;
+            }
+
+            _accepting = _pausing = false;
             if (_ending)
                 Ended();
-            else if (result >= 0 || result is -EINTR or -ECONNABORTED or -EAGAIN)
-                Accept();
+            else if (result >= 0 || result is -EINTR or -ECONNABORTED or -EAGAIN or -ECANCELED)
+                Accept(); // unless the listener is full: it is asked again then
             else
                 AcceptLater(-result);
         }
@@ -313,7 +359,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             {
                 int flags = GetFlags(_descriptor);
                 SetFlags(_descriptor, flags | O_NONBLOCK);
-                while (accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
+                while (!_listener.IsFull && accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
                     _listener.Accepted(accepted, _ring);
 
                 SetFlags(_descriptor, flags);
@@ -357,9 +403,12 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         /// <summary>Any thread: has it end on its ring.</summary>
         public void AskEnd()
         {
-            if (Interlocked.Exchange(ref _end.Posted, 1) == 0 && !_ring.TryPost(_end))
+            if (!_end.TryPost(_ring))
                 Over(); // the ring stopped: it told this one, which ended
         }
+
+        /// <summary>Any thread: has it go on.</summary>
+        public void AskAccept() => _again.TryPost(_ring);
 
         private void Over()
         {
@@ -373,7 +422,6 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     {
         RingThread ring = _loads.Add(RingThread.Current ?? of, of);
         var connection = new RingConnection(this, ring, descriptor);
-        connection.Begin();
         object? seen = Volatile.Read(ref _box);
         while (true)
         {
@@ -395,9 +443,15 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             }
 
             connection.Below = (RingConnection?)seen;
+            int count = connection.CountBelow = connection.Below is { } below ? below.CountBelow + 1 : 1;
             object? now = Interlocked.CompareExchange(ref _box, connection, seen);
             if (now == seen)
+            {
+                if (count >= _most)
+                    Fill();
                 return;
+            }
+
             seen = now;
         }
     }
@@ -438,7 +492,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         return connection;
     }
 
-    /// <summary>The oldest connection not taken yet; or none, for good (true) or for now (false).</summary>
+    /// <summary>The oldest connection not taken yet, which receives from then on; or none, for good (true) or for now (false).</summary>
     private bool TryTake(out RingConnection? connection)
     {
         while (_taken is null && Volatile.Read(ref _box) is RingConnection top)
@@ -446,6 +500,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             // Never the mark of the end, put back after: one that a ring accepted in between was neither served nor refused
             if (Interlocked.CompareExchange(ref _box, null, top) != top)
                 continue; // one more came, or the end, which refused them
+            GoOn();
             while (top is not null) // in the order they came
             {
                 RingConnection? below = top.Below;
@@ -460,6 +515,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             return Volatile.Read(ref _box) == s_closed;
         _taken = connection.Below;
         connection.Below = null;
+        connection.Begin();
         return true;
     }
 

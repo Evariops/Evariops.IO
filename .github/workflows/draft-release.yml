@@ -24,6 +24,9 @@ jobs:
       contents: write # the draft
       pull-requests: read # its notes
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # The first release is 0.1.0: from 0.0.0, a fix alone would make it 0.0.1
       - name: Resolve the version
         id: version
@@ -32,11 +35,22 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
-          if [[ -z "$VERSION" && "$released" != *rings/v* ]]; then
-            VERSION=0.1.0
+          if [[ "$released" != *rings/v* ]]; then
+            echo "first=true" >> "$GITHUB_OUTPUT"
+            VERSION=${VERSION:-0.1.0}
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      # Release Drafter compares with the release before: without one, its notes say that nothing changed, and that they are not to be trusted
+      - name: Draft the first release
+        if: steps.version.outputs.first == 'true' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          notes=(--title "Evariops.IO.Rings $VERSION" --notes-file .github/first-release.md)
+          gh release edit "rings/v$VERSION" --draft "${notes[@]}" || gh release create "rings/v$VERSION" --draft --target main "${notes[@]}"
       - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        if: steps.version.outputs.first != 'true'
         with:
           version: ${{ steps.version.outputs.version }}
           dry-run: ${{ github.ref != 'refs/heads/main' }}

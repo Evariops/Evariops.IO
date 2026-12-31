@@ -48,7 +48,7 @@ public sealed class RingTransport
         }
     }
 
-    /// <summary>Receives datagrams at an address of UDP: each ring that runs code has a port there, and the kernel shares the clients among them. IPv6's "any" address takes IPv4 too.</summary>
+    /// <summary>Receives datagrams at an address of UDP: each ring that runs code has a port there (<see cref="RingTransportOptions.MaxDatagramPorts"/>), and the kernel shares the clients among them. IPv6's "any" address takes IPv4 too.</summary>
     /// <param name="address">The address. Port 0 takes a free one, that <see cref="IRingDatagramEndpoint.Address"/> tells.</param>
     /// <param name="receiver">Who takes them, on the rings.</param>
     /// <exception cref="SocketException">The address cannot be received from: another has it, for one.</exception>
@@ -56,7 +56,7 @@ public sealed class RingTransport
     {
         ArgumentNullException.ThrowIfNull(address);
         ArgumentNullException.ThrowIfNull(receiver);
-        return new RingDatagramEndpoint(_loads.Pool, address, receiver, new ConnectionHost(_options.Failed));
+        return new RingDatagramEndpoint(_loads.Pool, address, receiver, new ConnectionHost(_options.Failed), _options.MaxDatagramPorts is { } most and > 0 ? most : int.MaxValue);
     }
 }
 

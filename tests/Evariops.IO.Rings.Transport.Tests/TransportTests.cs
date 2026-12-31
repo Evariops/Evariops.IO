@@ -83,9 +83,9 @@ public sealed class TransportTests
         const string Wait = "whoever waits, before it says so by an exchange; then whoever ends that wait", Setting = "the application, before it listens";
         IEnumerable<string> found = TornFields.In(typeof(RingTransport).Assembly,
             ("RingInput._awaiter", Wait), ("RingInput._registration", Wait), ("RingOutput._awaiter", Wait), ("RingOutput._registration", Wait),
-            ("RingListener._awaiter", Wait), ("RingDatagrams.Path", "whoever sends them until they are posted, then the ring"),
+            ("RingListener._awaiter", Wait), ("DatagramRoom.Path", "whoever sends them until they are posted, then the ring"),
             ("RingTransportOptions.MaxReadBufferSize", Setting), ("RingTransportOptions.MaxWriteBufferSize", Setting),
-            ("RingTransportOptions.MaxUnsentSize", Setting));
+            ("RingTransportOptions.MaxUnsentSize", Setting), ("RingTransportOptions.MaxDatagramPorts", Setting), ("RingTransportOptions.CloseTimeout", Setting));
         Assert.True(!found.Any(), string.Join(Environment.NewLine, found));
     }
 
@@ -290,5 +290,160 @@ public sealed class TransportTests
             Assert.InRange(await asking.WaitAsync(s_guard), 0, 1002); // the end may count for one too
             Assert.Equal(1000, (await ReadToEndAsync(client)).Length);
         }
+    }
+
+    /// <summary>
+    /// A server that takes no connection for a while: it has a bounded number of them, receives nothing from those, and finds them all, the kernel's too, once it goes on.
+    /// </summary>
+    [UringFact]
+    public async Task A_server_that_accepts_nobody_holds_nothing_for_them()
+    {
+        const int Backlog = 8, Clients = 60;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4 });
+        await using IRingListener listener = Listen(new RingTransportOptions { Pool = pool, Backlog = Backlog });
+        var clients = new Socket[Clients];
+        using var late = new CancellationTokenSource();
+        Task<bool>[] connecting = [.. Enumerable.Range(0, Clients).Select(async i =>
+        {
+            clients[i] = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                await clients[i].ConnectAsync(listener.Address, late.Token);
+                await clients[i].SendAsync(new byte[] { (byte)i });
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+        })];
+        await Task.Delay(500);
+        int connected = connecting.Count(static c => c.IsCompleted);
+        Assert.InRange(connected, Backlog, 4 * Backlog); // those of the listener, and those of the kernel: a few more each, for they come several at once
+
+        // All that connect, the first ones as the others, are served once it takes them
+        int served = 0;
+        Task serving = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } server)
+            {
+                _ = Task.Run(async () =>
+                {
+                    ReadResult read = await server.Input.ReadAsync();
+                    server.Output.Write(read.Buffer.FirstSpan[..1]);
+                    server.Input.AdvanceTo(read.Buffer.End);
+                    await server.DisposeAsync();
+                    Interlocked.Increment(ref served);
+                });
+            }
+        });
+        for (int i = 0; i < Clients; i++)
+        {
+            Assert.True(await connecting[i].WaitAsync(s_guard));
+            Assert.Equal((byte)i, Assert.Single(await ReadToEndAsync(clients[i])));
+        }
+
+        await listener.UnbindAsync().AsTask().WaitAsync(s_guard);
+        await serving.WaitAsync(s_guard);
+        Array.ForEach(clients, static c => c.Dispose());
+    }
+
+    /// <summary>Those that were accepted and given to nobody are refused as the listener ends, whether their ring knew them or not, and so are they when its pool stops first.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_nobody_took_is_refused_at_the_end(bool poolFirst)
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        IRingListener listener = Listen(new RingTransportOptions { Pool = pool });
+        Socket[] clients = [.. await Task.WhenAll(Enumerable.Range(0, 20).Select(_ => ConnectAsync(listener)))];
+        (Socket taken, IRingConnection server) = (clients[0], (await listener.AcceptAsync())!);
+        await Task.Delay(100); // the others wait for it
+        if (poolFirst)
+            await pool.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        foreach (Socket client in clients)
+        {
+            using Socket _ = client;
+            try
+            {
+                Assert.Equal(0, await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard));
+            }
+            catch (SocketException e)
+            {
+                Assert.Equal(SocketError.ConnectionReset, e.SocketErrorCode);
+            }
+        }
+
+        await pool.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    private static async Task WriteAsync(IRingConnection server, byte[] bytes)
+    {
+        server.Output.Write(bytes);
+        await server.Output.FlushAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    /// <summary>A client that reads nothing does not hold a connection that the server is done with.</summary>
+    [UringFact]
+    public async Task A_silent_client_does_not_hold_the_end_of_its_connection()
+    {
+        await using IRingListener listener = Listen(new RingTransportOptions { MaxWriteBufferSize = null, CloseTimeout = TimeSpan.FromMilliseconds(300) });
+        (Socket client, IRingConnection server) = await PairAsync(listener);
+        using Socket _ = client;
+        await WriteAsync(server, new byte[20_000_000]); // more than the kernel takes
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds, 100, 10_000); // it was silent before the end already
+        Assert.True(server.Closed.IsCancellationRequested);
+    }
+
+    /// <summary>Nor does one that never ends its side: the server that ended its own reads no more once it disposes the connection. No time is set, for none is needed.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_client_that_never_ends_its_side_does_not_hold_the_end_of_its_connection(bool hasLeftFirst)
+    {
+        await using IRingListener listener = Listen(new RingTransportOptions { CloseTimeout = null });
+        for (int i = 0; i < 200; i++) // its two ends come in any order
+        {
+            (Socket client, IRingConnection server) = await PairAsync(listener);
+            using Socket _ = client;
+            server.Output.Write("refused"u8);
+            server.EndSending();
+            if (hasLeftFirst)
+                Assert.Equal("refused"u8.ToArray(), await ReadToEndAsync(client));
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            if (!hasLeftFirst)
+                Assert.Equal("refused"u8.ToArray(), await ReadToEndAsync(client));
+        }
+    }
+
+    /// <summary>One that is slow gets all of it, though it takes many times as long.</summary>
+    [UringFact]
+    public async Task A_slow_client_gets_all_of_it_after_the_end()
+    {
+        await using IRingListener listener = Listen(new RingTransportOptions { MaxWriteBufferSize = null, CloseTimeout = TimeSpan.FromMilliseconds(400) });
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveBufferSize = 64 * 1024 };
+        await client.ConnectAsync(listener.Address);
+        IRingConnection server = (await listener.AcceptAsync())!;
+        byte[] sent = Bytes(12_000_000);
+        await WriteAsync(server, sent);
+        Task disposing = server.DisposeAsync().AsTask();
+        var got = new byte[sent.Length];
+        int at = 0;
+        for (int n; (n = await client.ReceiveAsync(got.AsMemory(at, Math.Min(got.Length - at, 100_000)))) > 0;)
+        {
+            at += n;
+            if (at < 9_000_000)
+                await Task.Delay(20);
+            if (at == got.Length)
+                break;
+        }
+
+        Assert.Equal(sent, got);
+        Assert.Equal(0, await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard));
+        await disposing.WaitAsync(s_guard);
     }
 }

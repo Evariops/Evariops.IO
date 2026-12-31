@@ -37,6 +37,9 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
 
+    /// <summary>How many those are, with this one.</summary>
+    public int CountBelow;
+
     private volatile RingThread _ring; // whoever sees another than before sees what was written before it (Leave for another ring)
     private readonly RingInput _input;
     private readonly RingOutput _output;
@@ -56,7 +59,6 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private bool _noMore;         // nothing more is to be received
     private bool _cut;
     private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
-    private bool _stillReceives;  // once nothing more is sent: said by the server before it ends its side (EndSending)
     private bool _wasReset;       // by its peer: written by the ring, a hint for the sender
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
@@ -70,7 +72,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private int _receivingOver;   // of the two halves of that direction's end (EndReceiving)
 
     public RingConnection(RingListener listener, RingThread ring, int descriptor)
-        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing, listener.Host) => _listener = listener;
+        : this(ring, descriptor, listener.MaxReadBufferSize, listener.MaxWriteBufferSize, listener.ServesOnRing, listener.Host) =>
+        (_listener, _closeTimeout) = (listener, listener.CloseTimeout);
 
     public RingConnection(RingThread ring, int descriptor, long maxReadBufferSize, long maxWriteBufferSize, bool servesOnRing, ConnectionHost host)
     {
@@ -192,9 +195,46 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     {
         _input.Complete();
         _output.Complete();
+        if (Interlocked.Exchange(ref _receivesOn, Over) == Alone && TryHold())
+        {
+            Shut(SHUT_RDWR); // it had ended its side, and reads no more: the end does not wait for that of the peer
+            DirectionOver();
+        }
+
+        if (!_output.IsFinished && _closeTimeout > 0)
+            BoundSending();
         await _ended.Task.ConfigureAwait(false);
         _closed.Dispose();
     }
+
+    private readonly int _closeTimeout; // milliseconds; 0: none
+
+    /// <summary>
+    /// What is left waits for the peer, which may never take it. The kernel, which asks a peer without room again and again, is told when to give up: the send that waits then fails. One
+    /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call.
+    /// </summary>
+    private unsafe void BoundSending()
+    {
+        const int TCP_USER_TIMEOUT = 18;
+        if (!TryHold())
+            return;
+        int most = _closeTimeout;
+        _ = setsockopt(Descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, (nint)(&most), sizeof(int));
+        DirectionOver();
+    }
+
+    /// <summary>Whoever holds the descriptor: ends one side, or both. What is received from then on nobody reads, once both are.</summary>
+    private void Shut(int how)
+    {
+        if (how == SHUT_RDWR)
+            Volatile.Write(ref _shut, true);
+        if (!Volatile.Read(ref _wasReset))
+            _ = shutdown(Descriptor, how); // refused once the peer reset it: over already
+    }
+
+    // Whether the peer is read once nothing more is sent. The server says so before it ends its side (EndSending); the sender's end, and the server's, then come in any order
+    private const int NotAsked = 0, Asks = 1, Alone = 2, Over = 3;
+    private int _receivesOn;
 
     /// <summary>
     /// The server has written its last: that is sent, then the end, and what the peer still sends can be read. It is to be, up to its end: a socket
@@ -202,7 +242,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// </summary>
     public void EndSending()
     {
-        Volatile.Write(ref _stillReceives, true);
+        Interlocked.CompareExchange(ref _receivesOn, Asks, NotAsked);
         _output.Complete();
     }
 
@@ -274,13 +314,17 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>Any thread: nobody will serve the connection. Its peer sees a reset.</summary>
     public void TurnAway()
     {
-        CutFor("The server stopped listening.");
+        Volatile.Write(ref _reason, _host.Cut("The server stopped listening."));
+        Ask(_hasBegun ? Asked.Cut : Asked.Start | Asked.Cut); // its ring does not know one that nobody took
         _ = DisposeAsync();
     }
+
+    private bool _hasBegun; // whoever has the connection
 
     /// <summary>Any thread, once: the connection goes to live on its ring, and receives from then on.</summary>
     public void Begin()
     {
+        _hasBegun = true;
         if (_ring.IsCurrent)
             Start();
         else
@@ -652,16 +696,10 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         {
             ResetAtClose(); // aborted, or a file became shorter: what the peer got is not the whole of it, and it must see that
         }
-        else if (Volatile.Read(ref _stillReceives))
-        {
-            if (!Volatile.Read(ref _wasReset))
-                _ = shutdown(Descriptor, SHUT_WR); // the server reads on: the other direction ends when the peer ends it, or when it is cut
-        }
         else
         {
-            Volatile.Write(ref _shut, true);
-            if (!Volatile.Read(ref _wasReset))
-                _ = shutdown(Descriptor, SHUT_RDWR); // refused once the peer reset it: over already
+            // One the server reads on: the other direction ends when the peer ends it, when the server is done, or when it is cut
+            Shut(Interlocked.CompareExchange(ref _receivesOn, Alone, Asks) == Asks ? SHUT_WR : SHUT_RDWR);
         }
 
         DirectionOver();

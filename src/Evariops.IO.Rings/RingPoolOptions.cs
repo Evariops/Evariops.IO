@@ -265,6 +265,7 @@ public sealed record RingPoolOptions
             throw new ArgumentOutOfRangeException(nameof(RingFlows));
         if (!Enum.IsDefined(Resume))
             throw new ArgumentOutOfRangeException(nameof(Resume));
+        ArgumentOutOfRangeException.ThrowIfNegative(Rings);
         if (Rings > MaxRings)
             throw new ArgumentOutOfRangeException(nameof(Rings), Rings, $"A pool has at most {MaxRings} rings.");
         int rings = Rings > 0 ? Rings : Math.Clamp(Environment.ProcessorCount, 1, 32);

@@ -18,12 +18,7 @@ public sealed class DatagramTests
 
         public Action<RingDatagramPort, byte[], int, RingDatagramPath> Does { get; init; } = static (port, bytes, size, from) => Answer(port, bytes, size, from);
 
-        public static void Answer(RingDatagramPort port, byte[] bytes, int size, in RingDatagramPath to)
-        {
-            RingDatagrams answer = port.Rent();
-            bytes.CopyTo(answer.Memory);
-            port.Send(answer, bytes.Length, size, to);
-        }
+        public static void Answer(RingDatagramPort port, byte[] bytes, int size, in RingDatagramPath to) => port.Send(bytes, size, to);
 
         void IRingDatagramReceiver.Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
         {
@@ -177,7 +172,159 @@ public sealed class DatagramTests
         await client.SendAsync(new byte[1]);
         for (int i = 0; i < Count; i++)
             Assert.Equal(sent[(100 * i)..(100 * i + 100)], await ReceiveAsync(client));
-        Assert.False(receiver.Came.Last().Port.SendsTogether);
+        Assert.True(receiver.Came.Last().Port.SendsTogether);
+    }
+
+    private ref struct Several(ReadOnlySpan<byte> head, byte fill)
+    {
+        public readonly ReadOnlySpan<byte> Head = head;
+        public readonly byte Fill = fill;
+    }
+
+    /// <summary>The application writes them where they leave from, with what it has on its stack, and holds nothing once that returns.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Datagrams_are_written_where_they_leave_from(bool onRing)
+    {
+        static void Write(RingDatagramPort port, in RingDatagramPath to)
+        {
+            ReadOnlySpan<byte> head = [1, 2, 3];
+            port.Send(9000, 1000, to, RingDatagramMark.None, new Several(head, 7), static (room, state) =>
+            {
+                for (int at = 0; at < 2500; at += 1000)
+                {
+                    state.Head.CopyTo(room[at..]);
+                    room[(at + 3)..Math.Min(2500, at + 1000)].Fill(state.Fill);
+                }
+
+                return 2500;
+            });
+        }
+
+        var receiver = new Receiver
+        {
+            Does = (port, _, _, from) =>
+            {
+                if (onRing)
+                    Write(port, from);
+                else
+                    _ = Task.Run(() => Write(port, from));
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await client.SendAsync(new byte[1]);
+        foreach (int length in (int[])[1000, 1000, 500])
+            Assert.Equal([1, 2, 3, .. Enumerable.Repeat((byte)7, length - 3)], await ReceiveAsync(client));
+    }
+
+    /// <summary>
+    /// A function that counts more than it wrote, one that writes nothing, one that throws: a client gets zeros or nothing, and never a byte of what another one was sent. Whoever held
+    /// the room could give it back twice, or write to it once it was another's: nobody holds it now.
+    /// </summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Nothing_of_one_client_gets_to_another(bool onRing)
+    {
+        const int Rounds = 300;
+        var failures = new ConcurrentQueue<Exception>();
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                void Answers()
+                {
+                    if (bytes[0] == 1)
+                    {
+                        port.Send(Enumerable.Repeat((byte)0xEE, 5000).ToArray(), 5000, from); // this one's secret
+                        return;
+                    }
+
+                    port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => 0);
+                    Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => 5001));
+                    Assert.Throws<InvalidOperationException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => -1));
+                    Assert.Throws<FormatException>(() => port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (_, _) => throw new FormatException()));
+                    port.Send(5000, 5000, from, RingDatagramMark.None, 0, static (room, _) =>
+                    {
+                        room[0] = 2;
+                        return room.Length; // of which it wrote one
+                    });
+                }
+
+                if (onRing)
+                    Answers();
+                else
+                    _ = Task.Run(Answers);
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver, options: new RingTransportOptions { Failed = failures.Enqueue, MaxDatagramPorts = 1 }); // where both of them come
+        using Socket one = Connect(IPAddress.Loopback, endpoint.Address.Port), other = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        for (int i = 0; i < Rounds; i++)
+        {
+            await one.SendAsync((byte[])[1]);
+            await other.SendAsync((byte[])[2]);
+            Assert.All(await ReceiveAsync(one), static b => Assert.Equal(0xEE, b));
+            byte[] came = await ReceiveAsync(other);
+            Assert.Equal((5000, 2), (came.Length, came[0]));
+            Assert.Equal(-1, came.AsSpan(1).IndexOfAnyExcept((byte)0));
+        }
+
+        Assert.Empty(failures);
+        Assert.Equal(0, one.Available + other.Available); // what wrote nothing sent nothing
+    }
+
+    /// <summary>What a rush needed is kept for a while, and no longer.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_a_rush_needed_is_let_go(bool onRing)
+    {
+        const int Rush = 500;
+        using var over = new ManualResetEventSlim();
+        var receiver = new Receiver
+        {
+            Does = (port, _, _, from) =>
+            {
+                void Rushes(RingDatagramPath to)
+                {
+                    for (int i = 0; i < Rush; i++) // on the ring, none has left when the last one is sent
+                        port.Send([1], 1, to);
+                    over.Set();
+                }
+
+                RingDatagramPath path = from;
+                if (onRing)
+                    Rushes(path);
+                else
+                    _ = Task.Run(() => Rushes(path));
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await client.SendAsync(new byte[1]);
+        for (int i = 0; i < Rush; i++)
+            await ReceiveAsync(client);
+        Assert.True(over.Wait(s_guard));
+        RingDatagramPort port = receiver.Came.First().Port;
+        await WaitAsync(() => port.RoomsKept == (onRing ? Rush : 1));
+        int streams = port.StreamsOfRing;
+        await port.LetGoAsync().WaitAsync(s_guard); // the rush was since the last look: its rooms were needed. A thread that sends by itself has one, made again if need be
+        int kept = onRing ? Rush : 0;
+        Assert.Equal((kept, streams), (port.RoomsKept, port.StreamsOfRing));
+        await port.LetGoAsync().WaitAsync(s_guard);
+        Assert.Equal((0, streams - kept), (port.RoomsKept, port.StreamsOfRing));
+    }
+
+    [UringFact]
+    public async Task The_rings_that_receive_may_have_a_bound()
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 4 });
+        await using IRingDatagramEndpoint two = Bind(new Receiver(), options: new RingTransportOptions { Pool = pool, MaxDatagramPorts = 2 });
+        await using IRingDatagramEndpoint all = Bind(new Receiver(), options: new RingTransportOptions { Pool = pool });
+        Assert.Equal((2, 4), (((RingDatagramEndpoint)two).PortCount, ((RingDatagramEndpoint)all).PortCount));
+        await pool.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
     /// <summary>What a client sends together comes together, and its size is told.</summary>
@@ -227,8 +374,7 @@ public sealed class DatagramTests
                 {
                     here.Marks.Clear();
                     here.Came.Clear();
-                    RingDatagrams room = port.Rent();
-                    port.Send(room, length, 1200, new RingDatagramPath(to), mark);
+                    port.Send(new byte[length], 1200, new RingDatagramPath(to), mark);
                     await WaitAsync(() => here.Came.Sum(static c => c.Bytes.Length) == length);
                     Assert.All(here.Marks, m => Assert.Equal(mark, m));
                 }

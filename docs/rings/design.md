@@ -70,7 +70,12 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   into one of them and hands it out as an `IoLease`. The slab is allocated when the pool starts; physical pages are
   taken on first use, so an idle ring costs a sleeping thread and little memory. On Windows the slab counts against
   the commit limit from the start (64 MiB for 32 rings). A lease carries the generation of its buffer: disposed
-  twice, it throws instead of giving back a buffer that another reader holds now.
+  twice, or read after that, it throws instead of giving back, or showing, a buffer that another reader holds now.
+- **What is lent** (`Lending`): a lease's buffer, or the memory of a scan's block, has its state in one word: whether it is lent, the count of its lendings,
+  and how many operations have it pinned. It goes to another reader only once it was given back *and* no operation holds it: a write that nobody awaited
+  kept its place, and wrote what the next reader had been given. A block that is still held when its scan moves on leaves the scan's window with its memory,
+  which is freed as the last operation ends. The rooms that datagrams leave from are never lent at all: the application gives its bytes, or a function that writes them into a
+  span, which the compiler lets nobody keep.
 - **`RingFile`** opens files itself, always for asynchronous I/O, and never binds them to the thread pool's
   completion port.
 - **Streams**: on Linux, a code ring also carries the sockets of [Evariops.IO.Rings.Kestrel](kestrel.md), in a table of
@@ -78,7 +83,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   buffer of its slab. While a ring carries any, it handles at most eight batches of completions before the rest of its turn.
   The requests of these sockets run under a context of their own: they come back to their ring after an `await`, and one
   that blocks leaves the ring at work ([kestrel.md](kestrel.md#where-a-request-runs)).
-- **The public surface** holds what an application cannot do without: seventeen types. Options whose default was
+- **The public surface** holds what an application cannot do without: eighteen types. Options whose default was
   measured (resuming every caller on the rings, writer buffers and rings, scan chunk sizes, flush modes),
   and diagnostics are internal: the tests and the benchmark reach them, applications get the measured
   defaults. Counters are published as .NET metrics (meter `Evariops.IO.Rings`) rather than through a type of the library.

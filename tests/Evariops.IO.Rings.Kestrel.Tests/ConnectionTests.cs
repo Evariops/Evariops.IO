@@ -33,7 +33,7 @@ public class ConnectionTests
 
         public PipeWriter Output => Server.Transport.Output;
 
-        public static async Task<Pair> Make(Action<RingTransportOptions>? configure = null)
+        public static async Task<Pair> Make(Action<RingKestrelOptions>? configure = null)
         {
             var pool = new RingPool(new RingPoolOptions { Rings = 1 });
             IConnectionListener listener = await Listen(pool, configure);
@@ -44,7 +44,7 @@ public class ConnectionTests
             return new Pair { Pool = pool, Listener = listener, Server = server!, Client = client };
         }
 
-        public static async Task<IConnectionListener> Listen(RingPool pool, Action<RingTransportOptions>? configure = null)
+        public static async Task<IConnectionListener> Listen(RingPool pool, Action<RingKestrelOptions>? configure = null)
         {
             var builder = new HostBuilderWithRings(pool, configure);
             var factory = (RingTransportFactory)builder.Services.GetServices<IConnectionListenerFactory>().Last();
@@ -66,7 +66,7 @@ public class ConnectionTests
     {
         public readonly IServiceProvider Services;
 
-        public HostBuilderWithRings(RingPool pool, Action<RingTransportOptions>? configure)
+        public HostBuilderWithRings(RingPool pool, Action<RingKestrelOptions>? configure)
         {
             var host = Microsoft.AspNetCore.Builder.WebApplication.CreateEmptyBuilder(new Microsoft.AspNetCore.Builder.WebApplicationOptions());
             host.WebHost.UseKestrelCore();
@@ -894,7 +894,9 @@ public class ConnectionTests
                 return;
             RaceWindow.Hook = null;
             pair.Server.Abort();
+#pragma warning disable EVA1001 // what blocks here is the subject of the test
             Assert.True(connection.Ended.Wait(Guard));
+#pragma warning restore EVA1001
         };
         try
         {
@@ -1237,7 +1239,8 @@ public class ConnectionTests
         ConnectionContext one = (await listener.AcceptAsync().AsTask().WaitAsync(Guard))!;
         using var left = new Socket(SocketType.Stream, ProtocolType.Tcp);
         await left.ConnectAsync(listener.EndPoint);
-        await Until(() => pool.CodeRings.Single().StreamCount == 3, "The second connection never comes");
+        await Until(() => ((KestrelListener)listener).Rings.WaitingCount == 1, "The second connection never comes");
+        Assert.Equal(2, pool.CodeRings.Single().StreamCount); // the listener, and the one that was taken: nobody receives from the other
         await listener.UnbindAsync().AsTask().WaitAsync(Guard);
         Assert.Null(await listener.AcceptAsync().AsTask().WaitAsync(Guard));
         await Assert.ThrowsAsync<SocketException>(left.Rest);

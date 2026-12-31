@@ -82,7 +82,7 @@ namespace Microsoft.AspNetCore.Builder
             ArgumentNullException.ThrowIfNull(app);
             if (!OperatingSystem.IsLinux())
                 return app;
-            RingPool? pool = app.ApplicationServices.GetService<IOptions<Evariops.IO.Rings.Kestrel.RingTransportOptions>>()?.Value.Pool;
+            RingPool? pool = app.ApplicationServices.GetService<IOptions<Evariops.IO.Rings.Kestrel.RingKestrelOptions>>()?.Value.Pool;
             return app.Use(next => context =>
             {
                 if (OperatingSystem.IsLinux() && context.Features.Get<IHttpResponseBodyFeature>() is { } body)

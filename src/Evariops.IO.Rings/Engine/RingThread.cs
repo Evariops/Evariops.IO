@@ -80,12 +80,12 @@ internal sealed partial class RingThread
         [FieldOffset(64)] public RingPool Pool;
         [FieldOffset(72)] public IndexRegistry<IoOp> OpRegistry;
         [FieldOffset(80)] public long[] ReturnedBuffers;
-        [FieldOffset(88)] public NativeMemoryManager?[]? BufferMemory;
         [FieldOffset(96)] public nint Slab;
         [FieldOffset(104)] public int BufferSize;
         [FieldOffset(108)] public int QueueLimit;
         [FieldOffset(112)] public int Index;
-        [FieldOffset(120)] public int[] BufferStates;      // per buffer: generation, Lent, Orphaned (RingThread.Buffers)
+        [FieldOffset(116)] public int LeaseIndexBits;
+        [FieldOffset(120)] public int[] BufferStates;      // per buffer (Lending)
     }
 
     // (Grouping these by writer, 128 bytes apart, made no difference at 16 or 256 callers.)
@@ -299,6 +299,7 @@ internal sealed partial class RingThread
             _freeIds[_freeIdCount++] = i;
         _freeBuffers = new int[options.Buffers];
         _view.BufferStates = new int[options.Buffers];
+        _view.LeaseIndexBits = System.Numerics.BitOperations.Log2((uint)Math.Max(options.Buffers, 1)) + 1;
         for (int i = options.Buffers - 1; i >= 0; i--)
             _freeBuffers[_freeBufferCount++] = i;
 

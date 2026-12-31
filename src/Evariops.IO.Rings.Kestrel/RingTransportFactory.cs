@@ -6,7 +6,7 @@ using Microsoft.Extensions.Options;
 namespace Evariops.IO.Rings.Kestrel;
 
 /// <summary>What Kestrel asks for its listeners. It takes the IP addresses of a machine that has io_uring, and leaves the rest to the sockets.</summary>
-internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions> options, IMemoryPoolFactory<byte> memory, ILoggerFactory logs)
+internal sealed partial class RingTransportFactory(IOptions<RingKestrelOptions> options, IMemoryPoolFactory<byte> memory, ILoggerFactory logs)
     : IConnectionListenerFactory, IConnectionListenerFactorySelector
 {
     private readonly ILogger _log = logs.CreateLogger("Evariops.IO.Rings.Kestrel");
@@ -40,7 +40,7 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
             throw new NotSupportedException($"The rings listen on an IP address, not on {endpoint}.");
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Kestrel's connections need io_uring, which is Linux's.");
-        RingTransportOptions settings = options.Value;
+        RingKestrelOptions settings = options.Value;
         RingPool pool = settings.Pool ?? RingPool.Shared;
         if (!pool.TryCarryStreams())
             throw new PlatformNotSupportedException($"Kestrel's connections need io_uring: the pool of rings runs on {pool.BackendWithoutStreams}.");
@@ -49,13 +49,15 @@ internal sealed partial class RingTransportFactory(IOptions<RingTransportOptions
         Socket? socket = null;
         try
         {
-            var ofRings = new Transport.RingTransportOptions
+            var ofRings = new RingTransportOptions
             {
                 ResumeOnThreadPool = settings.ResumeOnThreadPool,
                 MaxReadBufferSize = settings.MaxReadBufferSize,
                 MaxWriteBufferSize = settings.MaxWriteBufferSize,
                 Backlog = settings.Backlog,
                 NoDelay = settings.NoDelay,
+                MaxUnsentSize = settings.MaxUnsentSize,
+                CloseTimeout = settings.CloseTimeout,
             };
             socket = RingListener.Bind(address, ofRings, joins: false);
             var host = new KestrelListenerHost(memory.Create(new MemoryPoolOptions { Owner = "kestrel" }), _log);

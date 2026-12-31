@@ -108,7 +108,7 @@ internal sealed partial class ThreadEngine : RingEngine
                 // In the queue, it keeps its id until a worker takes it. Completed at once, it gave its id to the next
                 // operation while it still held its place in the queue: cancelled faster than the workers took them (two
                 // CPUs, busy), the queue overflowed, and the producer overwrote an operation no worker had taken, which
-                // never completed (a test run hung on CI, 13 December).
+                // never completed (a test run hung on CI).
                 if (_built.Remove(work))
                     _cancels.Enqueue(new RingCompletion(target, StatusFromErrno(ECANCELED), 0));
                 _cancels.Enqueue(new RingCompletion(userData, 0, 0));

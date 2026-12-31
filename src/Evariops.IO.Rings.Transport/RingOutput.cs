@@ -89,6 +89,9 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     /// <summary>The bytes that the application lent (the writer; tests).</summary>
     internal long FromMemory;
 
+    /// <summary>Whether nothing is left to send, nor will be (any thread).</summary>
+    public bool IsFinished => _finished;
+
     /// <summary>The bytes the socket took so far (any thread).</summary>
     public long Sent => Volatile.Read(ref _sent);
 

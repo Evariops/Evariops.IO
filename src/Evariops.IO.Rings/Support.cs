@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -79,9 +80,7 @@ internal sealed class ScanWindow
     /// </summary>
     public const int WholeRange = 1 << 20;
 
-    private readonly nint[] _memory;
-    private readonly int[] _capacity;
-    private readonly NativeMemoryManager?[] _managers;
+    private readonly ScanChunk[] _chunks;
     private readonly int[] _free;
     private int _freeCount;
     private int _freed;
@@ -92,12 +91,13 @@ internal sealed class ScanWindow
     {
         Count = count;
         _owner = owner;
-        _memory = new nint[count];
-        _capacity = new int[count];
-        _managers = new NativeMemoryManager?[count];
+        _chunks = new ScanChunk[count];
         _free = new int[count];
         for (int i = count - 1; i >= 0; i--)
+        {
+            _chunks[i] = new ScanChunk(owner);
             _free[_freeCount++] = i;
+        }
     }
 
     ~ScanWindow() => Free(); // a scan that was never disposed
@@ -110,8 +110,8 @@ internal sealed class ScanWindow
         get
         {
             long total = 0;
-            foreach (int capacity in _capacity)
-                total += capacity;
+            foreach (ScanChunk chunk in _chunks)
+                total += chunk.Capacity;
             return total;
         }
     }
@@ -119,9 +119,9 @@ internal sealed class ScanWindow
     /// <summary>Requests in flight for a chunk size and a read-ahead in bytes: between 4 and 32 requests.</summary>
     public static int DepthFor(int chunkSize, int readAhead) => Math.Clamp(readAhead / chunkSize, 4, 32);
 
-    public nint Address(int slot) => _memory[slot];
+    public nint Address(int slot) => _chunks[slot].Address;
 
-    public NativeMemoryManager Manager(int slot) => _managers[slot] ??= new NativeMemoryManager(_memory[slot], _capacity[slot]);
+    public ScanChunk Chunk(int slot) => _chunks[slot];
 
     /// <summary>A free chunk of at least <paramref name="size"/> bytes, if any: chunks the consumer still holds are not free yet.</summary>
     public bool TryTake(int size, out int slot)
@@ -133,42 +133,122 @@ internal sealed class ScanWindow
         }
 
         slot = _free[_freeCount - 1];
-        if (_capacity[slot] < size)
-            Enlarge(slot, size);
+        _chunks[slot].Begin(size);
         _freeCount--; // once it has its memory: an allocation that fails leaves the chunk free
         return true;
     }
 
-    private void Enlarge(int slot, int size)
+    public void Return(int slot)
     {
-        // Nothing in its place meanwhile: an allocation that fails must leave neither memory freed twice nor a size without it
-        (nint old, int capacity) = (_memory[slot], _capacity[slot]);
-        (_memory[slot], _capacity[slot], _managers[slot]) = (0, 0, null);
-        LargeBuffers.Free(old, (nuint)capacity);
-        _owner?.AddNativeBytes(-capacity);
-        RaceWindow.At(RaceWindow.ChunkAllocating);
-        _memory[slot] = LargeBuffers.Allocate((nuint)size);
-        _capacity[slot] = size;
-        _owner?.AddNativeBytes(size);
+        if (!_chunks[slot].TryEnd()) // an operation of the consumer's still holds that memory: it is freed as that one ends
+            _chunks[slot] = new ScanChunk(_owner);
+        _free[_freeCount++] = slot;
     }
-
-    public void Return(int slot) => _free[_freeCount++] = slot;
 
     public void Free()
     {
         if (Interlocked.Exchange(ref _freed, 1) != 0)
             return;
-        _owner?.AddNativeBytes(-Bytes);
-        for (int i = 0; i < _memory.Length; i++)
-        {
-            LargeBuffers.Free(_memory[i], (nuint)_capacity[i]);
-            _memory[i] = 0;
-            _capacity[i] = 0;
-        }
-
+        foreach (ScanChunk chunk in _chunks)
+            chunk.Free();
         GC.SuppressFinalize(this);
     }
 }
+
+/// <summary>
+/// The memory of one block of a scan or of a read of many, lent to its consumer until the enumeration moves on (<see cref="Lending"/>). Its window alone
+/// lends it; whoever holds it last frees it, when the window has let it go.
+/// </summary>
+/// <param name="owner">Counts the memory.</param>
+internal sealed class ScanChunk(RingPool? owner)
+{
+    private int _state;
+    private const int AllBits = (1 << 20) - 1;
+
+    public nint Address { get; private set; }
+
+    public int Capacity { get; private set; }
+
+    /// <summary>Of the lending that lasts.</summary>
+    public int Generation => Lending.Generation(Volatile.Read(ref _state));
+
+    /// <summary>Its window lends it, with room for <paramref name="size"/> bytes.</summary>
+    public void Begin(int size)
+    {
+        if (Capacity < size)
+        {
+            FreeMemory(); // nothing in its place meanwhile: an allocation that fails must leave neither memory freed twice nor a size without it
+            RaceWindow.At(RaceWindow.ChunkAllocating);
+            Address = LargeBuffers.Allocate((nuint)size);
+            Capacity = size;
+            owner?.AddNativeBytes(size);
+        }
+
+        Lending.Begin(ref _state);
+    }
+
+    /// <summary>Its window takes it back. False when an operation holds it still: it is that one's then.</summary>
+    public bool TryEnd()
+    {
+        Lending.TryEnd(ref _state, Generation, AllBits, out bool isFree, out _);
+        return isFree;
+    }
+
+    /// <summary>Its window is over.</summary>
+    public void Free()
+    {
+        if (TryEnd())
+            FreeMemory();
+    }
+
+    private void FreeMemory()
+    {
+        LargeBuffers.Free(Address, (nuint)Capacity);
+        owner?.AddNativeBytes(-Capacity);
+        (Address, Capacity) = (0, 0);
+    }
+
+    private void ThrowUnlessLent(int generation)
+    {
+        if (!Lending.Is(Volatile.Read(ref _state), generation, AllBits))
+            ThrowMovedOn();
+    }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowMovedOn() => throw new ObjectDisposedException(nameof(IoBlock), "The enumeration has moved on: the memory of this block has other bytes. Copy those that are to outlive it.");
+
+    public Span<byte> Span(int generation, int length)
+    {
+        ThrowUnlessLent(generation);
+        return RawMemory.Span(Address, length);
+    }
+
+    public Memory<byte> Memory(int generation, int length)
+    {
+        ThrowUnlessLent(generation);
+        return LentMemoryManager.Of(new MemoryOfBlock(this, generation, length), length);
+    }
+
+    private sealed class MemoryOfBlock(ScanChunk chunk, int generation, int length) : LentMemoryManager
+    {
+        public override Span<byte> GetSpan() => chunk.Span(generation, length);
+
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)elementIndex, (uint)length, nameof(elementIndex));
+            if (!Lending.TryPin(ref chunk._state, generation, AllBits))
+                ThrowMovedOn();
+            return RawMemory.Pin(chunk.Address + elementIndex, this);
+        }
+
+        public override void Unpin()
+        {
+            if (Lending.Unpin(ref chunk._state, out _))
+                chunk.FreeMemory();
+        }
+    }
+}
+
 /// <summary>
 /// Memory for large I/O (scan chunks, writer buffers). On Linux a block of 2 MiB or more is aligned on 2 MiB and
 /// asked to be backed by transparent huge pages (honoured in the usual "madvise" mode): a 4 MiB read then pins
@@ -296,20 +376,11 @@ internal static class RawMemory
     {
         unsafe { return new MemoryHandle((void*)address); }
     }
-}
 
-/// <summary>Exposes a slot of native memory as <see cref="Memory{T}"/> (already pinned, Pin is free).</summary>
-internal sealed class NativeMemoryManager(nint address, int length) : MemoryManager<byte>
-{
-    public override Span<byte> GetSpan() => RawMemory.Span(address, length);
-
-    public override MemoryHandle Pin(int elementIndex = 0) => RawMemory.Pin(address + elementIndex);
-
-    public override void Unpin()
+    /// <summary>A pin of native memory that <paramref name="holder"/> is told the end of.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static MemoryHandle Pin(nint address, IPinnable holder)
     {
-    }
-
-    protected override void Dispose(bool disposing)
-    {
+        unsafe { return new MemoryHandle((void*)address, pinnable: holder); }
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
@@ -8,18 +9,19 @@ namespace Evariops.IO.Rings;
 // The ring's slab buffers: lent to leases and to reads of many blocks, given back on the ring or, from other
 // threads, through a bitmap the ring drains at each turn.
 //
-// Each buffer has a state word that any thread may read (_view.BufferStates): the count of its lendings (the
-// generation, from bit 2), Lent while it is out, Orphaned when it was still out as its ring stopped. A lease carries
-// the generation it was lent with, in the bits of its buffer index that the index does not use: it can give back only
-// that lending, once (one CAS from Lent to free), and reads its bytes only while that lending lasts. A stray second
-// Dispose, or a Span read after Dispose, throws on the caller instead of freeing or reading a buffer lent to someone
-// else since.
+// Each buffer has a state word that any thread may read (_view.BufferStates, Lending): the count of its lendings (the
+// generation), whether it is out, the operations that hold it, and whether it was still out as its ring stopped. A lease
+// carries the generation it was lent with, in the bits of its buffer index that the index does not use: it can give back only
+// that lending, once, and reads its bytes only while that lending lasts. A stray second Dispose, or memory used after
+// Dispose, throws on the caller instead of freeing or reading a buffer lent to someone else since; and one that an
+// operation still holds goes to nobody else before that operation ends.
 internal sealed partial class RingThread
 {
-    private const int Lent = 1, Orphaned = 2, GenerationShift = 2;
-    private const int LeaseIndexBits = 20;                       // Buffers x BufferSize fits an int: at most 524,287 buffers
-    private const int LeaseIndexMask = (1 << LeaseIndexBits) - 1;
-    private const int LeaseGenerationMask = (1 << (31 - LeaseIndexBits)) - 1; // 2,048 lendings before a generation repeats
+    // A lease: the buffer's index in as many bits as the ring's count of them takes (19 at most: Buffers x BufferSize fits an int), and the
+    // generation in the others: a million lendings of a buffer before one repeats, with 2,048 buffers or fewer
+    private int LeaseGenerationMask => (1 << (31 - _view.LeaseIndexBits)) - 1;
+
+    private int BufferOf(int lease) => lease & ((1 << _view.LeaseIndexBits) - 1);
 
     // Buffers still lent when the ring stopped, plus OrphanBias while the ring counts them: the last lease given back
     // after the ring stopped frees the slab (RingThread.Loop keeps it for them).
@@ -66,8 +68,7 @@ internal sealed partial class RingThread
         if (_slabPending)
             RegisterSlab();
         int buffer = _freeBuffers[--_freeBufferCount];
-        ref int state = ref _view.BufferStates[buffer];
-        Volatile.Write(ref state, (((state >> GenerationShift) + 1) << GenerationShift) | Lent); // a new lending
+        Lending.Begin(ref _view.BufferStates[buffer]);
         return buffer;
     }
 
@@ -89,30 +90,27 @@ internal sealed partial class RingThread
     private void FreeBuffer(int buffer) => _freeBuffers[_freeBufferCount++] = buffer;
 
     /// <summary>The lease of a buffer that this operation was lent: its index and the generation of that lending.</summary>
-    public int LeaseOf(int buffer) => buffer | ((Volatile.Read(ref _view.BufferStates[buffer]) >> GenerationShift & LeaseGenerationMask) << LeaseIndexBits);
+    public int LeaseOf(int buffer) => buffer | ((Lending.Generation(Volatile.Read(ref _view.BufferStates[buffer])) & LeaseGenerationMask) << _view.LeaseIndexBits);
 
     /// <summary>Any thread: gives back the buffer of a lease, once.</summary>
-    public void ReleaseLease(int lease) => Release(lease & LeaseIndexMask, lease >> LeaseIndexBits);
+    public void ReleaseLease(int lease) => Release(BufferOf(lease), lease >> _view.LeaseIndexBits);
 
     /// <summary>Any thread: gives back a buffer the library lent itself (a block of a read of many, a failed read).</summary>
     public void ReleaseBuffer(int buffer) =>
-        Release(buffer, Volatile.Read(ref _view.BufferStates[buffer]) >> GenerationShift & LeaseGenerationMask);
+        Release(buffer, Lending.Generation(Volatile.Read(ref _view.BufferStates[buffer])) & LeaseGenerationMask);
 
     private void Release(int buffer, int generation)
     {
-        ref int state = ref _view.BufferStates[buffer];
-        int s = Volatile.Read(ref state);
-        while (true)
-        {
-            if ((s & Lent) == 0 || (s >> GenerationShift & LeaseGenerationMask) != generation)
-                ThrowLeaseReleased();
-            int seen = Interlocked.CompareExchange(ref state, s & ~(Lent | Orphaned), s);
-            if (seen == s)
-                break;
-            s = seen;
-        }
+        if (!Lending.TryEnd(ref _view.BufferStates[buffer], generation, LeaseGenerationMask, out bool isFree, out bool isOrphaned))
+            ThrowLeaseReleased();
+        if (isFree)
+            GiveBack(buffer, isOrphaned);
+    }
 
-        if ((s & Orphaned) != 0)
+    /// <summary>Any thread: nobody holds the buffer any more.</summary>
+    private void GiveBack(int buffer, bool isOrphaned)
+    {
+        if (isOrphaned)
         {
             // The ring has stopped and kept its slab for the leases still out: the last one frees it
             if (Interlocked.Decrement(ref _orphans) == 0)
@@ -145,9 +143,9 @@ internal sealed partial class RingThread
         for (int b = 0; b < states.Length; b++)
         {
             int s = Volatile.Read(ref states[b]);
-            while ((s & Lent) != 0)
+            while (Lending.IsHeld(s))
             {
-                int seen = Interlocked.CompareExchange(ref states[b], s | Orphaned, s);
+                int seen = Interlocked.CompareExchange(ref states[b], s | Lending.Orphaned, s);
                 if (seen == s)
                 {
                     Interlocked.Increment(ref _orphans);
@@ -173,35 +171,43 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public nint LeaseAddress(int lease)
     {
-        int buffer = lease & LeaseIndexMask;
-        int s = Volatile.Read(ref _view.BufferStates[buffer]);
-        if ((s & Lent) == 0 || (s >> GenerationShift & LeaseGenerationMask) != lease >> LeaseIndexBits)
+        int buffer = BufferOf(lease);
+        if (!Lending.Is(Volatile.Read(ref _view.BufferStates[buffer]), lease >> _view.LeaseIndexBits, LeaseGenerationMask))
             ThrowLeaseDisposed();
         return BufferAddress(buffer);
     }
 
     /// <summary>Any thread: a lease's bytes as memory, while the lending lasts.</summary>
-    public Memory<byte> LeaseMemory(int lease)
+    public Memory<byte> LeaseMemory(int lease, int length)
     {
         LeaseAddress(lease); // checks the lending
-        return BufferMemory(lease & LeaseIndexMask);
+        return LentMemoryManager.Of(new MemoryOfLease(this, lease, length), length);
+    }
+
+    private sealed class MemoryOfLease(RingThread ring, int lease, int length) : LentMemoryManager
+    {
+        public override Span<byte> GetSpan() => RawMemory.Span(ring.LeaseAddress(lease), length);
+
+        public override MemoryHandle Pin(int elementIndex = 0)
+        {
+            ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)elementIndex, (uint)length, nameof(elementIndex));
+            int buffer = ring.BufferOf(lease);
+            if (!Lending.TryPin(ref ring._view.BufferStates[buffer], lease >> ring._view.LeaseIndexBits, ring.LeaseGenerationMask))
+                ThrowLeaseDisposed();
+            return RawMemory.Pin(ring.BufferAddress(buffer) + elementIndex, this);
+        }
+
+        public override void Unpin()
+        {
+            int buffer = ring.BufferOf(lease);
+            if (Lending.Unpin(ref ring._view.BufferStates[buffer], out bool isOrphaned))
+                ring.GiveBack(buffer, isOrphaned);
+        }
     }
 
     /// <summary>Any thread: the address of a slab buffer (read from the callers' view, not from the engine the ring works on).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public nint BufferAddress(int buffer) => _view.Slab + (nint)buffer * _view.BufferSize;
-
-    public Memory<byte> BufferMemory(int buffer)
-    {
-        NativeMemoryManager?[] managers = Volatile.Read(ref _view.BufferMemory) ?? InitBufferMemory();
-        return (managers[buffer] ??= new NativeMemoryManager(BufferAddress(buffer), _view.BufferSize)).Memory;
-    }
-
-    private NativeMemoryManager?[] InitBufferMemory()
-    {
-        Interlocked.CompareExchange(ref _view.BufferMemory, new NativeMemoryManager?[_engine.BufferCount], null);
-        return _view.BufferMemory!;
-    }
 
     // ---- Caller memory registered with the kernel (RingMemory.RegisteredIndex) ----
 

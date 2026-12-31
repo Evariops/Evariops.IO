@@ -16,7 +16,7 @@ namespace Evariops.IO.Rings.Analyzers;
 /// <c>RingPool.Run</c>), which holds that ring's thread.
 /// </summary>
 /// <remarks>
-/// The rules follow the operations of Evariops.IO.Rings itself: a call into the library, possibly wrapped
+/// The rules follow the operations of Evariops.IO.Rings itself, and of Evariops.IO.Rings.Transport: a call into the library, possibly wrapped
 /// (<c>AsTask</c>, <c>ConfigureAwait</c>, <c>Task.WhenAll</c>) or kept in a local variable, and a <c>RingTask</c>,
 /// whatever method returned it. They do not follow the consumer's other methods. Reading the result of a task that the
 /// method has awaited or tested for completion, or in the continuation given to that task, is not a blocking wait, and is
@@ -29,7 +29,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
     public const string SynchronousStreamId = "EVA1002";
     public const string BlockingRingCodeId = "EVA1003";
 
-    private const string Library = "Evariops.IO.Rings";
+    private const string Library = "Evariops.IO.Rings", Transport = Library + ".Transport";
     private const string Tasks = "System.Threading.Tasks";
 
     private static readonly DiagnosticDescriptor s_blocking = new(
@@ -312,7 +312,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                         current = invocation.Instance; // the same operation in another shape: a RingTask's awaiter is its own
                         continue;
                     }
-                    if (FromLibrary(method) || IsRingTask(method.ReturnType))
+                    if (FromLibrary(method) || IsRingTask(method.ReturnType) || IsPipeOfConnection(invocation.Instance))
                         return true;
                     if (IsCombinator(method))
                         return invocation.Arguments.Any(argument => AnyElement(argument.Value, element => BlocksOnLibrary(element, site, cancellationToken)));
@@ -331,7 +331,11 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         return false;
     }
 
-    private static bool FromLibrary(ISymbol symbol) => symbol.ContainingAssembly?.Name == Library;
+    private static bool FromLibrary(ISymbol symbol) => symbol.ContainingAssembly?.Name is Library or Transport;
+
+    /// <summary>What a connection receives and what it sends (<c>IRingConnection.Input</c>, <c>Output</c>) are pipes of .NET: to wait for one is to wait for the ring all the same.</summary>
+    private static bool IsPipeOfConnection(IOperation? instance) =>
+        Unconverted(instance) is IPropertyReferenceOperation { Instance.Type: { } owner } pipe && pipe.Property.Name is "Input" or "Output" && FromLibrary(owner);
 
     /// <summary>What a method of ring code returns (<c>RingTask</c>, <c>RingTask&lt;T&gt;</c>): whatever method returned it, its result comes from the rings.</summary>
     private static bool IsRingTask(ITypeSymbol? type) => type is INamedTypeSymbol { Name: "RingTask" } named && FromLibrary(named);

@@ -94,7 +94,7 @@ public sealed class RingFileSource : IDisposable
     /// </summary>
     /// <param name="offset">The first byte.</param>
     /// <param name="destination">Where to.</param>
-    /// <returns>The bytes that were read: fewer than there is room for when only some are cached, or at the end of the file, and 0 past it. -1 when a disk is to be waited for.</returns>
+    /// <returns>The bytes that were read: fewer than there is room for when only some are cached, or at the end of the file, and 0 past it. -1 when a disk is to be waited for; past the end too, on a file system that does not say what is cached: the file may have grown, and <see cref="ReadAsync"/> tells.</returns>
     [SupportedOSPlatform("linux")]
     public int TryRead(long offset, Span<byte> destination)
     {

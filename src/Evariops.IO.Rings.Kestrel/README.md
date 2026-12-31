@@ -151,22 +151,24 @@ Three things that this transport does not decide, and that pay with it:
 
 ## Settings
 
-| `RingTransportOptions` | Default | |
+| `RingKestrelOptions` | Default | |
 |---|---|---|
 | `Pool` | `RingPool.Shared` | The pool whose rings carry the connections. Share it with the files a request reads. |
 | `ResumeOnThreadPool` | `false` | Whether requests always begin on the thread pool, rather than on the ring where that is faster. |
 | `MaxReadBufferSize` | 1 MiB | Received and not read yet by the application: past it, the connection stops receiving. |
 | `MaxWriteBufferSize` | 64 KiB | Written and not sent yet: past it, `FlushAsync` waits. |
-| `Backlog` | 512 | Connections the kernel keeps until they are accepted. |
+| `Backlog` | 512 | Connections that wait to be accepted: as many in the kernel, and on the rings. |
 | `NoDelay` | `true` | `TCP_NODELAY`. |
+| `MaxUnsentSize` | none | What the kernel holds of a connection without having sent it: past it, it takes no more (`TCP_NOTSENT_LOWAT`). |
+| `CloseTimeout` | 60 s | A connection that Kestrel is done with is cut once its client took nothing of what is left for that long. A slow one is not. |
 
-The last four are those of Kestrel's sockets, with the same defaults. `IRingConnectionFeature`, among the features of a
+`MaxReadBufferSize` to `NoDelay` are those of Kestrel's sockets, with the same defaults. `IRingConnectionFeature`, among the features of a
 connection on the rings, counts its bytes and tells when it ended.
 
 ## Requirements
 
 - .NET 10 or 11, 64-bit.
-- To run on io_uring: Linux 6.1 or later; 6.12 or later is recommended, whose receives share their buffers. From Linux 6.14 to
+- To run on io_uring: Linux 6.1 or later (glibc or musl); 6.12 or later is recommended, whose receives share their buffers. From Linux 6.14 to
   7.3 each ring counts against `RLIMIT_MEMLOCK`, which the processes of a user share: when some rings are refused, the others carry
   their connections, and the log says so. Raise the limit then (`LimitMEMLOCK=` in systemd, `--ulimit memlock=` in Docker). Docker's and
   Podman's default seccomp profiles refuse io_uring: allow its three system calls (`io_uring_setup`, `io_uring_enter`,

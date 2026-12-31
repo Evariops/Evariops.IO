@@ -186,11 +186,12 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         (int Set, int Slice, int After, int Alone) seen = default;
         var thread = new Thread(() =>
         {
+            bool arm = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
             int tid = Interop.Linux.gettid(), priority = 0;
             seen.Alone = Interop.Linux.SetFairSlice(tid, 200_000, 0);
-            seen.Set = sched_setscheduler(0, Batch, ref priority);
+            seen.Set = (int)syscall(arm ? 119 : 144, 0, Batch, ref priority);
             seen.Slice = Interop.Linux.SetFairSlice(tid, 200_000, 0);
-            seen.After = sched_getscheduler(0);
+            seen.After = (int)syscall(arm ? 120 : 145, 0, 0, ref priority);
         });
         thread.Start();
         thread.Join();
@@ -198,9 +199,7 @@ public sealed class RingThreadStateTests : IAsyncLifetime
         Assert.Equal((0, -Interop.Linux.EPERM, Batch), (seen.Set, seen.Slice, seen.After));
     }
 
+    // The system calls themselves (sched_setscheduler, sched_getscheduler): the functions of musl refuse
     [System.Runtime.InteropServices.DllImport("libc")]
-    private static extern int sched_setscheduler(int pid, int policy, ref int priority);
-
-    [System.Runtime.InteropServices.DllImport("libc")]
-    private static extern int sched_getscheduler(int pid);
+    private static extern long syscall(long number, long pid, long policy, ref int priority);
 }

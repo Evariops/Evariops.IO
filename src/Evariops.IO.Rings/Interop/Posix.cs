@@ -19,6 +19,8 @@ internal static class Posix
 
     public static int ECANCELED => OperatingSystem.IsMacOS() ? MacOS.ECANCELED : Linux.ECANCELED;
 
+    public static int ENAMETOOLONG => OperatingSystem.IsMacOS() ? MacOS.ENAMETOOLONG : Linux.ENAMETOOLONG;
+
     public static int EDQUOT => OperatingSystem.IsMacOS() ? MacOS.EDQUOT : Linux.EDQUOT;
 
     /// <summary><see cref="Linux.StatusFromErrno"/>, for an errno of the system the process runs on.</summary>

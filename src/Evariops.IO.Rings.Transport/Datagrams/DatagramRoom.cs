@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -8,16 +7,16 @@ using static Evariops.IO.Rings.Interop.Linux;
 namespace Evariops.IO.Rings.Transport;
 
 /// <summary>
-/// Room for datagrams that are to leave, of a port (<see cref="RingDatagramPort.Rent"/>). It is written to once, given to <see cref="RingDatagramPort.Send"/>, and is another's
-/// from there on.
+/// Room for datagrams that are to leave, of a port. The application never holds one: it gives bytes, or writes them while <see cref="RingDatagramPort.Send{TState}"/> runs. Held by
+/// it, a room that was disposed after it was sent went to two clients at once, and one of them got the other's bytes.
 /// </summary>
 [SupportedOSPlatform("linux")]
-public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
+internal sealed class DatagramRoom : IRingStream
 {
     // struct msghdr, struct iovec, the client's address, and what else the kernel is told: from which address, and of which size each is
     private const int VectorAt = 56, NameAt = VectorAt + 16, ControlAt = NameAt + 32, ControlLength = 96, Head = 256;
 
-    internal const int Capacity = 65_536;
+    public const int Capacity = 65_536;
 
     private readonly RingDatagramPort _port;
     private readonly byte[] _memory = GC.AllocateUninitializedArray<byte>(Head + Capacity, pinned: true); // the kernel reads all of it where it is
@@ -25,31 +24,40 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     private int _length, _size;
     private RingDatagramMark _mark;
 
-    internal RingDatagrams(RingDatagramPort port)
+    public DatagramRoom(RingDatagramPort port)
     {
         _port = port;
         _send = new SendItem(this);
     }
 
-    /// <summary>The room: 64 KiB.</summary>
-    public Memory<byte> Memory => _memory.AsMemory(Head);
+    /// <summary>Where the bytes go: 64 KiB. Those of the last client are there still.</summary>
+    public Span<byte> Bytes => _memory.AsSpan(Head);
 
     /// <summary>Its place among the streams of the ring, once it was sent from there.</summary>
-    internal int Stream { get; set; } = -1;
+    public int Stream { get; set; } = -1;
+
+    /// <summary>Its place among those of its port that have one there.</summary>
+    public int Place { get; set; }
 
     /// <summary>Where it goes, for as long as the ring has it.</summary>
-    internal RingDatagramPath Path { get; set; }
+    public RingDatagramPath Path { get; set; }
 
     /// <summary>The address of its <see cref="MsgHdr"/>.</summary>
-    internal nint Message => RawMemory.AddressOfPinned(_memory);
+    public nint Message => RawMemory.AddressOfPinned(_memory);
 
-    internal bool IsSeveral => _length > _size;
+    /// <summary>More than one, that the kernel cuts apart: it takes that many at most.</summary>
+    public bool IsSeveral => _length > _size;
+
+    /// <summary>Whether the kernel takes that many at once.</summary>
+    public bool IsFew => _length <= (long)_size * MostTogether;
+
+    private const int MostTogether = 64; // UDP_MAX_SEGMENTS; 128 from Linux 6.9 on
 
     /// <summary>Its sending, for the ring to see to.</summary>
-    internal RingWorkItem Sending => _send;
+    public RingWorkItem Sending => _send;
 
     /// <summary>Says to the kernel what leaves, where to, and from where.</summary>
-    internal void Prepare(int length, int size, in RingDatagramPath to, RingDatagramMark mark)
+    public void Prepare(int length, int size, in RingDatagramPath to, RingDatagramMark mark)
     {
         (_length, _size, _mark) = (length, size, mark);
         to.Remote.CopyTo(_memory.AsSpan(NameAt));
@@ -60,14 +68,14 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     }
 
     /// <summary>The next datagram alone, from a place on, for a card or a kernel that does not cut them. Gives where the one behind it is.</summary>
-    internal int PrepareOne(int at, in RingDatagramPath to)
+    public int PrepareOne(int at, in RingDatagramPath to)
     {
         int length = Math.Min(_size, _length - at);
         Describe(at, length, to.Remote.Length, WriteMark(WriteLocal(to.LocalBytes), to));
         return at + length;
     }
 
-    internal bool IsLast(int at) => at >= _length;
+    public bool IsLast(int at) => at >= _length;
 
     private void Describe(int at, int length, int nameLength, int controlLength)
     {
@@ -121,11 +129,11 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     }
 
     /// <summary>It leaves by the ring: another thread found no room in the socket.</summary>
-    private sealed class SendItem(RingDatagrams datagrams) : RingWorkItem
+    private sealed class SendItem(DatagramRoom room) : RingWorkItem
     {
-        public override void Execute() => datagrams._port.SendByRing(datagrams);
+        public override void Execute() => room._port.SendByRing(room);
 
-        internal override void Refuse() => datagrams._port.Return(datagrams);
+        internal override void Refuse() => room._port.Return(room);
     }
 
     void IRingStream.Completed(StreamOp op, int result, uint flags) => _port.Sent(this, result);
@@ -134,7 +142,4 @@ public sealed class RingDatagrams : IMemoryOwner<byte>, IRingStream
     {
         // Its port sees to it
     }
-
-    /// <summary>Gives the room back, if nothing is to be sent after all. Not once it was sent: it may be another's by then.</summary>
-    public void Dispose() => _port.Return(this);
 }

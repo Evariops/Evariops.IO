@@ -79,6 +79,15 @@ jobs:
       - *dotnet
       - run: tools/ci/container.sh
 
+  alpine:
+    name: Alpine
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - *checkout
+      - *dotnet
+      - run: tools/ci/alpine.sh
+
   windows:
     name: windows-2025${{ matrix.runtime-async && ', runtime async' || '' }}
     runs-on: windows-2025 # the first with version 4 of the I/O ring
@@ -100,7 +109,7 @@ jobs:
   ci: # the one check that main requires, and what a release waits for: a new job goes into its needs
     name: CI
     if: always()
-    needs: [hooks, package, linux, container, windows]
+    needs: [hooks, package, linux, container, alpine, windows]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

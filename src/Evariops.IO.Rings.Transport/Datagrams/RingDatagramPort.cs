@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -14,10 +15,8 @@ namespace Evariops.IO.Rings.Transport;
 /// comes from one always goes to the same.
 /// </summary>
 [SupportedOSPlatform("linux")]
-public sealed class RingDatagramPort : IRingStream, IRingDeferred
+public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 {
-    private const int MostKept = 64; // rooms that wait to be written to, once a rush is over
-
     private static readonly TimeSpan s_afterFailure = TimeSpan.FromMilliseconds(100);
 
     private readonly RingThread _ring;
@@ -26,15 +25,15 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     private readonly IRingDatagramReceiver _receiver;
     private readonly ConnectionHost _host;
     private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentQueue<RingDatagrams> _rooms = new();
+    private readonly ConcurrentQueue<DatagramRoom> _rooms = new();
     private readonly byte[] _message = GC.AllocateArray<byte>(Unsafe.SizeOf<MsgHdr>(), pinned: true); // the kernel looks at it as long as it receives
     private volatile bool _sendsTogether = true;
 
     // The ring's thread
     private int _stream;
     private DatagramBuffers? _buffers;
-    private readonly List<RingDatagrams> _onRing = []; // those that have a place among its streams
-    private int _leaving;                              // of those, the kernel has
+    private readonly List<DatagramRoom> _onRing = []; // the rooms that have a place among its streams: for as long as they are kept, and not at each datagram (200 instructions)
+    private int _leaving, _mostLeaving;               // of those, the kernel has; the most at once, since the last look
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
 
     internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
@@ -119,10 +118,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     private void Start()
     {
         _stream = _ring.AddStream(this);
-        _buffers = DatagramBuffers.Create(_ring.Uring!, out string? refusal);
-        if (refusal is not null)
-            _host.CallbackFailed(new IOException($"Nothing can be received from {_socket.LocalEndPoint}: the kernel takes no buffers ({refusal})."));
-        if (_ring.StreamsStopped || _buffers is null)
+        _ring.Pool.AddWatched(this);
+        if (_ring.StreamsStopped)
             End();
         else
             Receive();
@@ -132,6 +129,14 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
     {
         if (_isReceiving || _isEnding)
             return;
+        string? refusal = null;
+        _buffers ??= DatagramBuffers.Create(_ring.Uring!, out refusal);
+        if (_buffers is null) // for want of memory: a port that gave up there was silent for good
+        {
+            Fail($"the kernel takes no buffers ({refusal})");
+            return;
+        }
+
         _isReceiving = _ring.Uring!.ReceiveMessagesAlways(_descriptor, _stream, RawMemory.AddressOfPinned(_message), _buffers!.Group);
         if (!_isReceiving)
             ReceiveLater();
@@ -156,12 +161,12 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         else if (result >= 0 || result is -ENOBUFS or -EINTR or -EAGAIN) // the buffers were all given at once, and are back by now
             Receive();
         else
-            Fail(result);
+            Fail(ErrorMessage(-result));
     }
 
-    private void Fail(int result)
+    private void Fail(string reason)
     {
-        _host.CallbackFailed(new IOException($"Nothing was received from {_socket.LocalEndPoint}: {ErrorMessage(-result)}. Trying again in {s_afterFailure.TotalMilliseconds} ms."));
+        _host.CallbackFailed(new IOException($"Nothing was received from {_socket.LocalEndPoint}: {reason}. Trying again in {s_afterFailure.TotalMilliseconds} ms."));
         ReceiveLater();
     }
 
@@ -251,62 +256,172 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         set => _sendsTogether = value;
     }
 
-    /// <summary>Room to write datagrams to, for <see cref="Send"/>. Any thread.</summary>
-    public RingDatagrams Rent() => _rooms.TryDequeue(out RingDatagrams? room) ? room : new RingDatagrams(this);
+    private DatagramRoom Rent() => _rooms.TryDequeue(out DatagramRoom? room) ? room : new DatagramRoom(this);
 
-    internal void Return(RingDatagrams room)
+    internal void Return(DatagramRoom room) => _rooms.Enqueue(room);
+
+    // ---- The rooms that nobody needs any more ----
+    // As many are kept as leave at once. A fixed number (64) had a port with more than that on their way make 64 KiB anew for each datagram
+
+    private static readonly long s_trimEvery = Stopwatch.Frequency * 10;
+    private long _nextTrim = Stopwatch.GetTimestamp() + s_trimEvery;
+
+    private sealed class Trim(RingDatagramPort port) : RingWorkItem
     {
-        if (room.Stream >= 0 || _rooms.Count < MostKept) // one that the ring knows is not let go: it would keep its place
-            _rooms.Enqueue(room);
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override void Execute()
+        {
+            port.LetGo();
+            Done.TrySetResult();
+        }
     }
+
+    /// <summary>One ring at a time.</summary>
+    void IWatched.Watch(long now)
+    {
+        if (now < _nextTrim)
+            return;
+        _nextTrim = now + s_trimEvery;
+        if (!_rooms.IsEmpty)
+            _ = LetGoAsync();
+    }
+
+    /// <summary>Any thread: has its ring look at the rooms.</summary>
+    internal Task LetGoAsync()
+    {
+        var trim = new Trim(this);
+        return _ring.TryPost(trim) ? trim.Done.Task : Task.CompletedTask;
+    }
+
+    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector. A thread that sends by itself makes its one again.</summary>
+    private void LetGo()
+    {
+        for (int over = _rooms.Count + _leaving - _mostLeaving; over > 0 && _rooms.TryDequeue(out DatagramRoom? room); over--)
+            Forget(room);
+        _mostLeaving = _leaving;
+    }
+
+    /// <summary>Ring thread: a room that is kept no more gives its place back.</summary>
+    private void Forget(DatagramRoom room)
+    {
+        if (room.Stream < 0 || _isOver) // which gave them all back
+            return;
+        _ring.RemoveStream(room.Stream);
+        DatagramRoom last = _onRing[^1];
+        (_onRing[room.Place], last.Place) = (last, room.Place);
+        _onRing.RemoveAt(_onRing.Count - 1);
+    }
+
+    /// <summary>The rooms kept for the next datagrams (tests).</summary>
+    internal int RoomsKept => _rooms.Count;
+
+    /// <summary>The places taken among the streams of its ring, by it and by others (tests).</summary>
+    internal int StreamsOfRing => _ring.StreamCount;
+
+    /// <inheritdoc cref="Send(ReadOnlySpan{byte}, int, in RingDatagramPath, RingDatagramMark)"/>
+    public void Send(ReadOnlySpan<byte> datagrams, int size, in RingDatagramPath to) => Send(datagrams, size, to, RingDatagramMark.None);
 
     /// <summary>
     /// Sends datagrams that lie one behind the other. Any thread: on the ring they leave with what else it has to say, elsewhere at once. One that does not leave is lost, as
-    /// it may be on its way.
+    /// it may be on its way. The bytes are the caller's again as soon as this returns.
     /// </summary>
-    /// <param name="datagrams">Their room, of this port. It is not the caller's any more.</param>
-    /// <param name="length">All their bytes.</param>
-    /// <param name="size">Those of each, but for the last, which may have less. No more than 64 leave together.</param>
+    /// <param name="datagrams">Their bytes: 64 KiB at the most.</param>
+    /// <param name="size">Those of each, but for the last, which may have less.</param>
     /// <param name="to">Where to, and from where: as it came with those that they answer.</param>
     /// <param name="mark">What each says to routers.</param>
-    public void Send(RingDatagrams datagrams, int length, int size, in RingDatagramPath to, RingDatagramMark mark = RingDatagramMark.None)
+    public void Send(ReadOnlySpan<byte> datagrams, int size, in RingDatagramPath to, RingDatagramMark mark)
     {
-        ArgumentNullException.ThrowIfNull(datagrams);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)RingDatagrams.Capacity, nameof(length));
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(datagrams.Length, DatagramRoom.Capacity, nameof(datagrams));
         ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
-        datagrams.Prepare(length, size, to, mark);
-        if (datagrams.IsSeveral && !_sendsTogether)
+        DatagramRoom room = Rent();
+        datagrams.CopyTo(room.Bytes);
+        Send(room, datagrams.Length, size, to, mark);
+    }
+
+    /// <summary>
+    /// Sends datagrams that <paramref name="write"/> writes where they leave from, one behind the other: it spares a copy to who makes them. Any thread, as the other.
+    /// </summary>
+    /// <typeparam name="TState">What the function needs.</typeparam>
+    /// <param name="length">The most that it writes: 64 KiB at the most.</param>
+    /// <param name="size">The bytes of each, but for the last, which may have less.</param>
+    /// <param name="to">Where to, and from where: as it came with those that they answer.</param>
+    /// <param name="mark">What each says to routers.</param>
+    /// <param name="state">What it is given.</param>
+    /// <param name="write">Writes them, before this returns, and tells how many bytes there are.</param>
+    public void Send<TState>(int length, int size, in RingDatagramPath to, RingDatagramMark mark, TState state, RingDatagramWriter<TState> write)
+        where TState : allows ref struct
+    {
+        ArgumentNullException.ThrowIfNull(write);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)length, (uint)DatagramRoom.Capacity, nameof(length));
+        ArgumentOutOfRangeException.ThrowIfLessThan(size, 1);
+        DatagramRoom room = Rent();
+        int written = -1;
+        try
         {
-            SendEach(datagrams, to);
-            Return(datagrams);
+            Span<byte> bytes = room.Bytes[..length];
+            bytes.Clear(); // a count too high sends zeros, and never what another client was sent
+            written = write(bytes, state);
+            if ((uint)written > (uint)length)
+                throw new InvalidOperationException($"{written} bytes cannot have been written: there was room for {length}.");
+        }
+        finally
+        {
+            if ((uint)written - 1 >= (uint)length) // it failed, or wrote nothing
+                Return(room);
+        }
+
+        if (written > 0)
+            Send(room, written, size, to, mark);
+    }
+
+    private void Send(DatagramRoom room, int length, int size, in RingDatagramPath to, RingDatagramMark mark)
+    {
+        room.Prepare(length, size, to, mark);
+        if (room.IsSeveral && !(_sendsTogether && room.IsFew))
+        {
+            SendEach(room, to);
+            Return(room);
         }
         else if (_ring.IsCurrent)
         {
-            datagrams.Path = to;
-            SendByRing(datagrams);
+            room.Path = to;
+            SendByRing(room);
         }
         else
         {
-            SendNow(datagrams, to);
+            SendNow(room, to);
         }
     }
 
-    private void SendNow(RingDatagrams datagrams, in RingDatagramPath to)
+    private void SendNow(DatagramRoom room, in RingDatagramPath to)
     {
-        int error = Call(datagrams.Message);
+        int error = Call(room.Message);
         if (error == EAGAIN) // its queue is full: the ring waits until it is not
         {
-            datagrams.Path = to;
-            if (_ring.TryPost(datagrams.Sending))
+            room.Path = to;
+            if (_ring.TryPost(room.Sending))
                 return;
         }
-        else if (error is EIO or EINVAL or EMSGSIZE && datagrams.IsSeveral)
+        else if (IsNotTogether(error, room))
         {
-            _sendsTogether = false;
-            SendEach(datagrams, to);
+            SendEach(room, to);
         }
 
-        Return(datagrams);
+        Return(room);
+    }
+
+    /// <summary>
+    /// Whether they are to leave one by one, for the error that they left with together. A path that cuts none (EIO) says so for those that follow too; datagrams that are too long
+    /// say it for themselves alone.
+    /// </summary>
+    private bool IsNotTogether(int error, DatagramRoom room)
+    {
+        if (!room.IsSeveral || error is not (EIO or EINVAL or EMSGSIZE))
+            return false;
+        if (error == EIO)
+            _sendsTogether = false;
+        return true;
     }
 
     /// <summary>One system call. Gives what went wrong, or 0.</summary>
@@ -329,53 +444,45 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         }
     }
 
-    private void SendEach(RingDatagrams datagrams, in RingDatagramPath to)
+    private void SendEach(DatagramRoom room, in RingDatagramPath to)
     {
-        for (int at = 0; !datagrams.IsLast(at);)
+        for (int at = 0; !room.IsLast(at);)
         {
-            at = datagrams.PrepareOne(at, to);
-            Call(datagrams.Message);
+            at = room.PrepareOne(at, to);
+            Call(room.Message);
         }
     }
 
     /// <summary>Ring thread.</summary>
-    internal void SendByRing(RingDatagrams datagrams)
+    internal void SendByRing(DatagramRoom room)
     {
         if (_isEnding)
         {
-            SendNowOrNever(datagrams);
+            Call(room.Message); // now or never
+            Return(room);
             return;
         }
 
-        if (datagrams.Stream < 0)
+        if (room.Stream < 0)
         {
-            datagrams.Stream = _ring.AddStream(datagrams);
-            _onRing.Add(datagrams);
+            room.Stream = _ring.AddStream(room);
+            room.Place = _onRing.Count;
+            _onRing.Add(room);
         }
 
-        if (_ring.Uring!.SendDatagrams(_descriptor, datagrams.Stream, datagrams.Message))
-            _leaving++;
-        else
-            Return(datagrams);
-    }
-
-    private void SendNowOrNever(RingDatagrams datagrams)
-    {
-        Call(datagrams.Message);
-        Return(datagrams);
+        if (!_ring.Uring!.SendDatagrams(_descriptor, room.Stream, room.Message))
+            Return(room);
+        else if (++_leaving > _mostLeaving)
+            _mostLeaving = _leaving;
     }
 
     /// <summary>Ring thread: the kernel has done with it.</summary>
-    internal void Sent(RingDatagrams datagrams, int result)
+    internal void Sent(DatagramRoom room, int result)
     {
         _leaving--;
-        if (result is -EIO or -EINVAL or -EMSGSIZE && datagrams.IsSeveral)
-        {
-            _sendsTogether = false;
-            SendEach(datagrams, datagrams.Path);
-        }
-
-        Return(datagrams);
+        if (IsNotTogether(-result, room))
+            SendEach(room, room.Path);
+        Return(room);
         if (_isEnding)
             EndWhenAllLeft();
     }
@@ -399,7 +506,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         End();
         if (_isOver)
             return;
-        foreach (RingDatagrams one in _onRing) // the ring waits for nobody's room
+        foreach (DatagramRoom one in _onRing) // the ring waits for nobody's room
             _ring.Uring!.Cancel(one.Stream, StreamOp.Send);
     }
 
@@ -418,7 +525,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred
         if (_isReceiving || _leaving > 0 || _isOver)
             return;
         _isOver = true;
-        foreach (RingDatagrams one in _onRing)
+        _ring.Pool.RemoveWatched(this);
+        foreach (DatagramRoom one in _onRing)
             _ring.RemoveStream(one.Stream);
         _ring.RemoveStream(_stream);
         _buffers?.Free();

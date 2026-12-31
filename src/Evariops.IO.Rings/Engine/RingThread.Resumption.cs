@@ -280,9 +280,9 @@ internal sealed partial class RingThread
     /// short of the report mark once the pauses are taken off is the collection's, not the continuation's, and is not
     /// charged. Charged, each collection suspended inlining for 100 times its pause on every ring that was running a
     /// continuation: with a 16 to 21 ms collection eight times per second, 256 callers read 650K blocks per second
-    /// instead of 921K (p50 266 to 381 µs instead of 168 to 178). A longer hold is charged without the pauses: until
-    /// 10 December it was forgiven whole, so that a ring held for long by code that met a collection was neither
-    /// counted, nor backed off, nor named when it returned (seen by Cadastre, under a load that allocates).
+    /// instead of 921K (p50 266 to 381 µs instead of 168 to 178). A longer hold is charged without the pauses:
+    /// forgiven whole, a ring held for long by code that met a collection was neither counted, nor backed off, nor named
+    /// when it returned (seen under a load that allocates).
     /// Compilations on the ring's thread, and on Linux the time it waited for a processor, are taken off too, strictly: a
     /// continuation whose remainder is no overrun is not one (RingThread.Held, <see cref="NotTheCodes"/>).
     /// </summary>

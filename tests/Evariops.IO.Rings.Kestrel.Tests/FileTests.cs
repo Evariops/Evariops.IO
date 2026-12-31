@@ -47,7 +47,7 @@ public sealed class FileTests : IDisposable
         Assert.Equal(0, posix_fadvise((int)file.DangerousGetHandle(), 0, 0, 4 /* POSIX_FADV_DONTNEED */));
     }
 
-    private static Task<Served> StartFiles(RequestDelegate serve, Action<ListenOptions>? listen = null, RingPool? pool = null, Action<WebApplicationBuilder>? services = null, Action<WebApplication>? pipeline = null, Action<RingTransportOptions>? transport = null,
+    private static Task<Served> StartFiles(RequestDelegate serve, Action<ListenOptions>? listen = null, RingPool? pool = null, Action<WebApplicationBuilder>? services = null, Action<WebApplication>? pipeline = null, Action<RingKestrelOptions>? transport = null,
         Action<WebApplication>? before = null) =>
         Start(serve, listen, pool: pool, services: services, transport: transport, pipeline: app =>
         {

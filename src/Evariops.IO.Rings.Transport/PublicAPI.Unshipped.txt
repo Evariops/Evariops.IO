@@ -28,13 +28,8 @@ Evariops.IO.Rings.Transport.RingDatagramPath.RemoteAddress.get -> System.Net.IPE
 Evariops.IO.Rings.Transport.RingDatagramPath.RingDatagramPath() -> void
 Evariops.IO.Rings.Transport.RingDatagramPath.RingDatagramPath(System.Net.SocketAddress! remote) -> void
 Evariops.IO.Rings.Transport.RingDatagramPort
-Evariops.IO.Rings.Transport.RingDatagramPort.Rent() -> Evariops.IO.Rings.Transport.RingDatagrams!
-Evariops.IO.Rings.Transport.RingDatagramPort.Send(Evariops.IO.Rings.Transport.RingDatagrams! datagrams, int length, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to, Evariops.IO.Rings.Transport.RingDatagramMark mark = Evariops.IO.Rings.Transport.RingDatagramMark.None) -> void
 Evariops.IO.Rings.Transport.RingDatagramPort.State.get -> object?
 Evariops.IO.Rings.Transport.RingDatagramPort.State.set -> void
-Evariops.IO.Rings.Transport.RingDatagrams
-Evariops.IO.Rings.Transport.RingDatagrams.Dispose() -> void
-Evariops.IO.Rings.Transport.RingDatagrams.Memory.get -> System.Memory<byte>
 Evariops.IO.Rings.Transport.RingFileSource
 Evariops.IO.Rings.Transport.RingFileSource.Dispose() -> void
 Evariops.IO.Rings.Transport.RingFileSource.Handle.get -> Microsoft.Win32.SafeHandles.SafeFileHandle!
@@ -66,3 +61,12 @@ Evariops.IO.Rings.Transport.RingTransportOptions.ResumeOnThreadPool.set -> void
 Evariops.IO.Rings.Transport.RingTransportOptions.RingTransportOptions() -> void
 static Evariops.IO.Rings.Transport.RingFileSource.TryOpen(string! path, Evariops.IO.Rings.RingPool? pool = null) -> Evariops.IO.Rings.Transport.RingFileSource?
 static Evariops.IO.Rings.Transport.RingTransport.IsAvailable(Evariops.IO.Rings.RingPool? pool = null) -> bool
+Evariops.IO.Rings.Transport.RingDatagramPort.Send(System.ReadOnlySpan<byte> datagrams, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to) -> void
+Evariops.IO.Rings.Transport.RingDatagramPort.Send(System.ReadOnlySpan<byte> datagrams, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to, Evariops.IO.Rings.Transport.RingDatagramMark mark) -> void
+Evariops.IO.Rings.Transport.RingDatagramPort.Send<TState>(int length, int size, in Evariops.IO.Rings.Transport.RingDatagramPath to, Evariops.IO.Rings.Transport.RingDatagramMark mark, TState state, Evariops.IO.Rings.Transport.RingDatagramWriter<TState>! write) -> void
+Evariops.IO.Rings.Transport.RingDatagramWriter<TState>
+virtual Evariops.IO.Rings.Transport.RingDatagramWriter<TState>.Invoke(System.Span<byte> room, TState state) -> int
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxDatagramPorts.get -> int?
+Evariops.IO.Rings.Transport.RingTransportOptions.MaxDatagramPorts.set -> void
+Evariops.IO.Rings.Transport.RingTransportOptions.CloseTimeout.get -> System.TimeSpan?
+Evariops.IO.Rings.Transport.RingTransportOptions.CloseTimeout.set -> void

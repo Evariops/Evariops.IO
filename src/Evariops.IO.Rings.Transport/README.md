@@ -34,6 +34,10 @@ static async Task Echo(IRingConnection connection)
 - **The code that reads a connection goes on on its ring**, which serves others too: it never blocks there. For code that may,
   `RingTransportOptions.ResumeOnThreadPool`.
 - **A client that resets its connection is read as one that closes it**: no exception is thrown for it.
+- **A server that stops accepting is not flooded.** What it did not take waits, as many as `Backlog` on the rings and as many in the kernel, and nothing is received from a connection before
+  `AcceptAsync` gives it. How many it serves at once is its own to bound: call `AcceptAsync` again once there is room.
+- **`DisposeAsync` always ends.** It sends what was written, for as long as the client goes on taking it. One that takes nothing any more is cut after `RingTransportOptions.CloseTimeout`, 60 s by
+  default; `Abort` cuts it at once.
 - **`EndSending` ends one side only**: a server that refuses a body says so, then reads what its client still sends. Closed at once, the
   connection would be reset, and the client could lose the response.
 - **A slow client is not a silent one**: while a flush waits, `BytesAcknowledged` grows for the first, and not for the second. A server that looks at it once a second knows
@@ -41,7 +45,11 @@ static async Task Echo(IRingConnection connection)
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
-## Files
+## Sending files
+
+A server often answers with a file. `RingFileSource` streams one to a client, by pieces of 1 MiB at the most: a large one is never whole in the server's memory.
+A piece leaves from the system's cache without a copy when it can: that takes the connection's socket, which is why this is here. To read and write files for anything else, see `RingFile` in
+[Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md).
 
 ```csharp
 static async Task Send(IRingConnection connection, string path)
@@ -57,8 +65,18 @@ static async Task Send(IRingConnection connection, string path)
 }
 ```
 
-- **Nobody waits for a disk on a ring.** What the system has in its cache is taken at once, and a ring reads the rest while its thread serves the others.
-- **A piece of 48 KiB or more that is cached leaves from there**, by `sendfile`: nobody reads it, and nobody copies it. A client that takes its time holds none of the server's memory.
+io_uring is there for what must be waited for, a disk or a client. The rest is done at once, by plain system calls that do not wait:
+
+| | What happens |
+|---|---|
+| The piece is cached, 48 KiB or more of it | `sendfile`: it goes from the cache to the socket, and the server neither reads nor copies it |
+| The piece is cached, and smaller | It is read into the server's memory at once, then sent |
+| The piece is not cached | **io_uring** reads it from the disk, then it is sent |
+| The client is slower than the server | **io_uring** tells when the socket has room again, and the sending goes on |
+
+- **A thread that serves connections never waits for a disk**: it serves the others while a ring reads.
+- **A slow client costs little memory**: a piece that leaves by `sendfile` holds none of the server's while it waits.
+- **Below 48 KiB, a copy costs less** than the kernel's work to send the pages themselves.
 - **`WriteAsync` is for bytes that leave as they are in the file.** A server that encrypts them, or cuts them in frames, reads them (`ReadAsync`) and writes what it made of them.
 - **`TryRead` never waits**: it says -1 when a disk would have to be waited for, for a server that has something else to do then.
 - **Replace files by renaming another.** One that is written to while it is sent arrives as a mix of both contents, and one that becomes shorter has its client's connection reset.
@@ -72,21 +90,27 @@ sealed class Echo : IRingDatagramReceiver
 {
     public void Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
     {
-        RingDatagrams answer = port.Rent();
-        datagrams.CopyTo(answer.Memory.Span);
-        port.Send(answer, datagrams.Length, size, from);
+        port.Send(datagrams, size, from);
     }
 
     public void EndReceive(RingDatagramPort port) { }
 }
 ```
 
+```csharp
+// A string of 9,000 bytes at the most, in datagrams of 1,200, encoded where it leaves from: the function tells how many bytes there are
+port.Send(9000, 1200, from, RingDatagramMark.None, text, static (room, text) => Encoding.UTF8.GetBytes(text, room));
+```
+
 - **Each ring has a port of its own at the address**, and the kernel shares the clients among them: what one sends always comes to the same ring.
 - **Several datagrams travel as one**, both ways, where the kernel can (`UDP_SEGMENT`, `UDP_GRO`): they lie one behind the other, each of `size` bytes but for the
   last. Where it cannot, they leave one by one.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
-- **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once.
+- **`Send` is for any thread.** On the ring it leaves with what else the ring has to say, elsewhere at once. The bytes are yours again as soon as it returns.
+- **Nothing of one client gets to another.** The memory that datagrams leave from is never in the application's hands. To write there rather than to have your bytes copied, give `Send` a
+  function: it gets a span of zeros, for as long as it runs.
+- **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 
-Requirements: Linux 6.1 or later, .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.
+Requirements: Linux 6.1 or later (glibc or musl), .NET 10 or 11. The package depends on the version of Evariops.IO.Rings released with it, and on no other.

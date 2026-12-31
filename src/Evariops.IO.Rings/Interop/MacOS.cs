@@ -25,6 +25,7 @@ internal static class MacOS
     public const int EAGAIN = 35;
     public const int EALREADY = 37;
     public const int ENOTSUP = 45;
+    public const int ENAMETOOLONG = 63;
     public const int EDQUOT = 69;
     public const int ECANCELED = 89;
     private const int ENOTTY = 25;

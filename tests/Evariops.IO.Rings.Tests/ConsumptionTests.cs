@@ -325,37 +325,26 @@ public sealed class ConsumptionTests : IAsyncLifetime
         // Contended rings do not spread (on purpose), and the whole suite may load the machine: out of reach here, the
         // test is about the spreading
         await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
-        using RingFile file = RingFile.Open(NewContentFile(4 << 20), pool: pool);
+        // A device that answers at once: a ring is saturated whatever the disk is. On that of a container's image it was not, and nothing had to move
+        using RingFile file = RingFile.Open("/dev/zero", buffered: true, pool: pool);
         var over = new StrongBox<bool>();
+        int[] rings = new int[8]; // where each flow resumed last
 
         // Started on ring 0: every flow issues its first reads there, and resumes there
         var started = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, 8).Select(f => DeepFlow(file, f, over))], started)));
+        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, rings.Length).Select(f => DeepFlow(file, f, over, rings))], started)));
         Task[] flows = await started.Task;
 
-        // Spread: a tenth of a second in which no ring makes more than a fifth of the reads. It takes 1 to 3 s, one flow at a time,
-        // and stays so. Without the mechanism, the flows drift between two or three rings: never less than 24 % on one in 20 s.
-        // A device that bounds the flows (a CI runner's cloud disk: 10K reads/s) saturates no ring, and nothing has to move:
-        // the test needs a device faster than a ring (hundreds of thousands of reads/s). Without io_uring, worker threads are the limit
-        // and two flows do not saturate a ring: they stay there, and half of the reads is the bound
-        int most = pool.Rings[0].OnThreads ? 2 : 5;
-        bool spread = false;
-        var seen = new List<string>();
-        long t0 = Stopwatch.GetTimestamp();
-        while (!spread && Stopwatch.GetElapsedTime(t0) < TimeSpan.FromSeconds(20))
-        {
-            long[] before = [.. pool.Rings.Select(r => Volatile.Read(ref r.Completions))];
-            long since = Stopwatch.GetTimestamp();
-            await Task.Delay(100);
-            long[] reads = [.. pool.Rings.Select((r, k) => Volatile.Read(ref r.Completions) - before[k])];
-            double rate = reads.Sum() / Stopwatch.GetElapsedTime(since).TotalSeconds;
-            spread = rate < 100_000 || reads.Max() <= reads.Sum() / most;
-            seen.Add(string.Join(' ', reads));
-        }
-
+        // Spread: no ring has more than two of the flows. It takes a tenth of a second or so, one flow at a time. Without the mechanism they drift between two or three rings, one of which has three at
+        // least. Where they live, and not what each ring reads: that depends on the processors it is given, and a loaded machine gave some rings a hundred times what others had.
+        // Without io_uring, worker threads are the limit and two flows do not saturate a ring: they stay there, and half of them is the bound
+        int most = pool.Rings[0].OnThreads ? 4 : 2;
+        int[] Flows() => [.. pool.Rings.Select((_, k) => Enumerable.Range(0, rings.Length).Count(f => Volatile.Read(ref rings[f]) == k))];
+        bool spread = await Eventually.Until(() => Flows().Max() <= most);
+        int[] flowsByRing = Flows();
         Volatile.Write(ref over.Value, true);
         await Task.WhenAll(flows);
-        Assert.True(spread, $"moves {pool.FlowMoves}; reads by ring, the last tenths of a second: {string.Join(" | ", seen.TakeLast(10))}");
+        Assert.True(spread, $"moves {pool.FlowMoves}; flows by ring: {string.Join(' ', flowsByRing)}");
     }
 
     private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
@@ -363,7 +352,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         public override void Execute() => started.SetResult(start());
     }
 
-    private static async Task DeepFlow(RingFile file, int flow, StrongBox<bool> over)
+    private static async Task DeepFlow(RingFile file, int flow, StrongBox<bool> over, int[] rings)
     {
         using RingMemory buffer = RingMemory.Allocate(32 * 4096); // the file is unbuffered: aligned memory
         var inFlight = new Queue<ValueTask<int>>();
@@ -380,6 +369,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
             if (inFlight.Count == 0)
                 return;
             await inFlight.Dequeue().ConfigureAwait(false); // not the ring's context: resumed inline as ordinary code
+            if (RingThread.Current is { } ring)
+                Volatile.Write(ref rings[flow], ring.Index);
         }
     }
 
