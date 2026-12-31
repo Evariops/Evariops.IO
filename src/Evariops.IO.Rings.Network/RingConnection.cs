@@ -160,19 +160,21 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     public long BytesSent => _output.Sent;
 
     /// <summary>Those that the peer's kernel has said it has (any thread). Null, as the addresses are, once the descriptor may be another's.</summary>
-    public unsafe long? BytesAcknowledged
+    public long? BytesAcknowledged => AskKernel(120);
+
+    /// <summary>Those that came to this machine (any thread), of which <see cref="BytesReceived"/> are what the ring has seen: not yet what the kernel is putting where a reader wants it.</summary>
+    long? IRingConnection.BytesReceived => AskKernel(128);
+
+    /// <summary>A count of 64 bits, <paramref name="at"/> that place of a tcp_info, which later kernels have more of (linux/tcp.h).</summary>
+    private unsafe long? AskKernel(int at)
     {
-        get
-        {
-            const int BytesAcked = 120, Length = BytesAcked + sizeof(long); // of a tcp_info, which later kernels have more of (linux/tcp.h)
-            if (!TryHold())
-                return null;
-            byte* info = stackalloc byte[Length];
-            int length = Length;
-            int failed = getsockopt(Descriptor, IPPROTO_TCP, TCP_INFO, (nint)info, (nint)(&length));
-            DirectionOver();
-            return failed == 0 && length == Length ? *(long*)(info + BytesAcked) : null;
-        }
+        if (!TryHold())
+            return null;
+        int length = at + sizeof(long), asked = length;
+        byte* info = stackalloc byte[length];
+        int failed = getsockopt(Descriptor, IPPROTO_TCP, TCP_INFO, (nint)info, (nint)(&length));
+        DirectionOver();
+        return failed == 0 && length == asked ? *(long*)(info + at) : null;
     }
 
     public CancellationToken Closed { get; }

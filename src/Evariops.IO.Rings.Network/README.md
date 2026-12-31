@@ -78,6 +78,7 @@ ReadResult next = await connection.Input.ReadAsync(); // and what follows is rea
 
 - **It ends once nobody writes there any more, and never before**, however the connection ends meanwhile.
 - **Giving it up loses nothing**: what had come is read again, by the next read. That costs a copy.
+- **A slow client is not a silent one**: while it waits, `BytesReceived` grows for the first, and not for the second.
 - **It is a read**: let go of what the last one gave (`AdvanceTo`) before, and read nothing else until it ends.
 - **Below 64 KiB left to come, it copies**: to have the kernel write elsewhere costs as much. It makes no object, once a connection has made its first.
 

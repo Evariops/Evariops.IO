@@ -29,6 +29,16 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     /// </remarks>
     long? BytesAcknowledged { get; }
 
+    /// <summary>
+    /// The bytes that the peer has sent and that came so far, by what the kernel knows, read here or not yet; null once the connection is over. While a read waits (<see cref="ReadIntoAsync"/>, which says nothing before
+    /// all of it came, or one of <see cref="IDuplexPipe.Input"/>), they grow for a peer that is slow, and not for one that sends nothing: that is how a server tells whom to cut. They may be read on any thread. Each time
+    /// asks the kernel: now and then, and not for each request.
+    /// </summary>
+    /// <remarks>
+    /// A server that reads nothing for a while makes its peer wait once the kernel has no more room: they stop growing then, and the peer is not to blame. The kernel may count the end of what it sends for one more.
+    /// </remarks>
+    long? BytesReceived { get; }
+
     /// <summary>Cancelled once nothing more is received: the peer ended its side or left, or the connection was cut.</summary>
     CancellationToken Closed { get; }
 
