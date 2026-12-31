@@ -201,8 +201,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             DirectionOver();
         }
 
-        if (!_output.IsFinished && _closeTimeout > 0)
-            BoundSending();
+        BoundSending(_closeTimeout);
         await _ended.Task.ConfigureAwait(false);
         _closed.Dispose();
     }
@@ -213,12 +212,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// What is left waits for the peer, which may never take it. The kernel, which asks a peer without room again and again, is told when to give up: the send that waits then fails. One
     /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call.
     /// </summary>
-    private unsafe void BoundSending()
+    /// <param name="most">How long it may take nothing, in milliseconds; 0: as long as it likes.</param>
+    internal unsafe void BoundSending(int most)
     {
         const int TCP_USER_TIMEOUT = 18;
-        if (!TryHold())
+        if (most == 0 || _output.IsFinished || !TryHold())
             return;
-        int most = _closeTimeout;
         _ = setsockopt(Descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, (nint)(&most), sizeof(int));
         DirectionOver();
     }

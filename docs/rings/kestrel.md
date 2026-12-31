@@ -261,7 +261,7 @@ that lives on the ring of the request: its bytes arrive where the request goes o
   (`ConfigureAwait(false)`) uses it too, even on its own ring: it could block there without the ring being told, on an answer that this
   ring would have to receive, and wait for good.
 - **A call that is given up closes its connection from another thread**, under the read or the write at work: that one ends its side
-  as it leaves, and fails. What was written before an orderly close is still sent, for 5 seconds at most.
+  as it leaves, and fails. What was written before an orderly close is still sent, for as long as the server goes on taking it: one that takes nothing for 5 seconds is cut.
 - **An answer that nobody disposes** has its connection closed once the garbage collector finds it, as with a socket.
 - **`HttpClient.Send`**, without await, keeps .NET's sockets, whose thread waits in the kernel.
 

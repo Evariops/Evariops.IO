@@ -18,6 +18,9 @@ public class FallbackTests
     }
 
     [Fact]
+    public void No_connection_has_a_timer() => Assert.Empty(NoLocks.TimersIn(typeof(RingKestrelOptions).Assembly));
+
+    [Fact]
     public void No_field_is_read_while_half_of_it_is_written()
     {
         const string Setting = "the application, before its server starts";

@@ -117,6 +117,28 @@ internal static class NoLocks
         return found.Distinct();
     }
 
+    /// <summary>
+    /// What makes a timer of .NET's in <paramref name="library"/>, most often without a word: one for each connection that ended cost a server a tenth of its processor time for each. The kernel, or an
+    /// alarm of a ring, does without.
+    /// </summary>
+    public static IEnumerable<string> TimersIn(Assembly library)
+    {
+        using FileStream stream = File.OpenRead(library.Location);
+        using var pe = new PEReader(stream);
+        MetadataReader metadata = pe.GetMetadataReader();
+        TypeReferenceHandle time = metadata.TypeReferences.FirstOrDefault(t => FullName(metadata, t) == "System.TimeSpan");
+        var wanted = new BlobBuilder();
+        wanted.WriteByte(0x11); // ELEMENT_TYPE_VALUETYPE, then which
+        wanted.WriteCompressedInteger(CodedIndex.TypeDefOrRefOrSpec(time));
+        foreach (MemberReferenceHandle handle in metadata.MemberReferences)
+        {
+            MemberReference member = metadata.GetMemberReference(handle);
+            string name = metadata.GetString(member.Name);
+            if (name is "Delay" or "CancelAfter" || (name is "WaitAsync" && !time.IsNil && metadata.GetBlobBytes(member.Signature).AsSpan().IndexOf(wanted.ToArray()) > 0))
+                yield return name;
+        }
+    }
+
     private static string FullName(MetadataReader metadata, TypeReferenceHandle handle)
     {
         TypeReference type = metadata.GetTypeReference(handle);

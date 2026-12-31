@@ -12,8 +12,8 @@ namespace Evariops.IO.Rings.Kestrel;
 [SupportedOSPlatform("linux")]
 internal sealed class RingStream(RingConnection connection) : Stream
 {
-    /// <summary>What was written before the stream is closed is still sent, to a peer that takes it within this time.</summary>
-    private static readonly TimeSpan s_lingers = TimeSpan.FromSeconds(5);
+    /// <summary>What was written before the stream is closed is still sent, to a peer that goes on taking it: one that takes nothing for that long is cut.</summary>
+    private const int LingersMilliseconds = 5_000;
 
     // Each direction belongs to whoever is at work there. If the stream is closed meanwhile, that one ends its direction as
     // it leaves; otherwise the one that closes does
@@ -128,22 +128,8 @@ internal sealed class RingStream(RingConnection connection) : Stream
         if (writer != Free)
             return;
         _output.Complete();
-        if (disposing && !Ended.IsCompleted)
-            _ = CutLater();
-    }
-
-    private Task Ended => connection.Ended;
-
-    private async Task CutLater()
-    {
-        try
-        {
-            await Ended.WaitAsync(s_lingers).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            connection.CutFor("The peer did not take what was left to send.");
-        }
+        if (disposing)
+            connection.BoundSending(LingersMilliseconds); // the kernel counts: a timer of .NET's was made for each call's connection that ended
     }
 
     // ---- The rest of a stream -------------------------------------------------------------------------------
