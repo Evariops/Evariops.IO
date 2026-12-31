@@ -67,6 +67,23 @@ await connection.WriteLentAsync([frame1, data1, frame2, data2]); // or several p
 Answers of 1 MiB to eight clients on two rings, against a copy: 17 % less processor time, and 19 % more of them (.NET 11, Linux 7.3, loopback). At 256 KiB, 16 and 18 %; at 128 KiB, 13 and 11 %.
 In frames of 16 KiB, each behind its head of 9 bytes, 15 and 18 %.
 
+## Receiving where you want it
+
+A body whose length is known goes straight to your memory with `ReadIntoAsync`: what had come already is copied there, and the kernel writes the rest.
+
+```csharp
+int count = await connection.ReadIntoAsync(body); // all of it, or less if the client ended its side before
+ReadResult next = await connection.Input.ReadAsync(); // and what follows is read as before
+```
+
+- **It ends once nobody writes there any more, and never before**, however the connection ends meanwhile.
+- **Giving it up loses nothing**: what had come is read again, by the next read. That costs a copy.
+- **It is a read**: let go of what the last one gave (`AdvanceTo`) before, and read nothing else until it ends.
+- **Below 64 KiB left to come, it copies**: to have the kernel write elsewhere costs as much. It makes no object, once a connection has made its first.
+
+Bodies of 1 MiB from eight clients on two rings, against a copy out of `Input`: 15 % less processor time, which is what not to keep the body at all would save. At 256 KiB, 12 %; at 128 KiB, 11 %
+(.NET 11, Linux 7.3, loopback).
+
 ## Sending files
 
 A server often answers with a file. `RingFileSource` streams one to a client, by pieces of 1 MiB at the most: a large one is never whole in the server's memory.

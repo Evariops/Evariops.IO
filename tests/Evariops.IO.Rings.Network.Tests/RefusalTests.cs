@@ -157,11 +157,6 @@ public sealed class RefusalTests : IDisposable
         }
     }
 
-    private sealed class OnRing(Action act) : RingWorkItem
-    {
-        public override void Execute() => act();
-    }
-
     /// <summary>
     /// A connection is asked to live on another ring, which nobody wakes its own for, then to do something that does not wait: the ring slept on until something else woke it, for up to a second.
     /// </summary>
@@ -428,6 +423,125 @@ public sealed class RefusalTests : IDisposable
 
         public void RingStopping()
         {
+        }
+    }
+
+    /// <summary>
+    /// A server receives what each client sends into one buffer, that it takes for something else as soon as a read ended, and gives some reads up. Whatever fails, and whenever, every byte that it gets is that client's, in
+    /// its place, and nothing is written there afterwards.
+    /// </summary>
+    [UringTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task Nothing_is_written_to_memory_that_came_back(int seed)
+    {
+        const int Clients = 12, OneIn = 40, Most = 3 << 20;
+        const byte Later = 0xFF;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = new ConcurrentBag<Task>();
+        int random = seed, failed = 0, givenUp = 0, right = 0, wrong = 0;
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+                serving.Add(TakeAsync(connection));
+        });
+
+        int Next(int below) => (int)((uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8) % below;
+        bool Fails() => Next(OneIn) == 0 && Interlocked.Increment(ref failed) > 0;
+        RaceWindow.RefusesHook = _ => Fails();
+        RaceWindow.MissesHook = _ => Next(3) == 0;
+        RaceWindow.AnswerHook = (op, result, flags) => op == StreamOp.Accept || (flags & 3) != 0 || (op == StreamOp.Receive && result > 0) || !Fails() ? result : -new[] { ENOMEM, EIO, ECONNRESET }[Next(3)];
+
+        await Task.WhenAll(Enumerable.Range(0, Clients).Select(c => Task.Run(async () =>
+        {
+            var its = new Random(seed * 1000 + c);
+            byte[] all = new byte[12 << 20];
+            for (int round = 0; round < 8; round++)
+            {
+                byte first = (byte)its.Next(251);
+                for (int i = 0; i < all.Length; i++)
+                    all[i] = (byte)((first + i) % 251); // each byte says where it belongs
+                using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                try
+                {
+                    await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+                    for (int at = 0; at < all.Length;)
+                    {
+                        at += await client.SendAsync(all.AsMemory(at, Math.Min(all.Length - at, 1 + its.Next(400_000)))).AsTask().WaitAsync(s_guard);
+                        if (its.Next(8) == 0)
+                            await Task.Delay(1);
+                    }
+
+                    client.Shutdown(SocketShutdown.Send);
+                    await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard); // until the server is done with it
+                }
+                catch (SocketException)
+                {
+                    // It was cut
+                }
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+        Heal();
+        Assert.Equal(0, wrong);
+        Assert.True(failed > 5 && givenUp > 5 && right > 20, $"{failed} failures, {givenUp} given up, {right} right");
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+        await Task.WhenAll(serving).WaitAsync(s_guard);
+        await listener.UnbindAsync();
+        await accepting.WaitAsync(s_guard);
+
+        async Task TakeAsync(IRingConnection connection)
+        {
+            var its = new byte[Most];
+            long at = 0;
+            int first = -1;
+            await using (connection)
+            {
+                try
+                {
+                    while (true)
+                    {
+                        Assert.Equal(-1, its.AsSpan().IndexOfAnyExcept((byte)0, Later)); // since the last read ended
+                        int length = 1 + Next(Next(3) == 0 ? 100_000 : Most), count;
+                        using var token = new CancellationTokenSource();
+                        ValueTask<int> reading = connection.ReadIntoAsync(its.AsMemory(0, length), token.Token);
+                        if (Next(6) == 0)
+                            await token.CancelAsync();
+                        try
+                        {
+                            count = await reading;
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            Interlocked.Increment(ref givenUp);
+                            its.AsSpan().Fill(Later);
+                            continue;
+                        }
+
+                        if (count > 0 && first < 0)
+                            first = its[0];
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (its[i] != (byte)((first + at + i) % 251))
+                            {
+                                Interlocked.Increment(ref wrong);
+                                return;
+                            }
+                        }
+
+                        at += count;
+                        its.AsSpan().Fill(Later);
+                        if (count < length)
+                            return;
+                        Interlocked.Increment(ref right);
+                    }
+                }
+                catch (Exception e) when (e is IOException or OperationCanceledException)
+                {
+                    // What failed
+                }
+            }
         }
     }
 

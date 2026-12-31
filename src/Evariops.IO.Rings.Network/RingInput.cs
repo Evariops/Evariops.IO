@@ -101,6 +101,15 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     public bool Add(InputSegment segment)
     {
         Volatile.Write(ref _received, segment.End);
+        if (_running is { } read)
+        {
+            Hold(segment);
+            Bring(read);
+            if (IsOver(read))
+                EndRead(read);
+            return true;
+        }
+
         while (true)
         {
             InputSegment? seen = Volatile.Read(ref _stack);
@@ -144,6 +153,8 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         Interlocked.MemoryBarrier(); // against a reader that marks its wait, then looks at the end: one side sees the other
         if (TakeWait())
             Resume();
+        if (_running is { } read && !connection.ReceivesForRead) // otherwise the kernel's answer ends it (ReadCame)
+            EndRead(read);
     }
 
     /// <summary>Takes the reader's mark, if it waits: true for the one that must resume it.</summary>
@@ -187,13 +198,24 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     /// <summary>Takes what was received since the last time. Never the mark of a read that waits: it is no segment, and it is shared by all the connections.</summary>
     private void Take()
     {
+        if (_direct is { IsActive: true })
+            ThrowMisuse();
+        if (!TryTake())
+            throw Completed();
+    }
+
+    private static InvalidOperationException Completed() => new("Reading is not allowed after the reader was completed.");
+
+    /// <summary>The same, for whoever has what the reader has. False: the reader is done.</summary>
+    private bool TryTake()
+    {
         InputSegment? top = Volatile.Read(ref _stack);
         while (top is not null)
         {
             if (top is Wait)
                 ThrowMisuse();
             if (top == s_closed)
-                throw new InvalidOperationException("Reading is not allowed after the reader was completed.");
+                return false;
             InputSegment? seen = Interlocked.CompareExchange(ref _stack, null, top);
             if (seen == top)
                 break;
@@ -216,6 +238,8 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
             Hold(first);
             first = next;
         }
+
+        return true;
     }
 
     /// <summary>Whether a read has something to say now: bytes not looked at yet, the end, a cancellation.</summary>
@@ -361,6 +385,13 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
 
     public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
     {
+        if (_direct is { IsActive: true })
+            ThrowMisuse();
+        Advance(consumed, examined);
+    }
+
+    private void Advance(SequencePosition consumed, SequencePosition examined)
+    {
         long looked = _examined;
         if (examined.GetObject() is InputSegment upTo)
             looked = Math.Max(looked, upTo.RunningIndex + examined.GetInteger());
@@ -459,14 +490,9 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         if (unread == s_closed)
             return;
         bool waits = unread is Wait;
-        for (InputSegment? segment = _head; segment is not null;)
-        {
-            InputSegment? next = segment.Following;
-            segment.Release();
-            segment = next;
-        }
-
-        _head = _tail = null;
+        bool isDirect = _direct is { IsActive: true }; // what is held is not the reader's then: it goes back once the connection is over (LetGo)
+        if (!isDirect)
+            ReleaseHeld();
         while (unread is not (null or Wait))
         {
             InputSegment? below = unread.Below;
@@ -479,6 +505,202 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
             connection.ReceiveAgain();
         if (waits)
             ResumeOnPool(); // a read that waits fails: whoever awaits it still has its own to put back (the loop of a WebSocket)
+        if (isDirect)
+            connection.AskRead(); // so does that one, once the kernel has let go of its memory
+    }
+
+    /// <summary>Whoever has what the reader has, or nobody any more: it goes back, once.</summary>
+    private void ReleaseHeld()
+    {
+        InputSegment? segment = Interlocked.Exchange(ref _head, null);
+        _tail = null;
+        while (segment is not null)
+        {
+            InputSegment? next = segment.Following;
+            segment.Release();
+            segment = next;
+        }
+    }
+
+    // ---- Reading where the reader wants -------------------------------------------------------------------
+
+    /// <summary>
+    /// From this many bytes on, the kernel is asked to put them where they go. Below, those that came to the ring's buffers are copied: to have the kernel stop using these, and then use them again, costs as much.
+    /// </summary>
+    internal const int WorthReceiving = 64 * 1024;
+
+    /// <summary>What the kernel is asked for at once. It copies on the ring's thread, and all that has come: a socket may have tens of megabytes, for which the other connections would wait.</summary>
+    private const int MostAtOnce = 1 << 20;
+
+    private DirectRead? _direct;  // made for the first of these reads
+    private DirectRead? _running; // ring thread: the one that it sees to. What the reader has is the ring's until it is over
+
+    /// <summary>Ring thread: whether it sees to such a read.</summary>
+    public bool IsReading => _running is not null;
+
+    /// <summary>
+    /// Fills <paramref name="destination"/>: with what was received already, then with what comes, that the kernel writes there. Fewer bytes than that: the peer has ended its side. Given up, it takes
+    /// nothing: what had come is read again.
+    /// </summary>
+    public ValueTask<int> ReadIntoAsync(Memory<byte> destination, CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        bool ended = _ended; // read before the stack: what came before the end is on it
+        Take();
+        if (ended && _error is { } error)
+            ExceptionDispatchInfo.Throw(error);
+        long held = _head is null ? 0 : _tail!.End - _head.RunningIndex - _headIndex;
+        if (held >= destination.Length || ended)
+            return new ValueTask<int>(CopyTo(destination.Span));
+        DirectRead read = _direct ??= new DirectRead(connection, this);
+        read.Pin(destination);
+        return read.Begin(CopyTo(destination.Span), cancellationToken);
+    }
+
+    /// <summary>The reader: copies as much as there is and as fits of what is held, and lets go of it.</summary>
+    private int CopyTo(Span<byte> destination)
+    {
+        int copied = Copy(destination, out SequencePosition to);
+        if (copied > 0)
+            Advance(to, to);
+        return copied;
+    }
+
+    private int Copy(Span<byte> destination, out SequencePosition to)
+    {
+        int copied = 0, index = _headIndex;
+        InputSegment? last = null;
+        for (InputSegment? segment = _head; segment is not null && copied < destination.Length; segment = segment.Following)
+        {
+            if (last is not null)
+                index = 0;
+            last = segment;
+            ReadOnlySpan<byte> bytes = segment.Memory.Span[index..];
+            if (bytes.Length > destination.Length - copied)
+                bytes = bytes[..(destination.Length - copied)];
+            bytes.CopyTo(destination[copied..]);
+            copied += bytes.Length;
+            index += bytes.Length;
+        }
+
+        to = new SequencePosition(last, index);
+        return copied;
+    }
+
+    /// <summary>Ring thread: the reader asked for a read, or gave it up, or is done with the connection. For nothing at times: it may be over.</summary>
+    public void SeeToRead()
+    {
+        DirectRead? read = _running;
+        if (read is null)
+        {
+            if (_direct is not { IsRunning: true })
+                return;
+            read = _running = _direct;
+            if (TryTake()) // what came since the reader looked
+                Bring(read);
+        }
+
+        if (!IsOver(read))
+        {
+            connection.ReceiveForRead();
+        }
+        else if (connection.ReceivesForRead)
+        {
+            connection.StopReceiving(); // the kernel's answer ends it (ReadCame)
+        }
+        else
+        {
+            EndRead(read);
+            if (!IsPaused)
+                connection.ReceiveAgain(); // it had stopped, perhaps, for the reader was behind (Bring)
+        }
+    }
+
+    /// <summary>Ring thread: what the kernel is to fill next, if it is worth asking.</summary>
+    public bool HasRoom(out nint address, out int length)
+    {
+        (address, length) = _running is { } read ? read.Left : default;
+        bool isWorthIt = length >= WorthReceiving;
+        length = Math.Min(length, MostAtOnce);
+        return isWorthIt;
+    }
+
+    /// <summary>Ring thread: the kernel has let go of the memory of the read, where it put this many <paramref name="bytes"/>.</summary>
+    public void ReadCame(int bytes)
+    {
+        DirectRead read = _running!;
+        read.Filled(bytes);
+        Volatile.Write(ref _received, _received + bytes);
+        if (IsOver(read))
+            EndRead(read);
+    }
+
+    /// <summary>
+    /// Ring thread: what is held goes to the read. A ring that had stopped receiving, for the reader was behind, may go on, and whoever calls sees to that: from here, it would receive in the middle of this, where what is
+    /// copied goes.
+    /// </summary>
+    private void Bring(DirectRead read)
+    {
+        int copied = Copy(read.Room, out SequencePosition to);
+        if (copied == 0)
+            return;
+        read.Filled(copied);
+        var last = (InputSegment)to.GetObject()!;
+        Volatile.Write(ref _examined, last.RunningIndex + to.GetInteger());
+        Consume(last, to.GetInteger());
+        if (IsPaused && _received - _examined <= limit / 2)
+            Interlocked.Exchange(ref _paused, 0);
+    }
+
+    private bool IsClosed => Volatile.Read(ref _stack) == s_closed;
+
+    private bool IsOver(DirectRead read) => read.IsFull || _ended || read.IsGivenUp || IsClosed;
+
+    /// <summary>Ring thread, while the kernel has nothing of the read: the reader goes on, and has back what it has.</summary>
+    private void EndRead(DirectRead read)
+    {
+        _running = null;
+        bool isClosed = IsClosed, isLost = !read.IsFull && !_ended && !isClosed;
+        if (isClosed)
+            ReleaseHeld();
+        else if (_head is null && !isLost)
+            Volatile.Write(ref _examined, _received); // what is left of what came, if something is, was not looked at
+        read.End(read.IsFull ? null : isClosed ? Completed() : _error, isLost, _received);
+    }
+
+    /// <summary>The reader gave a read up: what had come, from <paramref name="position"/> on, is there to be read again. Nothing else is held: the read had taken it.</summary>
+    public void PutBack(ReadOnlySpan<byte> bytes, long position)
+    {
+        Volatile.Write(ref _examined, position);
+        InputSegment? first = null, last = null;
+        while (!bytes.IsEmpty)
+        {
+            int length = Math.Min(bytes.Length, Block.Large);
+            Block block = Block.Rent(length);
+            bytes[..length].CopyTo(block.FreeSpan);
+            var segment = new InputSegment();
+            segment.Set(block, length, position, isPiece: false);
+            last?.Append(segment);
+            last = segment;
+            first ??= segment;
+            bytes = bytes[length..];
+            position += length;
+        }
+
+        (_head, _tail, _headIndex) = (first, last, 0);
+    }
+
+    /// <summary>Any thread: the ring has stopped, and sees to no read any more.</summary>
+    public void RefuseRead(Exception failure) => _direct?.Refuse(failure);
+
+    /// <summary>The connection is over: what a read that nobody awaited had goes back.</summary>
+    public void LetGo()
+    {
+        if (_direct is not { } read)
+            return;
+        read.LetGo();
+        ReleaseHeld();
     }
 
     [DoesNotReturn]

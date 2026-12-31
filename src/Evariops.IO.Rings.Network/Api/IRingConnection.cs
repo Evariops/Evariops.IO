@@ -33,6 +33,19 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     CancellationToken Closed { get; }
 
     /// <summary>
+    /// Fills memory with what the peer sends: first with what had come, then the kernel writes the rest there, without a copy. For a body whose length is known. What comes behind it is read from
+    /// <see cref="IDuplexPipe.Input"/>, as before.
+    /// </summary>
+    /// <remarks>
+    /// The memory is left alone until this ends, as for any read that is awaited. This ends once nobody writes there any more, and never before, however the connection ends meanwhile. It is a read: nothing else is read until then,
+    /// what the last one gave was let go (<see cref="PipeReader.AdvanceTo(SequencePosition)"/>), and <see cref="PipeReader.CancelPendingRead"/> does not shorten it.
+    /// </remarks>
+    /// <param name="destination">Where the bytes go.</param>
+    /// <param name="cancellationToken">Gives the read up. Nothing is lost by that: what had come is read again, by the next read.</param>
+    /// <returns>The length of <paramref name="destination"/>; less if the peer ended its side before that, or left.</returns>
+    ValueTask<int> ReadIntoAsync(Memory<byte> destination, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Sends memory from where it is, without a copy, after what was written to <see cref="IDuplexPipe.Output"/> and with it: a head written there leaves in the same call. Below
     /// 128 KiB a copy costs less, and it is copied.
     /// </summary>
