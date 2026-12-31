@@ -111,6 +111,55 @@ public sealed class RefusalTests : IDisposable
         await accepting.WaitAsync(s_guard);
     }
 
+    /// <summary>
+    /// The peer has reset the connection, and a send is the first to be told. Who reads sees a client that left, as when the receive is told first: it had an exception, for the same thing.
+    /// </summary>
+    [UringTheory]
+    [InlineData(ECONNRESET, false)]
+    [InlineData(ECONNRESET, true)]
+    [InlineData(EPIPE, false)]
+    [InlineData(EPIPE, true)]
+    public async Task A_reset_that_a_send_is_told_of_is_read_as_an_end(int error, bool onRing)
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        RaceWindow.AnswerHook = (op, result, _) => op == StreamOp.Send ? -error : result;
+        RaceWindow.CallHook = () => error; // the ring may send what another thread writes
+        await client.SendAsync("asked"u8.ToArray());
+        ReadResult read = await server.Input.ReadAsync().AsTask().WaitAsync(s_guard);
+        server.Input.AdvanceTo(read.Buffer.End);
+        Task<ReadResult> reading = server.Input.ReadAsync().AsTask();
+        if (onRing)
+        {
+            var written = new TaskCompletionSource<bool>();
+            Assert.True(((RingConnection)server).Ring.TryPost(new OnRing(() => written.SetResult(Write()))));
+            await written.Task.WaitAsync(s_guard);
+        }
+        else
+        {
+            Write();
+        }
+
+        read = await reading.WaitAsync(s_guard);
+        Assert.True(read.IsCompleted && read.Buffer.IsEmpty);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        bool Write()
+        {
+            server.Output.Write("answer"u8);
+            _ = server.Output.FlushAsync();
+            return true;
+        }
+    }
+
+    private sealed class OnRing(Action act) : RingWorkItem
+    {
+        public override void Execute() => act();
+    }
+
     /// <summary>The kernel has no memory for the operation that accepts: it is said, and asked again.</summary>
     [UringFact]
     public async Task A_server_that_could_not_accept_does_again()

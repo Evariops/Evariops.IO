@@ -637,7 +637,10 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         _noMore = true;
         bool held = _receiving;
-        _input.End(Volatile.Read(ref _reason) ?? error);
+        Exception? reason = Volatile.Read(ref _reason);
+        if (reason is not null && reason == _reset && EndsOnReset)
+            reason = null; // a send was told of it first: it is read as it is when the receive is
+        _input.End(reason ?? error);
         Follows(static c => ((RingConnection)c!).TellClosed(), isApplication: true);
         if (!held)
             ReceivingOver();
