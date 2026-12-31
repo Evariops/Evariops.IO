@@ -71,7 +71,7 @@ internal static class TestData
         byte* buffer = (byte*)NativeMemory.AlignedAlloc((nuint)chunk, 4096);
         try
         {
-            using SafeFileHandle file = Handles.Open(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None, Handles.NoBuffering);
+            using SafeFileHandle file = Handles.OpenUnbuffered(path, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
             var span = new Span<byte>(buffer, chunk);
             for (long offset = 0; offset < size; offset += chunk)
             {

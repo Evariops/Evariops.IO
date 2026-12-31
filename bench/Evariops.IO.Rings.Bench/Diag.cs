@@ -3,11 +3,9 @@ using System.Runtime.InteropServices;
 
 namespace Evariops.IO.Rings.Bench;
 
-/// <summary>Why do synchronous NoBuffering handles collapse? Isolate share mode / hint / prior cached use.</summary>
+/// <summary>Why do synchronous unbuffered handles collapse? Isolate share mode / hint / prior cached use.</summary>
 internal static class Diag
 {
-    private const FileOptions NoBuffering = (FileOptions)0x20000000;
-
     public static void Run(string dir)
     {
         // probe.bin only: this deliberately pollutes the file with a buffered pass, never point it at the bench files.
@@ -21,7 +19,7 @@ internal static class Diag
             foreach (FileOptions hint in new[] { FileOptions.None, FileOptions.RandomAccess })
             {
                 TestData.PurgeCache(path);
-                Console.WriteLine($"  share={share,-9} hint={hint,-12} {Sync(path, offsets, share, NoBuffering | hint),10:N0} IOPS");
+                Console.WriteLine($"  share={share,-9} hint={hint,-12} {Sync(path, offsets, share, hint),10:N0} IOPS");
             }
 
             // after a buffered pass on the same file
@@ -33,14 +31,14 @@ internal static class Diag
             }
 
             TestData.PurgeCache(path);
-            Console.WriteLine($"  after buffered pass + purge      {Sync(path, offsets, FileShare.Read, NoBuffering),10:N0} IOPS");
+            Console.WriteLine($"  after buffered pass + purge      {Sync(path, offsets, FileShare.Read, FileOptions.None),10:N0} IOPS");
         }
     }
 
     private static unsafe double Sync(string path, long[] offsets, FileShare share, FileOptions options)
     {
         const int threads = 32;
-        var handles = Enumerable.Range(0, threads).Select(_ => File.OpenHandle(path, FileMode.Open, FileAccess.Read, share, options)).ToArray();
+        var handles = Enumerable.Range(0, threads).Select(_ => Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.Read, share, options)).ToArray();
         long total = 0;
         long t0 = Stopwatch.GetTimestamp();
         long deadline = t0 + Stopwatch.Frequency;

@@ -13,7 +13,6 @@ namespace Evariops.IO.Rings.Bench;
 /// </summary>
 internal static partial class Quick
 {
-    private const FileOptions NoBuffering = (FileOptions)0x20000000;
     private const int Small = 4096;
     private const int Large = 1 << 20;
     private const int Depth = 128;
@@ -325,16 +324,16 @@ internal static partial class Quick
         yield return new("s1.async.many", "S1 random 4 KiB reads QD128 · ReadManyAsync on the ring", () => AsyncReadMany(onRing: true));
         yield return new("s1.async.many.ext", "S1 random 4 KiB reads QD128 · ReadManyAsync off the ring", () => AsyncReadMany(onRing: false));
         yield return new("s1.async.ext", "S1 random 4 KiB reads QD128 · 128 tasks off the ring (thread pool)", () => AsyncRandomTasks(external: true, s1));
-        yield return new("s1.net", "S1 random 4 KiB reads QD128 · RandomAccess.ReadAsync NoBuffering", () => NetRandom(Depth));
+        yield return new("s1.net", "S1 random 4 KiB reads QD128 · RandomAccess.ReadAsync unbuffered", () => NetRandom(Depth));
         yield return new("s2.async", "S2 scan in 1 MiB chunks QD8 · ScanAsync on the ring", () => AsyncScan(onRing: true));
         yield return new("s2.async.ext", "S2 scan in 1 MiB chunks QD8 · ScanAsync off the ring", () => AsyncScan(onRing: false));
         yield return new("s8.async", "S8 dependent reads QD1 · async on the ring", () => AsyncLatency(One(4, 4, Small)));
-        yield return new("s8.net", "S8 dependent reads QD1 · RandomAccess.ReadAsync NoBuffering", () => NetLatency());
+        yield return new("s8.net", "S8 dependent reads QD1 · RandomAccess.ReadAsync unbuffered", () => NetLatency());
 
         // ---- rings: a total queue depth of 128 to 512 spread over rings
         foreach ((int rings, int depth) in new[] { (4, 64), (8, 32), (16, 32), (32, 16) })
             yield return new($"rings.r{rings}", $"S1 · {rings} rings x QD{depth}, async on the ring", () => AsyncMultiRing(rings, depth));
-        yield return new("rings.net", "S1 · RandomAccess.ReadAsync NoBuffering QD512", () => NetRandom(512));
+        yield return new("rings.net", "S1 · RandomAccess.ReadAsync unbuffered QD512", () => NetRandom(512));
 
         // ---- iocp: the I/O ring against overlapped I/O and a private completion port, in the same execution model
         yield return new("iocp.read.ring.1x128", "random reads · 1 ring x QD128 (async on the ring)", () => AsyncMultiRing(1, 128));
@@ -343,7 +342,7 @@ internal static partial class Quick
         yield return new("iocp.read.iocp.32x16", "random reads · 32 threads x QD16, ReadFile + IOCP", () => Iocp(write: false, 32, 16));
         yield return new("iocp.write.ring.32x1", "random writes · 32 rings x QD1", () => AsyncMultiRingWrite(32, 1));
         yield return new("iocp.write.iocp.32x1", "random writes · 32 threads x QD1, WriteFile + IOCP", () => Iocp(write: true, 32, 1));
-        yield return new("iocp.write.sync.32", "random writes · 32 threads, RandomAccess.Write NoBuffering", () => SyncWrite(32));
+        yield return new("iocp.write.sync.32", "random writes · 32 threads, RandomAccess.Write unbuffered", () => SyncWrite(32));
         yield return new("iocp.write.ring.32x1.h", "random writes · 32 rings x QD1, one handle per ring", () => AsyncMultiRingWrite(32, 1, handlePerRing: true));
         yield return new("iocp.write.ring.8x4", "random writes · 8 rings x QD4", () => AsyncMultiRingWrite(8, 4));
         yield return new("iocp.write.ring.8x4.h", "random writes · 8 rings x QD4, one handle per ring", () => AsyncMultiRingWrite(8, 4, handlePerRing: true));
@@ -924,7 +923,7 @@ internal static partial class Quick
     private static Setup SyncWrite(int threads)
     {
         SafeFileHandle[] handles = Enumerable.Range(0, threads)
-            .Select(_ => Handles.Open(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, NoBuffering)).ToArray();
+            .Select(_ => Handles.OpenUnbuffered(s_write, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)).ToArray();
         return new Setup(() =>
         {
             long total = 0;
@@ -954,7 +953,7 @@ internal static partial class Quick
 
     private static Setup NetRandom(int depth)
     {
-        SafeFileHandle handle = Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
+        SafeFileHandle handle = Handles.OpenUnbuffered(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous);
         return new Setup(() =>
         {
             long n = Harness.WaitFor(Task.WhenAll(Enumerable.Range(0, depth).Select(Reader))).Sum();
@@ -1059,7 +1058,7 @@ internal static partial class Quick
 
     private static Setup NetLatency()
     {
-        SafeFileHandle handle = Handles.Open(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering);
+        SafeFileHandle handle = Handles.OpenUnbuffered(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.Asynchronous);
         RingMemory memory = RingMemory.Allocate(Small);
         var histogram = new Histogram();
         return new Setup(() =>

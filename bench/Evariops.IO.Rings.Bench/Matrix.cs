@@ -21,7 +21,7 @@ internal static class Matrix
 
     private static readonly string[] s_families =
     [
-        "FileStream", "RandomAccess (cached)", "MemoryMappedFile", "RandomAccess + NoBuffering",
+        "FileStream", "RandomAccess (cached)", "MemoryMappedFile", "RandomAccess, unbuffered",
         "Evariops.IO.Rings, thread pool (default)", "Evariops.IO.Rings, on the rings",
     ];
 
@@ -176,7 +176,7 @@ internal static class Matrix
             sb.AppendLine();
             sb.AppendLine($"## {++section}. Consuming the library: integration scenarios");
             sb.AppendLine();
-            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess` on a NoBuffering handle, or `FileStream` for sequential reads) and against Evariops.IO.Rings with the default pool and every option at its default: from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, writers, one sequential reader, and requests arriving faster than they can be served. Operations per second (GB/s for sequential reads), CPU per operation, p50 latency.");
+            sb.AppendLine("The same consumer code against the best .NET API (`RandomAccess` on an unbuffered handle, or `FileStream` for sequential reads) and against Evariops.IO.Rings with the default pool and every option at its default: from 1 to 100,000 concurrent callers on the thread pool, with CPU work on each block, next to a starved or busy thread pool, writers, one sequential reader, and requests arriving faster than they can be served. Operations per second (GB/s for sequential reads), CPU per operation, p50 latency.");
             foreach (string runtime in runtimes)
             {
                 var mine = scenarios.Where(s => s.Runtime == runtime).ToList();
@@ -261,7 +261,7 @@ internal static class Matrix
         m.IsRing ? (m.Shape.Contains("thread pool") ? "Evariops.IO.Rings, thread pool (default)" : "Evariops.IO.Rings, on the rings")
         : m.Api.StartsWith("FileStream") ? "FileStream"
         : m.Api.StartsWith("MemoryMappedFile") ? "MemoryMappedFile"
-        : m.Api.Contains("NoBuffering") ? "RandomAccess + NoBuffering"
+        : m.Api.Contains("unbuffered") ? "RandomAccess, unbuffered"
         : "RandomAccess (cached)";
 
     private static Measure? Best(List<Measure> measures, string runtime, string group, string family, Func<Measure, bool> filter) =>

@@ -154,7 +154,7 @@ internal static partial class Quick
         RingPool? pool = way == Way.Tuned ? null : NewPool(new RingPoolOptions { Rings = rings });
         FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
         RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, FileMode.Open, access, pool: pool)).ToArray();
-        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, access, write ? FileShare.ReadWrite : FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess | NoBuffering)).ToArray();
+        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.OpenUnbuffered(p, FileMode.Open, access, write ? FileShare.ReadWrite : FileShare.Read, FileOptions.Asynchronous | FileOptions.RandomAccess)).ToArray();
         int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
         const int Blocks = ManyFileSize / Small;
         var load = new Workload(callers);
@@ -294,7 +294,7 @@ internal static partial class Quick
         string[] paths = ManyFilePaths(Inputs);
         RingPool? pool = mode == 0 ? null : NewPool(new RingPoolOptions());
         RingFile[] files = pool is null ? [] : paths.Select(p => RingFile.Open(p, pool: pool)).ToArray();
-        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.Open(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan | NoBuffering)).ToArray();
+        SafeFileHandle[] handles = pool is not null ? [] : paths.Select(p => Handles.OpenUnbuffered(p, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan)).ToArray();
         var load = new Workload(Inputs);
         Task all = Task.WhenAll(Enumerable.Range(0, Inputs).Select(w => Task.Run(() => Input(w))));
         SteadyState(load, Inputs);
@@ -598,7 +598,7 @@ internal static partial class Quick
         Func<int, Memory<byte>> allocate;
         if (way == Way.Tuned)
         {
-            handle = Handles.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering | FileOptions.WriteThrough);
+            handle = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.Asynchronous | FileOptions.WriteThrough);
             allocate = length =>
             {
                 var aligned = new AlignedBuffer(length);

@@ -19,27 +19,33 @@ internal static class Sizes
 /// <summary>What differs between Windows, Linux and macOS in the benchmark itself.</summary>
 internal static class Handles
 {
-    public const FileOptions NoBuffering = (FileOptions)0x20000000;
-
     private const int O_DSYNC = 0x1000;
 
     /// <summary>
-    /// <see cref="File.OpenHandle"/>, except that NoBuffering means O_DIRECT on Linux and F_NOCACHE on macOS: .NET ignores
-    /// that flag there, so the .NET baselines would read the page cache. RandomAccess then calls pread/pwrite on such a
-    /// handle (on the thread pool for the async methods, as for every Linux file in .NET).
+    /// A file whose transfers bypass the system's cache, for the .NET baselines. .NET has no public option for
+    /// it, so the system is asked: FILE_FLAG_NO_BUFFERING on Windows, O_DIRECT on Linux, F_NOCACHE on macOS.
+    /// On Linux RandomAccess then calls pread/pwrite on the handle (on the thread pool for the async methods, as for
+    /// every file there).
     /// </summary>
-    public static SafeFileHandle Open(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options)
+    public static SafeFileHandle OpenUnbuffered(string path, FileMode mode, FileAccess access, FileShare share, FileOptions options = FileOptions.None)
     {
-        if (OperatingSystem.IsMacOS() && (options & NoBuffering) != 0)
+        if (OperatingSystem.IsMacOS())
         {
-            SafeFileHandle handle = File.OpenHandle(path, mode, access, share, options & ~NoBuffering);
+            SafeFileHandle handle = File.OpenHandle(path, mode, access, share, options);
             if (!MacOS.BypassCache((int)handle.DangerousGetHandle()))
                 throw new IOException($"{path} cannot bypass the cache: {Marshal.GetLastPInvokeErrorMessage()}");
             return handle;
         }
 
-        if (!OperatingSystem.IsLinux() || (options & NoBuffering) == 0)
-            return File.OpenHandle(path, mode, access, share, options);
+        if (!OperatingSystem.IsLinux())
+        {
+            // The values of FileMode (1 to 5), FileShare and FileOptions are those of Win32.
+            uint desired = (access.HasFlag(FileAccess.Read) ? Native.GENERIC_READ : 0) | (access.HasFlag(FileAccess.Write) ? Native.GENERIC_WRITE : 0);
+            SafeFileHandle handle = Native.CreateFileW(path, desired, (uint)share, 0, (uint)mode, unchecked((uint)options) | Native.FILE_FLAG_NO_BUFFERING, 0);
+            if (handle.IsInvalid)
+                throw new IOException($"Cannot open {path}: {Marshal.GetLastPInvokeErrorMessage()}");
+            return handle;
+        }
 
         int flags = Linux.O_CLOEXEC | Linux.O_DIRECT | access switch
         {
@@ -276,7 +282,7 @@ internal static partial class Quick
     /// <summary>
     /// Committers, each one 4 KiB durable record after the other. Evariops.IO.Rings kinds: each committer on a ring
     /// (RingPool.Run), in its own region of the file. <see cref="Commit.Net"/>: the best .NET code, one thread per
-    /// committer writing synchronously on a NoBuffering + WriteThrough handle (O_DIRECT | O_DSYNC on Linux).
+    /// committer writing synchronously on an unbuffered WriteThrough handle (O_DIRECT | O_DSYNC on Linux).
     /// </summary>
     /// <param name="fromThreadPool">The committers are thread-pool code (the default: they are started on the rings).</param>
     /// <param name="starved">Every thread-pool worker is then blocked.</param>
@@ -330,7 +336,7 @@ internal static partial class Quick
         void NetCommitter(int w)
         {
             // Its own handle: Windows serializes the I/O of a synchronous handle shared between threads
-            using SafeFileHandle own = Handles.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, Handles.NoBuffering | FileOptions.WriteThrough);
+            using SafeFileHandle own = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, FileOptions.WriteThrough);
             using RingMemory memory = RingMemory.Allocate(Small);
             memory.GetSpan().Fill((byte)(w + 1));
             Histogram? latency = load.LatencyFor(w);

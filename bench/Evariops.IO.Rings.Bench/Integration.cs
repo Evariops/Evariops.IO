@@ -6,7 +6,7 @@ namespace Evariops.IO.Rings.Bench;
 
 // Integration scenarios ("i." cases): how a data-intensive application behaves when it consumes the library
 // the way applications do, from thread-pool code, next to its own CPU work, under starvation and overload.
-// Every case runs the same consumer code against the best .NET API (RandomAccess.ReadAsync, NoBuffering) and
+// Every case runs the same consumer code against the best .NET API (RandomAccess.ReadAsync, unbuffered) and
 // against Evariops.IO.Rings in its consumption modes, with the pool options an application gets by default.
 //
 // Shape of a case: the workload starts during setup and reaches a steady state; the measured body only
@@ -15,7 +15,7 @@ internal static partial class Quick
 {
     private enum Api
     {
-        /// <summary>RandomAccess.ReadAsync on an asynchronous NoBuffering handle, caller memory.</summary>
+        /// <summary>RandomAccess.ReadAsync on an asynchronous unbuffered handle, caller memory.</summary>
         Net,
 
         /// <summary>Evariops.IO.Rings from the thread pool, leases (default options).</summary>
@@ -114,7 +114,7 @@ internal static partial class Quick
 
     private static string Name(Api api) => api switch
     {
-        Api.Net => "RandomAccess.ReadAsync NoBuffering",
+        Api.Net => "RandomAccess.ReadAsync unbuffered",
         Api.Ring => "Evariops.IO.Rings leases (default)",
         Api.RingTp => "Evariops.IO.Rings leases, pool continuations",
         Api.RingMem => "Evariops.IO.Rings caller memory (default)",
@@ -159,7 +159,7 @@ internal static partial class Quick
         // Callers that write one 4 KiB block at a time (no flush: the steady state of a write-heavy application)
         foreach (int callers in new[] { 1, 16, 256 })
             foreach (Api api in new[] { Api.Net, Api.RingMem, Api.RingOnRing })
-                yield return new($"i.write.c{callers}.{Id(api)}", $"{callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync NoBuffering" : Name(api))}", () => Callers(api, callers, write: true));
+                yield return new($"i.write.c{callers}.{Id(api)}", $"{callers} writer{(callers == 1 ? "" : "s")} · {(api == Api.Net ? "RandomAccess.WriteAsync unbuffered" : Name(api))}", () => Callers(api, callers, write: true));
 
         // Open loop on a pool of 4 rings (about 500K reads/s). Requests arrive at 1M per second whether or
         // not the previous ones are done: no limit, a queue limit (refusals are exceptions), and a caller that
@@ -269,10 +269,7 @@ internal static partial class Quick
             string path = write ? s_write : s_data;
             FileAccess access = write ? FileAccess.ReadWrite : FileAccess.Read;
             if (api == Api.Net)
-            {
-                FileOptions fileOptions = FileOptions.Asynchronous | NoBuffering;
-                return new Client(null, null, Handles.Open(path, FileMode.Open, access, FileShare.ReadWrite, fileOptions));
-            }
+                return new Client(null, null, Handles.OpenUnbuffered(path, FileMode.Open, access, FileShare.ReadWrite, FileOptions.Asynchronous));
 
             // What an application gets without tuning anything: the options of RingPool.Shared. The modes named by a
             // case (.tp, .resume) are set; the others take the library's default (EVARIOPS_IO_RINGS_BENCH_CONTINUATIONS

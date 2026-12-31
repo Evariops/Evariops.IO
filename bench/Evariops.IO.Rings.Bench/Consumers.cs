@@ -133,7 +133,7 @@ internal static partial class Quick
             Thread.Sleep(20);
 
         SafeFileHandle? synchronous = hold == Hold.ReadsSynchronously
-            ? File.OpenHandle(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, NoBuffering)
+            ? Handles.OpenUnbuffered(s_data, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
             : null;
         long[] badStats = new long[16]; // [0] reads of the bad consumers, [8] holds made on a ring's thread
 
