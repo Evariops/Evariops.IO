@@ -51,7 +51,7 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   completes its caller in line (the default builder completes through a task, whose continuations .NET never runs in line on a
   thread that has a synchronization context of its own: on a ring, a caller that awaits it without the context went to the
   thread pool), and takes its box from its thread's own stock, given back by the thread that reads its result, up to 256 a
-  method and a thread. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
+  method and a ring, and 8 on another thread, for there may be hundreds of those. The runtime's pooled builder keeps one a thread and one a core: a ring that carries dozens of flows
   of a method allocated nearly every box (1.7 KB of the 4.2 KB an S3 GET allocated). The builder is named on the
   library's task type rather than on each method: runtime async (.NET 11, opt-in) leaves a method that returns a
   `ValueTask` to the runtime and ignores a builder named on it, and keeps the one of a `RingTask` or a `RingFlow`.

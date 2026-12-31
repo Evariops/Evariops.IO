@@ -6,7 +6,7 @@ namespace Evariops.IO.Rings;
 /// <summary>
 /// The builder of an async method of ring code that returns a <see cref="RingTask"/>, many flows of it in flight on one
 /// thread: its box (the method's state, once it awaited something not done) is taken from the thread's own stock and given
-/// back to the stock of the thread that reads its result, last given first, up to 256 a method and a thread. The method
+/// back to the stock of the thread that reads its result, last given first, up to 256 a method and a ring (8 on another thread). The method
 /// completes its caller in line, as <see cref="PoolingAsyncValueTaskMethodBuilder"/> does; the runtime's pool keeps one box
 /// a thread and one a core for each method, which a ring that carries dozens of flows of the same method empties at once:
 /// nearly every suspension of a request's methods allocated its box. <see cref="RingTask"/> names it: the compiler uses it
@@ -270,11 +270,13 @@ internal static class RingBoxes
 
 /// <summary>
 /// The boxes of one method that a thread keeps for its next calls: the last one given back first, whose memory the processor still has.
-/// As many as its flows of that method in flight, <see cref="Kept"/> at most.
+/// A ring keeps as many as its flows of that method in flight, <see cref="KeptByRing"/> at most. Another thread keeps a few: they may be hundreds, and a box goes to the one that reads the
+/// result, whoever took it. With as many as a ring's, a hundred threads that had each read 256 results of one small method held 5.6 MB for as long as they lived. Flows that go from thread to thread
+/// of the pool allocate no more than before.
 /// </summary>
 internal static class BoxStock<TBox> where TBox : class, IRingBox
 {
-    private const int Kept = 256;
+    private const int KeptByRing = 256, KeptElsewhere = 8;
 
     [ThreadStatic]
     private static TBox?[]? t_kept;
@@ -296,7 +298,7 @@ internal static class BoxStock<TBox> where TBox : class, IRingBox
     /// <summary>One that nothing refers to any more, and that refers to nothing of its flow.</summary>
     public static void GiveBack(TBox box)
     {
-        TBox?[] kept = t_kept ??= new TBox?[Kept];
+        TBox?[] kept = t_kept ??= new TBox?[RingThread.Current is null ? KeptElsewhere : KeptByRing];
         if (t_count < kept.Length)
             kept[t_count++] = box;
     }
