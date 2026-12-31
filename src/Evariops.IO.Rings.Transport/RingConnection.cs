@@ -79,6 +79,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     {
         _host = host;
         _endsOnReset = host.EndsOnReset;
+        _countsThreadTime = host.CountsThreadTime;
         Closed = _closed.Token;
         _ring = ring;
         Descriptor = descriptor;
@@ -113,6 +114,32 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     // ---- What the server sees --------------------------------------------------------------------------------
 
     public PipeReader Input => _input;
+
+    // ---- How long it has kept its thread ----------------------------------------------------------------
+    // For a server whose connections take turns on the thread pool. Whoever waited for the peer took its thread from the pool's queue, behind the others: the count begins there. The server's
+    // code takes it over for as long as it runs, and gives it back only if it never left its thread: one that awaits goes on elsewhere, perhaps before the server knows
+
+    private readonly bool _countsThreadTime;
+    private long _threadSince; // since when, or 0...
+    private long _threadTime;  // ... and for how long it had kept it when the server's code last ended (milliseconds)
+
+    /// <summary>Its reader, or its writer, waited and goes on, on the thread that calls.</summary>
+    internal void TookThread()
+    {
+        if (_countsThreadTime)
+            (_threadSince, _threadTime) = (RingThread.Current is null ? Environment.TickCount64 : 0, 0);
+    }
+
+    /// <summary>The server's code begins, on the thread that calls: since when the connection has kept it, less what the server did in between. Nothing is counted from here to <see cref="KeptThread"/>.</summary>
+    internal long ThreadSince()
+    {
+        long since = _threadSince != 0 ? _threadSince : Environment.TickCount64 - _threadTime;
+        (_threadSince, _threadTime) = (0, 0);
+        return since;
+    }
+
+    /// <summary>That code ended without having left its thread, whatever it waited for there.</summary>
+    internal void KeptThread(long since) => (_threadSince, _threadTime) = (0, Environment.TickCount64 - since);
 
     /// <summary>The bytes received so far (any thread).</summary>
     public long BytesReceived => _input.Received;

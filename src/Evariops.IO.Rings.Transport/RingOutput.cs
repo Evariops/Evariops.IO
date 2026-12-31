@@ -69,6 +69,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private CancellationTokenRegistration _registration;
     private TokenOfWait? _tokenOfWait;
     private short _version;
+    private bool _waited; // the writer left its thread, unless there was room at once
 
     /// <summary>What a flush's token cancels: that wait, and no later one.</summary>
     private sealed class TokenOfWait(RingOutput output, int wait)
@@ -557,6 +558,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (token != _version || _awaiter.IsSet)
             ThrowMisuse();
         _awaiter.Set(continuation, state, flags);
+        _waited = true;
         _waiter = connection.Waiter;
         if (++_waits == 0)
             _waits = 1;
@@ -580,6 +582,9 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (token != _version)
             ThrowMisuse();
         _version++;
+        if (_waited)
+            connection.TookThread();
+        _waited = false;
         _lends = false;
         if (_token.CanBeCanceled)
             EndToken();
