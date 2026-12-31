@@ -1,5 +1,9 @@
 using Evariops.IO.Rings;
 using Evariops.IO.Rings.Kestrel;
+#if BLOCKS
+using System.Net;
+using Evariops.IO.Rings.Network;
+#endif
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 
@@ -8,7 +12,9 @@ string path = Path.Combine(AppContext.BaseDirectory, "content");
 await File.WriteAllTextAsync(path, new string('a', 5000));
 using RingFile file = RingFile.Open(path);
 #if BLOCKS
-_ = file.ReadAsync(0, 4096).AsTask().Result; // for the analyzer to refuse (EVA1001)
+// For the analyzer to refuse (EVA1001): it knows each library by the name of its assembly
+_ = file.ReadAsync(0, 4096).AsTask().Result;
+_ = new RingTransport().Listen(new IPEndPoint(IPAddress.Loopback, 0)).AcceptAsync().AsTask().Result;
 #endif
 
 WebApplicationBuilder builder = WebApplication.CreateSlimBuilder();

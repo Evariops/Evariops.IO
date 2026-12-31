@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Evariops.IO.Rings.Network\Evariops.IO.Rings.Network.csproj" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\NoLocks.cs" Link="NoLocks.cs" />
+    <Compile Include="..\Evariops.IO.Rings.Tests\TornFields.cs" Link="TornFields.cs" />
+  </ItemGroup>
+
+</Project>

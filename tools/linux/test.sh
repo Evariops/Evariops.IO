@@ -7,7 +7,7 @@
 # tools/linux/test.sh [frameworks...]   (default: net10.0 net11.0)
 #   ENGINES="uring threads" (default both; threads on macOS, which has nothing else), FILTER="FullyQualifiedName~EdgeTests"
 #   PROJECTS="tests/Evariops.IO.Rings.Kestrel.Tests" (default: that one, tests/Evariops.IO.Rings.Tests and
-#   tests/Evariops.IO.Rings.Transport.Tests)
+#   tests/Evariops.IO.Rings.Network.Tests)
 #   A machine without io_uring runs ENGINES=threads: the run for io_uring fails there (it would pass on the threads)
 #   RUNTIME_ASYNC=1: the build compiled with runtime async (-p:RuntimeAsync=true, net11.0 only, in bin/rtasync)
 #   HANG_DUMP=mini (or full): keep the memory of a test host that hangs, in TestResults (default none: CI's files are public)
@@ -16,7 +16,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 export DOTNET_CLI_UI_LANGUAGE=en VSLANG=1033 # the summary and the list of tests are read in English
-PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Transport.Tests tests/Evariops.IO.Rings.Kestrel.Tests}
+PROJECTS=${PROJECTS:-tests/Evariops.IO.Rings.Tests tests/Evariops.IO.Rings.Network.Tests tests/Evariops.IO.Rings.Kestrel.Tests}
 FRAMEWORKS=${*:-net10.0 net11.0}
 if [ "$(uname -s)" = Darwin ]; then ENGINES=${ENGINES:-threads}; else ENGINES=${ENGINES:-uring threads}; fi
 FILTER=${FILTER:-}

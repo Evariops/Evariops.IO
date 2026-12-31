@@ -16,7 +16,7 @@ tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_u
 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
 ```
 
-On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Transport says that it is not
+On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Network says that it is not
 available there, and that Kestrel keeps its own sockets.
 
 Prefer these scripts to a bare `dotnet test`: they count the tests first, then fail unless each run accounted for every
@@ -68,10 +68,10 @@ until it is declared (`-p:ApiCompatGenerateSuppressionFile=true`).
 |:--|:--|
 | `src/Evariops.IO.Rings` | the library, with its README |
 | `src/Evariops.IO.Rings.Analyzers` | the analyzer that reports blocking on an operation, shipped in the library's package |
-| `src/Evariops.IO.Rings.Transport` | connections, the files they send, and datagrams on the rings for a server without ASP.NET Core, with its README: a package of its own, released with Rings. Kestrel's library is made of it |
+| `src/Evariops.IO.Rings.Network` | connections, the files they send, and datagrams on the rings for a server without ASP.NET Core, with its README: a package of its own, released with Rings. Kestrel's library is made of it |
 | `src/Evariops.IO.Rings.Kestrel` | Kestrel's connections on the rings, with its README: a package of its own, released with Rings |
 | `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
-| `tests/Evariops.IO.Rings.Transport.Tests` | the tests of the connections, files and datagrams without Kestrel |
+| `tests/Evariops.IO.Rings.Network.Tests` | the tests of the connections, files and datagrams without Kestrel |
 | `tests/Evariops.IO.Rings.Kestrel.Tests` | the tests of Kestrel on the rings, and of its return to its own sockets |
 | `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
 | `bench/Evariops.IO.Rings.Kestrel.Bench` | a server and a script that compares it on the rings and on Kestrel's sockets |

@@ -1,0 +1,72 @@
+#nullable enable
+Evariops.IO.Rings.Network.IRingConnection
+Evariops.IO.Rings.Network.IRingConnection.Abort(string! reason) -> void
+Evariops.IO.Rings.Network.IRingConnection.BytesAcknowledged.get -> long?
+Evariops.IO.Rings.Network.IRingConnection.Closed.get -> System.Threading.CancellationToken
+Evariops.IO.Rings.Network.IRingConnection.EndSending() -> void
+Evariops.IO.Rings.Network.IRingConnection.LocalAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Network.IRingConnection.RemoteAddress.get -> System.Net.IPEndPoint?
+Evariops.IO.Rings.Network.IRingDatagramEndpoint
+Evariops.IO.Rings.Network.IRingDatagramEndpoint.Address.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Network.IRingDatagramReceiver
+Evariops.IO.Rings.Network.IRingDatagramReceiver.EndReceive(Evariops.IO.Rings.Network.RingDatagramPort! port) -> void
+Evariops.IO.Rings.Network.IRingDatagramReceiver.Receive(Evariops.IO.Rings.Network.RingDatagramPort! port, System.Span<byte> datagrams, int size, Evariops.IO.Rings.Network.RingDatagramMark mark, in Evariops.IO.Rings.Network.RingDatagramPath from) -> void
+Evariops.IO.Rings.Network.IRingListener
+Evariops.IO.Rings.Network.IRingListener.AcceptAsync() -> System.Threading.Tasks.ValueTask<Evariops.IO.Rings.Network.IRingConnection?>
+Evariops.IO.Rings.Network.IRingListener.Address.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Network.IRingListener.UnbindAsync() -> System.Threading.Tasks.ValueTask
+Evariops.IO.Rings.Network.RingDatagramMark
+Evariops.IO.Rings.Network.RingDatagramMark.Capable = 2 -> Evariops.IO.Rings.Network.RingDatagramMark
+Evariops.IO.Rings.Network.RingDatagramMark.Capable1 = 1 -> Evariops.IO.Rings.Network.RingDatagramMark
+Evariops.IO.Rings.Network.RingDatagramMark.Congested = 3 -> Evariops.IO.Rings.Network.RingDatagramMark
+Evariops.IO.Rings.Network.RingDatagramMark.None = 0 -> Evariops.IO.Rings.Network.RingDatagramMark
+Evariops.IO.Rings.Network.RingDatagramPath
+Evariops.IO.Rings.Network.RingDatagramPath.HasSameRemote(in Evariops.IO.Rings.Network.RingDatagramPath other) -> bool
+Evariops.IO.Rings.Network.RingDatagramPath.LocalAddress.get -> System.Net.IPAddress?
+Evariops.IO.Rings.Network.RingDatagramPath.Remote.get -> System.ReadOnlySpan<byte>
+Evariops.IO.Rings.Network.RingDatagramPath.RemoteAddress.get -> System.Net.IPEndPoint!
+Evariops.IO.Rings.Network.RingDatagramPath.RingDatagramPath() -> void
+Evariops.IO.Rings.Network.RingDatagramPath.RingDatagramPath(System.Net.SocketAddress! remote) -> void
+Evariops.IO.Rings.Network.RingDatagramPort
+Evariops.IO.Rings.Network.RingDatagramPort.State.get -> object?
+Evariops.IO.Rings.Network.RingDatagramPort.State.set -> void
+Evariops.IO.Rings.Network.RingFileSource
+Evariops.IO.Rings.Network.RingFileSource.Dispose() -> void
+Evariops.IO.Rings.Network.RingFileSource.Handle.get -> Microsoft.Win32.SafeHandles.SafeFileHandle!
+Evariops.IO.Rings.Network.RingFileSource.Length.get -> long
+Evariops.IO.Rings.Network.RingFileSource.ReadAsync(long offset, System.Memory<byte> destination, long next = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.Network.RingFileSource.TryRead(long offset, System.Span<byte> destination) -> int
+Evariops.IO.Rings.Network.RingFileSource.WriteAsync(Evariops.IO.Rings.Network.IRingConnection! connection, long offset, long count, int most = 1048576, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.ValueTask<int>
+Evariops.IO.Rings.Network.RingTransport
+Evariops.IO.Rings.Network.RingTransport.Bind(System.Net.IPEndPoint! address, Evariops.IO.Rings.Network.IRingDatagramReceiver! receiver) -> Evariops.IO.Rings.Network.IRingDatagramEndpoint!
+Evariops.IO.Rings.Network.RingTransport.Listen(System.Net.IPEndPoint! address) -> Evariops.IO.Rings.Network.IRingListener!
+Evariops.IO.Rings.Network.RingTransport.RingTransport(Evariops.IO.Rings.Network.RingTransportOptions? options = null) -> void
+Evariops.IO.Rings.Network.RingTransportOptions
+Evariops.IO.Rings.Network.RingTransportOptions.Backlog.get -> int
+Evariops.IO.Rings.Network.RingTransportOptions.Backlog.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.Failed.get -> System.Action<System.Exception!>?
+Evariops.IO.Rings.Network.RingTransportOptions.Failed.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.MaxReadBufferSize.get -> long?
+Evariops.IO.Rings.Network.RingTransportOptions.MaxReadBufferSize.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.MaxUnsentSize.get -> int?
+Evariops.IO.Rings.Network.RingTransportOptions.MaxUnsentSize.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.MaxWriteBufferSize.get -> long?
+Evariops.IO.Rings.Network.RingTransportOptions.MaxWriteBufferSize.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.NoDelay.get -> bool
+Evariops.IO.Rings.Network.RingTransportOptions.NoDelay.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.Pool.get -> Evariops.IO.Rings.RingPool?
+Evariops.IO.Rings.Network.RingTransportOptions.Pool.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.ResumeOnThreadPool.get -> bool
+Evariops.IO.Rings.Network.RingTransportOptions.ResumeOnThreadPool.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.RingTransportOptions() -> void
+static Evariops.IO.Rings.Network.RingFileSource.TryOpen(string! path, Evariops.IO.Rings.RingPool? pool = null) -> Evariops.IO.Rings.Network.RingFileSource?
+static Evariops.IO.Rings.Network.RingTransport.IsAvailable(Evariops.IO.Rings.RingPool? pool = null) -> bool
+Evariops.IO.Rings.Network.RingDatagramPort.Send(System.ReadOnlySpan<byte> datagrams, int size, in Evariops.IO.Rings.Network.RingDatagramPath to) -> void
+Evariops.IO.Rings.Network.RingDatagramPort.Send(System.ReadOnlySpan<byte> datagrams, int size, in Evariops.IO.Rings.Network.RingDatagramPath to, Evariops.IO.Rings.Network.RingDatagramMark mark) -> void
+Evariops.IO.Rings.Network.RingDatagramPort.Send<TState>(int length, int size, in Evariops.IO.Rings.Network.RingDatagramPath to, Evariops.IO.Rings.Network.RingDatagramMark mark, TState state, Evariops.IO.Rings.Network.RingDatagramWriter<TState>! write) -> void
+Evariops.IO.Rings.Network.RingDatagramWriter<TState>
+virtual Evariops.IO.Rings.Network.RingDatagramWriter<TState>.Invoke(System.Span<byte> room, TState state) -> int
+Evariops.IO.Rings.Network.RingTransportOptions.MaxDatagramPorts.get -> int?
+Evariops.IO.Rings.Network.RingTransportOptions.MaxDatagramPorts.set -> void
+Evariops.IO.Rings.Network.RingTransportOptions.CloseTimeout.get -> System.TimeSpan?
+Evariops.IO.Rings.Network.RingTransportOptions.CloseTimeout.set -> void

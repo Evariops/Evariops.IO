@@ -27,9 +27,9 @@
     <InternalsVisibleTo Include="Evariops.IO.Rings.Bench" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Tests" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel" />
-    <InternalsVisibleTo Include="Evariops.IO.Rings.Transport" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Network" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel.Tests" />
-    <InternalsVisibleTo Include="Evariops.IO.Rings.Transport.Tests" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Network.Tests" />
   </ItemGroup>
 
 </Project>

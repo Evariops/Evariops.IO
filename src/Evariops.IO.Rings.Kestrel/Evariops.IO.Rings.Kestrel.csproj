@@ -6,7 +6,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Using Include="Evariops.IO.Rings.Transport" />
+    <Using Include="Evariops.IO.Rings.Network" />
     <Using Include="Evariops.IO.Rings.Kestrel" />
     <Using Include="Microsoft.AspNetCore.Connections" />
   </ItemGroup>
@@ -15,7 +15,7 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\Evariops.IO.Rings\Evariops.IO.Rings.csproj" />
     <!-- The connections are those of this library, each with what Kestrel wants of one around it (KestrelConnection) -->
-    <ProjectReference Include="..\Evariops.IO.Rings.Transport\Evariops.IO.Rings.Transport.csproj" />
+    <ProjectReference Include="..\Evariops.IO.Rings.Network\Evariops.IO.Rings.Network.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -4,7 +4,7 @@ The first release of Evariops.IO.Rings: I/O for .NET 10 and 11 on the kernel's I
 |:--|:--|
 | [Evariops.IO.Rings](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings/README.md) | Asynchronous disk I/O: reads, writes, scans, streams and durable commits, without a thread hop nor an allocation for each |
 | [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md) | Kestrel on io_uring, in one line: `builder.WebHost.UseRings()` |
-| [Evariops.IO.Rings.Transport](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Transport/README.md) | The same connections, the files they send, and datagrams of UDP, without ASP.NET Core |
+| [Evariops.IO.Rings.Network](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Network/README.md) | The same connections, the files they send, and datagrams of UDP, without ASP.NET Core |
 
 ```sh
 dotnet add package Evariops.IO.Rings

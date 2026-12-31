@@ -7,7 +7,7 @@ vstest prints "Passed!" even when the test host died and took a whole class with
 counts the tests first (--list-tests), then requires each run to report that total, no failure and no abort; it exits
 with 1 otherwise. With -Filter, the total is not checked (a filtered run reports fewer tests).
 
-Rings' suite runs on the I/O ring, and fails on anything else. Transport's checks that it says that it is not available, and Kestrel's that Kestrel keeps its own sockets here.
+Rings' suite runs on the I/O ring, and fails on anything else. Network's checks that it says that it is not available, and Kestrel's that Kestrel keeps its own sockets here.
 One run after the other: tests that need the machine for themselves would share its processors with another suite.
 
 .EXAMPLE
@@ -16,7 +16,7 @@ tools\test.ps1 -Frameworks net10.0 -Filter "FullyQualifiedName~EdgeTests"
 tools\test.ps1 -RuntimeAsync                     # net11.0 compiled with runtime async (bin\rtasync)
 #>
 param(
-    [string[]] $Projects = @('Evariops.IO.Rings.Tests', 'Evariops.IO.Rings.Transport.Tests', 'Evariops.IO.Rings.Kestrel.Tests'),
+    [string[]] $Projects = @('Evariops.IO.Rings.Tests', 'Evariops.IO.Rings.Network.Tests', 'Evariops.IO.Rings.Kestrel.Tests'),
     [string[]] $Frameworks = @('net10.0', 'net11.0'),
     [string] $Filter = '',
     [switch] $NoBuild,

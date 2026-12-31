@@ -15,7 +15,7 @@ system_sha=95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b
 work=${WORK:-$(mktemp -d)}
 mkdir -p "$work/disk/repo"
 
-for project in Evariops.IO.Rings Evariops.IO.Rings.Transport Evariops.IO.Rings.Kestrel; do
+for project in Evariops.IO.Rings Evariops.IO.Rings.Network Evariops.IO.Rings.Kestrel; do
   dotnet build "tests/$project.Tests" -c Release -f net11.0 -nologo -v q
 done
 fetch() { [ -f "$2" ] || curl --fail --silent --show-error --location --retry 3 --output "$2" "$1"; }

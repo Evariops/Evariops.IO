@@ -25,7 +25,7 @@ from a connection before it is taken. Without this, 200 clients of a server that
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the
 connection's own, over the memory the kernel fills and sends, and each hands over to the ring with one atomic operation.
-The connections are those of [Evariops.IO.Rings.Transport](../../src/Evariops.IO.Rings.Transport/README.md), which knows nothing of ASP.NET Core. Kestrel
+The connections are those of [Evariops.IO.Rings.Network](../../src/Evariops.IO.Rings.Network/README.md), which knows nothing of ASP.NET Core. Kestrel
 wants an object of a class of its own for each: one stands beside the connection, and Kestrel reads and writes past it.
 As everywhere in the library, [there is no lock](design.md#no-lock).
 

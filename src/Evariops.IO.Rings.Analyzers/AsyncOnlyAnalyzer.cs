@@ -16,7 +16,7 @@ namespace Evariops.IO.Rings.Analyzers;
 /// <c>RingPool.Run</c>), which holds that ring's thread.
 /// </summary>
 /// <remarks>
-/// The rules follow the operations of Evariops.IO.Rings itself, and of Evariops.IO.Rings.Transport: a call into the library, possibly wrapped
+/// The rules follow the operations of Evariops.IO.Rings itself, and of Evariops.IO.Rings.Network: a call into the library, possibly wrapped
 /// (<c>AsTask</c>, <c>ConfigureAwait</c>, <c>Task.WhenAll</c>) or kept in a local variable, and a <c>RingTask</c>,
 /// whatever method returned it. They do not follow the consumer's other methods. Reading the result of a task that the
 /// method has awaited or tested for completion, or in the continuation given to that task, is not a blocking wait, and is
@@ -29,7 +29,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
     public const string SynchronousStreamId = "EVA1002";
     public const string BlockingRingCodeId = "EVA1003";
 
-    private const string Library = "Evariops.IO.Rings", Transport = Library + ".Transport";
+    private const string Library = "Evariops.IO.Rings", Network = Library + ".Network";
     private const string Tasks = "System.Threading.Tasks";
 
     private static readonly DiagnosticDescriptor s_blocking = new(
@@ -331,7 +331,7 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
         return false;
     }
 
-    private static bool FromLibrary(ISymbol symbol) => symbol.ContainingAssembly?.Name is Library or Transport;
+    private static bool FromLibrary(ISymbol symbol) => symbol.ContainingAssembly?.Name is Library or Network;
 
     /// <summary>What a connection receives and what it sends (<c>IRingConnection.Input</c>, <c>Output</c>) are pipes of .NET: to wait for one is to wait for the ring all the same.</summary>
     private static bool IsPipeOfConnection(IOperation? instance) =>

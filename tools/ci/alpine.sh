@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 image=mcr.microsoft.com/dotnet/sdk:11.0-alpine@sha256:92a0af16d2c12d44bcbac29e985153764654e7242a42f3627cb5e03aa0a71a73
-for project in Evariops.IO.Rings Evariops.IO.Rings.Transport Evariops.IO.Rings.Kestrel; do
+for project in Evariops.IO.Rings Evariops.IO.Rings.Network Evariops.IO.Rings.Kestrel; do
   dotnet build "tests/$project.Tests" -c Release -f net11.0 -nologo -v q
 done
 "${DOCKER:-docker}" run --rm --security-opt seccomp=unconfined --volume "$PWD:/repo" --workdir /repo \
