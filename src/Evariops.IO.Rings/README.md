@@ -1,6 +1,9 @@
 # Evariops.IO.Rings
 
-Asynchronous disk I/O for .NET on the kernel's I/O ring: IoRing on Windows 11, io_uring on Linux.
+The kernel's I/O rings for .NET, and files on them: asynchronous disk I/O on io_uring (Linux) and IoRing (Windows 11).
+
+The network runs on the same rings, in two packages of its own: [Evariops.IO.Rings.Kestrel](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Kestrel/README.md)
+for ASP.NET Core, and [Evariops.IO.Rings.Network](https://github.com/Evariops/Evariops.IO/blob/main/src/Evariops.IO.Rings.Network/README.md) for a server of one's own.
 
 In .NET, every asynchronous file operation ends on the thread pool: the completion is handed to a worker, and your
 code resumes there. Evariops.IO.Rings runs each I/O ring on a thread of its own, and lets you choose where your code

@@ -16,7 +16,7 @@ tools/linux/test.sh                           # Linux: net10.0 and net11.0, io_u
 RUNTIME_ASYNC=1 tools/linux/test.sh net11.0   # Linux: net11.0 compiled with runtime async
 ```
 
-On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Transport says that it is not
+On Windows, `tools\test.ps1` runs Rings' suite on the I/O ring, for net10.0 and net11.0, and checks that Network says that it is not
 available there, and that Kestrel keeps its own sockets.
 
 Prefer these scripts to a bare `dotnet test`: they count the tests first, then fail unless each run accounted for every
@@ -33,9 +33,8 @@ how the code is checked.
 The repository's hooks run with [prek](https://github.com/j178/prek): betterleaks for secrets and zizmor for the
 workflows. Run `prek install` once to have them run before each commit; CI runs them too.
 
-The public API of each library is listed in its `PublicAPI.Unshipped.txt`, and Rings' analyzer's diagnostics in
-`src/Evariops.IO.Rings.Analyzers/AnalyzerReleases.Unshipped.md`: a change to either fails the build until the file says
-it.
+The diagnostics of Rings' analyzer are listed in `src/Evariops.IO.Rings.Analyzers/AnalyzerReleases.Unshipped.md`: a change to them fails the build
+until the file says it. From the first release on, so does a change to the public API of a library, until its `PublicAPI.Unshipped.txt` says it.
 
 Give the pull request a [Conventional Commits](https://www.conventionalcommits.org/) title, such as `fix(engine): ...` or
 `perf(scan): ...`. The title files the change in the release notes and decides the next version: a feature moves the
@@ -59,19 +58,19 @@ on it. Once they all pass, and the release is approved, the packages go to nuget
 repository stores no key. The notes of the first release are not made of pull requests: they are in `.github/first-release.md`.
 
 What a release published is a contract. Once it is on nuget.org, run `tools/after-release.sh 0.1.0`, with its version, and open a pull request
-with the result: the public API and the analyzer's rules go to the shipped files, and from then on a change that breaks the published packages fails `dotnet pack`
+with the result: the public API (whose files the first release makes) and the analyzer's rules go to the shipped files, and from then on a change that breaks the published packages fails `dotnet pack`
 until it is declared (`-p:ApiCompatGenerateSuppressionFile=true`).
 
 ## Repository layout
 
 | Path | Contents |
 |:--|:--|
-| `src/Evariops.IO.Rings` | the library, with its README |
+| `src/Evariops.IO.Rings` | the rings, which the other packages run on, and files on them (`Files/`), with its README |
 | `src/Evariops.IO.Rings.Analyzers` | the analyzer that reports blocking on an operation, shipped in the library's package |
-| `src/Evariops.IO.Rings.Transport` | connections, the files they send, and datagrams on the rings for a server without ASP.NET Core, with its README: a package of its own, released with Rings. Kestrel's library is made of it |
+| `src/Evariops.IO.Rings.Network` | the network: TCP connections, the files they send, and UDP datagrams on the rings for a server without ASP.NET Core, with its README: a package of its own, released with Rings. Kestrel's library is made of it |
 | `src/Evariops.IO.Rings.Kestrel` | Kestrel's connections on the rings, with its README: a package of its own, released with Rings |
 | `tests/Evariops.IO.Rings.Tests` | the library's tests (both engines on Linux, the I/O ring on Windows) and the analyzer's |
-| `tests/Evariops.IO.Rings.Transport.Tests` | the tests of the connections, files and datagrams without Kestrel |
+| `tests/Evariops.IO.Rings.Network.Tests` | the tests of the connections, files and datagrams without Kestrel |
 | `tests/Evariops.IO.Rings.Kestrel.Tests` | the tests of Kestrel on the rings, and of its return to its own sockets |
 | `bench/Evariops.IO.Rings.Bench` | the benchmark: the library against tuned .NET, by scenario, with its CPU |
 | `bench/Evariops.IO.Rings.Kestrel.Bench` | a server and a script that compares it on the rings and on Kestrel's sockets |

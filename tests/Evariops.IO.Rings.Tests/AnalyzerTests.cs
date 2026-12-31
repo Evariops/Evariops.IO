@@ -34,7 +34,7 @@ public class AnalyzerTests
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); var b = file.ReadAsync(4096, other).AsTask(); await b.ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.WhenAny(a, Task.Delay(1)).ContinueWith(_ => a.Result, TaskScheduler.Default);", "Result")]
     [InlineData("var a = file.ReadAsync(0, memory).AsTask(); await Task.Run(() => a.Result);", "Result")]
-    // the connections of Evariops.IO.Rings.Transport, and their pipes, which are .NET's
+    // the connections of Evariops.IO.Rings.Network, and their pipes, which are .NET's
     [InlineData("var next = listener.AcceptAsync().AsTask().Result;", "Result")]
     [InlineData("connection.Input.ReadAsync().AsTask().Wait();", "Wait")]
     [InlineData("var pending = connection.Output.FlushAsync(); var flushed = pending.GetAwaiter().GetResult();", "GetResult")]
@@ -173,13 +173,13 @@ public class AnalyzerTests
             .Select(path => (MetadataReference)MetadataReference.CreateFromFile(path)),
     ];
 
-    /// <summary>As much of Evariops.IO.Rings.Transport as the rules look at: this project does without that library.</summary>
-    private static readonly MetadataReference s_transport = Transport();
+    /// <summary>As much of Evariops.IO.Rings.Network as the rules look at: this project does without that library.</summary>
+    private static readonly MetadataReference s_network = Network();
 
-    private static MetadataReference Transport()
+    private static MetadataReference Network()
     {
         const string Source = """
-            namespace Evariops.IO.Rings.Transport;
+            namespace Evariops.IO.Rings.Network;
 
             public interface IRingConnection : System.IO.Pipelines.IDuplexPipe;
 
@@ -188,7 +188,7 @@ public class AnalyzerTests
                 System.Threading.Tasks.ValueTask<IRingConnection?> AcceptAsync();
             }
             """;
-        var compilation = CSharpCompilation.Create("Evariops.IO.Rings.Transport", [CSharpSyntaxTree.ParseText(Source)], s_references,
+        var compilation = CSharpCompilation.Create("Evariops.IO.Rings.Network", [CSharpSyntaxTree.ParseText(Source)], s_references,
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable));
         var assembly = new MemoryStream();
         Assert.True(compilation.Emit(assembly).Success);
@@ -203,7 +203,7 @@ public class AnalyzerTests
             using System.IO;
             using System.Threading.Tasks;
             using Evariops.IO.Rings;
-            using Evariops.IO.Rings.Transport;
+            using Evariops.IO.Rings.Network;
 
             static class Consumer
             {
@@ -217,7 +217,7 @@ public class AnalyzerTests
         CSharpCompilation compilation = CSharpCompilation.Create(
             "Consumer",
             [CSharpSyntaxTree.ParseText(source)],
-            [.. s_references, s_transport],
+            [.. s_references, s_network],
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
 
         // A case that does not compile would prove nothing

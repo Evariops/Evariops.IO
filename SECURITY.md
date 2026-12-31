@@ -12,7 +12,7 @@ Include the code that reproduces the problem, the system it ran on (Linux kernel
 
 ## What counts as a vulnerability
 
-These libraries call the kernel directly and share memory with it: the buffers of an operation stay the kernel's until it completes. Two of them, Evariops.IO.Rings.Transport and Evariops.IO.Rings.Kestrel, face the network. Any of these is a bug, and is treated as one:
+These libraries call the kernel directly and share memory with it: the buffers of an operation stay the kernel's until it completes. Two of them, Evariops.IO.Rings.Network and Evariops.IO.Rings.Kestrel, face the network. Any of these is a bug, and is treated as one:
 
 - **the data of one client, connection, operation or file delivered to another**, whatever the application did with what the library lent it: memory that is kept too long is to be refused, and never to show what came after;
 - a read or a write of memory that the library does not own or was not given: a buffer the kernel still reads or writes after its operation returned, was cancelled, or its file was disposed;

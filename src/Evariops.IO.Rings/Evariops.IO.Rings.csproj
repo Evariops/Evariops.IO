@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <Description>Async-only disk I/O for .NET on the kernel I/O ring (IoRing on Windows 11, io_uring on Linux): continuations resume on the ring thread whenever that is safe: no thread hop, no allocation per operation, nothing to tune.</Description>
+    <Description>The kernel's I/O rings for .NET, and files on them: async-only disk I/O on io_uring (Linux) and IoRing (Windows 11). Continuations resume on the ring thread whenever that is safe: no thread hop, no allocation per operation, nothing to tune.</Description>
     <PackageTags>ioring;io_uring;windows;nvme;async;file;io;performance</PackageTags>
   </PropertyGroup>
 
@@ -27,9 +27,9 @@
     <InternalsVisibleTo Include="Evariops.IO.Rings.Bench" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Tests" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel" />
-    <InternalsVisibleTo Include="Evariops.IO.Rings.Transport" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Network" />
     <InternalsVisibleTo Include="Evariops.IO.Rings.Kestrel.Tests" />
-    <InternalsVisibleTo Include="Evariops.IO.Rings.Transport.Tests" />
+    <InternalsVisibleTo Include="Evariops.IO.Rings.Network.Tests" />
   </ItemGroup>
 
 </Project>

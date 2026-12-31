@@ -33,13 +33,14 @@ missing() {
 }
 
 pack Evariops.IO.Rings
-pack Evariops.IO.Rings.Transport Evariops.IO.Rings
-pack Evariops.IO.Rings.Kestrel Evariops.IO.Rings Evariops.IO.Rings.Transport
+pack Evariops.IO.Rings.Network Evariops.IO.Rings
+pack Evariops.IO.Rings.Kestrel Evariops.IO.Rings Evariops.IO.Rings.Network
 
 # With a cache of its own: the user's may have another package of the same version
 export NUGET_PACKAGES=$PWD/artifacts/cache LibraryVersion=$version
 rm -rf "${NUGET_PACKAGES:?}"/evariops.io.rings*
-if dotnet build tests/Package -c Release -nologo -v q -p:Blocks=true > artifacts/blocks.log 2>&1 || ! grep -q 'error EVA1001' artifacts/blocks.log; then
+if dotnet build tests/Package -c Release -nologo -v q -p:Blocks=true > artifacts/blocks.log 2>&1 ||
+  (($(grep -o 'Program.cs([0-9,]*): error EVA1001' artifacts/blocks.log | sort -u | wc -l) != 2)); then # a file's, and a connection's
   missing Evariops.IO.Rings "an analyzer that works"
 fi
 dotnet publish tests/Package -c Release -o artifacts/app -nologo -v q

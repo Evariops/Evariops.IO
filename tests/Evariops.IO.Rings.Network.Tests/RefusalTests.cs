@@ -1,0 +1,321 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.IO.Pipelines;
+using System.Net;
+using System.Net.Sockets;
+
+namespace Evariops.IO.Rings.Network.Tests;
+
+/// <summary>
+/// The kernel refuses, or an operation fails: it is out of memory, a card cuts no datagrams, a peer is gone without a word. None of it happens on a machine at rest, and a server has to live through it.
+/// </summary>
+[Collection("Alone")] // the kernel refuses to everybody
+public sealed class RefusalTests : IDisposable
+{
+    private const int EPERM = 1, EIO = 5, EAGAIN = 11, ENOMEM = 12, EPIPE = 32, ECONNRESET = 104, ENOBUFS = 105, ETIMEDOUT = 110;
+    private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(20);
+
+    public void Dispose() => Heal();
+
+    private static void Heal()
+    {
+        RaceWindow.RefusesHook = null;
+        RaceWindow.AnswerHook = null;
+        RaceWindow.CallHook = null;
+        RaceWindow.BuffersHook = null;
+    }
+
+    private static async Task Until(Func<bool> condition, string otherwise)
+    {
+        for (long end = Environment.TickCount64 + (long)s_guard.TotalMilliseconds; !condition(); await Task.Delay(5))
+            Assert.True(Environment.TickCount64 < end, otherwise);
+    }
+
+    // ---- Connections ------------------------------------------------------------------------------------------
+
+    /// <summary>Whatever fails, and whenever, the connection it happens to ends, and it alone: nobody gets a wrong byte, nothing is kept, and the server goes on.</summary>
+    [UringTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task What_fails_at_random_ends_its_own_connection_and_no_other(int seed)
+    {
+        const int Clients = 24, OneIn = 60;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool, MaxReadBufferSize = 64 * 1024, MaxWriteBufferSize = 64 * 1024 }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        var serving = new ConcurrentBag<Task>();
+        Task accepting = Task.Run(async () =>
+        {
+            while (await listener.AcceptAsync() is { } connection)
+                serving.Add(EchoAsync(connection));
+        });
+
+        int random = seed, failed = 0;
+        int Next(int below) => (int)((uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8) % below;
+        bool Fails() => Next(OneIn) == 0 && Interlocked.Increment(ref failed) > 0;
+        RaceWindow.RefusesHook = _ => Fails();
+        RaceWindow.CallHook = () => Fails() ? new[] { ENOMEM, ENOBUFS, EPIPE, ECONNRESET, ETIMEDOUT, EPERM }[Next(6)] : 0;
+        RaceWindow.AnswerHook = (op, result, flags) =>
+            op == StreamOp.Accept || (flags & 3) != 0 || (op == StreamOp.Receive && result > 0) // more of it comes, or there are bytes in it: the kernel says no such thing
+            || !Fails() ? result : -new[] { ENOMEM, EIO, ECONNRESET, ETIMEDOUT }[Next(4)];
+
+        int right = 0, cut = 0;
+        await Task.WhenAll(Enumerable.Range(0, Clients).Select(c => Task.Run(async () =>
+        {
+            var its = new Random(seed * 1000 + c);
+            for (int round = 0; round < 60; round++)
+            {
+                using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                var sent = new byte[its.Next(3) == 0 ? its.Next(300_000) : 1 + its.Next(5_000)];
+                its.NextBytes(sent);
+                var received = new MemoryStream();
+                try
+                {
+                    await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+                    Task sending = Task.Run(async () =>
+                    {
+                        for (int at = 0; at < sent.Length;)
+                            at += await client.SendAsync(sent.AsMemory(at));
+                        client.Shutdown(SocketShutdown.Send);
+                    });
+                    var buffer = new byte[32 * 1024];
+                    for (int n; (n = await client.ReceiveAsync(buffer).WaitAsync(s_guard)) > 0;)
+                        received.Write(buffer, 0, n);
+                    await sending.WaitAsync(s_guard);
+                }
+                catch (SocketException)
+                {
+                    // It was cut
+                }
+
+                byte[] got = received.ToArray();
+                Assert.True(sent.AsSpan().StartsWith(got), "Bytes that are not its own");
+                Interlocked.Increment(ref got.Length == sent.Length ? ref right : ref cut);
+            }
+        }))).WaitAsync(TimeSpan.FromSeconds(60));
+        Heal();
+        Assert.True(failed > 50 && right > 0, $"{failed} failures, {right} right, {cut} cut");
+
+        // Nothing failed for good, and nothing is left
+        using (var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+        {
+            await client.ConnectAsync(listener.Address).WaitAsync(s_guard);
+            await client.SendAsync("still there"u8.ToArray());
+            var buffer = new byte[100];
+            Assert.Equal(11, await client.ReceiveAsync(buffer).WaitAsync(s_guard));
+        }
+
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+        await Task.WhenAll(serving).WaitAsync(s_guard);
+        await listener.UnbindAsync();
+        await accepting.WaitAsync(s_guard);
+    }
+
+    /// <summary>The kernel has no memory for the operation that accepts: it is said, and asked again.</summary>
+    [UringFact]
+    public async Task A_server_that_could_not_accept_does_again()
+    {
+        int refused = 0;
+        var said = new ConcurrentQueue<Exception>();
+        RaceWindow.RefusesHook = op => op == StreamOp.Accept && Interlocked.Increment(ref refused) <= 3;
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Failed = said.Enqueue }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        await using IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        Assert.Equal(4, refused);
+        await Until(() => said.Count == 3, "It was not said each time");
+        Assert.All(said, e => Assert.Contains("could not be accepted", e.Message, StringComparison.Ordinal));
+    }
+
+    /// <summary>The kernel does not watch for room in the socket of a slow client: its connection ends, and does not wait for what nobody will tell.</summary>
+    [UringTheory]
+    [InlineData(true)]  // refused as it is asked
+    [InlineData(false)] // or later
+    public async Task A_connection_whose_room_nobody_tells_ends(bool atOnce)
+    {
+        if (atOnce)
+            RaceWindow.RefusesHook = static op => op == StreamOp.Room;
+        else
+            RaceWindow.AnswerHook = static (op, result, _) => op == StreamOp.Room ? -ENOMEM : result;
+        await using IRingListener listener = new RingTransport().Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        Task reading = atOnce ? Task.CompletedTask : Task.Run(async () => // slowly: the kernel tells of the room that this makes, and is made to say something else
+        {
+            var buffer = new byte[1 << 20];
+            try
+            {
+                while (await client.ReceiveAsync(buffer) > 0)
+                    await Task.Delay(20);
+            }
+            catch (SocketException)
+            {
+                // It was cut
+            }
+        });
+        await Task.Run(async () => // it sends by itself, and the ring only what finds no room
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                server.Output.Write(new byte[1 << 20]);
+                if ((await server.Output.FlushAsync().AsTask().WaitAsync(s_guard)).IsCompleted)
+                    return;
+            }
+
+            Assert.Fail("The connection goes on");
+        });
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await reading.WaitAsync(s_guard);
+        Assert.True(server.Closed.IsCancellationRequested);
+    }
+
+    private static async Task EchoAsync(IRingConnection connection)
+    {
+        await using (connection)
+        {
+            try
+            {
+                while (true)
+                {
+                    ReadResult read = await connection.Input.ReadAsync();
+                    foreach (ReadOnlyMemory<byte> piece in read.Buffer)
+                        connection.Output.Write(piece.Span);
+                    connection.Input.AdvanceTo(read.Buffer.End);
+                    if ((await connection.Output.FlushAsync()).IsCompleted || read.IsCompleted)
+                        return;
+                }
+            }
+            catch (IOException)
+            {
+                // What failed
+            }
+        }
+    }
+
+    // ---- Datagrams --------------------------------------------------------------------------------------------
+
+    /// <summary>Answers each datagram with several, from the ring or from elsewhere.</summary>
+    private sealed class Answers(int count, int size, bool onRing) : IRingDatagramReceiver
+    {
+        public volatile RingDatagramPort? Port;
+
+        public static byte Sample(int at) => (byte)(at * 7);
+
+        public void Receive(RingDatagramPort port, Span<byte> datagrams, int each, RingDatagramMark mark, in RingDatagramPath from)
+        {
+            Port = port;
+            RingDatagramPath to = from;
+            if (onRing)
+                Answer(port, to);
+            else
+                _ = Task.Run(() => Answer(port, to));
+        }
+
+        private void Answer(RingDatagramPort port, in RingDatagramPath to)
+        {
+            var all = new byte[count * size];
+            for (int i = 0; i < all.Length; i++)
+                all[i] = Sample(i);
+            port.Send(all, size, to);
+        }
+
+        public void EndReceive(RingDatagramPort port)
+        {
+        }
+    }
+
+    private static async Task AssertAnswered(Socket client, int count, int size)
+    {
+        var buffer = new byte[65_536];
+        await client.SendAsync(new byte[1]);
+        for (int d = 0; d < count; d++)
+        {
+            Assert.Equal(size, await client.ReceiveAsync(buffer).WaitAsync(s_guard));
+            for (int i = 0; i < size; i++)
+                Assert.Equal(Answers.Sample(d * size + i), buffer[i]);
+        }
+    }
+
+    private static (IRingDatagramEndpoint Endpoint, Socket Client, ConcurrentQueue<Exception> Said) Bind(IRingDatagramReceiver receiver)
+    {
+        var said = new ConcurrentQueue<Exception>();
+        IRingDatagramEndpoint endpoint = new RingTransport(new RingTransportOptions { MaxDatagramPorts = 1, Failed = said.Enqueue }).Bind(new IPEndPoint(IPAddress.Loopback, 0), receiver);
+        var client = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+        client.Connect(endpoint.Address);
+        return (endpoint, client, said);
+    }
+
+    /// <summary>A card that cuts no datagrams says EIO: they leave one by one, those too, and nobody asks it again.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Datagrams_leave_one_by_one_through_a_card_that_does_not_cut_them(bool onRing)
+    {
+        var receiver = new Answers(5, 1000, onRing);
+        (IRingDatagramEndpoint endpoint, Socket client, ConcurrentQueue<Exception> said) = Bind(receiver);
+        await using IRingDatagramEndpoint _ = endpoint;
+        using Socket __ = client;
+        await AssertAnswered(client, 5, 1000);
+        Assert.True(receiver.Port!.SendsTogether);
+        int failures = 0, calls = 0;
+        if (onRing)
+            RaceWindow.AnswerHook = (op, result, _) => op == StreamOp.Send && Interlocked.Increment(ref failures) == 1 ? -EIO : result;
+        else
+            RaceWindow.CallHook = () => Interlocked.Increment(ref calls) == 1 ? EIO : 0;
+        await client.SendAsync(new byte[1]);
+        var buffer = new byte[2000];
+        for (int d = 0; d < (onRing ? 10 : 5); d++) // from the ring they had left already, whatever the kernel is made to say
+            Assert.Equal(1000, await client.ReceiveAsync(buffer).WaitAsync(s_guard));
+        Heal();
+        Assert.False(receiver.Port!.SendsTogether);
+        await AssertAnswered(client, 5, 1000);
+        Assert.Empty(said); // it is no failure of the server's
+    }
+
+    /// <summary>The socket is full for who sends from another thread: the ring waits until it is not, and what was given to it leaves.</summary>
+    [UringFact]
+    public async Task What_finds_no_room_in_the_socket_leaves_by_the_ring()
+    {
+        var receiver = new Answers(1, 1200, onRing: false);
+        (IRingDatagramEndpoint endpoint, Socket client, ConcurrentQueue<Exception> said) = Bind(receiver);
+        await using IRingDatagramEndpoint _ = endpoint;
+        using Socket __ = client;
+        RaceWindow.CallHook = () => EAGAIN;
+        for (int i = 0; i < 20; i++)
+            await AssertAnswered(client, 1, 1200);
+        Assert.Empty(said);
+    }
+
+    /// <summary>A port that cannot receive for a moment says so, and does again.</summary>
+    [UringTheory]
+    [InlineData("buffers")]
+    [InlineData("operation")]
+    [InlineData("answer")]
+    public async Task A_port_that_could_not_receive_does_again(string what)
+    {
+        int refused = 0;
+        bool Refuses() => Interlocked.Increment(ref refused) <= 3;
+        if (what == "buffers")
+            RaceWindow.BuffersHook = Refuses;
+        else if (what == "operation")
+            RaceWindow.RefusesHook = op => op == StreamOp.Receive && Refuses();
+        var receiver = new Answers(1, 100, onRing: true);
+        (IRingDatagramEndpoint endpoint, Socket client, ConcurrentQueue<Exception> said) = Bind(receiver);
+        await using IRingDatagramEndpoint _ = endpoint;
+        using Socket __ = client;
+        if (what == "answer")
+        {
+            await AssertAnswered(client, 1, 100);
+            RaceWindow.AnswerHook = (op, result, flags) => op == StreamOp.Receive && (flags & 2) == 0 && Refuses() ? -ENOMEM : result;
+            receiver.Port!.StopReceiving();
+        }
+
+        await Until(() => Volatile.Read(ref refused) > (what == "answer" ? 0 : 3), "It did not try again");
+        Heal();
+        await AssertAnswered(client, 1, 100);
+        if (what != "operation")
+            Assert.All(said, e => Assert.Contains("Trying again in 100 ms", Assert.IsType<IOException>(e).Message, StringComparison.Ordinal));
+        Assert.Equal(what != "operation", !said.IsEmpty);
+    }
+}

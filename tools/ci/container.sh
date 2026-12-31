@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 image=mcr.microsoft.com/dotnet/runtime-deps:11.0-resolute@sha256:df0ffe61a018c67f82a4e12b9cf7197aa163ec5395e6ed8ecd9d4d6ac3dc3257
 dotnet=${DOTNET_ROOT:-$(dirname "$(readlink -f "$(command -v dotnet)")")}
-for project in Evariops.IO.Rings Evariops.IO.Rings.Transport Evariops.IO.Rings.Kestrel; do
+for project in Evariops.IO.Rings Evariops.IO.Rings.Network Evariops.IO.Rings.Kestrel; do
   dotnet build "tests/$project.Tests" -c Release -nologo -v q
 done
 "${DOCKER:-docker}" run --rm --cpuset-cpus=0 --pids-limit=256 --volume "$PWD:/repo" --workdir /repo --volume "$dotnet:/dotnet:ro" \
