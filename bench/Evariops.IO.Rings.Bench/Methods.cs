@@ -39,7 +39,7 @@ internal static partial class Quick
         WholeFile,
 
         /// <summary>
-        /// .NET tuned: an asynchronous handle without the system cache ((FileOptions)0x20000000, O_DIRECT on Linux), the
+        /// .NET tuned: an asynchronous handle without the system cache (O_DIRECT on Linux: Handles.OpenUnbuffered), the
         /// access hint (RandomAccess or SequentialScan), 4 KiB-aligned native memory, several operations in flight.
         /// </summary>
         Tuned,
@@ -259,7 +259,7 @@ internal static partial class Quick
                     View = Map.CreateViewAccessor();
                     break;
                 case Way.Tuned or Way.TunedMin:
-                    Handle = Handles.Open(path, mode, Access, FileShare.ReadWrite, FileOptions.Asynchronous | NoBuffering | hint);
+                    Handle = Handles.OpenUnbuffered(path, mode, Access, FileShare.ReadWrite, FileOptions.Asynchronous | hint);
                     break;
                 case Way.TunedSync or Way.TunedOwn:
                     break; // a handle per flow (RandomFlows)
@@ -447,7 +447,7 @@ internal static partial class Quick
                 : null;
             byte[]? array = way == Way.MemoryMapped ? new byte[Small] : null;
             SafeFileHandle? own = OwnHandle(way)
-                ? Handles.Open(path, FileMode.Open, io.Access, FileShare.ReadWrite, (way == Way.TunedOwn ? FileOptions.Asynchronous : FileOptions.None) | NoBuffering | FileOptions.RandomAccess)
+                ? Handles.OpenUnbuffered(path, FileMode.Open, io.Access, FileShare.ReadWrite, (way == Way.TunedOwn ? FileOptions.Asynchronous : FileOptions.None) | FileOptions.RandomAccess)
                 : null;
             SafeFileHandle? handle = own ?? io.Handle;
             Histogram? latency = load.LatencyFor(w);
@@ -1006,7 +1006,7 @@ internal static partial class Quick
                 case Way.Tuned:
                 {
                     using var record = new AlignedBuffer(Small);
-                    using SafeFileHandle handle = Handles.Open(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, NoBuffering | FileOptions.WriteThrough);
+                    using SafeFileHandle handle = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, FileOptions.WriteThrough);
                     while (!load.Stop)
                     {
                         long t0 = Stopwatch.GetTimestamp();
@@ -1171,7 +1171,7 @@ internal static partial class Quick
 
                         case Way.Tuned:
                         {
-                            using SafeFileHandle handle = Handles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan | NoBuffering);
+                            using SafeFileHandle handle = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan);
                             await RandomAccess.ReadAsync(handle, memory, 0);
                             data = memory;
                             break;

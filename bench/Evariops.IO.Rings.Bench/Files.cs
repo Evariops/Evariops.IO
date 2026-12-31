@@ -13,7 +13,7 @@ internal static partial class Quick
     {
         foreach (int callers in new[] { 1, 16, 64 })
         {
-            yield return new($"files.open.c{callers}.net", $"small files, {callers} callers · File.OpenHandle + RandomAccess.ReadAsync NoBuffering", () => SmallFiles(ring: false, callers));
+            yield return new($"files.open.c{callers}.net", $"small files, {callers} callers · open + RandomAccess.ReadAsync unbuffered", () => SmallFiles(ring: false, callers));
             yield return new($"files.open.c{callers}.ring", $"small files, {callers} callers · RingFile.Open + ReadAsync (default)", () => SmallFiles(ring: true, callers));
         }
 
@@ -74,7 +74,7 @@ internal static partial class Quick
                 }
                 else
                 {
-                    using SafeFileHandle handle = Handles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan | Handles.NoBuffering);
+                    using SafeFileHandle handle = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan);
                     for (long offset = 0; offset < size; offset += memory.Memory.Length)
                     {
                         int n = await RandomAccess.ReadAsync(handle, memory.Memory, offset);
@@ -143,8 +143,8 @@ internal static partial class Quick
                 }
                 else
                 {
-                    // Handles.Open: unbuffered on Linux too (O_DIRECT), or .NET would read these files from the page cache
-                    using SafeFileHandle handle = Handles.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous | Handles.NoBuffering);
+                    // Unbuffered, as the library: from File.OpenHandle, .NET would read these files from the system's cache
+                    using SafeFileHandle handle = Handles.OpenUnbuffered(path, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.Asynchronous);
                     for (long offset = 0; offset < SmallFileSize; offset += SmallFileSize / 4)
                         await RandomAccess.ReadAsync(handle, memory.Memory, offset);
                 }

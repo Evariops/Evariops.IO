@@ -21,7 +21,6 @@ internal sealed record Row(Case Case, Sample Sample, double P50Us, double P99Us)
 /// </summary>
 internal sealed partial class Suite
 {
-    private const FileOptions NoBuffering = (FileOptions)0x20000000; // honored by .NET, not publicly named
     private const int Small = 4096;
     private const int Large = 1 << 20;
     private const string RandomRead = "Random read 4 KiB";
@@ -83,21 +82,21 @@ internal sealed partial class Suite
 
     private bool Expired => Stopwatch.GetTimestamp() > _deadline;
 
-    private string DataFor(FileOptions options) => options.HasFlag(NoBuffering) ? _dataUncached : _dataCached;
+    private string DataFor(bool unbuffered) => unbuffered ? _dataUncached : _dataCached;
 
-    private string WriteFor(FileOptions options) => options.HasFlag(NoBuffering) ? _writeUncached : _writeCached;
+    private string WriteFor(bool unbuffered) => unbuffered ? _writeUncached : _writeCached;
 
     private IEnumerable<string> Files => [_dataCached, _dataUncached, _writeCached, _writeUncached, _walCached, _walUncached];
 
     private IEnumerable<Case> Cases()
     {
         // ---- random 4K reads
-        yield return new(RandomRead, "RandomAccess.Read", "sync · 1 thread", false, () => SyncRandomRead(1, FileOptions.None));
-        yield return new(RandomRead, "RandomAccess.Read", "sync · 32 threads", false, () => SyncRandomRead(32, FileOptions.None));
-        yield return new(RandomRead, "RandomAccess.Read +NoBuffering", "sync · 32 threads", false, () => SyncRandomRead(32, NoBuffering));
-        yield return new(RandomRead, "RandomAccess.ReadAsync", "async · QD128", false, () => AsyncRandomRead(128, FileOptions.None));
-        yield return new(RandomRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD128", false, () => AsyncRandomRead(128, NoBuffering));
-        yield return new(RandomRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD512", false, () => AsyncRandomRead(512, NoBuffering));
+        yield return new(RandomRead, "RandomAccess.Read", "sync · 1 thread", false, () => SyncRandomRead(1, unbuffered: false));
+        yield return new(RandomRead, "RandomAccess.Read", "sync · 32 threads", false, () => SyncRandomRead(32, unbuffered: false));
+        yield return new(RandomRead, "RandomAccess.Read unbuffered", "sync · 32 threads", false, () => SyncRandomRead(32, unbuffered: true));
+        yield return new(RandomRead, "RandomAccess.ReadAsync", "async · QD128", false, () => AsyncRandomRead(128, unbuffered: false));
+        yield return new(RandomRead, "RandomAccess.ReadAsync unbuffered", "async · QD128", false, () => AsyncRandomRead(128, unbuffered: true));
+        yield return new(RandomRead, "RandomAccess.ReadAsync unbuffered", "async · QD512", false, () => AsyncRandomRead(512, unbuffered: true));
         yield return new(RandomRead, "FileStream", "sync · 32 streams", false, () => FileStreamRandomRead(32));
         yield return new(RandomRead, "FileStream (useAsync)", "async · 128 streams", false, () => FileStreamRandomReadAsync(128));
         yield return new(RandomRead, "MemoryMappedFile", "1 thread", false, () => MmfRandomRead(1));
@@ -110,17 +109,17 @@ internal sealed partial class Suite
         // ---- sequential 1 MiB reads
         yield return new(SeqRead, "FileStream", "sync · 1 thread", false, () => FileStreamSeqRead());
         yield return new(SeqRead, "FileStream (useAsync)", "async · 1 thread", false, () => Harness.WaitFor(FileStreamSeqReadAsync()));
-        yield return new(SeqRead, "RandomAccess.Read +NoBuffering", "sync · 1 thread", false, () => SyncSeqRead());
-        yield return new(SeqRead, "RandomAccess.ReadAsync +NoBuffering", "async · QD8", false, () => AsyncSeqRead(8));
+        yield return new(SeqRead, "RandomAccess.Read unbuffered", "sync · 1 thread", false, () => SyncSeqRead());
+        yield return new(SeqRead, "RandomAccess.ReadAsync unbuffered", "async · QD8", false, () => AsyncSeqRead(8));
         yield return new(SeqRead, "MemoryMappedFile", "1 thread", false, () => MmfSeqRead());
         yield return new(SeqRead, "Evariops.IO.Rings ScanAsync", "1 ring · QD8", true, () => RingScan(8));
         yield return new(SeqRead, "Evariops.IO.Rings ScanAsync", FromPool, true, () => PoolScan());
         yield return new(SeqRead, "Evariops.IO.Rings RingStream", $"ReadAsync 1 MiB · {FromPool}", true, () => PoolStreamRead());
 
         // ---- random 4K writes
-        yield return new(RandomWrite, "RandomAccess.Write", "sync · 32 threads", false, () => SyncRandomWrite(32, FileOptions.None));
-        yield return new(RandomWrite, "RandomAccess.Write +NoBuffering", "sync · 32 threads", false, () => SyncRandomWrite(32, NoBuffering));
-        yield return new(RandomWrite, "RandomAccess.WriteAsync +NoBuffering", "async · QD128", false, () => AsyncRandomWrite(128));
+        yield return new(RandomWrite, "RandomAccess.Write", "sync · 32 threads", false, () => SyncRandomWrite(32, unbuffered: false));
+        yield return new(RandomWrite, "RandomAccess.Write unbuffered", "sync · 32 threads", false, () => SyncRandomWrite(32, unbuffered: true));
+        yield return new(RandomWrite, "RandomAccess.WriteAsync unbuffered", "async · QD128", false, () => AsyncRandomWrite(128));
         yield return new(RandomWrite, "FileStream", "sync · 32 streams", false, () => FileStreamRandomWrite(32));
         yield return new(RandomWrite, "MemoryMappedFile", "32 threads", false, () => MmfRandomWrite(32));
         yield return new(RandomWrite, "Evariops.IO.Rings", "1 ring · QD128", true, () => RingRandomWrite(1, 128));
@@ -130,8 +129,8 @@ internal sealed partial class Suite
 
         // ---- sequential 1 MiB rewrites
         yield return new(SeqWrite, "FileStream", "sync · 1 thread", false, () => FileStreamSeqWrite());
-        yield return new(SeqWrite, "RandomAccess.Write +NoBuffering", "sync · 1 thread", false, () => SyncSeqWrite());
-        yield return new(SeqWrite, "RandomAccess.WriteAsync +NoBuffering", "async · QD8", false, () => AsyncSeqWrite(8));
+        yield return new(SeqWrite, "RandomAccess.Write unbuffered", "sync · 1 thread", false, () => SyncSeqWrite());
+        yield return new(SeqWrite, "RandomAccess.WriteAsync unbuffered", "async · QD8", false, () => AsyncSeqWrite(8));
         yield return new(SeqWrite, "MemoryMappedFile", "1 thread", false, () => MmfSeqWrite());
         yield return new(SeqWrite, "Evariops.IO.Rings RingWriter", "1 ring · 8 x 1 MiB", true, () => RingSeqWrite(1));
         yield return new(SeqWrite, "Evariops.IO.Rings RingWriter", "2 rings · 16 x 1 MiB", true, () => RingSeqWrite(2));
@@ -141,7 +140,7 @@ internal sealed partial class Suite
 
         // ---- creating a new file (writes that extend the file)
         yield return new(Create, "FileStream", "sync · 1 thread", false, () => CreateFileStream());
-        yield return new(Create, "RandomAccess.WriteAsync +NoBuffering", "async · QD8", false, () => CreateAsyncNoBuffering(8));
+        yield return new(Create, "RandomAccess.WriteAsync unbuffered", "async · QD8", false, () => CreateAsyncUnbuffered(8));
         yield return new(Create, "Evariops.IO.Rings RingWriter", "1 ring", true, () => CreateRing(1, preallocate: false, validLength: false));
         yield return new(Create, "Evariops.IO.Rings RingWriter", "8 rings", true, () => CreateRing(8, preallocate: false, validLength: false));
         yield return new(Create, "Evariops.IO.Rings RingWriter", "1 ring · Preallocate", true, () => CreateRing(1, preallocate: true, validLength: false));
@@ -151,10 +150,10 @@ internal sealed partial class Suite
 
         // ---- write-ahead log: every commit durable before the next one
         yield return new(Wal, "FileStream", "Write + Flush(true) · 1 writer", false, () => WalFileStream());
-        yield return new(Wal, "RandomAccess.Write", "WriteThrough · 1 writer", false, () => WalSync(1, FileOptions.WriteThrough, flush: false));
-        yield return new(Wal, "RandomAccess.Write +NoBuffering", "+ FlushFileBuffers · 1 writer", false, () => WalSync(1, NoBuffering, flush: true));
-        yield return new(Wal, "RandomAccess.Write +NoBuffering", "WriteThrough · 1 writer", false, () => WalSync(1, NoBuffering | FileOptions.WriteThrough, flush: false));
-        yield return new(Wal, "RandomAccess.Write +NoBuffering", "WriteThrough · 16 writers", false, () => WalSync(16, NoBuffering | FileOptions.WriteThrough, flush: false));
+        yield return new(Wal, "RandomAccess.Write", "WriteThrough · 1 writer", false, () => WalSync(1, FileOptions.WriteThrough, unbuffered: false, flush: false));
+        yield return new(Wal, "RandomAccess.Write unbuffered", "+ FlushFileBuffers · 1 writer", false, () => WalSync(1, FileOptions.None, unbuffered: true, flush: true));
+        yield return new(Wal, "RandomAccess.Write unbuffered", "WriteThrough · 1 writer", false, () => WalSync(1, FileOptions.WriteThrough, unbuffered: true, flush: false));
+        yield return new(Wal, "RandomAccess.Write unbuffered", "WriteThrough · 16 writers", false, () => WalSync(16, FileOptions.WriteThrough, unbuffered: true, flush: false));
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 1 writer", true, () => WalRing(1, 1, flush: false));
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync + FlushAsync · 1 writer", true, () => WalRing(1, 1, flush: true));
         yield return new(Wal, "Evariops.IO.Rings", "WriteAsync(writeThrough) · 16 writers, 1 ring", true, () => WalRing(16, 1, flush: false));
@@ -356,11 +355,12 @@ internal sealed partial class Suite
         MemoryMarshal.Write(block, in offset);
     }
 
-    private static SafeFileHandle Open(string path, FileAccess access, FileOptions options) =>
-        File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, options);
+    private static SafeFileHandle Open(string path, FileAccess access, FileOptions options, bool unbuffered) => unbuffered
+        ? Handles.OpenUnbuffered(path, FileMode.Open, access, FileShare.ReadWrite, options)
+        : File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, options);
 
-    private static SafeFileHandle[] OpenMany(string path, int count, FileAccess access, FileOptions options) =>
-        Enumerable.Range(0, count).Select(_ => Open(path, access, options)).ToArray();
+    private static SafeFileHandle[] OpenMany(string path, int count, FileAccess access, FileOptions options, bool unbuffered) =>
+        Enumerable.Range(0, count).Select(_ => Open(path, access, options, unbuffered)).ToArray();
 
     private static void FlushToDisk(SafeFileHandle handle)
     {
@@ -378,9 +378,9 @@ internal sealed partial class Suite
     // Random 4K reads
     // =============================================================================================
 
-    private Counters SyncRandomRead(int threads, FileOptions options)
+    private Counters SyncRandomRead(int threads, bool unbuffered)
     {
-        SafeFileHandle[] handles = OpenMany(DataFor(options), threads, FileAccess.Read, options | FileOptions.RandomAccess); // one handle per thread: a shared sync handle serializes
+        SafeFileHandle[] handles = OpenMany(DataFor(unbuffered), threads, FileAccess.Read, FileOptions.RandomAccess, unbuffered); // one handle per thread: a shared sync handle serializes
         try
         {
             long ops = OnThreads(threads, t =>
@@ -406,9 +406,9 @@ internal sealed partial class Suite
         }
     }
 
-    private Counters AsyncRandomRead(int depth, FileOptions options)
+    private Counters AsyncRandomRead(int depth, bool unbuffered)
     {
-        using SafeFileHandle handle = Open(DataFor(options), FileAccess.Read, options | FileOptions.Asynchronous | FileOptions.RandomAccess);
+        using SafeFileHandle handle = Open(DataFor(unbuffered), FileAccess.Read, FileOptions.Asynchronous | FileOptions.RandomAccess, unbuffered);
         long total = 0;
         Task.WaitAll(Enumerable.Range(0, depth).Select(Worker).ToArray());
         return new(total, total * Small);
@@ -539,7 +539,7 @@ internal sealed partial class Suite
 
     private Counters SyncSeqRead()
     {
-        using SafeFileHandle handle = Open(_dataUncached, FileAccess.Read, NoBuffering | FileOptions.SequentialScan);
+        using SafeFileHandle handle = Open(_dataUncached, FileAccess.Read, FileOptions.SequentialScan, unbuffered: true);
         using var buffer = new AlignedBuffer(Large);
         Span<byte> span = buffer.GetSpan();
         long position = 0;
@@ -555,7 +555,7 @@ internal sealed partial class Suite
 
     private Counters AsyncSeqRead(int depth)
     {
-        using SafeFileHandle handle = Open(_dataUncached, FileAccess.Read, FileOptions.Asynchronous | NoBuffering | FileOptions.SequentialScan);
+        using SafeFileHandle handle = Open(_dataUncached, FileAccess.Read, FileOptions.Asynchronous | FileOptions.SequentialScan, unbuffered: true);
         long chunks = _seqReadBytes / Large;
         Task.WaitAll(Enumerable.Range(0, depth).Select(Worker).ToArray());
         return new(chunks, chunks * Large);
@@ -623,9 +623,9 @@ internal sealed partial class Suite
     // Random 4K writes (every run ends with a durable flush, included in the time)
     // =============================================================================================
 
-    private Counters SyncRandomWrite(int threads, FileOptions options)
+    private Counters SyncRandomWrite(int threads, bool unbuffered)
     {
-        SafeFileHandle[] handles = OpenMany(WriteFor(options), threads, FileAccess.Write, options | FileOptions.RandomAccess);
+        SafeFileHandle[] handles = OpenMany(WriteFor(unbuffered), threads, FileAccess.Write, FileOptions.RandomAccess, unbuffered);
         try
         {
             long ops = OnThreads(threads, t =>
@@ -654,7 +654,7 @@ internal sealed partial class Suite
 
     private Counters AsyncRandomWrite(int depth)
     {
-        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, FileOptions.Asynchronous | NoBuffering | FileOptions.RandomAccess);
+        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, FileOptions.Asynchronous | FileOptions.RandomAccess, unbuffered: true);
         long total = 0;
         Task.WaitAll(Enumerable.Range(0, depth).Select(Worker).ToArray());
         FlushToDisk(handle);
@@ -773,7 +773,7 @@ internal sealed partial class Suite
 
     private Counters SyncSeqWrite()
     {
-        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, NoBuffering | FileOptions.SequentialScan);
+        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, FileOptions.SequentialScan, unbuffered: true);
         using var buffer = new AlignedBuffer(Large);
         Span<byte> span = buffer.GetSpan();
         for (long position = 0; position < _seqWriteBytes; position += Large)
@@ -788,7 +788,7 @@ internal sealed partial class Suite
 
     private Counters AsyncSeqWrite(int depth)
     {
-        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, FileOptions.Asynchronous | NoBuffering | FileOptions.SequentialScan);
+        using SafeFileHandle handle = Open(_writeUncached, FileAccess.Write, FileOptions.Asynchronous | FileOptions.SequentialScan, unbuffered: true);
         long chunks = _seqWriteBytes / Large;
         Task.WaitAll(Enumerable.Range(0, depth).Select(Worker).ToArray());
         FlushToDisk(handle);
@@ -881,9 +881,9 @@ internal sealed partial class Suite
         return new(_createBytes / Large, _createBytes);
     }
 
-    private Counters CreateAsyncNoBuffering(int depth)
+    private Counters CreateAsyncUnbuffered(int depth)
     {
-        using SafeFileHandle handle = File.OpenHandle(_createUncached, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.Asynchronous | NoBuffering);
+        using SafeFileHandle handle = Handles.OpenUnbuffered(_createUncached, FileMode.CreateNew, FileAccess.Write, FileShare.None, FileOptions.Asynchronous);
         long chunks = _createBytes / Large;
         long next = -1;
         Task.WaitAll(Enumerable.Range(0, depth).Select(_ => Worker()).ToArray());
@@ -934,10 +934,10 @@ internal sealed partial class Suite
         return new(n, n * Small);
     }
 
-    private Counters WalSync(int writers, FileOptions options, bool flush)
+    private Counters WalSync(int writers, FileOptions options, bool unbuffered, bool flush)
     {
-        string path = options.HasFlag(NoBuffering) ? _walUncached : _walCached;
-        SafeFileHandle[] handles = OpenMany(path, writers, FileAccess.Write, options);
+        string path = unbuffered ? _walUncached : _walCached;
+        SafeFileHandle[] handles = OpenMany(path, writers, FileAccess.Write, options, unbuffered);
         Histogram[] histograms = Enumerable.Range(0, writers).Select(_ => new Histogram()).ToArray();
         try
         {

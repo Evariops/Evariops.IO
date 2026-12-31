@@ -67,7 +67,7 @@ The suffixes of the `m.` cases:
 | `ra`, `ra.async.sync`, `ra.async` | `RandomAccess.Read/Write` on `File.OpenHandle(path)` (a thread per flow), `RandomAccess.*Async` on that synchronous handle, and on a handle opened `FileOptions.Asynchronous` |
 | `mmf` | a memory-mapped file and its view accessor (a thread per flow) |
 | `whole` | `File.ReadAllBytesAsync` |
-| `tuned` | .NET tuned: an asynchronous handle without the system cache (`(FileOptions)0x20000000`, O_DIRECT on Linux), the access hint, aligned native memory, several operations in flight |
+| `tuned` | .NET tuned: an asynchronous handle without the system cache (.NET has no option for it: the benchmark asks the system, with `FILE_FLAG_NO_BUFFERING` or `O_DIRECT`), the access hint, aligned native memory, several operations in flight |
 | `tuned.sync` | the same handle opened synchronous, one per flow, and a thread per flow: `RandomAccess.Read/Write` |
 | `tuned.own` | `tuned` with a handle per flow instead of one shared by the flows |
 | `tuned.min` | `tuned` with the thread pool's minimum raised to the number of flows for the case, then restored |
