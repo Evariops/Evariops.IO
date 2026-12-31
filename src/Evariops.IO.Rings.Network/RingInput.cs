@@ -421,7 +421,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
             if (head == to && index < head.Length)
             {
                 _headIndex = index;
-                return;
+                break;
             }
 
             _head = head.Following;
@@ -434,6 +434,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
 
         if (_head is null)
             _tail = null;
+        GiveSegments();
     }
 
     /// <summary>The bytes of the segment were read, or copied.</summary>
@@ -461,8 +462,12 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
             _read = segment;
             _readCount++;
         }
+    }
 
-        if (Volatile.Read(ref _given) is not null)
+    /// <summary>All those that were read together, and not the first alone: the ring made the others anew, for the pieces that come together next.</summary>
+    private void GiveSegments()
+    {
+        if (_read is null || Volatile.Read(ref _given) is not null)
             return;
         Volatile.Write(ref _given, _read);
         _read = null;
