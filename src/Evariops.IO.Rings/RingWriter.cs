@@ -586,8 +586,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         while (true)
         {
             int waiting = Volatile.Read(ref _waiting);
-            bool cancelled = waiting == WaitBuffer && Volatile.Read(ref _cancelled) != 0;
-            if (waiting == 0 || !(cancelled || Ready(waiting)))
+            if (waiting == 0 || !(Ready(waiting) || IsCancelled(waiting)))
                 return;
             RaceWindow.At(RaceWindow.WriterWake);
             if (Interlocked.CompareExchange(ref _waiting, 0, waiting) != waiting)
@@ -599,7 +598,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
                 return;
             }
 
-            if (cancelled)
+            if (IsCancelled(waiting)) // asked again, now that the wait is owned: before, it may have been said of the one before this
             {
                 _core.SetException(new OperationCanceledException(_waitToken), _carrier);
                 return;
@@ -609,6 +608,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
             Interlocked.Exchange(ref _waiting, waiting);
         }
     }
+
+    private bool IsCancelled(int waiting) => waiting == WaitBuffer && Volatile.Read(ref _cancelled) != 0;
 
     private bool Ready(int waiting) => waiting == WaitBuffer ? HasFreeBuffer : Volatile.Read(ref _inFlight) == 0;
 

@@ -124,6 +124,61 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         Assert.Equal(content, File.ReadAllBytes(path));
     }
 
+    // The completion of a write reads "the producer waits, and its wait is cancelled", then is held. Meanwhile that wait ends, by its token, and the producer fills the buffer that came back and
+    // waits again, without a token. The completion's wake-up, decided before, must not cancel this wait: a flush that nobody cancelled threw OperationCanceledException.
+    [Fact]
+    public async Task A_wait_is_not_cancelled_for_the_one_before_it()
+    {
+        string path = Path.Combine(_dir, "cancelled.bin");
+        byte[] content = Content(3 * 4096);
+        int published = 0, ringCame = 0;
+        using var cancels = new ManualResetEventSlim();
+        using var ringRead = new ManualResetEventSlim();
+        using var waitsAgain = new ManualResetEventSlim();
+        using var race = new RaceScope(site =>
+        {
+            switch (site)
+            {
+                case RaceWindow.WriterWaitPublished:
+                    if (Interlocked.Increment(ref published) == 2)
+                        waitsAgain.Set();
+                    break;
+                case RaceWindow.WriterWake when RingThread.Current is null: // the token's: it lets the ring read the wait too
+                    cancels.Set();
+                    ringRead.Wait(Eventually.Guard);
+                    break;
+                case RaceWindow.WriterWake:
+                    if (Interlocked.Exchange(ref ringCame, 1) == 0)
+                    {
+                        ringRead.Set();
+                        waitsAgain.Wait(Eventually.Guard);
+                    }
+
+                    break;
+            }
+        });
+
+        Assert.True(_pool.Rings[0].TryPost(new HoldRing(() => cancels.IsSet))); // nothing is written before
+        using (RingFile file = RingFile.Open(path, FileMode.Create, FileAccess.ReadWrite, pool: _pool))
+        await using (RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096))
+        {
+            await writer.WriteAsync(content.AsMemory(0, 2 * 4096));
+            using var giveUp = new CancellationTokenSource();
+            Task first = writer.FlushAsync(giveUp.Token).AsTask();
+            Assert.False(first.IsCompleted);
+            Task cancel = Task.Run(giveUp.Cancel);
+            await first.ContinueWith(static _ => { }, TaskScheduler.Default).WaitAsync(Eventually.Guard); // a buffer came back as it was cancelled: either end is right
+            await cancel.WaitAsync(Eventually.Guard);
+            await writer.WriteAsync(content.AsMemory(2 * 4096)).AsTask().WaitAsync(Eventually.Guard); // the buffer that came back
+            await writer.FlushAsync().AsTask().WaitAsync(Eventually.Guard);
+            await writer.CompleteAsync();
+        }
+
+        race.Dispose();
+        Assert.True(waitsAgain.IsSet && ringCame == 1, "the race window was not reached");
+        Assert.Equal(content, File.ReadAllBytes(path));
+    }
+
     /// <summary>Holds its ring's thread until <paramref name="until"/> is true (<see cref="Eventually.Guard"/> at most).</summary>
     private sealed class HoldRing(Func<bool> until) : RingWorkItem
     {
