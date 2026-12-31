@@ -156,6 +156,7 @@ internal sealed partial class RingThread
     /// </summary>
     private void Loop()
     {
+        RingRequestContext.FindEmptyFlow();
         t_current = this;
         long born = Stopwatch.GetTimestamp();
         Volatile.Write(ref _shared.IdleTicks, _shared.IdleTicks + (born - _shared.IdleSince)); // it waited until now

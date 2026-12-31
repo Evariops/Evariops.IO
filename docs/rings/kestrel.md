@@ -121,6 +121,10 @@ What completes on the ring itself never counts: a file read through the same `Ri
 Neither does what the connection waits for. A request that left its ring and reads its body goes on on the ring, where the bytes are,
 with its context.
 
+**The application's code never runs on a ring without that context**, even after an `await` that asked for none (`ConfigureAwait(false)`).
+ASP.NET Core has no such context, and there `ConfigureAwait(false)` changes nothing: an application seldom writes it, its libraries
+always do. Here it only says that the code does not mind where it goes on. On the ring, it has the context, so that the ring knows if it blocks.
+
 **What follows from a piece of code runs right after it**, up to eight times, before what the other connections have due: the layers of
 an `await` complete one after the other, and .NET uses the objects they wait with again.
 
@@ -257,9 +261,23 @@ that lives on the ring of the request: its bytes arrive where the request goes o
   watch it with epoll for as long as it lives, and wake a thread at each packet. Names are resolved by .NET.
 - **All other code calls over a ring apart**, and goes on on the thread pool: HTTP/2 requests, those whose ring slept or was held, a
   server on Kestrel's sockets, a program without a server. There is one such ring per 8 processors.
-- **The ring apart runs no code of the application**, so that none can hold it. A request that left its context
-  (`ConfigureAwait(false)`) uses it too, even on its own ring: it could block there without the ring being told, on an answer that this
-  ring would have to receive, and wait for good.
+- **The ring apart runs no code of the application**, so that none can hold it.
+- **.NET's code of a call runs without the context of the request**, and the application's with it. Where a thread has a context, .NET hands each
+  `await` that wants none to the thread pool, and `HttpClient` is made of those: with the context everywhere, a gateway served 29 to 46 % fewer
+  requests. The flow of a call therefore has a mark (an `AsyncLocal`), and .NET says so on the very thread that goes from a flow that has it to one that has not:
+  the context is there before the application's code runs.
+- **What the application gives to a call has its context too**, although .NET calls it in the middle of its own code: a content that it writes, in whole or in
+  part (JSON, a stream), after a redirection as well, and what checks a certificate. Such a content leaves in one of the library's, which stays in `HttpRequestMessage.Content` after
+  the call and reads as it does. That takes 2 % of the calls that send a short JSON. With settings that have .NET call other code of its own (credentials, a proxy or a propagator of its
+  own class, encodings, `PlaintextStreamFilter`), the whole of each call keeps the context: safe, and slower.
+- **Who calls whom is known, not guessed.** `RingHttpClient` and the factory's `UseRings` make the chain of handlers, and put something between .NET's
+  and the others, which spares the hop that a handler of the application costs otherwise: with one, 24 to 38 % more requests per second and 27 to 30 % less CPU. A plain `HttpClient` over a `RingHttpHandler` does not say that it is
+  what calls: code that awaits it with `ConfigureAwait(false)` goes on on the thread pool.
+- **One hop is left**, for a library that awaits its own methods with `ConfigureAwait(false)`: what awaits code that has a context, and wants
+  none, is .NET's to place, and goes to the thread pool. Through a library of three such methods, a gateway serves 28 to 30 % fewer requests than without that hop, and 20 % more than
+  on the sockets.
+- **What listens to .NET** (loggers, listeners of its activities, meters and events) is called in its code, without the context: a ring
+  is not told if one of them blocks.
 - **A call that is given up closes its connection from another thread**, under the read or the write at work: that one ends its side
   as it leaves, and fails. What was written before an orderly close is still sent, for as long as the server goes on taking it: one that takes nothing for 5 seconds is cut.
 - **An answer that nobody disposes** has its connection closed once the garbage collector finds it, as with a socket.
@@ -578,7 +596,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | A number of returns for each request, without the memory of what the last ones of the connection did | The same response: 16 to 18 % fewer requests than on the sockets with one return, 28 % with two, 37 with four. |
 | Never bringing it back | One piece of work elsewhere: 2 % fewer requests than on the sockets, and not 15 % more. 256 requests that wait for a timer: 18 % less CPU, and not 32. |
 | Beginning the next requests of a connection on the thread pool after a single one that came back too often | Where one request in fifty does, 58 % more requests than on the sockets, and not 118. |
-| Resuming all that waits for a connection with the context of its request, rather than what lost it | Where there is a context, .NET hands an `await` that has none to the thread pool. Calls to another server: 5 % fewer, and a p99 of 3.4 ms and not 2. |
+| Giving the context of the request to all the code of a call, .NET's too | .NET hands each `await` that wants none to the thread pool: 46 % fewer calls to another server with 16 connections, 29 % with 64. Hence [the mark of a call](#calls-to-other-servers). |
+| Recognizing .NET's code in a call from what waits for its tasks | It takes a private field of `Task`, and .NET 11 made its own libraries another way: they were not recognized any more. The chain of handlers is known when a client is made. |
 | Learning of the end of a wait through an `eventfd` registered on the ring, rather than with a second thread | The kernel (6.18) signals it up to 20 ms late: 50 requests per second served during a wait, not 11,000. |
 | Waking a ring with a message (`IORING_REGISTER_SEND_MSG_RING`, Linux 6.13) rather than an `eventfd` | Level: 7 µs for the thread that wakes, 11 µs until the ring runs. The cost is the processor's, that has to be woken. |
 | Sending large pieces of memory [from where they are](#large-pieces-of-memory) in every application, without `UseRingFiles` | Whoever answers shortly pays for the look at each response: 1 to 3 % fewer requests of 13 bytes and of JSON. |

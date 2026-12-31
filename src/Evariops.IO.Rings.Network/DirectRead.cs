@@ -173,7 +173,7 @@ internal sealed class DirectRead(RingConnection connection, RingInput input) : I
             return;
         RingThread ring = connection.Ring;
         if (connection.ServesOnRing && _awaiter.MayRunOn(ring) && connection.Requests.Resumes(_waiter == RingWaiter.Request))
-            _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
+            _awaiter.RunOn(ring, connection.Requests, request: _waiter != RingWaiter.Server);
         else
             ResumeOnPool();
     }
