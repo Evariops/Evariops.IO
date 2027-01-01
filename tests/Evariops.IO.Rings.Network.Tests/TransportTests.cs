@@ -130,6 +130,40 @@ public sealed class TransportTests
         Assert.True(server.Closed.IsCancellationRequested);
     }
 
+    /// <summary>What a server finds out after the moment that a connection tells was so while its client waited: what can be read was sent before it, and read after, also by another ring than the one that received it.</summary>
+    [UringTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_can_be_read_had_come_by_the_moment_that_is_told(bool moves)
+    {
+        await using IRingListener listener = Listen();
+        var pairs = new List<(Socket Client, IRingConnection Server)>();
+        for (int i = 0; i < 8; i++)
+            pairs.Add(await PairAsync(listener));
+        RingThread[] rings = [.. pairs.Select(static p => ((RingConnection)p.Server).Ring).Distinct()];
+        for (int round = 0; round < 100; round++)
+        {
+            long before = Stopwatch.GetTimestamp();
+            foreach ((Socket client, _) in pairs)
+                client.Send([1]);
+            foreach ((_, IRingConnection server) in pairs)
+            {
+                ReadResult read = await server.Input.ReadAsync();
+                Assert.InRange(server.CameBefore, before, Stopwatch.GetTimestamp());
+                if (moves && rings.Length > 1)
+                    ((RingConnection)server).MoveTo(rings[round % rings.Length]);
+                Assert.InRange(server.CameBefore, before, Stopwatch.GetTimestamp());
+                server.Input.AdvanceTo(read.Buffer.End);
+            }
+        }
+
+        foreach ((Socket client, IRingConnection server) in pairs)
+        {
+            client.Dispose();
+            await server.DisposeAsync();
+        }
+    }
+
     /// <summary>The server ends its side while its client still sends: the client reads all that was written, whenever it reads it.</summary>
     [UringFact]
     public async Task A_client_that_still_sends_gets_what_was_written_before_the_end()

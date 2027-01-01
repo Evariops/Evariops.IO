@@ -40,6 +40,8 @@ internal sealed partial class RingThread
                 _codeStamp += Stopwatch.GetTimestamp() - t0; // the submission is not the next piece of ring code's time
             if (n == 0)
                 break;
+            if (_streamCount > 0)
+                Volatile.Write(ref _tookInAt, Stopwatch.GetTimestamp());
             reaped += n;
             for (int i = 0; i < n; i++)
             {

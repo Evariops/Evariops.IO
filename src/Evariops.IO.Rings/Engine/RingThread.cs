@@ -211,6 +211,11 @@ internal sealed partial class RingThread
     internal long DatagramsNotTaken; // interlocked: the kernel dropped them, for their receiver did not follow
     internal long DatagramsNotSent;  // interlocked: any thread sends
 
+    private long _tookInAt;
+
+    /// <summary>When the ring last took completions from the kernel (<see cref="Stopwatch.GetTimestamp"/>), before it did anything of them; any thread.</summary>
+    internal long TookInAt => Volatile.Read(ref _tookInAt);
+
     // counters (single writer: the ring thread)
     internal long Turns;
     internal long Posted; // items taken from the inbox: work handed to this ring by another thread (or posted to itself)
