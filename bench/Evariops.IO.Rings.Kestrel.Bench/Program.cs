@@ -81,7 +81,7 @@ if (transport.StartsWith("rings", StringComparison.Ordinal))
     app.UseWhen(context => context.Request.Path.Value is { } path && (path.StartsWith("/file/", StringComparison.Ordinal) || path.StartsWith("/bytes/", StringComparison.Ordinal)), large => large.UseRingFiles());
 
 // A gateway: what it is asked under /call/ it asks of the server BACKEND names
-using var http = new HttpClient(transport is "sockets" or "inline" ? new SocketsHttpHandler() : new RingHttpHandler());
+using HttpClient http = transport is "sockets" or "inline" ? new HttpClient(new SocketsHttpHandler()) : new RingHttpClient();
 if (Environment.GetEnvironmentVariable("BACKEND") is { } backend)
     http.BaseAddress = new Uri(backend);
 

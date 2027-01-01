@@ -1,4 +1,8 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Security;
 using System.Runtime.Versioning;
+using System.Security.Cryptography.X509Certificates;
 
 namespace Evariops.IO.Rings.Kestrel;
 
@@ -11,10 +15,11 @@ namespace Evariops.IO.Rings.Kestrel;
 /// (<see cref="HttpClient.Send(HttpRequestMessage)"/>), the connections are .NET's sockets.
 /// </summary>
 /// <remarks>
-/// It is the innermost handler of a client: <c>new HttpClient(new RingHttpHandler())</c>, or with IHttpClientFactory
-/// <c>services.AddHttpClient("name").ConfigurePrimaryHttpMessageHandler(() =&gt; new RingHttpHandler())</c>. Each ring that serves
+/// It is for what makes its own <see cref="HttpMessageInvoker"/>, or its own chain of handlers. Prefer <see cref="RingHttpClient"/>, or with IHttpClientFactory
+/// <c>services.AddHttpClient("name").UseRings()</c>: they know what calls this handler, and spare a request some hops to the thread pool. Each ring that serves
 /// requests has connections of its own, and so has all other code: <see cref="SocketsHttpHandler.MaxConnectionsPerServer"/> and
-/// the idle connections count for each of them. The cookies are common to all.
+/// the idle connections count for each of them. The cookies are common to all. A content that the application writes, or that is made from its objects (JSON), leaves in another
+/// one, which stays in the request after the call and reads as it does.
 /// </remarks>
 public sealed class RingHttpHandler : HttpMessageHandler
 {
@@ -26,6 +31,7 @@ public sealed class RingHttpHandler : HttpMessageHandler
     private readonly HttpMessageInvoker _onSockets;
     private HttpMessageInvoker? _apart; // made for the first call that comes from no request of a ring
     private readonly OfRing?[] _ofRings = new OfRing?[64]; // by the ring's index, modulo; those of several pools may meet there
+    private readonly bool _callsBack; // its settings have .NET run code of the application in the middle of a call
     private int _disposed;
 
     /// <summary>The connections of one ring. Added by that ring's thread, and taken away once it has stopped, by the next ring that comes to its place.</summary>
@@ -63,16 +69,29 @@ public sealed class RingHttpHandler : HttpMessageHandler
             throw new ArgumentException("The rings make the connections: ConnectCallback cannot be set.", nameof(configure));
         }
 
+        _callsBack = CallsBack(_ordinary);
         _onSockets = new HttpMessageInvoker(_ordinary);
     }
 
     /// <summary>
-    /// The connections to call from here: those of this ring, provided that the ring is told if the caller blocks
-    /// (<see cref="RingRequestContext"/>); it would otherwise wait for good for an answer that it has to receive.
+    /// Whether a call runs code that the application gave with the settings, other than the check of a certificate (<see cref="Make"/>). All of the call then keeps the context of its request,
+    /// for that code may block: it is slower by about a third.
     /// </summary>
-    private HttpMessageInvoker Here =>
-        OperatingSystem.IsLinux() && SynchronizationContext.Current is RingRequestContext { Ring: { IsCurrent: true } ring } ? On(ring)
-        : Volatile.Read(ref _apart) ?? MakeApart();
+    private static bool CallsBack(SocketsHttpHandler handler)
+    {
+        IWebProxy? proxy = handler.UseProxy ? handler.Proxy ?? HttpClient.DefaultProxy : null;
+        return handler.PlaintextStreamFilter is not null || handler.RequestHeaderEncodingSelector is not null || handler.ResponseHeaderEncodingSelector is not null
+#if NET11_0_OR_GREATER
+#pragma warning disable SYSLIB5008 // for evaluation: an application may have chosen to use it
+            || handler.ShouldEvictConnection is not null
+#pragma warning restore SYSLIB5008
+#endif
+            || !IsDotNets(handler.Credentials) || !IsDotNets(handler.DefaultProxyCredentials) || !IsDotNets(proxy) || !IsDotNets(proxy?.Credentials)
+            || !IsDotNets(handler.ActivityHeadersPropagator);
+
+        static bool IsDotNets(object? given) => given?.GetType().Assembly is not { } of
+            || of == typeof(NetworkCredential).Assembly || of == typeof(WebProxy).Assembly || of == typeof(SocketsHttpHandler).Assembly || of == typeof(DistributedContextPropagator).Assembly;
+    }
 
     /// <summary>
     /// The rings of the calls that come from no request of a ring. They run no code of the application, so that none can hold them:
@@ -150,7 +169,16 @@ public sealed class RingHttpHandler : HttpMessageHandler
     private HttpMessageInvoker Make(RingThread? ring)
     {
         var handler = new SocketsHttpHandler();
-        _configure?.Invoke(handler);
+        if (_configure is not null)
+        {
+            RingRequestContext.InTheApplication(static s =>
+            {
+                s._configure(s.handler);
+                return true;
+            }, (_configure, handler));
+        }
+
+        CheckInTheApplication(handler.SslOptions);
         if (handler.UseCookies)
             handler.CookieContainer = _ordinary.CookieContainer; // a cookie got on one ring is sent from the others
         handler.ConnectCallback = async (context, cancellationToken) => new RingStream(
@@ -158,9 +186,61 @@ public sealed class RingHttpHandler : HttpMessageHandler
         return new HttpMessageInvoker(handler);
     }
 
+    // ---- What checks and chooses certificates --------------------------------------------------------------
+    // .NET makes a connection in the flow of the call that needs it first: these are called in the middle of its code
+
+    /// <summary>The application may give the same options to each of its handlers: once is enough.</summary>
+    [SupportedOSPlatform("linux")]
+    private static void CheckInTheApplication(SslClientAuthenticationOptions options)
+    {
+        if (options.RemoteCertificateValidationCallback is { Target: not Checks } validates)
+            options.RemoteCertificateValidationCallback = new Checks(validates, null).Validate;
+        if (options.LocalCertificateSelectionCallback is { Target: not Checks } chooses)
+            options.LocalCertificateSelectionCallback = new Checks(null, chooses).Choose;
+    }
+
+    [SupportedOSPlatform("linux")]
+    private sealed class Checks(RemoteCertificateValidationCallback? validates, LocalCertificateSelectionCallback? chooses)
+    {
+        public bool Validate(object sender, X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors) =>
+            RingRequestContext.InTheApplication(static s => s.validates(s.sender, s.certificate, s.chain, s.errors), (validates: validates!, sender, certificate, chain, errors));
+
+        public X509Certificate Choose(object sender, string targetHost, X509CertificateCollection localCertificates, X509Certificate? remoteCertificate, string[] acceptableIssuers) =>
+            RingRequestContext.InTheApplication(static s => s.chooses(s.sender, s.targetHost, s.localCertificates, s.remoteCertificate, s.acceptableIssuers),
+                (chooses: chooses!, sender, targetHost, localCertificates, remoteCertificate, acceptableIssuers))!;
+    }
+
+    // ---- Calls -----------------------------------------------------------------------------------------------
+
     /// <inheritdoc/>
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-        Here.SendAsync(request, cancellationToken);
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        // The connections of this ring, provided that it is told if the caller blocks: it would otherwise wait for good for an answer that it has to receive. The code
+        // of a request says so by its context. .NET's own has none in a call, and does not block: it comes from HttpClient, or from a handler that the library knows (CallChain)
+        if (OperatingSystem.IsLinux() && (SynchronizationContext.Current is { } current ? current as RingRequestContext : RingRequestContext.OfCall) is { Ring.IsCurrent: true } context)
+            return SendOnRing(context, request, cancellationToken);
+        return (Volatile.Read(ref _apart) ?? MakeApart()).SendAsync(request, cancellationToken);
+    }
+
+    [SupportedOSPlatform("linux")]
+    private Task<HttpResponseMessage> SendOnRing(RingRequestContext context, HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        HttpMessageInvoker connections = On(context.Ring);
+        if (_callsBack)
+            return RingRequestContext.InTheApplication(static call => call.connections.SendAsync(call.request, call.cancellationToken), (connections, request, cancellationToken));
+        if (SynchronizationContext.Current is not null)
+            return context.InDotNet(static call => Send(call.connections, call.request, call.cancellationToken), (connections, request, cancellationToken));
+        return Send(connections, request, cancellationToken);
+    }
+
+    // The call is the last thing its method does: .NET 11 makes no task for a method that only passes one on
+    [SupportedOSPlatform("linux")]
+    private static Task<HttpResponseMessage> Send(HttpMessageInvoker connections, HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (!WrittenContent.IsDotNets(request.Content))
+            request.Content = WrittenContent.Around(request.Content!); // and stays so: a method that puts it back waits for the answer, and costs 4 % of the calls that send JSON
+        return connections.SendAsync(request, cancellationToken);
+    }
 
     /// <inheritdoc/>
     protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken) =>

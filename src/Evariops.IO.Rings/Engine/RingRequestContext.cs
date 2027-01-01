@@ -70,7 +70,12 @@ internal sealed class RingRequestContext : SynchronizationContext
     public void Begin() => _request = s_begun;
 
     /// <summary>What the request that began returned; null once it is over.</summary>
-    public void Follow(Task? request) => _request = request;
+    public void Follow(Task? request)
+    {
+        _request = request;
+        if (request is null)
+            _marked = null; // nothing keeps the values of a request that is over
+    }
 
     /// <summary>Whoever is about to wait for the connection: whether it is a request, rather than its server.</summary>
     public bool IsServing()
@@ -80,6 +85,7 @@ internal sealed class RingRequestContext : SynchronizationContext
         if (!request.IsCompleted)
             return true;
         _request = null; // nothing keeps it while the connection waits
+        _marked = null;
         return false;
     }
 
@@ -114,6 +120,117 @@ internal sealed class RingRequestContext : SynchronizationContext
         if (_suspicion == Convicted)
             _away = Away;
         return false;
+    }
+
+    // ---- .NET's own code, of a call to another server --------------------------------------------------------
+    // Where a thread has a context, .NET hands to the thread pool each await that wants none, and HttpClient is made of those: with
+    // it, a gateway served 29 to 46 % fewer requests. That code waits for nothing but its connection, and goes without. The
+    // application's may block, whether it asked to come back to its context or not (ConfigureAwait(false)): it always has one. The
+    // flow of the code tells one from the other: that of a call has a mark, and .NET says so on the very thread that goes from a
+    // flow that has it to one that has not, before the code runs.
+
+    private static readonly AsyncLocal<RingRequestContext?> s_call = new(FlowChanged);
+
+    private sealed record MarkedFlow(ExecutionContext Of, ExecutionContext Flow);
+
+    /// <summary>The flow that carries no value: the same object for all code. Said by the first ring, as its thread starts.</summary>
+    private static ExecutionContext? s_noValues;
+
+    private MarkedFlow? _empty;  // the mark, and nothing else
+    private MarkedFlow? _marked; // the mark and the values of the request at hand, which often calls more than once
+
+    /// <summary>A ring's thread, as it starts: nothing flows there yet.</summary>
+    public static void FindEmptyFlow() => s_noValues ??= ExecutionContext.Capture();
+
+    /// <summary>The context of the request in whose call this code of .NET's runs; null outside of a call.</summary>
+    public static RingRequestContext? OfCall => s_call.Value;
+
+    /// <summary>
+    /// Ring thread, in code that has this context: the method that calls this is .NET's own. It goes on without a context on a ring,
+    /// and so does all that it calls. Its caller finds its own flow and context again when it returns, as after any async method.
+    /// </summary>
+    public void EnterDotNet()
+    {
+        if (!ExecutionContext.IsFlowSuppressed()) // no mark would follow the code: it keeps the context
+            Mark(ExecutionContext.Capture()!);
+    }
+
+    /// <summary>The same for what <paramref name="call"/> does, and not for whoever calls this.</summary>
+    public T InDotNet<T, TState>(Func<TState, T> call, TState state)
+    {
+        if (ExecutionContext.IsFlowSuppressed())
+            return call(state);
+        ExecutionContext outer = ExecutionContext.Capture()!;
+        Mark(outer);
+        try
+        {
+            return call(state);
+        }
+        finally
+        {
+            ExecutionContext.Restore(outer);
+        }
+    }
+
+    private void Mark(ExecutionContext outer)
+    {
+        ref MarkedFlow? place = ref outer == s_noValues ? ref _empty : ref _marked;
+        if (place is { } known && known.Of == outer)
+        {
+            ExecutionContext.Restore(known.Flow);
+            return;
+        }
+
+        s_call.Value = this;
+        if (_returns > 0 || outer == s_noValues) // the context of a ring, for requests of any connection, would keep the values of one for as long as the ring lives
+            place = new MarkedFlow(outer, ExecutionContext.Capture()!);
+        SetSynchronizationContext(null);
+    }
+
+    /// <summary>Any thread, in .NET's code of a call or out of it: <paramref name="code"/> is the application's, and has its context if on a ring.</summary>
+    public static T InTheApplication<T, TState>(Func<TState, T> code, TState state)
+    {
+        if (s_call.Value is not { } context)
+            return code(state);
+        ExecutionContext? marked = ExecutionContext.Capture(); // null: its flow is suppressed, and only the mark can be put back
+        SynchronizationContext? outer = Current;
+        if (context._empty is { } empty && empty.Flow == marked)
+            ExecutionContext.Restore(empty.Of);
+        else if (context._marked is { } known && known.Flow == marked)
+            ExecutionContext.Restore(known.Of);
+        else
+            s_call.Value = null;
+        if (RingThread.Current is { } ring)
+            SetSynchronizationContext(ring.ContextFor(context));
+        try
+        {
+            return code(state);
+        }
+        finally
+        {
+            if (marked is not null)
+                ExecutionContext.Restore(marked);
+            else
+                s_call.Value = context;
+            SetSynchronizationContext(outer);
+        }
+    }
+
+    /// <summary>A thread goes from one flow to another: before the code there runs, or once it has.</summary>
+    private static void FlowChanged(AsyncLocalValueChangedArgs<RingRequestContext?> change)
+    {
+        if (!change.ThreadContextChanged)
+            return; // set by the methods above, which see to the context
+        SynchronizationContext? current = Current;
+        if (change.CurrentValue is not null)
+        {
+            if (current is RingRequestContext)
+                SetSynchronizationContext(null);
+        }
+        else if (current is null && RingThread.Current is { } ring)
+        {
+            SetSynchronizationContext(ring.ContextFor(change.PreviousValue));
+        }
     }
 
     // ---- The context --------------------------------------------------------------------------------------

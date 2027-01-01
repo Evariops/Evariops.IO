@@ -111,16 +111,19 @@ as with any server that sends without copying. Replace files by renaming, as dep
 
 ## Calls to other servers
 
-`RingHttpHandler` is `HttpClient`'s own handler, with the same HTTP/1.1, HTTP/2 and TLS, over connections that rings carry:
+The clients of IHttpClientFactory, with the same HTTP/1.1, HTTP/2 and TLS, over connections that rings carry:
 
 ```csharp
-builder.Services.AddHttpClient("catalog", http => http.BaseAddress = new Uri("http://catalog/"))
-    .ConfigurePrimaryHttpMessageHandler(() => new RingHttpHandler());
+builder.Services.AddHttpClient("catalog", http => http.BaseAddress = new Uri("http://catalog/")).UseRings();
 ```
 
-For its settings, `new RingHttpHandler(handler => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))`. Without
-IHttpClientFactory, `new HttpClient(new RingHttpHandler())`, one for the life of the application; for YARP,
-`new HttpMessageInvoker(new RingHttpHandler(…))` from an `IForwarderHttpClientFactory`.
+For the settings of its connections, `UseRings(handler => handler.PooledConnectionLifetime = TimeSpan.FromMinutes(5))`.
+
+- **Without the factory**: `new RingHttpClient()`, one for the life of the application. It takes the same settings, then the handlers that its
+  calls go through: `new RingHttpClient(null, new TokenHandler())`.
+- **For what makes its own client or invoker** (YARP, from an `IForwarderHttpClientFactory`): `new HttpMessageInvoker(new RingHttpHandler(…))`. It is
+  `HttpClient`'s own handler over the rings, which the other two use. Under a plain `HttpClient` it is as safe, and slower where the code around it awaits with
+  `ConfigureAwait(false)`.
 
 Requests per second of a gateway that asks another server for each answer, against sockets on both sides:
 
@@ -131,8 +134,9 @@ Requests per second of a gateway that asks another server for each answer, again
 | 64 connections | +36 %, −26 % CPU | +91 %, −43 % CPU |
 | 64 connections, YARP | | +101 %, −48 % CPU |
 
-- **It gains the most in the code of a request that its ring serves**: the answer arrives there. After `ConfigureAwait(false)`, or from the
-  thread pool, the call goes over a ring apart, and the code goes on on the thread pool.
+- **It gains the most in the code of a request that its ring serves**: the answer arrives there. From the thread pool, the call goes over a ring
+  apart, and the code goes on on the thread pool.
+- **Your code may block after a call as anywhere else**, with or without `ConfigureAwait(false)`: the ring is told, and goes on serving the others.
 - **It works anywhere**: with Kestrel's sockets, in a program without a server, and over .NET's sockets where io_uring is not available.
 - **Limits count per ring.** `MaxConnectionsPerServer` and the idle connections are those of each ring that serves requests, plus those of
   all other code. With `MaxConnectionsPerServer = 10` and 8 rings, the other server can see 90.

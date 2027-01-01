@@ -12,15 +12,14 @@ internal enum RingWaiter : byte
     Server,
 
     /// <summary>
-    /// A request, or a call it makes, on the ring. The code of .NET and of the server that waits for it may be without a context there: the
-    /// application's, behind it, comes back with its own.
+    /// A request, or a call it makes, on the ring. It goes on with a context there, which tells the ring if it blocks, whether it waited
+    /// with one or not (<c>ConfigureAwait(false)</c>). .NET's own code of a call takes it off for as long as it runs (<see cref="RingRequestContext"/>).
     /// </summary>
     Request,
 
     /// <summary>
-    /// One that left the ring and its context. It is given one if it goes on on the ring, which it would otherwise hold for good, should
-    /// it block there on something that the ring is to receive. Only then: where there is a context, .NET hands an await that has none
-    /// to the thread pool (calls to another server: 5 % fewer, and a p99 of 3.4 ms and not 2).
+    /// The same, for one that left the ring and its context: it goes on on the ring if its connection is not of those whose requests
+    /// begin elsewhere for now.
     /// </summary>
     LostRequest,
 }

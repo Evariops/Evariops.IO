@@ -62,6 +62,13 @@ internal sealed class Served : IAsyncDisposable
         }
     }
 
+    /// <summary>For a test of what else keeps them.</summary>
+    public void ForgetConnections()
+    {
+        lock (_connections)
+            _connections.Clear();
+    }
+
     public Uri Url => new($"http://{At}/");
 
     public static async Task<Served> Start(RequestDelegate serve, Action<ListenOptions>? listen = null, Action<KestrelServerOptions>? kestrel = null,

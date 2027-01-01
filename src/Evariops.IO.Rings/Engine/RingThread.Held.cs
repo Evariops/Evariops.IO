@@ -187,6 +187,7 @@ internal sealed partial class RingThread
         Volatile.Write(ref _shared.HeldSince, 0);
         if (now - _pieceStart > s_holdTicks)
             NoteHold(_pieceStart, now);
+        _shared.HeldBy = null; // a ring with nothing more to run would keep what that piece had in hand: the answer of a call that nobody disposed, and its connection with it
     }
 
     /// <summary>
@@ -217,18 +218,13 @@ internal sealed partial class RingThread
         // older than the piece) are not the code's time
         long held = now - since - NotTheCodes(out _);
         if (held <= s_holdTicks)
-        {
-            _shared.HeldBy = null;
             return;
-        }
 
         _qualifiedHold = held; // what a stream's code pays for (RunSoon)
         Volatile.Write(ref Holds, Holds + 1);
         Volatile.Write(ref HeldTicks, HeldTicks + held);
         if (held > ReportTicks)
-            ReportHold(since, now, ongoing: false);
-        else
-            _shared.HeldBy = null; // nothing keeps the code's objects alive once it returned
+            ReportHold(since, now, ongoing: false, _shared.HeldBy);
     }
 
     /// <summary>Whether a piece of ring code has held this code ring for longer than the counting threshold (any thread: approximate).</summary>
@@ -270,25 +266,20 @@ internal sealed partial class RingThread
         long held = now - since - (long)((GC.GetTotalPauseDuration() - _pausedAtRegulate).TotalSeconds * Stopwatch.Frequency);
         if (held > ReportTicks)
             held -= WaitedSinceSample();
+        object? what = Volatile.Read(ref _shared.HeldBy);
         if (Volatile.Read(ref _shared.HeldSince) != since)
             return; // the piece returned meanwhile, and was judged there
         if (held > ReportTicks && Interlocked.Exchange(ref _shared.ReportedSince, since) != since)
-            ReportHold(since, now, ongoing: true);
+            ReportHold(since, now, ongoing: true, what);
     }
 
     /// <summary>Reports a hold (whoever sees it: the ring when the piece returned, or another thread while it lasts).</summary>
-    private void ReportHold(long since, long now, bool ongoing)
+    private void ReportHold(long since, long now, bool ongoing, object? what)
     {
         if (!ongoing && Volatile.Read(ref _shared.ReportedSince) == since)
-        {
-            _shared.HeldBy = null;
             return; // reported while it lasted: the event that ends it says nothing more
-        }
-
         Interlocked.Increment(ref _shared.HoldReports);
-        RingEvents.Log.RingCodeHeld(Pool.Id, Index, Stopwatch.GetElapsedTime(since, now).TotalMilliseconds, ongoing, _shared.HeldBy);
-        if (!ongoing)
-            _shared.HeldBy = null;
+        RingEvents.Log.RingCodeHeld(Pool.Id, Index, Stopwatch.GetElapsedTime(since, now).TotalMilliseconds, ongoing, what);
     }
 
     /// <summary>Holds reported so far (counted by whoever reported them).</summary>

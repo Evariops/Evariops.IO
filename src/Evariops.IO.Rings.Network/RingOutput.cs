@@ -754,7 +754,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         RingThread ring = connection.Ring;
         if (connection.ServesOnRing && _awaiter.MayRunOn(ring))
         {
-            _awaiter.RunOn(ring, connection.Requests, request: _waiter == RingWaiter.LostRequest);
+            _awaiter.RunOn(ring, connection.Requests, request: _waiter != RingWaiter.Server);
             return;
         }
 
