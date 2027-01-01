@@ -109,6 +109,10 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// </summary>
     internal RingRequestContext Requests => _requests ??= _listener is null ? _ring.RequestContext : new RingRequestContext(_ring, ofConnection: true) { Connection = this };
 
+    private long _cameBefore; // as it came: the ring that serves the connection now may have taken nothing in since (MoveTo)
+
+    public long CameBefore => Math.Max(Volatile.Read(ref _cameBefore), _ring.TookInAt);
+
     /// <summary>Who is about to wait for the connection, on this thread.</summary>
     internal RingWaiter Waiter =>
         _listener is not null && !(_requests is { } requests && requests.IsServing()) ? RingWaiter.Server
@@ -635,6 +639,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     {
         bool follows = true; // the reader does
         bool waits = _receivesForRead || _receivesOnce; // what is received next, for the reader to say where
+        if (result > 0)
+            Volatile.Write(ref _cameBefore, _ring.TookInAt);
         if (_receivesForRead)
         {
             _receivesForRead = _receiving = false;

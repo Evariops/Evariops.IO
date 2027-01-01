@@ -186,6 +186,8 @@ port.Send(memory, length, 1200, from, RingDatagramMark.None);
   any more, whether the datagrams left or not. Do not touch it after that call, nor dispose it.
 - **Nothing of one client gets to another.** The library has no memory of its own for what you send: it is yours, and nothing leaves past the length that you say.
 - **Each ring that receives has its thread**, from the time that the address is bound: `RingTransportOptions.MaxDatagramPorts` bounds them.
+- **A protocol of your own has its times, and its requests.** `TrySetAlarm` has the ring of the port call you back later, and `Serve` has it run code behind what it has at hand, as it runs that of TCP connections: no other
+  thread is woken for either. `CameBefore` says by when what you are given had come, so that one answer of the system, as whether a file has changed, does for all that waited then.
 - **What routers say of a datagram comes with it** (ECN), and what is said to them leaves with those that are sent.
 - **None is ever cut in pieces on its way**: one that is too large for the path is lost, and it is for the protocol to find out.
 

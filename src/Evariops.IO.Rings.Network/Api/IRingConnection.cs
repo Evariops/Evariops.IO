@@ -39,6 +39,12 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     /// </remarks>
     long? BytesReceived { get; }
 
+    /// <summary>
+    /// A moment (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>) by which all that can be read now had come, as had what its ring took in with it for other connections. What a server finds out after that
+    /// moment was so while each of these peers waited for its answer: whether a file has changed, for instance, is asked once for all of them, and none gets what was no longer true when it asked.
+    /// </summary>
+    long CameBefore { get; }
+
     /// <summary>Cancelled once nothing more is received: the peer ended its side or left, or the connection was cut.</summary>
     CancellationToken Closed { get; }
 

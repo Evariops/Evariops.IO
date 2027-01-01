@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -79,6 +80,136 @@ public sealed class DatagramTests
         }
 
         Assert.InRange(receiver.Ended, 4, 5);
+    }
+
+    /// <summary>What a receiver finds out after the moment that it is told was so when it was asked.</summary>
+    [UringFact]
+    public async Task A_datagram_had_come_by_the_moment_that_is_told()
+    {
+        var told = new ConcurrentQueue<(long CameBefore, long Given)>();
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                told.Enqueue((port.CameBefore, Stopwatch.GetTimestamp()));
+                Receiver.Answer(port, bytes, size, from);
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        for (int i = 0; i < 200; i++)
+        {
+            long sent = Stopwatch.GetTimestamp();
+            await client.SendAsync(Bytes(10));
+            await ReceiveAsync(client);
+            Assert.True(told.TryDequeue(out (long CameBefore, long Given) one));
+            Assert.InRange(one.CameBefore, sent, one.Given);
+        }
+    }
+
+    /// <summary>What a protocol has to do by a time is done by the ring that receives, and by no other thread; nobody else may ask it for that.</summary>
+    [UringFact]
+    public async Task A_receiver_is_called_later_by_its_ring()
+    {
+        var rang = new ConcurrentQueue<(int Thread, TimeSpan After, string What)>();
+        int receives = 0;
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                receives = Environment.CurrentManagedThreadId;
+                long set = Stopwatch.GetTimestamp();
+                void Ring(object? what) => rang.Enqueue((Environment.CurrentManagedThreadId, Stopwatch.GetElapsedTime(set), (string)what!));
+                Assert.NotNull(port.TrySetAlarm(TimeSpan.FromMilliseconds(30), Ring, "later"));
+                Assert.NotNull(port.TrySetAlarm(TimeSpan.FromMilliseconds(10), Ring, "sooner"));
+                Assert.True(port.TrySetAlarm(TimeSpan.FromMilliseconds(20), Ring, "never")!.Cancel());
+                Receiver.Answer(port, bytes, size, from);
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await client.SendAsync(Bytes(10));
+        await ReceiveAsync(client);
+        for (int i = 0; i < 5000 && rang.Count < 2; i++)
+            await Task.Delay(1);
+        Assert.Equal(["sooner", "later"], rang.Select(static r => r.What));
+        Assert.All(rang, r => Assert.Equal(receives, r.Thread));
+        Assert.True(rang.First().After >= TimeSpan.FromMilliseconds(10) && rang.Last().After >= TimeSpan.FromMilliseconds(30));
+        RingDatagramPort port = receiver.Came.First().Port;
+        Assert.Null(port.TrySetAlarm(TimeSpan.Zero, static _ => Assert.Fail("It is not on the ring.")));
+    }
+
+    /// <summary>What a receiver has to serve may be the application's: it runs on the ring behind what the ring has at hand, asked from wherever, and by the thread pool once the ring has stopped.</summary>
+    [UringFact]
+    public async Task A_receiver_has_its_requests_served_by_the_ring()
+    {
+        var served = new ConcurrentQueue<(int Thread, bool IsPool, bool IsInside)>();
+        int receives = 0;
+        bool isReceiving = false;
+        void Serve(object? state) => served.Enqueue((Environment.CurrentManagedThreadId, Thread.CurrentThread.IsThreadPoolThread, Volatile.Read(ref isReceiving)));
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                receives = Environment.CurrentManagedThreadId;
+                Volatile.Write(ref isReceiving, true);
+                port.Serve(Serve);
+                Volatile.Write(ref isReceiving, false);
+                Receiver.Answer(port, bytes, size, from);
+            },
+        };
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }); // its own: a shared ring that another test has held serves nothing for a time
+        IRingDatagramEndpoint endpoint = Bind(receiver, options: new RingTransportOptions { Pool = pool });
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await client.SendAsync(Bytes(10));
+        await ReceiveAsync(client);
+        RingDatagramPort port = receiver.Came.First().Port;
+        await ServedAsync(1);
+        port.Serve(Serve);
+        await ServedAsync(2);
+        Assert.All(served, s => Assert.Equal((receives, false, false), s));
+        await endpoint.DisposeAsync();
+        port.Serve(Serve);
+        await ServedAsync(3);
+
+        async Task ServedAsync(int count)
+        {
+            for (int i = 0; i < 5000 && served.Count < count; i++)
+                await Task.Delay(1);
+            Assert.Equal(count, served.Count);
+        }
+    }
+
+    /// <summary>A piece that holds the ring, as it should not, has those that follow run by the thread pool: the ring receives and sends again, and for how long it was held is paid back before it runs any.</summary>
+    [UringFact]
+    public async Task What_follows_a_piece_that_held_the_ring_runs_elsewhere()
+    {
+        var ran = new ConcurrentQueue<bool>();
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                if (bytes.Length == 1)
+                    port.Serve(static _ => Thread.Sleep(100));
+                else
+                    port.Serve(_ => ran.Enqueue(Thread.CurrentThread.IsThreadPoolThread));
+                Receiver.Answer(port, bytes, size, from);
+            },
+        };
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 }); // its own: what it holds here is not to serve another test
+        await using IRingDatagramEndpoint endpoint = Bind(receiver, options: new RingTransportOptions { Pool = pool });
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        await client.SendAsync(Bytes(1));
+        await ReceiveAsync(client);
+        for (int i = 1; i <= 10; i++)
+        {
+            await client.SendAsync(Bytes(2));
+            await ReceiveAsync(client);
+            for (int waited = 0; waited < 5000 && ran.Count < i; waited++)
+                await Task.Delay(1);
+        }
+
+        Assert.Equal((10, true), (ran.Count, ran.All(static isPool => isPool)));
     }
 
     /// <summary>A machine has several addresses, and a client hears from the one that it speaks to.</summary>
