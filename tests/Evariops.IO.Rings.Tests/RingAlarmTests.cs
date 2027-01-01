@@ -212,7 +212,7 @@ public sealed class RingAlarmTests
         RingAlarm alarm = null!;
         await pool.Run(() =>
         {
-            alarm = RingAlarm.TrySet(TimeSpan.FromMilliseconds(50), _ => ran++)!;
+            alarm = RingAlarm.TrySet(TimeSpan.FromMinutes(1), _ => ran++)!;
             return ValueTask.CompletedTask;
         });
         Assert.False(alarm.TrySetAgain(TimeSpan.Zero));
