@@ -76,6 +76,9 @@ internal static class RaceWindow
     /// <summary>What an operation on a file ends with, for what the system said (its status, and its bytes): a part, as when a page of it cannot be read, or an error.</summary>
     public static Func<IoOp, int, int, (int Status, int Bytes)>? FileAnswerHook;
 
+    /// <summary>What a disk asks that offsets, lengths and memory be multiples of, for what the system said.</summary>
+    public static Func<uint, uint>? AlignmentHook;
+
     /// <summary>What an operation of a socket ends with, for what the kernel said (its result, and its flags).</summary>
     public static Func<StreamOp, int, uint, int>? AnswerHook;
 
@@ -102,6 +105,8 @@ internal static class RaceWindow
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static (int Status, int Bytes) Answer(IoOp op, int status, int bytes) => Enabled && FileAnswerHook is { } hook ? hook(op, status, bytes) : (status, bytes);
+
+    public static uint Alignment(uint asked) => Enabled && AlignmentHook is { } hook ? hook(asked) : asked;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int CallError() => Enabled && CallHook is { } hook ? hook() : 0;

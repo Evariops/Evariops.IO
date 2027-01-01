@@ -510,7 +510,7 @@ public sealed class RingFile : IDisposable
     /// <exception cref="FileNotFoundException">The file does not exist. As those that follow, it is what <see cref="File.OpenHandle"/> throws, on every system.</exception>
     /// <exception cref="DirectoryNotFoundException">Its folder does not.</exception>
     /// <exception cref="UnauthorizedAccessException">The system refuses the access, or the path is a folder's.</exception>
-    /// <exception cref="IOException">Anything else: a file that exists already (<see cref="FileMode.CreateNew"/>), or, on Linux, a file system that has no unbuffered transfers.</exception>
+    /// <exception cref="IOException">Anything else: a file that exists already (<see cref="FileMode.CreateNew"/>), or, on Linux, a file system that has no unbuffered transfers, or has them by blocks of more than 4,096 bytes alone.</exception>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare? share = null, bool buffered = false, RingPool? pool = null)
     {
@@ -595,8 +595,19 @@ public sealed class RingFile : IDisposable
             throw OpenFailure.OfFolder(path);
         }
 
+        if (unbuffered && QueryDirectIoAlignment(handle) is > LargestAlignment and var alignment)
+        {
+            handle.Dispose();
+            if (mode == FileMode.CreateNew)
+                File.Delete(path); // the next try would find it there
+            throw OpenFailure.OfAlignment(path, alignment);
+        }
+
         return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
     }
+
+    /// <summary>What the memory of this library is aligned on (<see cref="RingMemory"/>), and a file may ask for at most.</summary>
+    private const int LargestAlignment = 4096;
 
     /// <summary>
     /// The system says "invalid argument" for a file system that has no unbuffered transfers, and has made the file by then: one that was to be new goes away
@@ -1340,15 +1351,15 @@ public sealed class RingFile : IDisposable
     /// <summary>Linux: what O_DIRECT requires of offsets, lengths and memory (statx STATX_DIOALIGN, Linux 6.1), 4096 when unknown.</summary>
     private static int QueryDirectIoAlignment(SafeFileHandle handle)
     {
+        uint alignment = 0;
         statx_t statx = default;
         if (Linux.statx((int)handle.DangerousGetHandle(), "", Linux.AT_EMPTY_PATH, Linux.STATX_DIOALIGN, ref statx) == 0
             && (statx.stx_mask & Linux.STATX_DIOALIGN) != 0)
         {
-            uint alignment = Math.Max(statx.stx_dio_mem_align, statx.stx_dio_offset_align); // memory, offset
-            if (alignment is > 0 and <= 4096 && System.Numerics.BitOperations.IsPow2(alignment))
-                return (int)alignment;
+            alignment = Math.Max(statx.stx_dio_mem_align, statx.stx_dio_offset_align); // memory, offset
         }
 
-        return 4096;
+        alignment = RaceWindow.Alignment(alignment);
+        return alignment is > 0 and <= 1 << 30 && System.Numerics.BitOperations.IsPow2(alignment) ? (int)alignment : LargestAlignment;
     }
 }

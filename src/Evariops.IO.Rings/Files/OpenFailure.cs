@@ -48,6 +48,10 @@ internal static class OpenFailure
     public static Exception OfUnbuffered(string path) =>
         new IOException($"Cannot open '{path}': its file system reads and writes through the system's cache only. Open the file with buffered: true.", Posix.StatusFromErrno(Linux.EINVAL));
 
+    /// <summary>Its disk bypasses the cache by larger blocks than the memory of this library is aligned on: each operation was refused, for an invalid argument.</summary>
+    public static Exception OfAlignment(string path, int alignment) =>
+        new IOException($"Cannot open '{path}': without the system's cache, its disk reads and writes blocks of {alignment.ToString("N0", System.Globalization.CultureInfo.InvariantCulture)} bytes, and 4,096 are the most here. Open the file with buffered: true.", Posix.StatusFromErrno(Linux.EINVAL));
+
     private static UnauthorizedAccessException Refused(string reason, int status) => new(reason, new IOException(reason, status));
 
     private static bool IsWithoutFolder(string path) => Path.GetDirectoryName(path) is { Length: > 0 } folder && !Directory.Exists(folder);

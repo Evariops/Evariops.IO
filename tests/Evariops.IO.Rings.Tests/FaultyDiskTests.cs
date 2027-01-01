@@ -24,6 +24,7 @@ public sealed class FaultyDiskTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         RaceWindow.FileAnswerHook = null;
+        RaceWindow.AlignmentHook = null;
         RaceWindow.Hook = null;
         await _pool.DisposeAsync();
         Directory.Delete(_dir, recursive: true);
@@ -189,6 +190,100 @@ public sealed class FaultyDiskTests : IAsyncLifetime
             Assert.Equal(10_000, await file.ReadAsync(0, buffer));
         Assert.Equal(content, buffer[..10_000]);
         Assert.Equal(10, reads);
+    }
+
+    // Every operation ended with an invalid argument, and nothing said why
+    [LinuxTheory]
+    [InlineData(16384u, FileMode.CreateNew)]
+    [InlineData(65536u, FileMode.Open)]
+    public void A_disk_of_larger_blocks_than_our_memory_is_said_to_be_so(uint alignment, FileMode mode)
+    {
+        string path = Path.Combine(_dir, "blocks");
+        if (mode == FileMode.Open)
+            File.WriteAllBytes(path, Content(Page));
+        RaceWindow.AlignmentHook = _ => alignment;
+        IOException refused = Assert.Throws<IOException>(() => RingFile.Open(path, mode, FileAccess.ReadWrite, pool: _pool));
+        Assert.Contains(alignment.ToString("N0", System.Globalization.CultureInfo.InvariantCulture), refused.Message, StringComparison.Ordinal);
+        Assert.Equal(mode == FileMode.Open, File.Exists(path)); // one that was to be new goes away with it
+        using (RingFile.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, buffered: true, pool: _pool))
+            RaceWindow.AlignmentHook = null;
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.ReadWrite, pool: _pool);
+        Assert.InRange(file.Alignment, 1, Page);
+    }
+
+    /// <summary>A device that does not answer holds nobody who gave up, and nothing is lost by that: the next read has what this one waited for.</summary>
+    [UnixTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_read_of_a_stream_that_waits_for_the_device_can_be_given_up(bool onRing) // on that of another pool: this one's is held
+    {
+        (RingFile file, byte[] content) = Open(3 << 20, buffered: true);
+        using RingFile _ = file;
+        using var answers = new ManualResetEventSlim();
+        RaceWindow.FileAnswerHook = (op, status, bytes) =>
+        {
+            if (op.File == file && !answers.IsSet)
+                Thread.Sleep(300); // the ring that reads is held: the block does not come
+            return (status, bytes);
+        };
+        if (onRing)
+        {
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+            await pool.Run(async () => await ReadAsync()).WaitAsync(s_guard);
+        }
+        else
+        {
+            await ReadAsync().WaitAsync(s_guard);
+        }
+
+        async Task ReadAsync()
+        {
+            await using RingStream stream = file.CreateReadStream();
+            var back = new byte[content.Length];
+            for (int i = 0; i < 2; i++)
+            {
+                using var giveUp = new CancellationTokenSource(20);
+                long start = Environment.TickCount64;
+                OperationCanceledException given = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask());
+                Assert.Equal(giveUp.Token, given.CancellationToken);
+                Assert.InRange(Environment.TickCount64 - start, 0, 250);
+            }
+
+            answers.Set();
+            await stream.ReadExactlyAsync(back);
+            Assert.True(content.AsSpan().SequenceEqual(back));
+
+            // And one whose window is left behind meanwhile
+            answers.Reset();
+            stream.Position = 0;
+            using (var giveUp = new CancellationTokenSource(20))
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask());
+            stream.Position = 1_000_000;
+            answers.Set();
+            int read = await stream.ReadAsync(back);
+            Assert.True(read > 0 && content.AsSpan(1_000_000, read).SequenceEqual(back.AsSpan(0, read)));
+        }
+    }
+
+    /// <summary>A token that is never cancelled changes nothing of what is read, on the ring that reads as elsewhere.</summary>
+    [UnixTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stream_read_with_a_token_gives_the_whole_file(bool onRing)
+    {
+        (RingFile file, byte[] content) = Open(5 << 20, buffered: false);
+        using RingFile _ = file;
+        using var token = new CancellationTokenSource();
+        byte[] back = onRing ? await _pool.Run(async () => await ReadAsync()) : await ReadAsync();
+        Assert.True(content.AsSpan().SequenceEqual(back));
+
+        async Task<byte[]> ReadAsync()
+        {
+            await using RingStream stream = file.CreateReadStream();
+            var all = new MemoryStream();
+            await stream.CopyToAsync(all, token.Token);
+            return all.ToArray();
+        }
     }
 
     // ---- Where a file ends ------------------------------------------------------------------------------------
