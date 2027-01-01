@@ -37,7 +37,7 @@ internal sealed partial class RingThread
         long t0 = Stopwatch.GetTimestamp();
         if (op.WantsBuffer && op.Buffer < 0)
             op.Buffer = TakeBuffer();
-        nint memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) : op.Address;
+        nint memory = op.Buffer >= 0 ? _engine.Buffer(op.Buffer) + op.Before : op.Address;
         Volatile.Write(ref _shared.InDirectCall, 1); // a ring held meanwhile waits for the device, not for code (the watch says so)
         (int hr, int transferred) = Call(op.Kind, handle, memory, op.Offset, op.Length, op.WriteThrough, op.FlushMode);
         Volatile.Write(ref _shared.InDirectCall, 0);
@@ -70,6 +70,7 @@ internal sealed partial class RingThread
         DirectOps++;
         op.Direct = true;
         Interlocked.Increment(ref _shared.UnconsumedDirect);
+        (hr, transferred) = RaceWindow.Answer(op, hr, transferred);
         Finish(op, hr, transferred);
         return true;
     }

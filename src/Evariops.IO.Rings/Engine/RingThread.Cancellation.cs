@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Evariops.IO.Rings;
 
 // Cancellation, the same on every engine. The ring watches each token once, whatever the number of its operations
@@ -107,7 +109,8 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// Ring thread: asks the kernel to cancel an operation in flight. At most <see cref="CancelReserve"/> cancellations
-    /// are in flight; beyond, the operation is marked and asked for when one of them completes (<see cref="CancelDone"/>).
+    /// are in flight; beyond, or if the kernel takes nothing more, the operation is marked and asked for when one of them completes
+    /// (<see cref="CancelDone"/>), or before the ring sleeps.
     /// </summary>
     private bool Cancel(IoOp op)
     {
@@ -121,8 +124,13 @@ internal sealed partial class RingThread
         }
 
         int id = op.InflightId;
-        if (_engine.TryBuildCancel(_inflightFiles[id], (nuint)id, CancelBase + (nuint)id) < 0)
+        if (RaceWindow.RefusesCancel(this) || _engine.TryBuildCancel(_inflightFiles[id], (nuint)id, CancelBase + (nuint)id) < 0)
+        {
+            op.CancelWanted = true; // asked for again: forgotten, a read of a device that does not answer held the stop of its pool for good
+            _cancelsWanted++;
             return false;
+        }
+
         _cancelPending[id] = Pending;
         _cancelsInFlight++;
         return true;
@@ -152,16 +160,24 @@ internal sealed partial class RingThread
             _freeIds[_freeIdCount++] = id;
         _cancelPending[id] = 0;
         _cancelsInFlight--;
-        if (_cancelsWanted == 0)
-            return;
+        if (_cancelsWanted > 0)
+            CancelWanted();
+    }
+
+    /// <summary>Ring thread: asks for the cancellations that could not be asked for, as many as there may be.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void CancelWanted()
+    {
         foreach (IoOp? op in _inflight)
         {
+            if (_cancelsInFlight >= CancelReserve)
+                return;
             if (op is null || !op.CancelWanted)
                 continue;
             op.CancelWanted = false;
             _cancelsWanted--;
-            if (Cancel(op) && _cancelsInFlight >= CancelReserve)
-                break;
+            if (!Cancel(op))
+                return; // the kernel still takes nothing
         }
     }
 

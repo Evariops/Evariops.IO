@@ -58,7 +58,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **Ring alarms** (`RingAlarm`): a one-shot timer set on the calling thread's ring, run there at its time unless it was
   cancelled first, for the timers a request arms and nearly always drops (a hedge: one more read when the others are
   late). A binary heap by time that only the ring thread touches: each turn runs the alarms due, and a sleep ends at the
-  next one's time at the latest (a sleep its alarm ended is no lost wake-up). Cancelled on the ring, an alarm leaves the
+  next one's time at the latest (a sleep its alarm ended is no lost wake-up). Set again for later (`TrySetAgain`), it stays where it is, with
+  its new time beside the one that gives it that place, and goes to its new one when it reaches the top: putting off a time that nearly never comes is two writes and the reading of a clock. Cancelled on the ring, an alarm leaves the
   heap at once; from another thread, an atomic state settles which of the cancellation and the ring wins, and the ring
   drops the alarm when it comes to it. The object store armed a `Task.Delay` and its cancellation source for each read of
   a part, and cancelled it: a task, a timer of the runtime whose thread was woken to re-arm it, and the cancellation,
@@ -576,6 +577,9 @@ The fourth is that those waits are for events, whose handle the runtime gives to
 - **No half-written read**: a structure of several values takes several writes. A test lists every field that holds one, with what keeps its
   readers from its writer, and fails for one that it does not know. None is static: a value computed once is a `Once<T>`.
 - **Races**: race-window hooks let a test hold one thread inside a protocol window and replay a race found earlier.
+- **Protocols**: what a stress test may never meet, a model does. Four protocols are written anew, step by step, in `tests/Evariops.IO.Rings.Tests/Models`: a piece that a ring gives to another, what is asked of a connection that goes from ring
+  to ring, the chains that a writer hands to who sends, and the event that a ring's code waits for. Every order of their steps is played, what a processor shows late included, and each has a version with a fault, which is to be found. Who
+  changes one of them changes its model too.
 - **Edges**: each defect found by the audit of the engine (a file closed under an operation, a lease disposed twice,
   a hung device, a starved thread pool, a pool that cannot start) has a test that failed on the code before its fix.
 - **Both engines**: the suite runs on Windows and Linux (x64 and arm64), and on Linux once more with
@@ -586,7 +590,9 @@ The fourth is that those waits are for events, whose handle the runtime gives to
 - **What the kernel refuses**: a machine at rest is never out of memory, and no card there refuses to cut datagrams. Tests have the kernel answer so, at random or where it hurts (`RaceWindow.RefusesHook`
   and the three beside it): the connection it happens to ends, and no other.
 - **What comes back**: rings count no connection that ended, however it did, and a datagram allocates nothing.
-- **Load**: clients of all kinds at once, every byte checked, over a good network and a bad one (`soak`, [benchmarks.md](benchmarks.md#kestrel-on-the-rings)).
+- **Departures**: what a server is doing, by how its client leaves, falls silent or talks on: a table says what the server is told, how the connection is counted, and that nothing of it is left.
+- **A frozen disk**: in the virtual machine, writers on a file system that is frozen and thawed without end, and a file longer than its disk.
+- **Load**: the network library alone, while threads are held wherever two of them race, the kernel refuses a part of what it is given and connections go from ring to ring, and nothing is left in the end (`SoakTests`). Then clients of all kinds at once, every byte checked, over a good network and a bad one (`soak`, [benchmarks.md](benchmarks.md#kestrel-on-the-rings)).
 - **An older C library**: a test asks the C library in which version each function that is called came, and fails for one
   that glibc 2.28 (RHEL 8) does not have.
 - **The packages**: CI installs them in an application (`tests/Package`), compiled ahead of time and run.

@@ -220,10 +220,12 @@ internal static class Linux
     public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_CONNECT = 16;
+    public const byte IORING_OP_FALLOCATE = 17;
     public const byte IORING_OP_READ = 22;
     public const byte IORING_OP_WRITE = 23;
     public const byte IORING_OP_SEND = 26;
     public const byte IORING_OP_RECV = 27;
+    public const byte IORING_OP_FTRUNCATE = 55;
 
     // In the entry's ioprio
     public const ushort IORING_RECVSEND_POLL_FIRST = 1 << 0;
@@ -352,6 +354,7 @@ internal static class Linux
     public const int ETIME = 62;
     public const int EOPNOTSUPP = 95;
     public const int EADDRNOTAVAIL = 99;
+    public const int ENONET = 64;
     public const int ENETUNREACH = 101;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
@@ -360,6 +363,7 @@ internal static class Linux
     public const int ENOBUFS = 105;
     public const int ETIMEDOUT = 110;
     public const int ECONNREFUSED = 111;
+    public const int EHOSTDOWN = 112;
     public const int EHOSTUNREACH = 113;
     public const int EALREADY = 114;
     public const int EDQUOT = 122;
@@ -425,6 +429,9 @@ internal static class Linux
     public static extern int fallocate(int fd, int mode, long offset, long length);
 
     [DllImport(Libc, SetLastError = true)]
+    public static extern int ftruncate(int fd, long length);
+
+    [DllImport(Libc, SetLastError = true)]
     public static extern int fdatasync(int fd);
 
     /// <summary>lseek(fd, 0, SEEK_CUR): fails with ESPIPE on a pipe, a FIFO or a socket, where pread has no meaning.</summary>
@@ -483,9 +490,16 @@ internal static class Linux
 
     private const int F_GETFL = 3;
     private const int F_SETFL = 4;
+    private const int F_DUPFD_CLOEXEC = 1030;
 
     [DllImport(Libc)]
     private static extern int fcntl(int fd, int command, nint argument);
+
+    /// <summary>Another descriptor of the same open file, or -1: one that a program started meanwhile does not inherit, as it does that of dup, and keeps the file open with.</summary>
+    public static int Duplicate(int fd) => FcntlOrError(fd, F_DUPFD_CLOEXEC, 0);
+
+    [DllImport(Libc, EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int FcntlOrError(int fd, int command, nint argument);
 
     /// <summary>The flags of the open file (O_NONBLOCK), or -1.</summary>
     public static int GetFlags(int fd) => fcntl(fd, F_GETFL, 0);
@@ -521,8 +535,9 @@ internal static class Linux
     public const int IPPROTO_TCP = 6;
     public const int TCP_NODELAY = 1;
     public const int TCP_INFO = 11;
+    public const int MSG_TRUNC = 0x20;
     public const int MSG_DONTWAIT = 0x40;
-    public const int MSG_WAITALL = 0x100;
+    public const nuint SIOCOUTQ = 0x5411;
     public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
     public const int SHUT_WR = 1;
@@ -568,10 +583,13 @@ internal static class Linux
     public static extern int getsockname(int fd, nint address, nint length);
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int getpeername(int fd, nint address, nint length);
+    public static extern nint recv(int fd, nint buffer, nuint length, int flags);
 
     [DllImport(Libc, SetLastError = true)]
-    public static extern int dup(int fd);
+    public static extern int ioctl(int fd, nuint request, nint argument);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int getpeername(int fd, nint address, nint length);
 
     // ---- eventfd, mmap ----------------------------------------------------------------------------
 
@@ -601,6 +619,8 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int madvise(nint address, nuint length, int advice);
 
+    public const int RLIMIT_FSIZE = 1;
+    public const int RLIMIT_NOFILE = 7;
     public const int RLIMIT_MEMLOCK = 8;
 
     [DllImport(Libc, SetLastError = true)]

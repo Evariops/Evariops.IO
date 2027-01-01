@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using System.Net.Sockets;
 using Microsoft.AspNetCore.Connections;
@@ -259,13 +260,13 @@ public class ShortageTests
     // code ring made later was refused it, ran on worker threads, and the first connection given to it ended the process.
 
     /// <summary>A pool whose service rings have io_uring, and whose code rings are refused it after the first <paramref name="carrying"/>.</summary>
-    private static (RingPool Pool, IDisposable Refusing) ShortOfLockedMemory(int rings, int carrying)
+    private static (RingPool Pool, IDisposable Refusing) ShortOfLockedMemory(int rings, int carrying, bool isForNow = false)
     {
         int creating = 0;
         RaceWindow.Hook = site =>
         {
             if (site == RaceWindow.UringCreating && Interlocked.Increment(ref creating) > rings + carrying)
-                throw new UringUnavailableException("io_uring_setup ran out of locked memory (simulated)");
+                throw new UringUnavailableException("io_uring_setup ran out of locked memory (simulated)", isForNow);
         };
         var refusing = new Refusing();
         try
@@ -282,6 +283,66 @@ public class ShortageTests
     private sealed class Refusing : IDisposable
     {
         public void Dispose() => RaceWindow.Hook = null;
+    }
+
+    // It had no descriptor, or no memory, as that ring was first needed: the ring ran on worker threads until the process ended, and carried no connection
+    [RingsFact]
+    public async Task A_ring_that_was_refused_for_a_moment_is_asked_for_again()
+    {
+        long refusedFor = RingPool.RefusedFor;
+        RingPool.RefusedFor = Stopwatch.Frequency / 2;
+        var clients = new List<Socket>();
+        try
+        {
+            (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 4, carrying: 1, isForNow: true);
+            await using Served server = await Start(context => context.Response.WriteAsync("ok"), pool: pool);
+            using (refusing)
+            {
+                for (int i = 0; i < 12; i++)
+                    await Add();
+                Assert.Single(pool.CodeRings);
+                Assert.Equal(1, await pool.Run(async () => // code has another ring meanwhile, and not one on worker threads
+                {
+                    await Task.Yield();
+                    return 1;
+                }));
+                Assert.Single(pool.CodeRings);
+            }
+
+            await Task.Delay(600);
+            for (int i = 0; i < 12; i++)
+                await Add();
+            Assert.Equal(4, pool.CodeRings.Count());
+            Assert.All(pool.CodeRings, r => Assert.True(!r.OnThreads && r.StreamCount > 1, pool.DebugState));
+
+            async Task Add()
+            {
+                clients.Add(await server.Connect());
+                await clients[^1].Get();
+                await clients[^1].Answer();
+            }
+        }
+        finally
+        {
+            RingPool.RefusedFor = refusedFor;
+            clients.ForEach(c => c.Dispose());
+        }
+    }
+
+    /// <summary>One ring is refused for a moment, and another carries connections: the server goes on with the rings, where it went back to .NET's sockets for good.</summary>
+    [RingsFact]
+    public async Task A_ring_that_is_refused_does_not_hide_the_one_that_has_io_uring()
+    {
+        (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 3, carrying: 0, isForNow: true);
+        await using RingPool its = pool;
+        using (refusing)
+            Assert.False(pool.TryCarryStreams());
+        Assert.True(pool.IsRefused(0));
+        Assert.True(pool.TryCarryStreams()); // the next one has it, and the first is not asked for again so soon
+        Assert.False(pool.CodeRings.Single().OnThreads);
+        Assert.Null(pool.CodeRingAt(0));
+        Assert.True(pool.TryCarryStreams());
+        Assert.Single(pool.CodeRings);
     }
 
     private static int Times(string text, string part) => text.Split(part).Length - 1;

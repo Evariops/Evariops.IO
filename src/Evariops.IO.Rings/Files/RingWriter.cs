@@ -38,12 +38,27 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private int _freed;
     private int _nextRing;
 
-    // Linux: the file is extended ahead of the writes
+    // Linux: the file is extended ahead of the writes, by its rings (Allocate). The producer's
     private readonly long _start;
     private readonly long _initialLength;
-    private long _extendedTo;
+    private long _extendedTo;  // up to there, or about to be...
+    private long _readyTo;     // ... and up to there for sure: a write beyond waits
+    private readonly long _extendsUpTo; // the size that a file of this process may have (RLIMIT_FSIZE)
     private bool _extendAhead;
     private bool _extended;
+
+    // Between the producer and the ring that extends: the writes that wait for it, the last on top, or null; or this mark, and none waits. Only the producer takes the mark away, as it asks for an extension, and only that ring
+    // puts it back, as it has extended the file, and issues them
+    private static readonly RingWorkItem s_notExtending = new Mark();
+    private RingWorkItem? _held = s_notExtending;
+    private volatile bool _cannotExtend;
+
+    private sealed class Mark : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
 
     // Shared with the ring threads that complete the writes (several with parallelism), without a lock: the producer
     // takes free buffers (it alone clears bits), completions give them back (they only set bits).
@@ -55,8 +70,9 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private RingCompletionCore _core;
     private readonly QueuedContinuation _carrier;
 
-    private sealed class WriteError(int hr, long offset)
+    private sealed class WriteError(int hr, long offset, bool isRefused = false)
     {
+        public readonly bool IsRefused = isRefused; // the file or its pool was disposed of before it was issued
         public readonly int Hr = hr;
         public readonly long Offset = offset;
     }
@@ -121,13 +137,15 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
         if (OperatingSystem.IsLinux() && file.Pool.Options.WriterExtendAhead)
         {
-            _extendedTo = _initialLength;
+            // From where it writes: from the end of the file, 2 MiB written at 256 MiB of an empty one took 258 MiB of the disk
+            _extendedTo = _readyTo = Math.Max(_initialLength, offset);
             _extendAhead = true;
+            _extendsUpTo = Interop.Linux.getrlimit(Interop.Linux.RLIMIT_FSIZE, out Interop.RLimit limit) == 0 ? (long)Math.Min(limit.rlim_cur, long.MaxValue) : long.MaxValue;
         }
     }
 
     /// <summary>Whether the file was extended ahead of the writes (tests).</summary>
-    internal bool ExtendsAhead => _extendedTo > _initialLength;
+    internal bool ExtendsAhead => _extended && !_cannotExtend;
 
     /// <summary>File offset of the next byte written.</summary>
     public long Position => _position + _filled;
@@ -286,7 +304,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
             try
             {
-                _file.RemoveWriter(cut: _extended || padded); // without the padding of the last sector, nor what was extended ahead
+                await _file.RemoveWriterAsync(cut: _extended || padded); // without the padding of the last sector, nor what was extended ahead
             }
             catch (Exception e)
             {
@@ -316,32 +334,88 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     }
 
     /// <summary>
-    /// Linux, before a write that ends at <paramref name="end"/> beyond what was extended: extends the file
-    /// (fallocate, size included) by a step that grows with what has been written, from 64 MiB to 1 GiB.
+    /// Linux, before a write that ends at <paramref name="end"/>: whether the file is being extended, for that write or for those to come. By a step that grows with what has been written, from 64 MiB to 1 GiB, and before the
+    /// last one is used up: only the first writes wait for it.
     /// </summary>
-    private void ExtendAhead(long end)
+    private bool IsExtending(long end)
     {
-        int slot = _rings[_nextRing].Index;
-        if (!_file.TryAddUse(slot))
-            return; // disposed: its descriptor may be another file's by now (the write that follows is refused)
-        try
+        if (Volatile.Read(ref _held) != s_notExtending)
+            return true;
+        _readyTo = _extendedTo;
+        if (!_extendAhead || _completed || end <= _extendedTo - (_extended ? 2 * _nativeBytes : 0)) // not for the last write: nothing follows it that the step would serve
+            return false;
+        long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep), unit = 1L << 20;
+        long target = Math.Min((Math.Max(end, _extendedTo) + step + unit - 1) & -unit, _extendsUpTo); // past that size, the kernel would end the process (SIGXFSZ)
+        if (_cannotExtend || target <= _extendedTo)
         {
-            long step = Math.Clamp(end - _start, MinExtendStep, MaxExtendStep);
-            long target = (end + step + (1L << 20) - 1) & ~((1L << 20) - 1);
-            _file.NoteExtended(target);
-            if (Interop.Linux.fallocate((int)_file.Handle.DangerousGetHandle(), 0, _extendedTo, target - _extendedTo) != 0)
-            {
-                _extendAhead = false; // not supported by this file system, or no room: writes extend the file one by one
-                _extended = true;     // a failure half-way may have made the file longer
-                return;
-            }
-
-            _extendedTo = target;
-            _extended = true;
+            _extendAhead = false; // not supported by this file system, no room, or no larger a file: writes extend it one by one
+            return false;
         }
-        finally
+
+        // By the ring, which goes on meanwhile: a file system that is frozen for a snapshot holds whoever asks for this (RingFile.CutAtAsync)
+        RingThread ring = _rings[_nextRing];
+        bool onRing = ring.IsCurrent;
+        IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
+        op.Bind(_file, OpKind.Allocate, _extendedTo, 0);
+        op.End = target;
+        op.Target = this;
+        _file.NoteExtended(target);
+        Volatile.Write(ref _held, null);
+        Interlocked.Increment(ref _inFlight);
+        if (!ring.Accept(op, onRing))
         {
-            _file.ReleaseUse(slot);
+            Interlocked.Decrement(ref _inFlight);
+            Volatile.Write(ref _held, s_notExtending);
+            _extendAhead = false; // disposed: the write that follows is refused
+            return false;
+        }
+
+        (_extendedTo, _extended) = (target, true); // a failure half-way may have made it longer too
+        return true;
+    }
+
+    /// <summary>The producer: has a write wait for the extension under way. False when that is over.</summary>
+    private bool Hold(IoOp op)
+    {
+        RingWorkItem? head = Volatile.Read(ref _held);
+        while (head != s_notExtending)
+        {
+            op.NextInInbox = head;
+            RingWorkItem? seen = Interlocked.CompareExchange(ref _held, op, head);
+            if (seen == head)
+                return true;
+            head = seen;
+        }
+
+        op.NextInInbox = null;
+        return false;
+    }
+
+    /// <summary>A ring thread: the file is extended, or cannot be. The writes that waited are issued, in order.</summary>
+    private void Extended(bool isDone)
+    {
+        if (!isDone)
+            _cannotExtend = true;
+        RingWorkItem? held = Interlocked.Exchange(ref _held, s_notExtending), first = null;
+        while (held is not null)
+        {
+            RingWorkItem? next = held.NextInInbox;
+            held.NextInInbox = first;
+            first = held;
+            held = next;
+        }
+
+        while (first is not null)
+        {
+            var op = (IoOp)first;
+            first = op.NextInInbox;
+            op.NextInInbox = null;
+            (int buffer, long offset) = (op.Tag, op.Offset);
+            if (op.Ring.Accept(op, op.Ring.IsCurrent))
+                continue;
+            Interlocked.CompareExchange(ref _error, new WriteError(IoOp.StatusPoolDisposed, offset, isRefused: true), null);
+            ReturnBuffer(buffer);
+            Interlocked.Decrement(ref _inFlight);
         }
     }
 
@@ -523,8 +597,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     private void Issue(int buffer, long offset, int length, int data)
     {
         _file.NoteWrite(offset + data);
-        if (_extendAhead && !_completed && offset + length > _extendedTo) // not for the last write: nothing follows it that the step would serve
-            ExtendAhead(offset + length);
+        bool isExtending = IsExtending(offset + length);
         RingThread ring = _rings[_nextRing];
         _nextRing = _nextRing + 1 == _rings.Length ? 0 : _nextRing + 1;
         bool onRing = ring.IsCurrent;
@@ -533,7 +606,10 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         op.Address = Buffer(buffer);
         op.Target = this;
         op.Tag = buffer;
+        op.End = offset + data;
         Interlocked.Increment(ref _inFlight);
+        if (isExtending && offset + length > _readyTo && Hold(op))
+            return;
         if (!ring.Accept(op, onRing))
         {
             Interlocked.Decrement(ref _inFlight);
@@ -561,6 +637,16 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     /// <summary>A ring thread (any of the writer's rings): a write completed.</summary>
     void IOpTarget.OnOpCompleted(IoOp op)
     {
+        if (op.Kind == OpKind.Allocate)
+        {
+            bool isDone = op.Succeeded;
+            op.Ring.Recycle(op);
+            Extended(isDone);
+            Interlocked.Decrement(ref _inFlight);
+            WakeProducer();
+            return;
+        }
+
         int buffer = op.Tag;
         int hr = op.Result;
         bool shortWrite = op.Succeeded && op.Bytes != op.Length;
@@ -669,6 +755,8 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
         if (Volatile.Read(ref _error) is { } error)
         {
             _reported = true;
+            if (error.IsRefused)
+                _file.ThrowNotAccepted();
             throw new IoRingException(error.Hr, error.Offset);
         }
 

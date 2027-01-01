@@ -101,11 +101,13 @@ internal sealed partial class RingThread
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
         [FieldOffset(120)] public int Offers;          // 1 while it sleeps and would take a connection from another ring, 2 once it was called for one, 0 awake (RingThread.Balance)
+        [FieldOffset(124)] public int LeftQuietly;     // 1 once something that is in no hurry was given to it without waking it, until it is about to sleep again (RingThread.Loop)
         [FieldOffset(116)] public int Crowd;           // completions of sockets per wake-up lately, in 16ths (RingThread.Streams)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
         [FieldOffset(128)] public RingWorkItem? InboxHead;
+        [FieldOffset(136)] public long WokenAt;       // when a thread last woke it: that one has just posted something, and has this line
 
         // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
         // first: a hold is qualified against it (RingThread.Held). With it, the time the thread had run and when that was:
@@ -203,7 +205,7 @@ internal sealed partial class RingThread
     // What serves the network on the rings counts here, for the metrics of the pool (RingMetrics): at the ends of a connection's life, and not at what it receives or sends.
     // Single writer: the ring thread. A connection may begin on one ring and end on another: only their sum tells how many there are
     internal static readonly string[] ConnectionKinds = ["accepted", "made"];
-    internal static readonly string[] ConnectionEnds = ["closed", "reset", "cut"];
+    internal static readonly string[] ConnectionEnds = ["closed", "reset", "cut", "lost"];
     internal readonly long[] ConnectionsBegun = new long[ConnectionKinds.Length];
     internal readonly long[] ConnectionsEnded = new long[ConnectionKinds.Length * ConnectionEnds.Length]; // by kind, then by end
     internal long AcceptFailures;
@@ -385,7 +387,15 @@ internal sealed partial class RingThread
     /// <summary>The operations those calls handed over.</summary>
     internal long SubmittedOperations => Volatile.Read(ref _engine.SubmittedOps);
 
-    internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
+    /// <summary>
+    /// Sleeps that lasted as long as one may (<see cref="RingEngine.SafetyNanoseconds"/>), and after which there was something to do: nobody had woken the ring for it, or the wake-up was lost. Written by the ring.
+    /// </summary>
+    internal long WaitTimeouts;
+
+    /// <summary>What was left to it without waking it is as if its wake-up had been lost (tests).</summary>
+    internal void ForgetWhatWasLeftQuietly() => Volatile.Write(ref _shared.LeftQuietly, 0);
+
+    private bool _sleepsToTheLimit, _foundSomething, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, whether something was there as it ended, and whether the last one lasted that long though something had come
 
     /// <summary>A ring whose thread never started: its engine and slab are released.</summary>
     internal void DisposeUnstarted()
@@ -396,6 +406,9 @@ internal sealed partial class RingThread
 
     /// <summary>Whether the ring runs on worker threads (Linux without io_uring, macOS).</summary>
     internal bool OnThreads => _engine is ThreadEngine;
+
+    /// <summary>The same, for one that may have its io_uring later: another is made then (<see cref="RingPool.TryCodeRing"/>).</summary>
+    internal bool OnThreadsForNow => _engine is ThreadEngine { IsForNow: true };
 
     /// <summary>Room in the ring's queues of waiting operations (tests).</summary>
     internal int WaitCapacity => _slotWaits.Capacity + _bufferWaits.Capacity;

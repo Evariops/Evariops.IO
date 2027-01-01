@@ -16,7 +16,7 @@ internal class KestrelHost() : ConnectionHost(failed: null)
 
     public override Exception Cut(string reason) => new ConnectionAbortedException(reason);
 
-    public override Exception Reset(Exception cause) => new ConnectionResetException(WasReset, cause);
+    public override Exception Left(string how, Exception cause) => new ConnectionResetException(how, cause);
 }
 
 /// <summary>What Kestrel gives a listener beside that: the memory it asked for, and its log.</summary>

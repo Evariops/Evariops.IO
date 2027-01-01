@@ -151,7 +151,12 @@ public sealed class DatagramTests
         }
 
         Assert.Empty(receiver.Refused);
-        Assert.InRange(arrays.Count, 100, 999); // some serve again: no more wait for that than the kernel has
+        Assert.InRange(arrays.Count, 100, 150); // those serve again, and the 32 that the kernel has go round with them. Past 32, each was made anew, and brought a full collection nearer
+        RingDatagramPort port = receiver.Port!;
+        await port.LetGoAsync().WaitAsync(s_guard); // as many were kept since the last look
+        Assert.True(port.HasSpareBuffers);
+        await port.LetGoAsync().WaitAsync(s_guard);
+        Assert.False(port.HasSpareBuffers);
     }
 
     /// <summary>There is a bound to what is kept, and room again as soon as some of it is given back. Who gives the same back twice frees nothing of anybody else.</summary>

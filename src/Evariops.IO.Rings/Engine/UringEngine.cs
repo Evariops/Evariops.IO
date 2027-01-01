@@ -73,7 +73,7 @@ internal sealed partial class UringEngine : RingEngine
         {
             int errno = Marshal.GetLastPInvokeError();
             FreeSlab();
-            throw new UringUnavailableException(SetupFailure(errno));
+            throw new UringUnavailableException(SetupFailure(errno), isForNow: IsForNow(errno));
         }
 
         _enterFd = _fd;
@@ -112,7 +112,7 @@ internal sealed partial class UringEngine : RingEngine
 
             _eventFd = eventfd(0, EFD_CLOEXEC);
             if (_eventFd < 0)
-                throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
+                throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}", isForNow: true);
             _wakeValue = RawMemory.AlignedAlloc(64, 64);
         }
         catch
@@ -124,6 +124,12 @@ internal sealed partial class UringEngine : RingEngine
     }
 
     private static string? s_refusal;
+
+    /// <summary>Whether the kernel may say otherwise later: it has no descriptor, or no locked memory left for the process right now.</summary>
+    private static bool IsForNow(int errno) => errno is ENOMEM or EMFILE or ENFILE or EAGAIN;
+
+    /// <summary>Whether the last <see cref="Refusal"/> was one of those: it is not kept.</summary>
+    public static bool IsRefusalForNow => s_refusal is null;
 
     /// <summary>
     /// Null when this process can create an io_uring, otherwise why not (probed once). Switched off by the
@@ -165,7 +171,7 @@ internal sealed partial class UringEngine : RingEngine
         if (fd < 0)
         {
             int errno = Marshal.GetLastPInvokeError();
-            transient = errno is ENOMEM or EMFILE or EAGAIN;
+            transient = IsForNow(errno);
             return errno switch
             {
                 ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
@@ -237,7 +243,7 @@ internal sealed partial class UringEngine : RingEngine
     {
         nint address = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, _fd, offset);
         if (address == MAP_FAILED)
-            throw new UringUnavailableException($"mmap of the ring failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
+            throw new UringUnavailableException($"mmap of the ring failed: {ErrorMessage(Marshal.GetLastPInvokeError())}", isForNow: true);
         return address;
     }
 
@@ -545,7 +551,7 @@ internal sealed partial class UringEngine : RingEngine
             int registered;
             if (op.Buffer >= 0)
             {
-                address = (ulong)Buffer(op.Buffer);
+                address = (ulong)MemoryOf(op);
                 registered = perChunk == 0 ? -1 : perChunk == BufferCount ? 0 : op.Buffer / perChunk; // one region: no division
             }
             else
@@ -567,6 +573,8 @@ internal sealed partial class UringEngine : RingEngine
             OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData, 0, fixedFile),
             OpKind.Write => Prep(IORING_OP_WRITE, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             OpKind.ReadScatter => Prep(IORING_OP_READV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.Allocate => Prep(IORING_OP_FALLOCATE, fd, (ulong)(op.End - op.Offset), 0, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.Truncate => Prep(IORING_OP_FTRUNCATE, fd, 0, 0, (ulong)op.Offset, 0, userData, 0, fixedFile),
             OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             _ => (FlushMode)op.FlushMode switch
             {
@@ -617,6 +625,8 @@ internal sealed partial class UringEngine : RingEngine
     {
         Volatile.Write(ref *_sqTail, _sqLocalTail); // release: the kernel reads the entries only after it sees the tail
         KernelCalls++;
+        if (RaceWindow.Enabled && RaceWindow.Takes(toSubmit) is var taken && taken != toSubmit)
+            return taken == 0 ? -EAGAIN : io_uring_enter(_enterFd, taken, 0, flags | _enterFlags, arg, argSize);
         return io_uring_enter(_enterFd, toSubmit, minComplete, flags | _enterFlags, arg, argSize);
     }
 
@@ -719,8 +729,15 @@ internal sealed partial class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override unsafe void Sleep(long nanoseconds, bool safety)
+    public override unsafe void Sleep(long nanoseconds)
     {
+        if (_missed.Count > 0)
+        {
+            AskMissedAgain(); // the kernel took nothing more as they were asked
+            if (_missed.Count > 0)
+                nanoseconds = Math.Min(nanoseconds, 1_000_000);
+        }
+
         if (!_wakeArmed)
         {
             ArmWake(); // the kernel took nothing when it was armed last: no other thread could wake the ring, for good
@@ -730,10 +747,7 @@ internal sealed partial class UringEngine : RingEngine
 
         kernel_timespec timeout = new() { tv_sec = nanoseconds / 1_000_000_000, tv_nsec = nanoseconds % 1_000_000_000 };
         io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
-        int r = Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg));
-        if (r == -ETIME && _inFlight > 0 && safety)
-            WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
-        Submitted(r);
+        Submitted(Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg)));
     }
 
     public override unsafe bool HasCompletions =>

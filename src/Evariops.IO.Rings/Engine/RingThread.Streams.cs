@@ -109,6 +109,9 @@ internal sealed partial class RingThread
             _freeStreams[_freeStreamCount++] = i;
     }
 
+    /// <summary>Ring thread: another stream has this place from here on, and what the kernel says of its operations.</summary>
+    internal void ReplaceStream(int id, IRingStream stream) => _streams[id] = stream;
+
     /// <summary>Ring thread: the stream left. The kernel holds none of its operations any more: its id may be another's.</summary>
     internal void RemoveStream(int id)
     {
@@ -276,6 +279,7 @@ internal sealed partial class RingThread
     {
         if (!TryPush(item))
             return false;
+        Volatile.Write(ref _shared.LeftQuietly, 1); // after it is there: a ring that is about to sleep forgets this, then looks at what there is
         if (_stopping)
             Wake(); // it waits for this, perhaps. Pushed (a full fence) before this is read: if not, the stop's own wake comes after it
         return true;

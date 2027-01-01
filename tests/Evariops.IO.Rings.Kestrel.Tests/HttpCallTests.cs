@@ -559,7 +559,7 @@ public class HttpCallTests
             listener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0));
             listener.Listen();
             var at = (IPEndPoint)listener.LocalEndPoint!;
-            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint(at.Address.ToString(), at.Port), servesOnRing: true, default).WaitAsync(Guard);
+            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint(at.Address.ToString(), at.Port), servesOnRing: true, keepAlive: 0, default).WaitAsync(Guard);
             return new Made { Pool = pool, Ring = ring, Connection = connection, Stream = new RingStream(connection), Peer = await listener.AcceptAsync() };
         }
 
@@ -710,7 +710,7 @@ public class HttpCallTests
         await made.Pool.DisposeAsync().AsTask().WaitAsync(Guard);
         await Assert.ThrowsAsync<IOException>(() => read.WaitAsync(Guard));
         await Assert.ThrowsAsync<IOException>(() => made.Stream.WriteAsync(new byte[10]).AsTask().WaitAsync(Guard));
-        await Assert.ThrowsAsync<IOException>(() => RingDial.Connect(made.Ring, new DnsEndPoint("127.0.0.1", 1), servesOnRing: true, default).WaitAsync(Guard));
+        await Assert.ThrowsAsync<IOException>(() => RingDial.Connect(made.Ring, new DnsEndPoint("127.0.0.1", 1), servesOnRing: true, keepAlive: 0, default).WaitAsync(Guard));
         await made.Stream.DisposeAsync();
         made.Peer.Dispose();
     }
@@ -728,7 +728,7 @@ public class HttpCallTests
         {
             using var listener = new TcpListener(only, 0);
             listener.Start();
-            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint("localhost", ((IPEndPoint)listener.LocalEndpoint).Port), servesOnRing: true, default).WaitAsync(Guard);
+            RingConnection connection = await RingDial.Connect(ring, new DnsEndPoint("localhost", ((IPEndPoint)listener.LocalEndpoint).Port), servesOnRing: true, keepAlive: 0, default).WaitAsync(Guard);
             Assert.Equal(only, connection.RemoteAddress!.Address);
             using Socket peer = await listener.AcceptSocketAsync();
             await connection.DisposeAsync();
@@ -750,7 +750,7 @@ public class HttpCallTests
         var waiting = new List<Task<RingConnection>>();
         using var patience = new CancellationTokenSource();
         for (int i = 0; i < 4; i++)
-            waiting.Add(RingDial.Connect(ring, to, servesOnRing: true, patience.Token));
+            waiting.Add(RingDial.Connect(ring, to, servesOnRing: true, keepAlive: 0, patience.Token));
         await Task.Delay(100);
         Task<RingConnection>[] pending = [.. waiting.Where(w => !w.IsCompleted)];
         Assert.NotEmpty(pending);

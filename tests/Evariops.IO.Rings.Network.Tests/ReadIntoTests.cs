@@ -826,7 +826,7 @@ public sealed class ReadIntoTests : IAsyncLifetime
         long each = await measuring.WaitAsync(s_guard);
         Assert.True(each < 150, $"{each} bytes for each read"); // what the test host does meanwhile is counted too
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
-        Assert.True(giver.Join(s_guard));
+        Assert.True(await Task.Run(() => giver.Join(s_guard))); // not here: this goes on on the ring, which still has to close the socket
 
         async Task<long> Measure()
         {

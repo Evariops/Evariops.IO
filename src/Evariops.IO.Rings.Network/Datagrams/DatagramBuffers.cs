@@ -17,7 +17,6 @@ internal sealed unsafe class DatagramBuffers
     public const int NameLength = 32, ControlLength = 128, Head = 16 + NameLength + ControlLength;
 
     private const int Entries = 32, Size = Head + 65_536; // a power of 2; and no datagram is larger, nor are those that come together
-    private const int MostSpare = Entries;
 
     /// <summary>Those that are kept at the most: 16 MB. A receiver that is so late loses what follows, as the kernel would have it.</summary>
     public const int MostKept = 256;
@@ -32,8 +31,8 @@ internal sealed unsafe class DatagramBuffers
     private readonly UringEngine _uring;
     private readonly io_uring_buf* _entries;
     private readonly Block[] _blocks = new Block[Entries]; // that the kernel has, or what it wrote there is being read
-    private Block? _spare;  // the ring's thread
-    private int _spares, _kept;
+    private Block? _spare;  // the ring's thread: those that serve again
+    private int _spares, _kept, _mostKept; // the most at once, since the last look
     private Block? _back;   // any thread: those that were kept, and are read
     private ushort _tail;
 
@@ -87,7 +86,8 @@ internal sealed unsafe class DatagramBuffers
         if (_spare is not null)
             (_spare, other.Next, _spares) = (other.Next, null, _spares - 1);
         _blocks[buffer] = other;
-        _kept++;
+        if (++_kept > _mostKept)
+            _mostKept = _kept;
         return new Kept(this, block, length);
     }
 
@@ -98,12 +98,24 @@ internal sealed unsafe class DatagramBuffers
         for (Block? block = Interlocked.Exchange(ref _back, null); block is not null;)
         {
             Block? next = block.Next;
-            _kept--;
-            block.Next = null;
-            if (_spares < MostSpare)
-                (block.Next, _spare, _spares) = (_spare, block, _spares + 1);
+            (block.Next, _spare, _spares, _kept) = (_spare, block, _spares + 1, _kept - 1);
             block = next;
         }
+    }
+
+    /// <summary>Any thread: about, whether there is memory to let go of.</summary>
+    public bool HasSpare => Volatile.Read(ref _spare) is not null || Volatile.Read(ref _back) is not null;
+
+    /// <summary>
+    /// Ring thread, now and then: as many stay as were kept at once since the last look, and the others go to the collector. With a fixed number of them, a receiver that kept more made the rest anew each time, and each
+    /// 64 KB of that kind brings a full collection nearer: a hundred a second, for 40,000 datagrams.
+    /// </summary>
+    public void LetGo()
+    {
+        TakeBack();
+        for (; _spare is { } block && _spares + _kept > _mostKept; _spares--)
+            (_spare, block.Next) = (block.Next, null);
+        _mostKept = _kept;
     }
 
     /// <summary>What was kept, for whoever has it. The object is of this one time: who gives it back twice does not give back what somebody else has by then.</summary>

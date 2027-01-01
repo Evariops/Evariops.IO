@@ -43,15 +43,17 @@ switch (transport)
             s.IOQueueCount = Environment.ProcessorCount;
         });
         break;
-    case "rings" or "rings-pool" or "rings-nospin" or "rings-max":
+    case "rings" or "rings-pool" or "rings-nospin" or "rings-max" or "rings-unsent":
         builder.WebHost.UseRings(r =>
         {
             r.Pool = new RingPool(new RingPoolOptions { Rings = Environment.ProcessorCount, MaxPerformance = transport == "rings-max" });
             r.ResumeOnThreadPool = transport == "rings-pool";
+            if (transport == "rings-unsent")
+                r.MaxUnsentSize = 128 * 1024;
         });
         break;
     default:
-        Console.Error.WriteLine("sockets, inline, rings, rings-pool, rings-nospin, rings-max or ring-calls");
+        Console.Error.WriteLine("sockets, inline, rings, rings-pool, rings-nospin, rings-max, rings-unsent or ring-calls");
         return 1;
 }
 

@@ -176,9 +176,12 @@ public sealed class AsyncOnlyAnalyzer : DiagnosticAnalyzer
                 };
             case "System.Runtime.CompilerServices":
                 return name == "GetResult" && IsAwaiter(type) && invocation.Instance is { } awaiter && !Observed(awaiter, invocation, cancellationToken);
+            case "Evariops.IO.Rings":
+                return type.Name == "RingFile" && name is "Open" or "SetLength" or "TrySetValidLength"; // they wait for the system on the thread that calls
             case "System.IO":
                 return type.Name switch
                 {
+                    "File" when name.EndsWith("Async", StringComparison.Ordinal) => false,
                     "File" => name.StartsWith("ReadAll", StringComparison.Ordinal) || name.StartsWith("WriteAll", StringComparison.Ordinal)
                         || name.StartsWith("AppendAll", StringComparison.Ordinal) || name is "Copy" or "Move" or "Replace" or "Delete",
                     "RandomAccess" => name is "Read" or "Write",

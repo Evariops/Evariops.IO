@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Runtime.Versioning;
@@ -44,9 +45,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private readonly RingOutput _output;
     private readonly RingListener? _listener; // null: this process made the connection
     private readonly ConnectionHost _host;
-    private readonly CancellationTokenSource _closed = new();
-    private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: Kestrel, which waits for it, goes on from there
-    private TaskCompletionSource? _endedForOthers;        // the same for the application (IRingConnectionFeature.Ended), once asked for
+
+    // Made for who asks for them: one that waits for its next request needs neither (ClosedForOthers, EndOf)
+    private CancellationTokenSource? _closed;
+    private TaskCompletionSource? _endedForServer; // ended by Follows alone: Kestrel, which waits for it, goes on from there
+    private TaskCompletionSource? _endedForOthers; // the same for the application (IRingConnectionFeature.Ended)
+    private int _isClosed, _hasEnded;              // said before whoever asked is told
 
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive...
@@ -60,9 +64,13 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private bool _awaitsRoom;     // the kernel watches for room in the socket
     private bool _awaitsBytes;    // the kernel watches for bytes: what holds the receive is that
     private bool _noMore;         // nothing more is to be received
+    private bool _lingers;        // its socket is to be left to a Lingering, once the kernel has let go of the memory that it receives into...
+    private Lingering? _lingering; // ... and was, with its place on the ring: neither is this one's any more
     private bool _cut;
     private bool _shut;           // written by any thread, before SendingOver shuts the socket: what is received from then on, nobody reads
     private bool _wasReset;       // by its peer: written by the ring, a hint for the sender
+    private bool _isLost;         // its peer answers no more: written by whoever is told first, the other sees an end
+    private bool _isBounded;      // the kernel gives up a peer that takes nothing (BoundSending): what it says then is this side's doing
     private int _doubted;         // the look at the ring's sockets that this one waits for (RingThread.Look)
 
     // The last block received into, if it has room, held for the next receive: that hold belongs to whoever takes the block out of here,
@@ -83,7 +91,6 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         _host = host;
         _endsOnReset = host.EndsOnReset;
         _countsThreadTime = host.CountsThreadTime;
-        Closed = _closed.Token;
         _ring = ring;
         Descriptor = descriptor;
         ServesOnRing = servesOnRing;
@@ -98,7 +105,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>Its id on its ring (ring thread). Whoever needs it first takes the connection in: code of that ring may write to it before its start comes.</summary>
     public int Stream => _stream >= 0 ? _stream : _stream = _ring.AddStream(this);
 
-    /// <summary>Whether the server's code may run on the ring (<see cref="RingTransportOptions.ResumeOnThreadPool"/>).</summary>
+    /// <summary>Whether the server's code may run on the ring (<see cref="RingConnectionOptions.ResumeOnThreadPool"/>).</summary>
     public bool ServesOnRing { get; }
 
     private RingRequestContext? _requests;
@@ -183,7 +190,34 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         return failed == 0 && length == asked ? *(long*)(info + at) : null;
     }
 
-    public CancellationToken Closed { get; }
+    /// <summary>The sender: whether the kernel still has the connection, as far as it knows.</summary>
+    public unsafe bool IsThere
+    {
+        get
+        {
+            const byte TCP_CLOSE = 7;
+            byte state = TCP_CLOSE; // the first of a tcp_info
+            int length = 1;
+            return getsockopt(Descriptor, IPPROTO_TCP, TCP_INFO, (nint)(&state), (nint)(&length)) == 0 && state != TCP_CLOSE;
+        }
+    }
+
+    public CancellationToken Closed => Volatile.Read(ref _isClosed) == 0 ? ClosedForOthers() : new CancellationToken(canceled: true);
+
+    private CancellationToken ClosedForOthers()
+    {
+        CancellationTokenSource? closed = Volatile.Read(ref _closed);
+        if (closed is null)
+        {
+            RaceWindow.At(RaceWindow.EndAsked);
+            var made = new CancellationTokenSource();
+            closed = Interlocked.CompareExchange(ref _closed, made, null) ?? made; // a full fence, before it looks once more
+            if (Volatile.Read(ref _isClosed) != 0)
+                CancelClosed(); // TellClosed may have looked before this was there, and another may have taken it since
+        }
+
+        return closed.Token;
+    }
 
     private bool _endsOnReset;
 
@@ -239,22 +273,21 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         _output.Complete();
         if (Interlocked.Exchange(ref _receivesOn, Over) == Alone && TryHold())
         {
-            Shut(SHUT_RDWR); // it had ended its side, and reads no more: the end does not wait for that of the peer
+            StopReading(); // it had ended its side, and reads no more: the end does not wait for that of the peer
             DirectionOver();
         }
 
         BoundSending(_closeTimeout);
-        await _ended.Task.ConfigureAwait(false);
+        await EndedForServer.ConfigureAwait(false);
         _output.LetGo(); // of what a write that nobody awaited had lent
         _input.LetGo();
-        _closed.Dispose();
     }
 
     private readonly int _closeTimeout; // milliseconds; 0: none
 
     /// <summary>
     /// What is left waits for the peer, which may never take it. The kernel, which asks a peer without room again and again, is told when to give up: the send that waits then fails. One
-    /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call.
+    /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call. A peer that still sends is seen to as it does (<see cref="SeeThatItTakes"/>).
     /// </summary>
     /// <param name="most">How long it may take nothing, in milliseconds; 0: as long as it likes.</param>
     internal unsafe void BoundSending(int most)
@@ -262,8 +295,50 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         const int TCP_USER_TIMEOUT = 18;
         if (most == 0 || _output.IsFinished || !TryHold())
             return;
+        _longestStill = most * (Stopwatch.Frequency / 1000);
+        Volatile.Write(ref _isBounded, true);
         _ = setsockopt(Descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, (nint)(&most), sizeof(int));
         DirectionOver();
+    }
+
+    private long _longestStill;                            // in ticks
+    private long _taken = -1, _takenAt, _seenToAt;          // what the peer had acknowledged, since when, and the next look (the ring's thread)
+
+    /// <summary>
+    /// Ring thread: something came from a peer that is to take what is left. Each packet of its own puts the question of the kernel off by a fifth of a second, and one that sent more often than that was never asked: it kept its connection
+    /// for as long as it liked. But whoever does this wakes the ring: it is looked at then.
+    /// </summary>
+    private void SeeThatItTakes()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now < _seenToAt || _output.IsFinished || BytesAcknowledged is not { } taken)
+            return;
+        if (taken != _taken)
+            (_taken, _takenAt) = (taken, now);
+        else if (now - _takenAt >= _longestStill)
+            CutFor("The peer still sends, and takes nothing of what was left for it.");
+        _seenToAt = now + _longestStill / 8;
+    }
+
+    /// <summary>
+    /// The kernel asks a peer that says nothing for <paramref name="seconds"/> whether it is there, three times, and ends the connection of one that does not answer. What is on its way to a peer keeps it from asking: what it sends
+    /// again and again then is the question, and it gives up after fifteen of them. With ten seconds between two at most, and not two minutes, that is as long, and a network that comes back is found sooner. The connections that a
+    /// socket accepts are born with its settings.
+    /// </summary>
+    /// <param name="descriptor">A socket that listens, or is not connected yet.</param>
+    /// <param name="seconds">0: nothing is asked.</param>
+    internal static unsafe void AskWhetherItIsThere(int descriptor, int seconds)
+    {
+        const int SO_KEEPALIVE = 9, TCP_KEEPIDLE = 4, TCP_KEEPINTVL = 5, TCP_KEEPCNT = 6, TCP_RTO_MAX_MS = 44; // the last since Linux 6.15
+        if (seconds == 0)
+            return;
+        Set(SOL_SOCKET, SO_KEEPALIVE, 1);
+        Set(IPPROTO_TCP, TCP_KEEPIDLE, seconds);
+        Set(IPPROTO_TCP, TCP_KEEPINTVL, Math.Max(1, seconds / 3));
+        Set(IPPROTO_TCP, TCP_KEEPCNT, 3);
+        Set(IPPROTO_TCP, TCP_RTO_MAX_MS, Math.Clamp(seconds * 1000 / 6, 1_000, 120_000));
+
+        void Set(int level, int name, int value) => _ = setsockopt(descriptor, level, name, (nint)(&value), sizeof(int));
     }
 
     /// <summary>Whoever holds the descriptor: ends one side, or both. What is received from then on nobody reads, once both are.</summary>
@@ -303,6 +378,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         Move = 64,
         Arrive = 128,
         Read = 256,
+        Linger = 512,
         Now = 1 << 30, // the ring is to be woken for it
     }
 
@@ -311,13 +387,16 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The connection is itself the item for whatever is asked of it: posted by the first who asks, it does all that was asked when it runs.</summary>
     public override void Execute()
     {
-        var asked = (Asked)Interlocked.Exchange(ref _asked, 0);
         if (!_ring.IsCurrent)
         {
-            Ask(asked); // it lives on another ring since this was posted
+            // It lives on another ring since this was posted. What was asked stays asked until it is there: taken out first, it let whoever asked meanwhile post the connection by himself, to a ring that did not know it yet
+            RaceWindow.At(RaceWindow.ConnectionSentOn);
+            if (!_ring.TryPost(this))
+                EndWithoutRing();
             return;
         }
 
+        var asked = (Asked)Interlocked.Exchange(ref _asked, 0);
         if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
             Start();
         if ((asked & Asked.Start) != 0)
@@ -332,6 +411,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             _input.SeeToRead();
         if ((asked & Asked.Receive) != 0)
             Receive();
+        if ((asked & Asked.Linger) != 0)
+            Linger();
         if ((asked & Asked.Leave) != 0)
             Leave();
         else if ((asked & Asked.Move) != 0) // after all else, which may keep it here
@@ -357,13 +438,25 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         }
 
-        // The ring stopped, and told the connections it knew. This one may have been on its way to it, whoever asks
+        EndWithoutRing();
+    }
+
+    /// <summary>
+    /// Any thread: the ring has stopped, and told the connections it knew. This one may have been on its way to it: it ends here, and what was asked of the ring is answered in its place. Whoever asks from then on comes here too.
+    /// </summary>
+    private void EndWithoutRing()
+    {
         Interlocked.Exchange(ref _hasNoRing, 1); // before what was asked is looked at: who asks meanwhile sees it, or is seen
+        const Asked Begins = Asked.Start | Asked.Arrive, Sends = Asked.Room | Asked.Send;
         var asked = (Asked)Volatile.Read(ref _asked);
-        if ((asked & (Asked.Start | Asked.Arrive)) != 0 && Interlocked.Exchange(ref _isAbandoned, 1) == 0)
+        if ((asked & (Begins | Sends)) != 0)
+            Interlocked.CompareExchange(ref _reason, _host.Cut(PoolDisposed), null);
+        if ((asked & Begins) != 0 && Interlocked.Exchange(ref _isAbandoned, 1) == 0)
             Abandoned();
         if ((asked & Asked.Read) != 0)
             _input.RefuseRead(_host.Cut(PoolDisposed));
+        if ((asked & Sends) != 0 && ((Asked)Interlocked.And(ref _asked, (int)~Sends) & Sends) != 0)
+            _output.EndWithoutRing(); // the sender had left the rest to the ring: once
     }
 
     private int _hasNoRing, _isAbandoned;
@@ -371,7 +464,6 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it or the ring it left, whose alone it is still.</summary>
     private void Abandoned()
     {
-        _reason = _host.Cut(PoolDisposed);
         _cut = true;
         EndReceiving(null);
         _output.Cut();
@@ -415,7 +507,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         if (!_isCounted)
             return;
         Exception? reason = Volatile.Read(ref _reason);
-        int how = Volatile.Read(ref _wasReset) || (reason is not null && reason == _reset) ? 1 : reason is not null ? 2 : 0; // RingThread.ConnectionEnds
+        int how = Volatile.Read(ref _isLost) ? Volatile.Read(ref _isBounded) ? 2 : 3
+            : Volatile.Read(ref _wasReset) || (reason is not null && reason == _reset) ? 1 : reason is not null ? 2 : 0; // RingThread.ConnectionEnds
         _ring.ConnectionsEnded[Kind * RingThread.ConnectionEnds.Length + how]++;
     }
 
@@ -444,7 +537,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     }
 
     private bool MayMove => _moveTo is { } to && to != _ring && !to.StreamsStopped && !_ring.StreamsStopped && !_ring.IsBlocked // code of it may be waiting there
-        && !_input.IsReading && !_cut && !_noMore && !Volatile.Read(ref _shut) && !_sending && !_awaitsRoom && !_awaitsBytes && _receivesInto is null && !_receivesSoon && _output.IsLeftToOthers;
+        && !_input.IsReading && !_cut && !_noMore && !_lingers && !Volatile.Read(ref _shut) && !_sending && !_awaitsRoom && !_awaitsBytes && _receivesInto is null && !_receivesSoon && _output.IsLeftToOthers;
 
     private void Move()
     {
@@ -468,6 +561,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private void LeaveForAnother()
     {
         RingThread from = _ring, to = _moveTo!;
+        RaceWindow.At(RaceWindow.ConnectionLeaving);
         from.RemoveStream(_stream);
         _stream = -1;
         _doubted = -1;
@@ -479,7 +573,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         Volatile.Write(ref _moveTo, null);
         _ring = to;
         if (!asked && !to.TryPost(this)) // otherwise it is on its way already, to this ring, which sends it on
-            Abandoned();
+            EndWithoutRing();
     }
 
     /// <summary>Any thread: the reader has caught up.</summary>
@@ -640,7 +734,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         bool follows = true; // the reader does
         bool waits = _receivesForRead || _receivesOnce; // what is received next, for the reader to say where
         if (result > 0)
+        {
             Volatile.Write(ref _cameBefore, _ring.TookInAt);
+            if (Volatile.Read(ref _isBounded))
+                SeeThatItTakes();
+        }
+
         if (_receivesForRead)
         {
             _receivesForRead = _receiving = false;
@@ -702,6 +801,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         }
 
+        if (_lingers && result is > 0 or -ECANCELED or -ENOBUFS or -EINTR or -EAGAIN)
+        {
+            Linger();
+            return;
+        }
+
         if (_moving)
         {
             _moving = false;
@@ -752,9 +857,10 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
     private void ReceivingFailed(int errno)
     {
-        if (errno is ECONNRESET or EPIPE)
+        string? how = HowItLeft(errno);
+        if (how is not null)
         {
-            Volatile.Write(ref _wasReset, true);
+            Volatile.Write(ref _wasReset, true); // the kernel has ended the connection
             if (EndsOnReset)
             {
                 EndReceiving(null);
@@ -763,7 +869,20 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         }
 
         var failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-        EndReceiving(errno is ECONNRESET or EPIPE ? _host.Reset(failure) : failure);
+        EndReceiving(how is not null ? _host.Left(how, failure) : failure);
+    }
+
+    /// <summary>
+    /// The ring, or the sender: how the peer has left, or null: it has not, and something failed here. For one that answers no more, the kernel says the last that the network told it of the way there, if it told something.
+    /// </summary>
+    private string? HowItLeft(int errno)
+    {
+        if (errno is ECONNRESET or EPIPE)
+            return ConnectionHost.WasReset;
+        if (errno is not (ETIMEDOUT or EHOSTUNREACH or ENETUNREACH or EHOSTDOWN or ENONET or ECONNREFUSED))
+            return null;
+        Volatile.Write(ref _isLost, true);
+        return ConnectionHost.IsLost;
     }
 
     /// <summary>
@@ -799,16 +918,21 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
     private void TellClosed()
     {
+        Interlocked.Exchange(ref _isClosed, 1); // a full fence, before it looks who asked
+        CancelClosed();
+        ReceivingOver();
+    }
+
+    private void CancelClosed()
+    {
         try
         {
-            _closed.Cancel();
+            Volatile.Read(ref _closed)?.Cancel();
         }
         catch (AggregateException e)
         {
             _host.CallbackFailed(e); // the application's own affair: the connection still ends
         }
-
-        ReceivingOver();
     }
 
     private void ReceivingOver()
@@ -840,23 +964,20 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             _output.OnRoom(_cut ? -ECANCELED : -ENOMEM);
     }
 
-    /// <summary>The sender: the socket refused the bytes.</summary>
-    public void SendFailed(int errno)
+    /// <summary>The sender: the socket refused the bytes, or the file that they are in did not give them.</summary>
+    public void SendFailed(int errno, bool isOfFile)
     {
         Exception failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-        bool hasLeft = errno is ECONNRESET or EPIPE;
-        if (hasLeft)
-            _reset = failure = _host.Reset(failure);
+        string? how = isOfFile ? null : HowItLeft(errno);
+        if (how is not null)
+            _reset = failure = _host.Left(how, failure);
         Interlocked.CompareExchange(ref _reason, failure, null);
-        if (!hasLeft)
+        if (how is null)
             Ask(Asked.Cut); // a file became shorter, for one: the peer waits for what will not come, and may never say a word. The receive that waits for one would keep the socket open
     }
 
     /// <summary>
-    /// The sender's last act, on any thread: nothing more leaves. The peer reads to the end, and a receive that waits for it ends too.
-    /// The kernel resets the connection of a peer that still sends (a body that was refused), at once or as the socket is closed with
-    /// bytes in it. But a receive that is armed takes those after the shutdown, when a full socket has told the peer that there is no
-    /// room: the close found nothing to say, and the peer waited for room for up to a minute. Such a receive asks for the reset.
+    /// The sender's last act, on any thread: nothing more leaves. The peer reads to the end, and the connection is over for its server, whatever the peer still does (<see cref="StopReading"/>).
     /// </summary>
     public void SendingOver()
     {
@@ -867,10 +988,57 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         else
         {
             // One the server reads on: the other direction ends when the peer ends it, when the server is done, or when it is cut
-            Shut(Interlocked.CompareExchange(ref _receivesOn, Alone, Asks) == Asks ? SHUT_WR : SHUT_RDWR);
+            bool isRead = Interlocked.CompareExchange(ref _receivesOn, Alone, Asks) == Asks;
+            if (isRead || _listener is not null)
+                Shut(SHUT_WR);
+            if (!isRead)
+                StopReading();
         }
 
         DirectionOver();
+    }
+
+    // ---- What a peer still sends ------------------------------------------------------------------------------
+
+    /// <summary>Whoever holds the descriptor: nobody reads any more, and nothing more is sent. The end is not that of the peer.</summary>
+    private void StopReading()
+    {
+        if (_listener is null)
+            Shut(SHUT_RDWR); // this side asked, and has what it wanted of the answer
+        else if (_ring.IsCurrent)
+            Linger();
+        else
+            Ask(Asked.Linger);
+    }
+
+    /// <summary>Ring thread: the connection is over, and its socket stays for a peer that has not finished (<see cref="Lingering"/>).</summary>
+    private void Linger()
+    {
+        const int Usual = 60_000;
+        if (_noMore)
+            return; // it has: what it did not read yet, nothing can take from it
+        if (_receivesForRead || _receivesInto is not null)
+        {
+            _lingers = true; // the kernel lets go of that memory first (Received)
+            if (_receivesForRead)
+                StopReceiving();
+            return;
+        }
+
+        StreamOp? waitsBy = !_receiving ? null : _awaitsBytes ? StreamOp.Bytes : StreamOp.Receive;
+        _lingering = Lingering.TryTake(_ring, Descriptor, Stream, waitsBy, _closeTimeout > 0 ? _closeTimeout : Usual);
+        if (_lingering is null)
+        {
+            // The kernel resets the connection of a peer that still sends, at once or as the socket is closed with bytes in it. But a receive that is armed takes those after the shutdown, when a full socket has told the peer that
+            // there is no room: the close found nothing to say, and the peer waited for room for up to a minute. Such a receive asks for the reset (Received)
+            Shut(SHUT_RDWR);
+            if (!_receiving)
+                Receive();
+            return;
+        }
+
+        _receiving = _awaitsBytes = false;
+        EndReceiving(null);
     }
 
     // ---- Its addresses ------------------------------------------------------------------------------------
@@ -964,7 +1132,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     internal int Duplicate()
     {
         ObjectDisposedException.ThrowIf(!TryHold(), this);
-        int descriptor = dup(Descriptor);
+        int descriptor = Interop.Linux.Duplicate(Descriptor);
         int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
         DirectionOver();
         return descriptor >= 0 ? descriptor : throw new IOException(ErrorMessage(errno), StatusFromErrno(errno));
@@ -976,7 +1144,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         if (Interlocked.Decrement(ref _directions) != 0)
             return;
         Interlocked.Exchange(ref _closesToo, s_isClosed)?.Dispose();
-        _ = close(Descriptor);
+        if (_lingering is null)
+            _ = close(Descriptor);
         _listener?.Left(_ring);
         if (_ring.IsCurrent)
             Leave();
@@ -992,32 +1161,40 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// </summary>
     private void SetEnded()
     {
-        _ended.TrySetResult();
-        Volatile.Read(ref _endedForOthers)?.TrySetResult(); // read after the end: one made meanwhile sees it (EndedForOthers)
+        Interlocked.Exchange(ref _hasEnded, 1); // a full fence, before it looks who waits
+        Volatile.Read(ref _endedForServer)?.TrySetResult();
+        Volatile.Read(ref _endedForOthers)?.TrySetResult();
     }
 
     /// <summary>The end as the server waits for it (<see cref="DisposeAsync"/>): who waits for it goes on where the connection ended.</summary>
-    internal Task EndedForServer => _ended.Task;
+    internal Task EndedForServer => EndOf(ref _endedForServer, TaskCreationOptions.None);
 
     /// <summary>
     /// The end as others wait for it: they go on on the thread pool. Once it ended, nothing waits that would go on on the ring: no task need be made.
     /// </summary>
-    internal Task Ended => Volatile.Read(ref _endedForOthers)?.Task ?? (_ended.Task.IsCompleted ? Task.CompletedTask : EndedForOthers());
+    internal Task Ended => EndOf(ref _endedForOthers, TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Any thread: what <c>IRingConnectionFeature.Ended</c> gives while the connection lives, made the first time it is asked for.</summary>
-    private Task EndedForOthers()
+    /// <summary>Any thread: made the first time it is asked for, while the connection lives.</summary>
+    private Task EndOf(ref TaskCompletionSource? place, TaskCreationOptions goesOn)
     {
-        var made = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Interlocked.CompareExchange(ref _endedForOthers, made, null) is { } first)
-            return first.Task;
-        if (_ended.Task.IsCompleted) // SetEnded may have looked before this was there
-            made.TrySetResult();
-        return made.Task;
+        if (Volatile.Read(ref _hasEnded) != 0)
+            return Task.CompletedTask;
+        if (Volatile.Read(ref place) is { } seen)
+            return seen.Task;
+        RaceWindow.At(RaceWindow.EndAsked);
+        var made = new TaskCompletionSource(goesOn);
+        TaskCompletionSource its = Interlocked.CompareExchange(ref place, made, null) ?? made;
+        if (Volatile.Read(ref _hasEnded) != 0)
+            its.TrySetResult(); // SetEnded may have looked before this was there, and another may wait for it since
+        return its.Task;
     }
 
     private void Leave()
     {
         CountEnd();
-        _ring.RemoveStream(_stream);
+        if (_lingering is { } rest)
+            rest.LetGo(); // it closes the socket, and leaves the ring
+        else
+            _ring.RemoveStream(_stream);
     }
 }

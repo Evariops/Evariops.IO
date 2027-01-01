@@ -168,6 +168,7 @@ Three things that this transport does not decide, and that pay with it:
 | `NoDelay` | `true` | `TCP_NODELAY`. |
 | `MaxUnsentSize` | none | What the kernel holds of a connection without having sent it: past it, it takes no more (`TCP_NOTSENT_LOWAT`). |
 | `CloseTimeout` | 60 s | A connection that Kestrel is done with is cut once its client took nothing of what is left for that long. A slow one is not. |
+| `KeepAlive` | 60 s | A client that says nothing for that long is asked three times whether it is there: one whose machine or network is gone is found two minutes after it was heard last. Null: never. |
 
 `MaxReadBufferSize` to `NoDelay` are those of Kestrel's sockets, with the same defaults. `IRingConnectionFeature`, among the features of a
 connection on the rings, counts its bytes and tells when it ended.

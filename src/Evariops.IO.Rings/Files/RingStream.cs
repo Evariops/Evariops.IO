@@ -35,6 +35,8 @@ public sealed class RingStream : Stream
     private long _position;
     private BlockEnumerator? _blocks;
     private BlockEnumerator? _stale;
+    private Task<bool>? _moving, _staleMoving; // the wait for the next block, when a read gave it up: the window goes on, and the next read has the block
+    private Task? _ending;                 // the end of a stale window, the same
     private ReadOnlyMemory<byte> _block;   // current block (borrowed from the ring until the next block)
     private long _blockOffset;
     private ReadOnlyMemory<byte> _rest;    // unread part of _block
@@ -172,12 +174,8 @@ public sealed class RingStream : Stream
         {
             if (_blocks is null)
             {
-                if (_stale is { } stale)
-                {
-                    _stale = null;
-                    await stale.DisposeAsync();
-                }
-
+                if (_stale is not null || _ending is not null)
+                    await EndStaleAsync(cancellationToken);
                 long length = _file.Length; // one system call: the scan is given its range rather than asking again
                 if (_position >= length)
                     return false;
@@ -189,9 +187,9 @@ public sealed class RingStream : Stream
             bool more;
             try
             {
-                more = await _blocks.MoveNextAsync();
+                more = await MoveNextAsync(_blocks, cancellationToken);
             }
-            catch
+            catch when (_moving is null) // otherwise nothing failed: this read waits no more, and the next one goes on from here
             {
                 Retire(); // the next read starts again from the position: gone on with, it skipped the chunk that failed, or said the stream had ended
                 throw;
@@ -220,13 +218,80 @@ public sealed class RingStream : Stream
         }
     }
 
+    /// <summary>The next block, or the end. The token ends the wait and nothing else: a device that does not answer kept whoever had given up.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> MoveNextAsync(BlockEnumerator blocks, CancellationToken cancellationToken)
+    {
+        Task<bool>? moving = _moving;
+        if (moving is null)
+        {
+            ValueTask<bool> next = blocks.MoveNextAsync();
+            if (!cancellationToken.CanBeCanceled || next.IsCompleted)
+                return await next;
+            _moving = moving = next.AsTask();
+        }
+
+        await WaitAsync(moving, cancellationToken);
+        _moving = null;
+        return await moving;
+    }
+
+    private async ValueTask EndStaleAsync(CancellationToken cancellationToken)
+    {
+        if (_ending is null)
+        {
+            ValueTask ending = EndAsync(_stale!, _staleMoving);
+            (_stale, _staleMoving) = (null, null);
+            if (!cancellationToken.CanBeCanceled || ending.IsCompleted)
+            {
+                await ending;
+                return;
+            }
+
+            _ending = ending.AsTask();
+        }
+
+        Task end = _ending;
+        await WaitAsync(end, cancellationToken);
+        _ending = null;
+        await end;
+    }
+
+    /// <summary>Waits until <paramref name="task"/> is over, however it is, or throws for the token.</summary>
+    private static async ValueTask WaitAsync(Task task, CancellationToken cancellationToken)
+    {
+        if (task.IsCompleted)
+            return;
+        try
+        {
+            await task.WaitAsync(cancellationToken);
+        }
+        catch (Exception) when (task.IsCompleted)
+        {
+            // what it came to is for whoever awaits it
+        }
+        catch (OperationCanceledException)
+        {
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding); // what follows does not run inside the call that cancels, in the locks of whoever does
+            throw;
+        }
+    }
+
+    /// <summary>Ends a window, once nobody waits for its next block.</summary>
+    private static async ValueTask EndAsync(BlockEnumerator blocks, Task? moving)
+    {
+        if (moving is not null)
+            await moving.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await blocks.DisposeAsync();
+    }
+
     /// <summary>Abandons the read-ahead window; it is disposed at the next read (or with the stream).</summary>
     private void Retire()
     {
         if (_blocks is not null)
         {
-            _stale = _blocks; // at most one: a new window is only opened after the stale one is disposed
-            _blocks = null;
+            (_stale, _staleMoving) = (_blocks, _moving); // at most one: a new window is only opened after the stale one is disposed
+            (_blocks, _moving) = (null, null);
         }
 
         _block = default;
@@ -305,22 +370,29 @@ public sealed class RingStream : Stream
         if (_disposed)
             return;
         _disposed = true;
+        GC.SuppressFinalize(this);
         try
         {
             if (_writer is not null)
                 await _writer.DisposeAsync();
             Retire();
-            if (_stale is { } stale)
-            {
-                _stale = null;
-                await stale.DisposeAsync();
-            }
+            if (_stale is not null || _ending is not null)
+                await EndStaleAsync(CancellationToken.None);
         }
         finally
         {
             if (_ownsFile)
                 _file.Dispose();
         }
+    }
+
+    /// <summary>A stream that was forgotten: what was read ahead for it goes back. The rings keep what they read, for whoever is to take it, and it kept that window and its file for as long as the pool.</summary>
+    ~RingStream()
+    {
+        if (_blocks is not null)
+            _ = EndAsync(_blocks, _moving); // its ring sees to it, or has stopped
+        if (_stale is not null)
+            _ = EndAsync(_stale, _staleMoving);
     }
 
     /// <summary>

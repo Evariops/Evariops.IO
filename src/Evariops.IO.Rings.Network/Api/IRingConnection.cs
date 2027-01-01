@@ -8,8 +8,8 @@ namespace Evariops.IO.Rings.Network;
 /// is another. Its code is resumed on the ring when it can be: it does not block there. A peer that resets it is read as one that closes it.
 /// </summary>
 /// <remarks>
-/// Disposing it sends what was written, then ends both sides. That lasts as long as the peer goes on taking what is left; one that takes nothing any more is cut after
-/// <see cref="RingTransportOptions.CloseTimeout"/>, and <see cref="Abort"/> ends it at once.
+/// Disposing it sends what was written, then ends both sides: what the peer still sends is dropped, and costs it nothing of what was written. That lasts as long as the peer goes on taking what is left; one that takes nothing any more is cut after
+/// <see cref="RingConnectionOptions.CloseTimeout"/>, and <see cref="Abort"/> ends it at once.
 /// </remarks>
 public interface IRingConnection : IDuplexPipe, IAsyncDisposable
 {
@@ -82,9 +82,8 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Ends this side, and this side only: what was written is sent, then the peer is told that nothing more comes. What it still sends is to be
-    /// read, up to its end, before the connection is disposed, or the connection is to be cut (<see cref="Abort"/>). A socket that is closed on bytes that nobody read resets the
-    /// connection, and its peer may lose what it has not read yet.
+    /// Ends this side, and this side only: what was written is sent, then the peer is told that nothing more comes. What it still sends can be
+    /// read, up to its end. A server that does not want it disposes of the connection, without this: its peer gets all that was written all the same.
     /// </summary>
     void EndSending();
 

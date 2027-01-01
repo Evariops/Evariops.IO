@@ -89,7 +89,8 @@ What .NET's own `File.OpenHandle` does, for the same reasons and on every system
 - **The end of the file is 0 bytes**, as with every read API of .NET: a read that crosses the end is short, one that
   starts at or past it returns 0 (an empty lease, which holds no buffer; a block of length 0 in `ReadManyAsync`). A
   loop that reads until 0 ends. On an unbuffered file keep the offsets aligned: advance by the length asked for, and
-  stop at the first short or empty read.
+  stop at the first short or empty read. A read is short there and nowhere else: when the system gives a part of what
+  was asked for (2 GiB or more, a page that the disk cannot read), the rest is read too, or the read fails.
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
 - **An `IoBlock` is valid until the next iteration**, and throws after it. Copy what must outlive it.
@@ -316,6 +317,9 @@ are not concerned. The library does not move or interrupt the code, but it says 
   `RingCodeHeld` of the event source `Evariops-IO-Rings` (`dotnet-trace`, `dotnet-monitor`, an `EventListener`):
   while it lasts, by the other rings, or when it ends;
 - `pool.Run` places new code on a code ring that is not held, nor blocked by a request, at that moment;
+- a synchronous call that changes a file (`File.Delete`, `File.WriteAllText`, `RingFile.Open` to create one, `SetLength`) is worse
+  than slow there: a file system that is frozen for a snapshot holds it until the thaw, and on Linux 6.18 the freeze waits for
+  the writes of that ring, which can no longer see to them. Neither ends. What the library does of itself goes through the ring;
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
 A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a
@@ -323,7 +327,9 @@ A timer that ring code arms and nearly always drops (start one more read when th
 its time unless `Cancel` (or `Dispose`) came first, from any thread. Ordinary code gets null, wherever it was resumed: arm a
 timer of .NET there. It costs the alarm and its place in the ring's heap: no task, no cancellation source, no lock, nothing
 for the thread pool, no timer thread to wake. A `Task.Delay` cancelled from a ring costs all of these, its cancellation
-thrown on the thread pool. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
+thrown on the thread pool. One whose time moves on with each message, as the end of a silence does, is kept: `TrySetAgain(after)`, on its
+ring, sets it anew, whether it waits, ran or was cancelled there, and allocates nothing. No more than 64 alarms run before the ring looks at the
+rest of its work, however many are due together. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
 then wakes for nothing); one of a ring that stops never runs.
 
 What code on rings keeps to use again (buffers, parsers, counts) need not be shared between them: a `RingLocal<T>`, made once in a
@@ -419,7 +425,7 @@ The package includes an analyzer that reports these at compile time:
 |---|---|---|
 | `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an operation of Evariops.IO.Rings or Evariops.IO.Rings.Network (the pipes of a connection too), directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
 | `EVA1002` | Error | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
-| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
+| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call, `RingFile.Open`, `SetLength` and `TrySetValidLength` included. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
 
 `EVA1001` and `EVA1002` follow Evariops.IO.Rings's own operations, not your methods that wrap them; `EVA1003` looks at
 the code given to `pool.Run`, not at the methods it calls. To change a severity, set for instance
@@ -500,14 +506,14 @@ nothing for them.
 | `evariops.io.rings.routing.contended` | Linux: 1 while the ring threads wait long and often for a processor (other processes, the application's own threads, a CPU quota), and every ring is active; 0 otherwise. A 1 on a quiet machine is worth reporting. |
 | `evariops.io.rings.routing.flows_moved` | Linux: flows of ordinary code that a saturated ring sent to an idle one (deep flows, such as a `Task.WhenAll` over many reads, gather on a few rings otherwise). |
 | `evariops.io.rings.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `Evariops.IO continuations` in a dump mean it lasted 100 ms or more. |
-| `evariops.io.rings.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
+| `evariops.io.rings.wait_timeouts` | Sleeps of a ring that lasted their whole second, and after which there was something to do: a wake-up was lost. Should stay at 0, but for one in twenty thousand (what comes just then counts too). |
 | `evariops.io.rings.submissions`, `evariops.io.rings.operations.submitted` | System calls that handed operations to the kernel, and the operations they handed over: their ratio is the operations per submission. Direct calls are not among them. On worker threads (io_uring unavailable), one per operation. |
 | `evariops.io.rings.kernel_calls`, `evariops.io.rings.wakeups`, `evariops.io.rings.sleeps` | System calls the rings made to submit or to wait; wake-ups other threads sent to a sleeping ring (a system call each); times a ring went to sleep. |
 | `evariops.io.rings.posted` | Work items the rings took from their inboxes: work handed to a ring by another thread (or posted by a ring to itself). Each one moves its state between processors: per request, the hand-offs a request makes. |
 | `evariops.io.rings.direct_calls`, `evariops.io.rings.direct_calls.time` | Single operations run as a synchronous system call instead of through the I/O ring, and their time in ms, made by a ring's thread for a flow alone on it, tagged `evariops.io.rings.direct_call.kind` (`read`, `write`, `write_through`, `flush`). The ring's thread waited for the device meanwhile: a write through made so lasts as long as the drive makes it. |
 | `evariops.io.rings.connections` | TCP connections that live on the rings now, tagged `evariops.io.rings.connection.kind`: `accepted` by a server, or `made` by `RingHttpHandler`. |
-| `evariops.io.rings.connections.ended` | Those that ended, by kind and tagged `evariops.io.rings.connection.end`: `closed` in order, `reset` by the peer, or `cut` from this side (aborted, given up, a client that takes nothing any more). |
-| `evariops.io.rings.accept_failures` | Times that accepting failed, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections. |
+| `evariops.io.rings.connections.ended` | Those that ended, by kind and tagged `evariops.io.rings.connection.end`: `closed` in order, `reset` by the peer, `cut` from this side (aborted, given up, a client that takes nothing any more), or `lost`: the peer's machine, or its network, answers no more. |
+| `evariops.io.rings.accept_failures` | Times that no connection was accepted, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections. The last descriptors that the process may have, a sixteenth of them and 1,024 at most, are not for connections. |
 | `evariops.io.rings.datagrams.received` | UDP datagrams given to their receiver. |
 | `evariops.io.rings.datagrams.lost` | UDP datagrams lost on this machine, tagged `evariops.io.rings.direction`: `receive`, that the kernel dropped because the receiver did not follow (looked at once a second), or `send`, that it refused. |
 | `evariops.io.rings.memory.allocated` | Native memory of the pool, in bytes: its rings' buffers (the leases' slab: `Buffers` × `BufferSize` per ring), its scans' windows, its writers' buffers. |
@@ -562,8 +568,8 @@ An operation that never completes, or a flow that stops, has few causes. In orde
    keep your continuations meanwhile and run them on threads of their own (`Evariops.IO continuations` in a dump).
 4. **`operations.waiting` growing with nothing held.** The pool is saturated: set `QueueLimit`, and shed on
    `pool.Waiting`.
-5. **`wait_timeouts` growing.** An operation slower than a second, or a lost wake-up (Linux 7.2 and 7.3 before their
-   fixes).
+5. **`wait_timeouts` growing.** Wake-ups are lost (Linux 7.2 and 7.3 before their fixes), and what came waits for up to
+   a second.
 
 With no listener at all, a dump shows the same: a thread named `Evariops.IO ring N` in your code is a held ring.
 

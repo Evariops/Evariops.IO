@@ -106,9 +106,13 @@ jobs:
           KERNEL: ${{ matrix.kernel }}
 
   load:
-    name: Load
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    name: Load, ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-26.04-arm] # a processor that orders what it writes less than the other does
     steps:
       - *checkout
       - *dotnet

@@ -109,6 +109,60 @@ public sealed class BlockStockTests
         }
     }
 
+    // Each was a new one: 454 full collections for 5,000 answers of 300 KB
+    [RingsTheory]
+    [InlineData(Block.Large + 1, 2 * Block.Large)]
+    [InlineData(2 * Block.Large, 2 * Block.Large)]
+    [InlineData(2 * Block.Large + 1, 4 * Block.Large)]
+    [InlineData(300_000, 512 * 1024)]
+    [InlineData(1 << 20, 1 << 20)]
+    public void The_memory_of_a_whole_answer_is_used_again(int asked, int capacity)
+    {
+        var seen = new HashSet<nint>();
+        for (int i = 0; i < 100; i++)
+        {
+            Block block = Block.Rent(asked);
+            Assert.Equal(capacity, block.Capacity);
+            Assert.Equal(capacity, block.Left);
+            seen.Add(block.Address);
+            block.Written = asked;
+            block.Return();
+        }
+
+        Assert.Single(seen);
+    }
+
+    /// <summary>As much as a few answers at once need, and none of it for long.</summary>
+    [RingsFact]
+    public void What_is_kept_of_such_memory_is_bounded_and_goes_once_nobody_comes()
+    {
+        WeakReference[] blocks = Used(60, 1 << 20);
+        GC.Collect();
+        Assert.InRange(blocks.Count(static b => b.IsAlive), 1, 16);
+        Assert.DoesNotContain(Used(3, (1 << 20) + 1), static b => Collected(b));
+        for (int i = 0; i < 100 && blocks.Any(static b => b.IsAlive); i++, Thread.Sleep(10))
+        {
+            BlockStock.Trim(calm: -1000);
+            GC.Collect();
+        }
+
+        Assert.DoesNotContain(blocks, static b => b.IsAlive);
+
+        static bool Collected(WeakReference block)
+        {
+            GC.Collect();
+            return block.IsAlive;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference[] Used(int count, int size)
+        {
+            Block[] rented = [.. Enumerable.Range(0, count).Select(_ => Block.Rent(size))];
+            Array.ForEach(rented, static b => b.Return());
+            return [.. rented.Select(static b => new WeakReference(b))];
+        }
+    }
+
     // Each piece of a file that was sent, and each piece of memory of the application, had an object made for it
     [RingsFact]
     public void Pieces_sent_one_after_the_other_use_the_same_blocks()

@@ -29,7 +29,7 @@ public sealed class AcceptorTests
     /// A listener whose first clients are in the socket's queue before any ring accepts: the first one finds them all at once and accepts them
     /// without a sleep, however slow the machine is. Clients that rush in while it accepts may be slower than it, and it then sleeps.
     /// </summary>
-    private static async Task<(RingPool Pool, KestrelListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null, int? onThreads = null, ILogger? sharesNothing = null)
+    private static async Task<(RingPool Pool, KestrelListener Listener, IPEndPoint At, Socket[] Clients)> ListenToARush(int rings, int clients, IPAddress? address = null, int? onThreads = null, ILogger? log = null, int? descriptors = null)
     {
         var pool = new RingPool(new RingPoolOptions { Rings = rings });
         if (onThreads is { } refused)
@@ -37,20 +37,21 @@ public sealed class AcceptorTests
         Assert.True(pool.TryCarryStreams());
         var options = new RingTransportOptions { Pool = pool };
         Assert.True(clients <= options.Backlog);
-        Socket socket = sharesNothing is null ? RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false) : BindAlone(options);
+        Socket socket = RingListener.Bind(new IPEndPoint(address ?? IPAddress.Loopback, 0), options, joins: false);
         var at = new IPEndPoint(IPAddress.Loopback, ((IPEndPoint)socket.LocalEndPoint!).Port);
         Socket[] waiting = await Connect(at, clients);
-        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, sharesNothing ?? NullLogger.Instance);
-        return (pool, new KestrelListener(new RingListener(new RingLoads(pool), socket, options, host), host), at, waiting);
-    }
+        if (descriptors is { } left)
+        {
+            int next = Interop.Linux.Duplicate((int)socket.Handle); // the lowest number that is free
+            Interop.Linux.close(next);
+            int most = next + left;
+            while (most - Math.Clamp(most / 16, 32, 1024) < next + left)
+                most++;
+            RingListener.MostDescriptors = most;
+        }
 
-    /// <summary>An address that is not shared: whoever would join finds it in use.</summary>
-    private static Socket BindAlone(RingTransportOptions options)
-    {
-        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
-        socket.Listen(options.Backlog);
-        return socket;
+        var host = new KestrelListenerHost(System.Buffers.MemoryPool<byte>.Shared, log ?? NullLogger.Instance);
+        return (pool, new KestrelListener(new RingListener(new RingLoads(pool), socket, options, host), host), at, waiting);
     }
 
     /// <summary>Makes a code ring when there is no locked memory left for its io_uring: it runs on worker threads, and carries no socket.</summary>
@@ -116,13 +117,61 @@ public sealed class AcceptorTests
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
     }
 
+    // The ring that was to join had stopped by the time it was asked to: the exception went up through the thread of the one that asked, and ended the process
+    [RingsFact]
+    public async Task A_ring_that_stops_as_it_joins_leaves_the_others_to_accept()
+    {
+        const int Clients = 400;
+        (RingPool pool, KestrelListener listener, IPEndPoint at, Socket[] clients) = await ListenToARush(rings: 16, Clients);
+        var accepted = new List<ConnectionContext>();
+        int joins = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.AcceptorJoining)
+                return;
+            joins++;
+            int first = listener.Rings.FirstRing.Index - pool.RingCount;
+            RingThread joining = pool.CodeRing((first + 4) % pool.CodeRingCount); // the same one each time, for it never has its place
+            joining.Stop();
+            SpinWait.SpinUntil(() => joining.Exited.IsCompleted, Served.Guard);
+        };
+        Task accepting = AcceptAll(listener, accepted);
+        try
+        {
+            await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        Assert.True(joins > 1);
+        Assert.Equal(1, listener.Rings.AcceptorCount);
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard); // it is counted no more
+        await accepting.WaitAsync(Served.Guard);
+        using (var again = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            again.Bind(at); // its socket is closed: the address is free
+        foreach (Socket client in clients)
+            client.Dispose();
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
     // Nothing told that a server under a rush accepted with one ring where it should have had four
     [RingsFact]
     public async Task A_ring_that_cannot_join_is_said_once_and_the_others_go_on()
     {
         const int Clients = 400; // six times 64: as many attempts
         var log = new Served.Said();
-        (RingPool pool, KestrelListener listener, IPEndPoint at, Socket[] clients) = await ListenToARush(rings: 16, Clients, sharesNothing: log);
+        RaceWindow.Hook = static site =>
+        {
+            if (site == RaceWindow.AcceptorBinding)
+                throw new SocketException((int)SocketError.TooManyOpenSockets);
+        };
+        using var over = new Unhooked();
+        (RingPool pool, KestrelListener listener, IPEndPoint at, Socket[] clients) = await ListenToARush(rings: 16, Clients, log: log);
         var accepted = new List<ConnectionContext>();
         Task accepting = AcceptAll(listener, accepted);
         await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
@@ -247,6 +296,106 @@ public sealed class AcceptorTests
         Array.ForEach(clients, static c => c.Dispose());
         await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
+    private sealed class Holds(int milliseconds, TaskCompletionSource over) : RingWorkItem
+    {
+        public override void Execute() => RingThread.Current!.RunSoon((Action<object?>)(static s => ((Holds)s!).Hold()), this, null, request: false); // as code of a connection
+
+        private void Hold()
+        {
+            Thread.Sleep(milliseconds);
+            over.SetResult();
+        }
+    }
+
+    private sealed class Wakes : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
+
+    private sealed class Unhooked : IDisposable
+    {
+        public void Dispose()
+        {
+            RaceWindow.Hook = null;
+            RingListener.MostDescriptors = 0;
+        }
+    }
+
+    // A thousand clients that stayed were the end of a server that could have 1,024 files: .NET opens one for each thread that it makes, and ends the process when it cannot
+    [RingsTheory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task The_last_descriptors_are_not_for_connections(int rings)
+    {
+        const int Clients = 200, Free = 50;
+        using var over = new Unhooked();
+        var log = new Served.Said();
+        (RingPool pool, KestrelListener listener, _, Socket[] clients) = await ListenToARush(rings, Clients, log: log, descriptors: Free);
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        long failures = 0;
+        await Wire.Until(() => (failures = pool.CodeRings.Sum(static r => r.AcceptFailures)) > 0, "It never said that few descriptors are left");
+        int most = accepted.Count;
+        Assert.InRange(most, Free / 3, Free + 1); // the rings that are made meanwhile have some too
+        await Task.Delay(250);
+        Assert.InRange(accepted.Count, most, Free + 1);
+        Assert.Contains("could not be accepted", log.ToString(), StringComparison.Ordinal);
+        if (rings > 1) // nor while code holds the ring that accepts, in whose place another does
+        {
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.Rings.FirstRing.Post(new Holds(700, held));
+            for (RingThread another = pool.CodeRings.First(r => r != listener.Rings.FirstRing); !held.Task.IsCompleted; await Task.Delay(2))
+                another.Post(new Wakes()); // whichever is awake sees to the others
+            Assert.InRange(accepted.Count, most, Free + 1);
+        }
+
+        for (int gone = 0; gone < Clients; gone++) // those that waited come as others leave
+        {
+            await Wire.Until(() => accepted.Count > gone, $"{gone} have left, and no other came");
+            clients[gone].Dispose();
+            await accepted[gone].DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        }
+
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+        await accepting.WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
+    /// <summary>Another program of the same user, which would share the address: before, it had half of the connections, and neither of the two was told.</summary>
+    [RingsFact]
+    public async Task An_address_is_its_server_s_alone_until_one_of_its_rings_joins()
+    {
+        const int Clients = 300;
+        (RingPool pool, KestrelListener listener, IPEndPoint at) = await Listen(rings: 8);
+        Assert.Equal(SocketError.AddressAlreadyInUse, Assert.Throws<SocketException>(() => Sharing(at)).SocketErrorCode);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+
+        Socket[] clients;
+        (pool, listener, at, clients) = await ListenToARush(rings: 8, Clients);
+        var accepted = new List<ConnectionContext>();
+        Task accepting = AcceptAll(listener, accepted);
+        await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
+        Assert.Equal(2, listener.Rings.AcceptorCount); // one joined, though the first had bound the address alone
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+        await accepting.WaitAsync(Served.Guard);
+        Array.ForEach(clients, static c => c.Dispose());
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+
+        static void Sharing(IPEndPoint at)
+        {
+            using var other = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            other.SetRawSocketOption(1 /* SOL_SOCKET */, 15 /* SO_REUSEPORT */, [1, 0, 0, 0]);
+            other.Bind(at);
+        }
     }
 
     // Rings that share an address must not let another server take it without a word

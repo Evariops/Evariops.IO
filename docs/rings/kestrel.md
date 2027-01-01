@@ -16,11 +16,15 @@ accepts for as long as the address is bound (a multishot accept).
 One ring that accepts for all the others ends up with more to do than they have: at 180,000 connections a second it worked 82 % of the time, and the
 fifteen others 57 %. So a ring that accepts 64 connections in a row without sleeping has another one listen on the address beside it (`SO_REUSEPORT`), one for
 four rings at most: a server that its clients do not rush keeps one, and the kernel deals the connections out between those there are. The first
-binds the address as if it were alone, so that one in use is refused as ever. When another cannot join (no descriptor or no thread left), those there
+has the address for itself, so that one in use is refused as ever, and no other program can share it, until a second ring joins. When another cannot join (no descriptor or no thread left), those there
 are go on, and the server's log says why, once for each address.
 
 The rings accept no more than the server takes: once as many connections wait for it as the backlog says, they stop, and the kernel keeps the next ones, then refuses. Nothing is received
 from a connection before it is taken. Without this, 200 clients of a server that took none of them cost it 191 MB, with a backlog of 16.
+
+Nor do connections take the last descriptors that the process may have (`RLIMIT_NOFILE`): a sixteenth of them, from 32 to 1,024, are left to the rest of it, and the kernel keeps the connections that come then until others have left. .NET opens a
+file for each thread that it makes, and ends the process when it cannot. With 1,024 descriptors, 1,300 clients that stay were the end of every server tried, on these rings as on .NET's sockets; now they wait. The log says so, and
+`evariops.io.rings.accept_failures` counts it. Nothing is counted for that: the number of a descriptor is the lowest that is free.
 
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the
@@ -207,6 +211,10 @@ from there. Who sends depends on who flushes:
 | another thread, that writes to one connection after the other (a message to everyone in a room), from the 17th on | their rings, woken for that | Sent from there, each would delay all those behind it, on one processor, while the rings sleep. 27 % more messages with 50 connections, 84 with 100, ×3.7 with 1,000. |
 | other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
+A connection sends no more than 512 KiB in one turn of its ring, and the rest once the others had theirs; what ends within 1 MiB leaves whole. A client that takes as fast as it is given never fills its socket, and one call then sent the whole of a large
+answer. Beside sixteen clients that take answers of 16 MiB, on two rings, short answers, 10,000 a second, waited for 8 ms (the median) and 176 ms (p99), and for 1 and 3 ms with this; the large ones come as fast. `MaxUnsentSize` does not do that: it made
+those short answers wait longer.
+
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When
 the socket is full the ring waits for room, and the writer's `FlushAsync` waits past `MaxWriteBufferSize`.
@@ -312,7 +320,8 @@ connections the same way, then stops its rings.
 
 A connection that Kestrel is done with sends what is left, and that depends on its client: one that reads no more held it for ever. It is cut once the client's kernel has
 acknowledged nothing new for `CloseTimeout`, 60 s by default (what nginx allows with `send_timeout`). A slow client is not cut, since what it reads is acknowledged. The kernel counts that time
-(`TCP_USER_TIMEOUT`), set as the connection ends if something is left: no timer of ours.
+(`TCP_USER_TIMEOUT`), set as the connection ends if something is left: no timer of ours. A client that takes nothing and still sends keeps the kernel from counting, for each of its packets puts that off: it is looked at as what it sends
+comes.
 
 A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
@@ -322,10 +331,16 @@ Kestrel expects a read to throw when the client resets the connection. A protoco
 between that and a client that closes: with `EndsOnReset`, of `IRingConnectionFeature`, the read is over and throws nothing. In a small server of ours,
 whose connections lasted ten requests, those exceptions took 14 % of the time spent outside the kernel.
 
-A client that still sends when its connection is closed, because its body was too large for instance (413), is told by a reset, as with
-Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out
-after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
-a minute. The transport now asks for the reset when it receives bytes after the shutdown, which costs the other connections nothing.
+A client may still send when its connection is closed: a body that was too large (413), a frame of HTTP/2 that gives room. The kernel resets
+a connection that is closed then, and the client loses what it had not read of the answer: with an answer of 1 MiB and 4 KiB sent a
+millisecond after the request, all of 400 clients did, here as on Kestrel's sockets. So the connection ends for Kestrel, which waits for
+nobody, and its socket stays on the ring, which drops what comes. It is closed as the client closes its side, or once that one's machine has
+had all of the answer for a second: a client that goes on with a body of gigabytes learns by the reset that nobody wants it.
+
+A client whose machine or network is gone never says so. The kernel asks one that says nothing for 60 s whether it is there, three times,
+and its connection ends two minutes after it was heard last (`KeepAlive`). With something on its way, the kernel gives up after as long, and not
+after a quarter of an hour. A client that is there and reads nothing is not concerned, and a network that comes back in between is found
+within ten seconds. Kestrel reads such an end as a reset; `evariops.io.rings.connections.ended` counts it as `lost`.
 
 A read that waits as the server completes the reader fails, with an `InvalidOperationException`, and so does any read after that. The
 loop that receives from a WebSocket often waits so when the request returns: it ends, and what follows it runs.

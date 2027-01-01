@@ -198,6 +198,7 @@ public sealed class EdgeTests : IAsyncLifetime
         using RingMemory data = RingMemory.Allocate(4096);
         data.GetSpan().Fill(0xAA);
 
+#pragma warning disable EVA1003 // opened there on purpose: nothing is submitted in between
         int written = await pool.Run(async () =>
         {
             RingFile file = RingFile.Open(target, FileMode.Open, FileAccess.ReadWrite, pool: pool);
@@ -214,6 +215,7 @@ public sealed class EdgeTests : IAsyncLifetime
                     other.Dispose();
             }
         });
+#pragma warning restore EVA1003
 
         Assert.Equal(4096, written);
         Assert.Equal(0xAA, File.ReadAllBytes(target)[4096]); // the write reached its file
@@ -419,6 +421,51 @@ public sealed class EdgeTests : IAsyncLifetime
         await ended;
         Assert.True(completed, "the reads did not end after their token was cancelled");
         Assert.All(reads, r => Assert.True(r.IsCanceled));
+        device.Dispose();
+        await pool.DisposeAsync();
+    }
+
+    // The kernel took nothing more as the cancellations were given to it (it was out of memory): nobody asked again, and the stop of the pool waited for the device
+    [Theory]
+    [InlineData(false, 20)]
+    [InlineData(true, 20)]
+    [InlineData(false, 1)] // no other cancellation completes, by which the ring would ask again
+    [InlineData(true, 1)]
+    public async Task Cancellations_that_the_kernel_refuses_are_asked_for_again(bool byThePool, int count)
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        if (!HungDevice.Works(pool))
+        {
+            await pool.DisposeAsync();
+            return;
+        }
+
+        HungDevice device = await HungDevice.OpenAsync(pool, _dir);
+        using RingMemory memory = RingMemory.Allocate(20 * 4096);
+        using var cts = new CancellationTokenSource();
+        Task<int>[] reads = [.. Enumerable.Range(0, count).Select(i => device.File.ReadAsync(0, memory.Memory.Slice(i * 4096, 4096), cts.Token).AsTask())];
+        await Task.Delay(100);
+        int refused = 0;
+        RaceWindow.RefusesCancelHook = ring => ring.Pool == pool && Volatile.Read(ref refused) < 3 && Interlocked.Increment(ref refused) > 0;
+        Task ended = Task.WhenAll(reads.Select(r => r.ContinueWith(_ => { }, TaskScheduler.Default)));
+        try
+        {
+            Task stopped = byThePool ? pool.DisposeAsync().AsTask() : Task.CompletedTask;
+            if (!byThePool)
+                await cts.CancelAsync();
+            bool completed = await Task.WhenAny(ended, Task.Delay(10_000)) == ended;
+            if (!completed)
+                device.Feed(20 * 4096); // let them end, so that the pool can be disposed
+            await ended;
+            Assert.True(completed, $"The reads did not end: {pool.DebugState}");
+            Assert.Equal(3, refused);
+            await stopped;
+        }
+        finally
+        {
+            RaceWindow.RefusesCancelHook = null;
+        }
+
         device.Dispose();
         await pool.DisposeAsync();
     }

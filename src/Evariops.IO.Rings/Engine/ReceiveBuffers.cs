@@ -115,6 +115,16 @@ internal sealed class ReceiveBuffers
         return _lent > 0;
     }
 
+    /// <summary>Ring thread: those that the kernel has filled, and that somebody still reads (tests).</summary>
+    internal int BeingRead
+    {
+        get
+        {
+            TopUp();
+            return _readCount;
+        }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void TopUp()
     {

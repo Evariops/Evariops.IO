@@ -276,15 +276,20 @@ public sealed class RingFile : IDisposable
     /// <summary>The file's length, in bytes.</summary>
     public long Length => RandomAccess.GetLength(Handle);
 
-    /// <summary>Sets the file's length (synchronous: it changes metadata, it does no I/O through the ring).</summary>
+    /// <summary>Its length for a ring that looks for its end, while an operation of it is under way; -1 or 0 when it has none.</summary>
+    internal long LengthOfData() => OperatingSystem.IsLinux() ? Linux.FileLength((int)Handle.DangerousGetHandle()) : LengthIfAny();
+
+    /// <summary>Sets the file's length. The thread that calls waits for the system, which a file system that is frozen for a snapshot holds until it is thawed: not on a ring.</summary>
     public void SetLength(long length)
     {
-        long end = Volatile.Read(ref _dataEnd);
+        long end = Volatile.Read(ref _dataEnd), written = Volatile.Read(ref _writtenEnd);
         RandomAccess.SetLength(Handle, length);
         bool alone = Interlocked.CompareExchange(ref _dataEnd, length, end) == end;
         _dataEndKnown = true;
         if (!alone)
             RaiseDataEnd(length); // a write went beyond meanwhile: its bytes are not to be cut
+        if (Interlocked.CompareExchange(ref _writtenEnd, length, written) != written)
+            Raise(ref _writtenEnd, length);
     }
 
     // Where the data ends, for the writers of this file. A writer that extended the file ahead of its writes (Linux), or
@@ -294,7 +299,12 @@ public sealed class RingFile : IDisposable
     // Why it holds: a write that goes beyond the data raises the end (a full fence), then looks whether a cut runs
     // (RingThread.TryStart); a cut says that it runs (a full fence), then reads the end. One of the two sees the other's
     // write: either the cut keeps the range, or the write waits in its ring until the cut is over.
+    //
+    // A write that says so may then write nothing: it is empty, cancelled, or it fails. Taken for data, a write of no byte at 40 MiB
+    // left a file of 40 MiB, most of it what a writer had extended. So each says also where its data ends once it is there, and a cut
+    // that finds nothing under way goes by that. One that does goes by what was said beforehand: it may leave zeros, and cuts no data.
     private long _dataEnd;
+    private long _writtenEnd;
     private volatile bool _dataEndKnown; // the file's own length was looked at
     private int _writers;
     private int _cuts;                   // running now
@@ -307,6 +317,14 @@ public sealed class RingFile : IDisposable
     {
         if (end > Volatile.Read(ref _dataEnd))
             RaiseDataEnd(end);
+    }
+
+    /// <summary>The data of a write that ends at <paramref name="end"/> is there (any thread, while the file still counts the write).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void NoteWritten(long end)
+    {
+        if (end > Volatile.Read(ref _writtenEnd))
+            Raise(ref _writtenEnd, end);
     }
 
     /// <summary>Whether a write must wait for a cut of the file (its ring is woken after it).</summary>
@@ -368,7 +386,11 @@ public sealed class RingFile : IDisposable
         {
             _dataEndKnown = true;
             RaceWindow.At(RaceWindow.WriterStarting);
-            long end = Volatile.Read(ref _dataEnd);
+            long end = Volatile.Read(ref _dataEnd), written = Volatile.Read(ref _writtenEnd);
+            if (length > written)
+                Raise(ref _writtenEnd, length);
+            else if (length < written && NothingElseWrites() && LengthIfAny() == length)
+                Interlocked.CompareExchange(ref _writtenEnd, length, written); // cut meanwhile through another handle
             if (length > end)
                 Raise(ref _dataEnd, length);
             else if (length < end && NothingElseWrites() && Interlocked.CompareExchange(ref _dataEnd, length, end) == end)
@@ -403,7 +425,7 @@ public sealed class RingFile : IDisposable
     internal void NoteExtended(long end) => Raise(ref _extendedEnd, end);
 
     /// <summary>A writer ended: the file is cut where its data ends, unless something else made it longer than the writers did.</summary>
-    internal void RemoveWriter(bool cut)
+    internal async ValueTask RemoveWriterAsync(bool cut)
     {
         try
         {
@@ -411,7 +433,7 @@ public sealed class RingFile : IDisposable
             {
                 if (Volatile.Read(ref _closed) != 0)
                     ThrowDisposed(); // the zeros stay after its data
-                CutAfterData();
+                await CutAfterDataAsync();
             }
         }
         finally
@@ -420,15 +442,16 @@ public sealed class RingFile : IDisposable
         }
     }
 
-    private void CutAfterData()
+    private async ValueTask CutAfterDataAsync()
     {
         Interlocked.Increment(ref _cuts);
         try
         {
-            long end = Volatile.Read(ref _dataEnd);
+            RaceWindow.At(RaceWindow.FileCutting);
+            long end = NoOperation() ? Volatile.Read(ref _writtenEnd) : Volatile.Read(ref _dataEnd); // in that order: a write says that its data is there before it ends
             long length = RandomAccess.GetLength(Handle);
             if (length > end && length <= Volatile.Read(ref _extendedEnd))
-                RandomAccess.SetLength(Handle, end);
+                await CutAtAsync(end);
         }
         finally
         {
@@ -436,6 +459,36 @@ public sealed class RingFile : IDisposable
             foreach (RingThread ring in Pool.AllRings)
                 ring.CutEnded(); // the writes that waited for it
         }
+    }
+
+    /// <summary>
+    /// Linux: a ring asks the kernel for it, as for the rest, and does not wait for it. A file system that is frozen, for a snapshot of its volume, holds whoever calls it until it is thawed, and is frozen only once the writes under way
+    /// are over. On Linux 6.18, one is over once its ring has seen to it: a ring that made this call with a write under way waited for the thaw, and the thaw for the ring, for good.
+    /// </summary>
+    private async ValueTask CutAtAsync(long end)
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            RingThread ring = Pool.RingForCaller();
+            bool onRing = ring.IsCurrent;
+            IoOp op = onRing ? ring.RentOp() : ring.RentSharedOp();
+            op.Bind(this, OpKind.Truncate, end, 0);
+            short version = op.Core.Version;
+            if (ring.Accept(op, onRing))
+            {
+                try
+                {
+                    await new ValueTask(op, version);
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // The pool stops: its rings have nothing under way any more, or soon
+                }
+            }
+        }
+
+        RandomAccess.SetLength(Handle, end);
     }
 
     /// <summary>Opens a file for ring I/O: always overlapped, never bound to the thread pool.</summary>
@@ -457,7 +510,7 @@ public sealed class RingFile : IDisposable
     /// <exception cref="FileNotFoundException">The file does not exist. As those that follow, it is what <see cref="File.OpenHandle"/> throws, on every system.</exception>
     /// <exception cref="DirectoryNotFoundException">Its folder does not.</exception>
     /// <exception cref="UnauthorizedAccessException">The system refuses the access, or the path is a folder's.</exception>
-    /// <exception cref="IOException">Anything else: a file that exists already (<see cref="FileMode.CreateNew"/>), or, on Linux, a file system that has no unbuffered transfers.</exception>
+    /// <exception cref="IOException">Anything else: a file that exists already (<see cref="FileMode.CreateNew"/>), or, on Linux, a file system that has no unbuffered transfers, or has them by blocks of more than 4,096 bytes alone.</exception>
     public static RingFile Open(string path, FileMode mode = FileMode.Open, FileAccess access = FileAccess.Read,
         FileShare? share = null, bool buffered = false, RingPool? pool = null)
     {
@@ -542,8 +595,19 @@ public sealed class RingFile : IDisposable
             throw OpenFailure.OfFolder(path);
         }
 
+        if (unbuffered && QueryDirectIoAlignment(handle) is > LargestAlignment and var alignment)
+        {
+            handle.Dispose();
+            if (mode == FileMode.CreateNew)
+                File.Delete(path); // the next try would find it there
+            throw OpenFailure.OfAlignment(path, alignment);
+        }
+
         return new RingFile(handle, path, unbuffered, pool, access: (uint)access, share: 0, flags: (uint)flags);
     }
+
+    /// <summary>What the memory of this library is aligned on (<see cref="RingMemory"/>), and a file may ask for at most.</summary>
+    private const int LargestAlignment = 4096;
 
     /// <summary>
     /// The system says "invalid argument" for a file system that has no unbuffered transfers, and has made the file by then: one that was to be new goes away
@@ -811,7 +875,9 @@ public sealed class RingFile : IDisposable
     /// Security, Windows: until it is overwritten, the range exposes whatever the disk held before. Linux and macOS: zeros.
     /// <para>Nothing else may make the file longer meanwhile: the new range begins at the length the file has when the call begins, and
     /// what another write appended since is written over with zeros.</para>
+    /// <para>It waits for the disk, for long perhaps: not on a ring.</para>
     /// </remarks>
+    /// <exception cref="IOException">There is no room for it on the disk. The file is as long as it was.</exception>
     public bool TrySetValidLength(long length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
@@ -835,6 +901,7 @@ public sealed class RingFile : IDisposable
             if (!SetWrittenLengthLinux(length))
                 return false;
             NoteWrite(length); // zeros asked for: data
+            NoteWritten(length);
             return true;
         }
 
@@ -843,6 +910,7 @@ public sealed class RingFile : IDisposable
             if (!SetWrittenLengthMacOS(length))
                 return false;
             NoteWrite(length);
+            NoteWritten(length);
             return true;
         }
 
@@ -863,16 +931,20 @@ public sealed class RingFile : IDisposable
         if (Linux.fallocate(fd, Linux.FALLOC_FL_WRITE_ZEROES, start, length - start) == 0)
             return true;
 
+        // Room first: without it, the zeros filled the disk, and it was said that this is not available
+        if (Linux.fallocate(fd, 0, start, length - start) != 0 && Marshal.GetLastPInvokeError() is var refused && IsFull(refused))
+            throw NoRoom(start, length, refused);
+
         // No WRITE_ZEROES (kernel before 6.17 on ext4 or 7.3 on XFS, or a device without write-zeroes): write
         // zeros through a buffered descriptor of the same file, make them durable, then drop them from the page
         // cache (an O_DIRECT request over cached pages is handed to a worker thread).
         int zfd = Linux.open($"/proc/self/fd/{fd}", Linux.O_WRONLY | Linux.O_CLOEXEC, 0);
         if (zfd < 0)
-            return false;
+            return Failed(start, length);
         try
         {
             if (!WriteZeros(zfd, start, length) || Linux.fdatasync(zfd) != 0)
-                return false;
+                return Failed(start, length);
             Linux.posix_fadvise(zfd, start, length - start, Linux.POSIX_FADV_DONTNEED);
             return true;
         }
@@ -887,7 +959,25 @@ public sealed class RingFile : IDisposable
     {
         int fd = (int)Handle.DangerousGetHandle();
         long start = Length;
-        return start >= length || (WriteZeros(fd, start, length) && MacOS.FullSync(fd) == 0);
+        return start >= length || (WriteZeros(fd, start, length) && MacOS.FullSync(fd) == 0) || Failed(start, length);
+    }
+
+    private static bool IsFull(int errno) => errno == Linux.ENOSPC || errno == Posix.EDQUOT;
+
+    /// <summary>The zeros could not be written: the file is as long as it was, and whoever asked is told if it is for want of room.</summary>
+    private bool Failed(long start, long length)
+    {
+        int error = Marshal.GetLastPInvokeError();
+        if (IsFull(error))
+            throw NoRoom(start, length, error);
+        RandomAccess.SetLength(Handle, start);
+        return false;
+    }
+
+    private IOException NoRoom(long start, long length, int error)
+    {
+        RandomAccess.SetLength(Handle, start); // a part of it was made longer, perhaps
+        return new IOException($"'{Path}' cannot be made {length:N0} bytes long: {Linux.ErrorMessage(error)}", Posix.StatusFromErrno(error));
     }
 
     private static bool WriteZeros(int fd, long start, long end)
@@ -1261,15 +1351,15 @@ public sealed class RingFile : IDisposable
     /// <summary>Linux: what O_DIRECT requires of offsets, lengths and memory (statx STATX_DIOALIGN, Linux 6.1), 4096 when unknown.</summary>
     private static int QueryDirectIoAlignment(SafeFileHandle handle)
     {
+        uint alignment = 0;
         statx_t statx = default;
         if (Linux.statx((int)handle.DangerousGetHandle(), "", Linux.AT_EMPTY_PATH, Linux.STATX_DIOALIGN, ref statx) == 0
             && (statx.stx_mask & Linux.STATX_DIOALIGN) != 0)
         {
-            uint alignment = Math.Max(statx.stx_dio_mem_align, statx.stx_dio_offset_align); // memory, offset
-            if (alignment is > 0 and <= 4096 && System.Numerics.BitOperations.IsPow2(alignment))
-                return (int)alignment;
+            alignment = Math.Max(statx.stx_dio_mem_align, statx.stx_dio_offset_align); // memory, offset
         }
 
-        return 4096;
+        alignment = RaceWindow.Alignment(alignment);
+        return alignment is > 0 and <= 1 << 30 && System.Numerics.BitOperations.IsPow2(alignment) ? (int)alignment : LargestAlignment;
     }
 }

@@ -31,7 +31,6 @@ internal abstract class RingEngine : IDisposable
 
     // Counters, read by RingPool.GetStatistics (racy reads). Single writer: the ring's owner, except WakesSent.
     internal long KernelCalls;  // system calls that submit or wait
-    internal long WaitTimeouts; // waits that ended on their safety timeout instead of a completion or a wake-up
     internal long WakesSent;    // wake-ups sent by other threads (one system call each)
     internal long SubmitCalls;  // system calls that handed at least one operation to the kernel (worker threads: one per operation)
     internal long SubmittedOps; // the operations they handed over
@@ -148,7 +147,7 @@ internal abstract class RingEngine : IDisposable
         if (options.LinuxBackend == LinuxBackend.Threads)
             return new ThreadEngine(submissionQueueSize, options, "threads requested by the options");
         if (UringEngine.Refusal() is { } refusal)
-            return new ThreadEngine(submissionQueueSize, options, refusal);
+            return new ThreadEngine(submissionQueueSize, options, refusal, UringEngine.IsRefusalForNow);
         try
         {
             RaceWindow.At(RaceWindow.UringCreating);
@@ -156,7 +155,7 @@ internal abstract class RingEngine : IDisposable
         }
         catch (UringUnavailableException e)
         {
-            return new ThreadEngine(submissionQueueSize, options, e.Message);
+            return new ThreadEngine(submissionQueueSize, options, e.Message, e.IsForNow);
         }
     }
 
@@ -178,7 +177,7 @@ internal abstract class RingEngine : IDisposable
 
     /// <summary>The memory of an operation: its slab buffer, or the caller's memory (scatter/gather: the segment list).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    protected nint MemoryOf(IoOp op) => op.Buffer >= 0 ? Buffer(op.Buffer) : op.Address;
+    protected nint MemoryOf(IoOp op) => op.Buffer >= 0 ? Buffer(op.Buffer) + op.Before : op.Address;
 
     // ---- Building -----------------------------------------------------------------------------------
 
@@ -294,10 +293,9 @@ internal abstract class RingEngine : IDisposable
     /// <summary>
     /// Ring thread: blocks until a completion is queued, <see cref="Wake"/> is called, or <paramref name="nanoseconds"/> have
     /// passed: the bound against a lost wake-up (<see cref="SafetyNanoseconds"/>), a brief look again (<see
-    /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm. <paramref name="safety"/>: the bound is the one
-    /// against a lost wake-up, whose end with operations in flight is counted (WaitTimeouts).
+    /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm.
     /// </summary>
-    public abstract void Sleep(long nanoseconds, bool safety);
+    public abstract void Sleep(long nanoseconds);
 
     /// <summary>A sleep ends after this long at the latest: a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs this at most.</summary>
     internal const long SafetyNanoseconds = 1_000_000_000;
@@ -383,4 +381,8 @@ internal abstract class RingEngine : IDisposable
 }
 
 /// <summary>io_uring cannot be used by this process: the pool falls back to <see cref="ThreadEngine"/>.</summary>
-internal sealed class UringUnavailableException(string reason) : Exception(reason);
+internal sealed class UringUnavailableException(string reason, bool isForNow = false) : Exception(reason)
+{
+    /// <summary>It lacks something that it may have later.</summary>
+    public bool IsForNow { get; } = isForNow;
+}

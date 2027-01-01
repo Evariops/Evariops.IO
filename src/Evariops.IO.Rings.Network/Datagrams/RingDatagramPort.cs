@@ -23,6 +23,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     private readonly Socket _socket;
     private readonly int _descriptor;
     private readonly IRingDatagramReceiver _receiver;
+    private readonly Received _receives; // the two that are called, by which a report names the code that holds the ring
+    private readonly Action<RingDatagramPort> _endsReceiving;
     private readonly ConnectionHost _host;
     private readonly TaskCompletionSource _over = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly RoomStock _rooms; // for the memory that is given
@@ -36,10 +38,16 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
     private int _given = None, _givenLength; // the buffer that the receiver is given now
     private const int None = -1;
+    private readonly Queue<(int Buffer, int Length)> _came = new(); // while a piece of code blocks on the ring: the receiver is given it after that
+    private readonly Later _later;
+    private bool _isLater, _endsLater; // that is to be seen to; EndReceive too
+
+    private delegate void Received(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from);
 
     internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
     {
         (_ring, _socket, _receiver, _host) = (ring, socket, receiver, host);
+        (_receives, _endsReceiving, _later) = (receiver.Receive, receiver.EndReceive, new Later(this));
         _rooms = new RoomStock(ring);
         _descriptor = (int)socket.Handle;
         Unsafe.As<byte, MsgHdr>(ref _message[0]) = new MsgHdr { msg_namelen = DatagramBuffers.NameLength, msg_controllen = DatagramBuffers.ControlLength };
@@ -208,8 +216,16 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         if (result >= 0)
         {
             int buffer = (int)(flags >> IORING_CQE_BUFFER_SHIFT);
-            Take(buffer, result);
-            _buffers!.Lend(buffer);
+            if (_ring.IsBlocked)
+            {
+                _came.Enqueue((buffer, result));
+                SeeToItLater();
+            }
+            else
+            {
+                Take(buffer, result);
+                _buffers!.Lend(buffer);
+            }
         }
 
         if ((flags & IORING_CQE_F_MORE) != 0)
@@ -217,10 +233,54 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         _isReceiving = false;
         if (_isEnding)
             EndWhenAllLeft();
+        else if (_isLater)
+            return; // the buffers are not back yet: asked for more, the kernel would say at once that it has none
         else if (result >= 0 || result is -ENOBUFS or -EINTR or -EAGAIN) // the buffers were all given at once, and are back by now
             Receive();
         else
             Fail(ErrorMessage(-result));
+    }
+
+    // ---- While a piece of code blocks on the ring ----
+    // The ring goes on with its sockets from inside that wait (RingThread.ServeWhileBlocked), and runs no code of the application there. The receiver is such code: it was given datagrams on top of a request
+    // that waited with a lock, which it took once more, and had the same RingLocal. What comes meanwhile stays where the kernel wrote it, and is given once that piece has returned; behind it, the socket keeps the rest
+
+    private sealed class Later(RingDatagramPort port) : RingWorkItem
+    {
+        public override void Execute() => port.SeeToIt();
+
+        internal override bool RunsCode => true;
+    }
+
+    private void SeeToItLater()
+    {
+        if (_isLater)
+            return;
+        _isLater = true;
+        _ring.SetAside(_later);
+    }
+
+    private void SeeToIt()
+    {
+        _isLater = false;
+        if (_isOver)
+            return;
+        while (_came.TryDequeue(out (int Buffer, int Length) one))
+        {
+            Take(one.Buffer, one.Length);
+            _buffers!.Lend(one.Buffer);
+        }
+
+        if (_endsLater)
+        {
+            _endsLater = false;
+            EndReceive();
+        }
+
+        if (_isEnding)
+            EndWhenAllLeft();
+        else
+            Receive();
     }
 
     private void Fail(string reason)
@@ -254,6 +314,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         }
 
         (_given, _givenLength) = (buffer, length);
+        RingThread.OuterPiece outer = _ring.EnterCode(_receives);
         try
         {
             _receiver.Receive(this, RawMemory.Span(at + DatagramBuffers.Head, length), size, mark, new RingDatagramPath(name, local));
@@ -264,6 +325,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         }
         finally
         {
+            _ring.LeaveCode(outer);
             _given = None;
         }
     }
@@ -307,6 +369,19 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     void IRingDeferred.RunDeferred()
     {
         _isDeferred = false;
+        if (!_ring.IsBlocked)
+        {
+            EndReceive();
+            return;
+        }
+
+        _endsLater = true;
+        SeeToItLater();
+    }
+
+    private void EndReceive()
+    {
+        RingThread.OuterPiece outer = _ring.EnterCode(_endsReceiving);
         try
         {
             _receiver.EndReceive(this);
@@ -314,6 +389,10 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         catch (Exception e)
         {
             _host.CallbackFailed(e);
+        }
+        finally
+        {
+            _ring.LeaveCode(outer);
         }
     }
 
@@ -328,6 +407,14 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 
     /// <summary>Any thread, once for each room: nobody reads its bytes any more, whether they left or not.</summary>
     internal void Return(DatagramRoom room)
+    {
+        if (_ring.IsCurrent && _ring.IsBlocked) // what disposes of the memory is the application's
+            ThreadPool.UnsafeQueueUserWorkItem(static r => r._port.LetGo(r.room), (_port: this, room), preferLocal: false);
+        else
+            LetGo(room);
+    }
+
+    private void LetGo(DatagramRoom room)
     {
         try
         {
@@ -369,7 +456,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         if (now < _nextTrim)
             return;
         _nextTrim = now + s_trimEvery;
-        if (RoomsKept > 0)
+        if (RoomsKept > 0 || HasSpareBuffers)
             _ = LetGoAsync();
     }
 
@@ -424,9 +511,10 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         return _ring.TryPost(trim) ? trim.Done.Task : Task.CompletedTask;
     }
 
-    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector.</summary>
+    /// <summary>Ring thread: more rooms than ever left at once since the last look go to the collector, and so does the memory that the receiver kept no more of.</summary>
     private void LetGo()
     {
+        _buffers?.LetGo();
         while (_rooms.LetGo() is { } room)
             Forget(room);
     }
@@ -449,6 +537,9 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     {
         public override void Execute() => port._ring.Uring!.Cancel(port._stream, StreamOp.Receive);
     }
+
+    /// <summary>Any thread: about, whether it has memory for what the receiver may keep.</summary>
+    internal bool HasSpareBuffers => _buffers is { HasSpare: true };
 
     /// <summary>The rooms kept for the next datagrams (tests).</summary>
     internal int RoomsKept => _rooms.Kept;
@@ -730,7 +821,13 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
 
     private void EndWhenAllLeft()
     {
-        if (_isReceiving || _rooms.Leaving > 0 || _isOver)
+        if (_came.Count > 0 && _ring.IsBlocked) // the code that blocks may wait for this very end: what came is lost, as what comes from here on
+        {
+            Interlocked.Add(ref _ring.DatagramsNotTaken, _came.Count);
+            _came.Clear();
+        }
+
+        if (_isReceiving || _rooms.Leaving > 0 || _came.Count > 0 || _isOver)
             return;
         _isOver = true;
         _ring.Pool.RemoveWatched(this);

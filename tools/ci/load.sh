@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Kestrel on the rings under a load of all kinds, every byte checked (bench/Evariops.IO.Rings.Kestrel.Bench, soak): with its requests on the rings, then on the thread pool, then over a network that
-# loses, delays and reorders packets of 1,500 bytes, where that of the machine loses none, of 64 KiB. Each run says its seed: `soak --seed N` replays it.
+# The network library alone, then Kestrel on the rings, under a load of all kinds, every byte checked (bench/Evariops.IO.Rings.Kestrel.Bench, soak): with its requests on the rings, then on the thread pool, then over a network that
+# loses, delays and reorders packets of 1,500 bytes, where that of the machine loses none, of 64 KiB. Each run says its seed: `soak --seed N` replays it. The first (SoakTests) also holds threads wherever two of them
+# race, has the kernel refuse a part of what it is given, moves connections from ring to ring, stops the pool in the middle, and counts what is left.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 seconds=${1:-40}
+EVARIOPS_IO_SOAK_SECONDS=$seconds FILTER="FullyQualifiedName~SoakTests" PROJECTS=tests/Evariops.IO.Rings.Network.Tests ENGINES=uring tools/linux/test.sh net11.0
 dotnet build bench/Evariops.IO.Rings.Kestrel.Bench -c Release -f net11.0 -nologo -v q
 soak=("$(readlink -f "$(command -v dotnet)")" "$PWD/bench/Evariops.IO.Rings.Kestrel.Bench/bin/Release/net11.0/Evariops.IO.Rings.Kestrel.Bench.dll" soak --seconds "$seconds")
 "${soak[@]}" --on rings

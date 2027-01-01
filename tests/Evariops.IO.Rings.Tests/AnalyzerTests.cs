@@ -110,6 +110,10 @@ public class AnalyzerTests
     [InlineData("await pool.Run(async () => { int n = Task.Run(() => 1).Result; await file.FlushAsync(); });", "Result")]
     [InlineData("await pool.Run(async () => { Task.Delay(1).GetAwaiter().GetResult(); await file.FlushAsync(); });", "GetResult")]
     [InlineData("await pool.Run(async () => { byte[] data = File.ReadAllBytes(\"x\"); await file.FlushAsync(); });", "ReadAllBytes")]
+    [InlineData("await pool.Run(async () => { File.Delete(\"x\"); await file.FlushAsync(); });", "Delete")]
+    [InlineData("await pool.Run(async () => { using RingFile other = RingFile.Open(\"x\"); await other.FlushAsync(); });", "Open")]
+    [InlineData("await pool.Run(async () => { file.SetLength(1); await file.FlushAsync(); });", "SetLength")]
+    [InlineData("await pool.Run(async () => { file.TrySetValidLength(1); await file.FlushAsync(); });", "TrySetValidLength")]
     [InlineData("using var gate = new System.Threading.ManualResetEventSlim(); await pool.Run(async () => { gate.Wait(); await file.FlushAsync(); });", "Wait")]
     [InlineData("var gate = new object(); await pool.Run(async () => { lock (gate) { } await file.FlushAsync(); });", "lock")]
     [InlineData("var gate = new System.Threading.Lock(); await pool.Run(async () => { lock (gate) { } await file.FlushAsync(); });", "lock")]
@@ -141,6 +145,8 @@ public class AnalyzerTests
     [InlineData("var gate = new System.Threading.SemaphoreSlim(1); await pool.Run(async () => { if (gate.Wait(0)) gate.Release(); await file.FlushAsync(); });")]
     [InlineData("var gate = new System.Threading.ReaderWriterLockSlim(); await pool.Run(async () => { if (gate.TryEnterReadLock(TimeSpan.Zero)) gate.ExitReadLock(); await file.FlushAsync(); });")]
     [InlineData("await pool.Run(async () => { using var copy = new MemoryStream(); copy.Write(new byte[16]); copy.WriteByte(1); copy.ReadExactly(new byte[0]); copy.CopyTo(new MemoryStream()); await file.FlushAsync(); });")]
+    [InlineData("await pool.Run(async () => { string text = await File.ReadAllTextAsync(\"x\"); await File.WriteAllTextAsync(\"y\", text); await file.FlushAsync(); });")]
+    [InlineData("file.SetLength(1); RingFile.Open(\"x\").Dispose(); await pool.Run(async () => { await file.FlushAsync(); });")] // outside the ring code
     public async Task Code_that_does_not_block_a_ring_is_not_reported(string statements) =>
         Assert.Empty(await Analyze(statements));
 

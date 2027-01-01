@@ -22,10 +22,11 @@ internal sealed partial class ThreadEngine : RingEngine
     private int _closing;
     private readonly string _reason;
 
-    public ThreadEngine(int submissionQueueSize, RingPoolOptions options, string reason)
+    public ThreadEngine(int submissionQueueSize, RingPoolOptions options, string reason, bool isForNow = false)
         : base(options.Buffers, options.BufferSize)
     {
         _reason = reason;
+        IsForNow = isForNow;
         _work = new Work[submissionQueueSize];
         for (int i = 0; i < _work.Length; i++)
             _work[i] = new Work(this);
@@ -46,6 +47,9 @@ internal sealed partial class ThreadEngine : RingEngine
 
     /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="RingEngine.ReleaseWake"/>).</summary>
     private unsafe ref int SignalWord => ref *(int*)_signal;
+
+    /// <summary>Whether the ring has this engine for want of something that it may have later.</summary>
+    public bool IsForNow { get; }
 
     public override string Description => Describe(_reason);
 
@@ -81,10 +85,13 @@ internal sealed partial class ThreadEngine : RingEngine
             OpKind.Write => (Kind.Write, MemoryOf(op), op.Length),
             OpKind.ReadScatter => (Kind.ReadV, op.Address, op.Segments),
             OpKind.WriteGather => (Kind.WriteV, op.Address, op.Segments),
+            OpKind.Allocate => (Kind.Allocate, 0, 0),
+            OpKind.Truncate => (Kind.Truncate, 0, 0),
             _ => ((FlushMode)op.FlushMode == FlushMode.Full ? Kind.FlushAll : Kind.Flush, 0, 0),
         };
         w.Fd = (int)file;
         w.Offset = op.Offset;
+        w.End = op.End;
         w.DSync = op.WriteThrough && op.Kind is OpKind.Write or OpKind.WriteGather;
         w.UserData = userData;
         _built.Add(w);
@@ -161,19 +168,14 @@ internal sealed partial class ThreadEngine : RingEngine
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
-    public override void Sleep(long nanoseconds, bool safety) => WaitSignal(nanoseconds, expected: !safety);
+    public override void Sleep(long nanoseconds) => WaitSignal(nanoseconds);
 
-    private void WaitSignal(long timeoutNanoseconds, bool expected = false)
+    private void WaitSignal(long timeoutNanoseconds)
     {
         if (Interlocked.Exchange(ref SignalWord, 0) != 0 || HasCompletions)
             return;
         KernelCalls++;
-        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         FutexWait(_signal, 0, timeoutNanoseconds);
-        // a futex wait also ends early on a signal (the runtime uses some): only a full wait is a timeout
-        if (!expected && timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref SignalWord) == 0
-            && System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks * 100 >= timeoutNanoseconds)
-            WaitTimeouts++;
     }
 
     private void Signal()
