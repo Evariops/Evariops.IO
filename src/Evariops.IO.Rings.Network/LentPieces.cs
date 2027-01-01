@@ -87,6 +87,17 @@ internal sealed unsafe class LentPieces
             _vectors = GC.AllocateUninitializedArray<IoVec>((int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)(MostInFront + pieces)), pinned: true);
     }
 
+    /// <summary>How many of them, from the first on, make <paramref name="most"/> bytes at most, and how many bytes: one at least.</summary>
+    public int Within(long most, out int bytes)
+    {
+        int count = 0;
+        bytes = 0;
+        do
+            bytes += (int)_vectors[_first + count++].iov_len;
+        while (count < Count && bytes + (long)_vectors[_first + count].iov_len <= most);
+        return count;
+    }
+
     public void Add(nint address, int length) => _vectors[_end++] = new IoVec { iov_base = address, iov_len = (nuint)length };
 
     /// <summary>The sender: the kernel took that many bytes, and not all.</summary>

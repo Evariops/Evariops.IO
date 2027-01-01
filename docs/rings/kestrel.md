@@ -211,6 +211,10 @@ from there. Who sends depends on who flushes:
 | another thread, that writes to one connection after the other (a message to everyone in a room), from the 17th on | their rings, woken for that | Sent from there, each would delay all those behind it, on one processor, while the rings sleep. 27 % more messages with 50 connections, 84 with 100, ×3.7 with 1,000. |
 | other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
+A connection sends no more than 512 KiB in one turn of its ring, and the rest once the others had theirs; what ends within 1 MiB leaves whole. A client that takes as fast as it is given never fills its socket, and one call then sent the whole of a large
+answer. Beside sixteen clients that take answers of 16 MiB, on two rings, short answers, 10,000 a second, waited for 8 ms (the median) and 176 ms (p99), and for 1 and 3 ms with this; the large ones come as fast. `MaxUnsentSize` does not do that: it made
+those short answers wait longer.
+
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When
 the socket is full the ring waits for room, and the writer's `FlushAsync` waits past `MaxWriteBufferSize`.

@@ -268,4 +268,96 @@ public sealed class SlowPeerTests
     {
         public override void Execute() => RingThread.Current!.RunSoon(static (object? _) => Task.Delay(500).Wait(), null, context: null, request: true);
     }
+
+    /// <summary>An item that runs on each turn of its ring, and looks at what a connection sent since the last one.</summary>
+    private sealed class EachTurn(RingThread ring, RingConnection connection, bool besideOthers) : RingWorkItem, IRingDeferred
+    {
+        private long _last;
+        public long Most;
+        public volatile bool IsOver;
+
+        public override void Execute()
+        {
+            long sent = connection.BytesSent;
+            Most = Math.Max(Most, sent - _last);
+            _last = sent;
+            if (besideOthers)
+                ring.Defer(this); // as if another connection had something to send too: they leave by one call for all
+            if (!IsOver)
+                ring.Post(this);
+        }
+
+        void IRingDeferred.RunDeferred()
+        {
+        }
+    }
+
+    // The client takes as fast as it is given, and its socket is never full: one call sent 16 MiB, and short answers beside sixteen of these waited for up to 176 ms (p99)
+    [UringTheory]
+    [InlineData("lent", false)]
+    [InlineData("lent", true)]
+    [InlineData("lent in pieces", false)]
+    [InlineData("lent in pieces", true)]
+    [InlineData("from a file", false)]
+    public async Task A_large_answer_leaves_their_turns_to_the_others(string how, bool besideOthers)
+    {
+        const int Share = 64 * 1024, Most = 2 * Share + Block.Large, Length = 24 << 20, Each = 20_000;
+        int share = RingOutput.Share;
+        string path = Path.Combine(AppContext.BaseDirectory, "turns-" + Guid.NewGuid().ToString("N"));
+        var content = new byte[Length];
+        new Random(5).NextBytes(content);
+        await File.WriteAllBytesAsync(path, content);
+        try
+        {
+            RingOutput.Share = Share;
+            await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+            await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+            (Socket client, IRingConnection server) = await PairAsync(listener);
+            using Socket _ = client;
+            using RingFile file = RingFile.Open(path, buffered: true, pool: pool);
+            Task<byte[]> reading = Task.Run(() =>
+            {
+                var got = new byte[Length];
+                for (int at = 0, n; at < Length && (n = client.Receive(got.AsSpan(at))) > 0;)
+                    at += n;
+                return got;
+            });
+            var turns = new EachTurn(((RingConnection)server).Ring, (RingConnection)server, besideOthers);
+            await pool.Run(async () =>
+            {
+                RingThread.Current!.Post(turns);
+                switch (how)
+                {
+                    case "lent":
+                        await server.WriteLentAsync(content);
+                        break;
+                    case "lent in pieces":
+                        for (int at = 0; at < Length; at += 500 * Each)
+                            await server.WriteLentAsync([.. Enumerable.Range(0, 500).Select(i => at + i * Each).Where(i => i < Length).Select(i => (ReadOnlyMemory<byte>)content.AsMemory(i, Math.Min(Each, Length - i)))]);
+                        break;
+                    default:
+                        using (var source = new RingFileSource(file))
+                        {
+                            for (int at = 0; at < Length;)
+                            {
+                                at += await source.WriteAsync(server, at, Length - at);
+                                await server.Output.FlushAsync();
+                            }
+                        }
+
+                        break;
+                }
+            }).WaitAsync(s_guard);
+            byte[] got = await reading.WaitAsync(s_guard);
+            turns.IsOver = true;
+            Assert.True(content.AsSpan().SequenceEqual(got));
+            Assert.InRange(turns.Most, 1, 3 * Most); // one as its code flushes, one at the end of the batch, one as the kernel answers
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+        finally
+        {
+            RingOutput.Share = share;
+            File.Delete(path);
+        }
+    }
 }
