@@ -1688,14 +1688,15 @@ public sealed class EdgeTests : IAsyncLifetime
     public async Task A_blocked_drainer_does_not_slow_the_others_once_the_thread_pool_recovers()
     {
         await using var pool = new RingPool(new RingPoolOptions { Rings = 1, Depth = 64, Buffers = 2, BufferSize = 4096 }.With(ExternalContinuations.ThreadPool));
-        using RingFile file = RingFile.Open(NewBlockFile(4), FileMode.Open, FileAccess.Read, pool: pool);
+        string path = NewBlockFile(4);
+        using RingFile file = RingFile.Open(path, FileMode.Open, FileAccess.Read, pool: pool), cached = RingFile.Open(path, FileMode.Open, FileAccess.Read, buffered: true, pool: pool);
         using RingMemory memory = RingMemory.Allocate(2 * 4096);
         using var release = new ManualResetEventSlim();
         using var blocked = new ManualResetEventSlim();
         var free = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         bool stop = false;
         Task? served = null;
-        var reader = new Thread(() => served = Reads(int.MaxValue));
+        var reader = new Thread(() => served = Reads(file, int.MaxValue));
         try
         {
             using (new StarvedThreadPool())
@@ -1713,7 +1714,7 @@ public sealed class EdgeTests : IAsyncLifetime
             Assert.True(reader.Join(Eventually.Guard), "the reads did not stop");
             await served!.WaitAsync(Eventually.Guard);
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            await Task.Run(() => Reads(60)).WaitAsync(Eventually.Guard);
+            await Task.Run(() => Reads(cached, 60)).WaitAsync(Eventually.Guard); // not from the disk: that of a Windows CI runner took up to six seconds for as many, by .NET itself too
             Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"60 reads took {clock.Elapsed.TotalSeconds:F1} s");
         }
         finally
@@ -1738,10 +1739,10 @@ public sealed class EdgeTests : IAsyncLifetime
             free.SetResult();
         }
 
-        async Task Reads(int count)
+        async Task Reads(RingFile from, int count)
         {
             for (int i = 0; i < count && (count != int.MaxValue || !Volatile.Read(ref stop)); i++)
-                await file.ReadAsync(4096, memory.Memory[4096..]).ConfigureAwait(false);
+                await from.ReadAsync(4096, memory.Memory[4096..]).ConfigureAwait(false);
         }
     }
 
