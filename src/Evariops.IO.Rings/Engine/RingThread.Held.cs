@@ -167,11 +167,20 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal OuterPiece EnterCode(object? what)
     {
+        if (RaceWindow.Enabled && IsBlocked)
+            ThrowBlocked(what);
         OuterPiece outer = EnterPiece();
         if (_codeRing && _pieces == 1)
             StartHold(what);
         return outer;
     }
+
+    /// <summary>
+    /// Tests: no code of the application runs while a piece of it blocks below on this ring's stack, whose locks it would find itself in, and whose objects (<see cref="RingLocal{T}"/>) it would have in the middle of a change. All of it
+    /// comes through here.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowBlocked(object? what) => throw new InvalidOperationException($"Ring {Index} was about to run {RingEvents.Describe(what)} inside a piece of code that blocks there.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void StartHold(object? what)

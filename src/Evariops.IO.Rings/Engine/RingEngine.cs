@@ -31,7 +31,6 @@ internal abstract class RingEngine : IDisposable
 
     // Counters, read by RingPool.GetStatistics (racy reads). Single writer: the ring's owner, except WakesSent.
     internal long KernelCalls;  // system calls that submit or wait
-    internal long WaitTimeouts; // waits that ended on their safety timeout instead of a completion or a wake-up
     internal long WakesSent;    // wake-ups sent by other threads (one system call each)
     internal long SubmitCalls;  // system calls that handed at least one operation to the kernel (worker threads: one per operation)
     internal long SubmittedOps; // the operations they handed over
@@ -294,10 +293,9 @@ internal abstract class RingEngine : IDisposable
     /// <summary>
     /// Ring thread: blocks until a completion is queued, <see cref="Wake"/> is called, or <paramref name="nanoseconds"/> have
     /// passed: the bound against a lost wake-up (<see cref="SafetyNanoseconds"/>), a brief look again (<see
-    /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm. <paramref name="safety"/>: the bound is the one
-    /// against a lost wake-up, whose end with operations in flight is counted (WaitTimeouts).
+    /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm.
     /// </summary>
-    public abstract void Sleep(long nanoseconds, bool safety);
+    public abstract void Sleep(long nanoseconds);
 
     /// <summary>A sleep ends after this long at the latest: a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs this at most.</summary>
     internal const long SafetyNanoseconds = 1_000_000_000;

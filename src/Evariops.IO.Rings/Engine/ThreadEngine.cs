@@ -161,19 +161,14 @@ internal sealed partial class ThreadEngine : RingEngine
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
-    public override void Sleep(long nanoseconds, bool safety) => WaitSignal(nanoseconds, expected: !safety);
+    public override void Sleep(long nanoseconds) => WaitSignal(nanoseconds);
 
-    private void WaitSignal(long timeoutNanoseconds, bool expected = false)
+    private void WaitSignal(long timeoutNanoseconds)
     {
         if (Interlocked.Exchange(ref SignalWord, 0) != 0 || HasCompletions)
             return;
         KernelCalls++;
-        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         FutexWait(_signal, 0, timeoutNanoseconds);
-        // a futex wait also ends early on a signal (the runtime uses some): only a full wait is a timeout
-        if (!expected && timeoutNanoseconds > 0 && _inFlight > 0 && Volatile.Read(ref SignalWord) == 0
-            && System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks * 100 >= timeoutNanoseconds)
-            WaitTimeouts++;
     }
 
     private void Signal()

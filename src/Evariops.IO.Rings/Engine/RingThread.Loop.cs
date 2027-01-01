@@ -186,8 +186,8 @@ internal sealed partial class RingThread
                 bool progress = DrainInbox();
                 _broken?.Throw(); // RingThread.Requests
                 progress |= DrainReturnedBuffers();
-                if (_alarmCount > 0)
-                    progress |= FireAlarms(); // RingThread.Alarms
+                if (_alarmCount > 0 && FireAlarms()) // RingThread.Alarms
+                    (progress, _sleptOut) = (true, false); // it slept until then
                 if (_slotWaits.Count + _bufferWaits.Count > 0)
                     StartWaiting();
                 progress |= RunDue(); // RingThread.Requests
@@ -199,14 +199,23 @@ internal sealed partial class RingThread
 
                 if (Reap() > 0 || progress)
                 {
+                    if (_sleptOut)
+                        NoteLostWake();
                     if (_slotWaits.Count + _bufferWaits.Count > 0)
                         StartWaiting();
                     // A ring that always has something else to run never reaches its sleep, which submits: what is built goes
                     // after a few turns (a flow that yields in a loop, or code posted without end, held every read of its ring)
                     if (_engine.Unsubmitted >= _submitBatch || (_engine.Unsubmitted > 0 && ++_turnsUnsubmitted >= TurnsBeforeSubmit))
                         Submit();
-                    if (_stopping && !_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
-                        Abandon(); // it may never be idle
+                    if (_stopping)
+                    {
+                        // It may never be idle: 256 connections whose clients went on kept a pool that was disposed of serving them for good
+                        if (_streamCount > 0)
+                            StopStreams();
+                        if (!_abandoned && Stopwatch.GetTimestamp() - Volatile.Read(ref _stopAt) > StopGrace)
+                            Abandon();
+                    }
+
                     if (_streamCount > 0 && (Turns & LookMask) == 0)
                         LookBehind(); // RingThread.Placement
                     continue;
@@ -214,10 +223,15 @@ internal sealed partial class RingThread
 
                 if (_given is not null && TakeBackUnlessCalledFor()) // RingThread.Balance
                 {
+                    if (_sleptOut)
+                        NoteLostWake();
                     if (_engine.Unsubmitted > 0)
                         Submit(); // its own do not wait behind that
                     continue;
                 }
+
+                if (_cancelsWanted > 0)
+                    CancelWanted(); // the kernel took nothing more as one was asked, perhaps, and no other completes
 
                 // Where the engine submits in the same call as it sleeps (io_uring), submitting first would
                 // cost a second system call per cycle.
@@ -234,7 +248,7 @@ internal sealed partial class RingThread
 
                 if (_stopping)
                 {
-                    if (_streamCount > 0 && StopStreams())
+                    if ((_streamCount > 0 && StopStreams()) || TakeBack()) // what it gave is not left to a ring that stops as well
                         continue;
                     if (_engine.InFlight == 0 && _streamCount == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0 && _parkedFlushes == 0 && TryCloseInbox())
                         break;
@@ -384,6 +398,19 @@ internal sealed partial class RingThread
     private const int TurnsBeforeSubmit = 8;
     private int _turnsUnsubmitted; // turns that went on with operations built and not submitted
 
+    private static readonly long s_safetyTicks = Tuning.Ticks(RingEngine.SafetyNanoseconds / 1e6);
+
+    /// <summary>
+    /// What came just as the sleep ended counts too: once in twenty thousand sleeps, if what comes has no regard for the clock. It was counted with operations in flight, whether there was something to do or not: a slow device counted,
+    /// and a ring that has nothing but sockets never did.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void NoteLostWake()
+    {
+        _sleptOut = false;
+        Volatile.Write(ref WaitTimeouts, WaitTimeouts + 1);
+    }
+
     private void Submit()
     {
         _turnsUnsubmitted = 0;
@@ -400,6 +427,7 @@ internal sealed partial class RingThread
         if (_engine.PrepareSleep() && Reap() > 0)
         {
             t1 = Stopwatch.GetTimestamp();
+            _sleptOut = false;
         }
         else
         {
@@ -408,6 +436,7 @@ internal sealed partial class RingThread
             Volatile.Write(ref _shared.IdleSince, t0);
             WaitForWork(t0);
             t1 = Stopwatch.GetTimestamp();
+            _sleptOut = _sleepsToTheLimit && t1 - t0 >= s_safetyTicks;
             // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
             // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
             // last watch, up to the second a sleep lasts (seen in an application: holds of 985 to 998 ms, a second apart)
@@ -433,6 +462,7 @@ internal sealed partial class RingThread
     /// </summary>
     private void WaitForWork(long now)
     {
+        _sleepsToTheLimit = false;
         if (_streamCount > 0)
             CountCrowd(); // RingThread.Streams
         if (_lookTicks == 0)
@@ -513,27 +543,14 @@ internal sealed partial class RingThread
         }
 
         // A ring that left continuations with the thread pool sleeps briefly, then looks whether they started.
-        bool brief = _handedOver != _shedRunSeen;
-        long nanoseconds = brief ? RingEngine.BriefMilliseconds * 1_000_000L : RingEngine.SafetyNanoseconds;
-        bool safety = !brief;
+        long nanoseconds = _handedOver != _shedRunSeen ? RingEngine.BriefMilliseconds * 1_000_000L : RingEngine.SafetyNanoseconds;
         if (_alarmCount > 0)
-        {
-            long toAlarm = NanosecondsToAlarm(now);
-            if (toAlarm < nanoseconds)
-            {
-                nanoseconds = toAlarm;
-                safety = false;
-            }
-        }
-
+            nanoseconds = Math.Min(nanoseconds, NanosecondsToAlarm(now));
         if (_lookedAt.Count > 0)
-        {
             nanoseconds = Math.Min(nanoseconds, 1); // submits, and goes on with the sockets in doubt (RingThread.HangUps)
-            safety = false;
-        }
-
+        _sleepsToTheLimit = nanoseconds == RingEngine.SafetyNanoseconds;
         if (nanoseconds > 0)
-            _engine.Sleep(nanoseconds, safety); // an alarm due already: the next turn runs it
+            _engine.Sleep(nanoseconds); // an alarm due already: the next turn runs it
 
         Volatile.Write(ref _shared.Sleeping, 0);
         Slept();

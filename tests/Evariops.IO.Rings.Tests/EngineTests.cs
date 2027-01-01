@@ -648,6 +648,42 @@ public sealed class EngineTests : IAsyncLifetime
 
     // ---- statistics ------------------------------------------------------------------------------------
 
+    private sealed class Nothing : RingWorkItem
+    {
+        public readonly TaskCompletionSource HasRun = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override void Execute() => HasRun.SetResult();
+    }
+
+    // A ring that has nothing but sockets counted none, for it has no operation in flight by the count of files; and a read of a device slower than a second counted as one
+    [Fact]
+    public async Task A_sleep_that_something_waited_through_is_counted_and_no_other()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        RingThread ring = pool.CodeRing(0);
+        for (int i = 0; i < 300 && !ring.IsAsleep; i++)
+            await Task.Delay(10);
+        await Task.Delay(2_300); // two that last, with nothing to do after them
+        Assert.Equal(0, ring.WaitTimeouts);
+        var item = new Nothing();
+        for (int i = 0; i < 300 && !ring.IsAsleep; i++)
+            await Task.Delay(10);
+        Assert.True(ring.TryPostWithoutWaking(item)); // as if the wake-up had been lost
+        await item.HasRun.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        item = new Nothing();
+        ring.Post(item); // it has counted by then
+        await item.HasRun.Task;
+        Assert.Equal(1, ring.WaitTimeouts);
+        for (int i = 0; i < 20; i++) // one that wakes it counts for nothing
+        {
+            var next = new Nothing();
+            Assert.True(ring.TryPost(next));
+            await next.HasRun.Task;
+        }
+
+        Assert.Equal(1, ring.WaitTimeouts);
+    }
+
     [Fact]
     public async Task Statistics_count_kernel_calls_and_name_the_backend()
     {

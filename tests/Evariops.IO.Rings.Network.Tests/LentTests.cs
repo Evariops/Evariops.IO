@@ -503,6 +503,35 @@ public sealed class LentTests : IAsyncLifetime
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
+    // The call cannot know: the first is not awaited yet. It was told as its wait began, where nobody is there to catch it, and the process ended
+    [UringFact]
+    public async Task Two_flushes_that_are_awaited_together_tell_one_of_them()
+    {
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        byte[] memory = Bytes(32 << 20);
+        server.Output.Write(memory);
+        ValueTask<FlushResult> first = server.Output.FlushAsync(), second = server.Output.FlushAsync();
+        Task waits = Wait(first);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Wait(second).WaitAsync(s_guard));
+        Same(memory, await Exactly(client, memory.Length));
+        await waits.WaitAsync(s_guard);
+        server.Output.Write("behind"u8);
+        await server.Output.FlushAsync();
+        Same("behind"u8.ToArray(), await Exactly(client, 6));
+
+        ValueTask<ReadResult> read = server.Input.ReadAsync(), again = server.Input.ReadAsync(); // and the same of two reads
+        waits = Wait(read);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Wait(again).WaitAsync(s_guard));
+        client.Send("asked"u8);
+        await waits.WaitAsync(s_guard);
+        ReadResult result = await server.Input.ReadAsync();
+        Assert.Equal(5, result.Buffer.Length);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        static async Task Wait<T>(ValueTask<T> what) => await what;
+    }
+
     [UringFact]
     public async Task Nothing_is_written_once_the_connection_is_over()
     {

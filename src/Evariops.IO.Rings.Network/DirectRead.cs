@@ -97,7 +97,11 @@ internal sealed class DirectRead(RingConnection connection, RingInput input) : I
     void IValueTaskSource<int>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
-            ThrowMisuse();
+        {
+            RingAwaiter.Refuse(this, continuation, state);
+            return;
+        }
+
         _awaiter.Set(continuation, state, flags);
         _waited = true;
         _waiter = connection.Waiter;
@@ -107,7 +111,7 @@ internal sealed class DirectRead(RingConnection connection, RingInput input) : I
 
     int IValueTaskSource<int>.GetResult(short token)
     {
-        if (token != _version || Volatile.Read(ref _state) != Over) // asked too early, it would say that the memory is free
+        if (token != _version || RingAwaiter.IsRefused(this) || Volatile.Read(ref _state) != Over) // asked too early, it would say that the memory is free
             ThrowMisuse();
         _version++;
         if (_waited)

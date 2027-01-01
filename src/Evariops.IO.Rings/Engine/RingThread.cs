@@ -385,7 +385,12 @@ internal sealed partial class RingThread
     /// <summary>The operations those calls handed over.</summary>
     internal long SubmittedOperations => Volatile.Read(ref _engine.SubmittedOps);
 
-    internal long WaitTimeouts => Volatile.Read(ref _engine.WaitTimeouts);
+    /// <summary>
+    /// Sleeps that lasted as long as one may (<see cref="RingEngine.SafetyNanoseconds"/>), and after which there was something to do: nobody had woken the ring for it, or the wake-up was lost. Written by the ring.
+    /// </summary>
+    internal long WaitTimeouts;
+
+    private bool _sleepsToTheLimit, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, and whether the last one lasted that long
 
     /// <summary>A ring whose thread never started: its engine and slab are released.</summary>
     internal void DisposeUnstarted()

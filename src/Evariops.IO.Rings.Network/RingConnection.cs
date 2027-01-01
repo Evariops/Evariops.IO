@@ -311,13 +311,16 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The connection is itself the item for whatever is asked of it: posted by the first who asks, it does all that was asked when it runs.</summary>
     public override void Execute()
     {
-        var asked = (Asked)Interlocked.Exchange(ref _asked, 0);
         if (!_ring.IsCurrent)
         {
-            Ask(asked); // it lives on another ring since this was posted
+            // It lives on another ring since this was posted. What was asked stays asked until it is there: taken out first, it let whoever asked meanwhile post the connection by himself, to a ring that did not know it yet
+            RaceWindow.At(RaceWindow.ConnectionSentOn);
+            if (!_ring.TryPost(this))
+                EndWithoutRing();
             return;
         }
 
+        var asked = (Asked)Interlocked.Exchange(ref _asked, 0);
         if ((asked & Asked.Arrive) != 0) // before all else: the ring does not know it yet
             Start();
         if ((asked & Asked.Start) != 0)
@@ -357,13 +360,25 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         }
 
-        // The ring stopped, and told the connections it knew. This one may have been on its way to it, whoever asks
+        EndWithoutRing();
+    }
+
+    /// <summary>
+    /// Any thread: the ring has stopped, and told the connections it knew. This one may have been on its way to it: it ends here, and what was asked of the ring is answered in its place. Whoever asks from then on comes here too.
+    /// </summary>
+    private void EndWithoutRing()
+    {
         Interlocked.Exchange(ref _hasNoRing, 1); // before what was asked is looked at: who asks meanwhile sees it, or is seen
+        const Asked Begins = Asked.Start | Asked.Arrive, Sends = Asked.Room | Asked.Send;
         var asked = (Asked)Volatile.Read(ref _asked);
-        if ((asked & (Asked.Start | Asked.Arrive)) != 0 && Interlocked.Exchange(ref _isAbandoned, 1) == 0)
+        if ((asked & (Begins | Sends)) != 0)
+            Interlocked.CompareExchange(ref _reason, _host.Cut(PoolDisposed), null);
+        if ((asked & Begins) != 0 && Interlocked.Exchange(ref _isAbandoned, 1) == 0)
             Abandoned();
         if ((asked & Asked.Read) != 0)
             _input.RefuseRead(_host.Cut(PoolDisposed));
+        if ((asked & Sends) != 0 && ((Asked)Interlocked.And(ref _asked, (int)~Sends) & Sends) != 0)
+            _output.EndWithoutRing(); // the sender had left the rest to the ring: once
     }
 
     private int _hasNoRing, _isAbandoned;
@@ -371,7 +386,6 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// <summary>The ring stopped before the connection reached it: it ends here, on the thread that accepted it or the ring it left, whose alone it is still.</summary>
     private void Abandoned()
     {
-        _reason = _host.Cut(PoolDisposed);
         _cut = true;
         EndReceiving(null);
         _output.Cut();
@@ -468,6 +482,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private void LeaveForAnother()
     {
         RingThread from = _ring, to = _moveTo!;
+        RaceWindow.At(RaceWindow.ConnectionLeaving);
         from.RemoveStream(_stream);
         _stream = -1;
         _doubted = -1;
@@ -479,7 +494,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         Volatile.Write(ref _moveTo, null);
         _ring = to;
         if (!asked && !to.TryPost(this)) // otherwise it is on its way already, to this ring, which sends it on
-            Abandoned();
+            EndWithoutRing();
     }
 
     /// <summary>Any thread: the reader has caught up.</summary>
@@ -964,7 +979,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     internal int Duplicate()
     {
         ObjectDisposedException.ThrowIf(!TryHold(), this);
-        int descriptor = dup(Descriptor);
+        int descriptor = Interop.Linux.Duplicate(Descriptor);
         int errno = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
         DirectionOver();
         return descriptor >= 0 ? descriptor : throw new IOException(ErrorMessage(errno), StatusFromErrno(errno));

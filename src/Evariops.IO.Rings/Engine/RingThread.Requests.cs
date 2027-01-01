@@ -249,6 +249,8 @@ internal sealed partial class RingThread
     private sealed class LateAlarm(RingThread ring, RingAlarm alarm) : RingWorkItem
     {
         public override void Execute() => alarm.Fire(ring);
+
+        internal override bool RunsCode => true; // the code may block once more before this has run
     }
 
     /// <summary>Ring thread, blocked: the library's alarms that are due run, the application's wait as its other code does.</summary>
@@ -344,8 +346,15 @@ internal sealed partial class RingThread
         {
             while (!attendant.HasAnswered)
             {
-                if (!ServeOnce() && !attendant.HasAnswered)
+                if (ServeOnce())
+                {
+                    if (_sleptOut)
+                        NoteLostWake();
+                }
+                else if (!attendant.HasAnswered)
+                {
                     Sleep();
+                }
             }
         }
         catch (Exception e)

@@ -24,6 +24,7 @@ public sealed class RefusalTests : IDisposable
         RaceWindow.CallHook = null;
         RaceWindow.BuffersHook = null;
         RaceWindow.MissesHook = null;
+        RaceWindow.RefusesCancelHook = null;
         RaceWindow.Hook = null;
     }
 
@@ -205,6 +206,119 @@ public sealed class RefusalTests : IDisposable
     }
 
     /// <summary>
+    /// A connection is on its way to another ring as something is asked of it, twice. What had been asked was taken out before its new ring had it: whoever asked next posted it there by himself, that ring ended a
+    /// connection that it did not know, and the process with it.
+    /// </summary>
+    [UringFact]
+    public async Task What_is_asked_of_a_connection_on_its_way_waits_until_it_is_there()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        for (int round = 0; round < 20; round++)
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            await Task.Delay(5);
+            RingThread from = server.Ring, to = pool.CodeRings.First(r => r != from);
+            int sentOn = 0;
+            RaceWindow.Hook = site =>
+            {
+                if (site == RaceWindow.ConnectionLeaving)
+                {
+                    Task.Run(server.AskRead).Wait(); // from another thread: that posts it to the ring that it leaves
+                }
+                else if (site == RaceWindow.ConnectionSentOn && Interlocked.Increment(ref sentOn) == 1)
+                {
+                    ((IRingConnection)server).Abort("enough");
+                    SpinWait.SpinUntil(() => false, 2); // the other ring has the time to see to it
+                }
+            };
+            Task moving = Task.Run(() => server.MoveTo(to));
+            await server.EndedForServer.WaitAsync(s_guard);
+            await moving;
+            RaceWindow.Hook = null;
+            Assert.Equal(1, sentOn);
+            Assert.Same(to, server.Ring);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+
+        await Until(() => ((RingListener)listener).Carried.All(static n => n == 0), "Connections that ended still count");
+    }
+
+    /// <summary>
+    /// The pool stops as a connection is about to leave a ring for another, that has stopped. It ends there, with whatever waits for it: a writer, which had left the rest to the ring, a reader.
+    /// </summary>
+    [UringTheory]
+    [InlineData("nobody")]
+    [InlineData("writer")]
+    [InlineData("reader")]
+    [InlineData("writer, later")]
+    public async Task A_connection_whose_next_ring_has_stopped_ends(string waits)
+    {
+        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        await Task.Delay(20);
+        RingThread to = pool.CodeRing(server.Ring == pool.CodeRing(0) ? 1 : 0);
+        Task waiting = Task.CompletedTask;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.ConnectionLeaving)
+                return;
+            RaceWindow.Hook = null;
+            to.Stop();
+            Assert.True(SpinWait.SpinUntil(() => to.Exited.IsCompleted, s_guard));
+            if (waits is "writer" or "reader") // from another thread, that asks the ring which the connection is leaving
+                Task.Run(() => { waiting = Begin(); }).Wait();
+        };
+        server.MoveTo(to);
+        await Until(() => server.Reason is not null, "The connection is not told that its ring has stopped");
+        if (waits == "writer, later")
+            waiting = Begin();
+        await Task.WhenAny(waiting, Task.Delay(s_guard));
+        Assert.True(waiting.IsCompleted, "Who waits for the connection waits for good");
+        _ = waiting.Exception; // a read fails, and a flush says that the connection is over
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        await listener.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await pool.DisposeAsync();
+
+        Task Begin() => waits == "reader" ? server.ReadIntoAsync(new byte[1000]).AsTask() : server.WriteLentAsync(new byte[32 << 20]).AsTask(); // the client takes nothing
+    }
+
+    /// <summary>Bytes come as the reader's wait is taken from it, and the connection is disposed of in between: they were given to a reader that had put back all that it had, and the ring never got its buffer again.</summary>
+    [UringFact]
+    public async Task What_comes_as_a_connection_is_disposed_of_goes_back_to_its_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        for (int round = 0; round < 300; round++) // more than a ring has buffers
+        {
+            using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            await client.ConnectAsync(listener.Address);
+            var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+            Task reading = server.Input.ReadAsync().AsTask();
+            Task disposing = Task.CompletedTask;
+            RaceWindow.Hook = site =>
+            {
+                if (site != RaceWindow.ReaderFound)
+                    return;
+                RaceWindow.Hook = null;
+                Task.Run(() => { disposing = server.DisposeAsync().AsTask(); }).Wait();
+            };
+            await client.SendAsync(new byte[40_000]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => reading.WaitAsync(s_guard));
+            await disposing.WaitAsync(s_guard);
+        }
+
+        ReceiveBuffers buffers = pool.CodeRings.First().ReceiveBuffers!;
+        Assert.InRange(buffers.Bytes, 0, 64L * 64 * 1024); // 16 MB, and nothing left to receive into, before
+    }
+
+    /// <summary>
     /// A server answers each client from one buffer, that it writes over as soon as an answer ended, and gives some answers up. Whatever fails, and whenever, no client gets a byte that is not of its answer.
     /// </summary>
     [UringTheory]
@@ -365,6 +479,41 @@ public sealed class RefusalTests : IDisposable
         Assert.True(missed >= 3, $"It missed {missed}");
 
         bool Misses(StreamOp asked) => asked == op && ++missed <= 3;
+    }
+
+    /// <summary>The kernel takes nothing more as it is asked to end an operation: it is out of memory. It is asked again. What was to end waited for its client for good, and so did the stop of the pool.</summary>
+    [UringTheory]
+    [InlineData("receive")]
+    [InlineData("room")]
+    [InlineData("accept")]
+    [InlineData("pool")]
+    public async Task What_the_kernel_refuses_to_end_is_ended_later(string what)
+    {
+        int refused = 0;
+        var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        var server = (RingConnection)(await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        Task<FlushResult> writing = what == "room" ? server.WriteLentAsync(new byte[32 << 20]).AsTask() : Task.FromResult(default(FlushResult)); // the client takes nothing
+        await Task.Delay(20);
+        long start = Environment.TickCount64;
+        RaceWindow.RefusesHook = op => refused < 20 && op != StreamOp.Connect && ++refused > 0; // all that is asked from here on is to end something
+        if (what == "accept")
+            await listener.UnbindAsync().AsTask().WaitAsync(s_guard);
+        else if (what == "pool")
+            await pool.DisposeAsync().AsTask().WaitAsync(s_guard);
+        else
+            ((IRingConnection)server).Abort("enough");
+        await writing.WaitAsync(s_guard);
+        if (what != "accept")
+            await server.EndedForServer.WaitAsync(s_guard);
+        Assert.Equal(20, refused);
+        Assert.InRange(Environment.TickCount64 - start, 0, 900); // the ring does not sleep on it for its whole second each time
+        RaceWindow.RefusesHook = null;
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await pool.DisposeAsync();
     }
 
     /// <summary>An operation that has ended, or never was, is not asked to end: the kernel, which finds none, would be asked again for good.</summary>

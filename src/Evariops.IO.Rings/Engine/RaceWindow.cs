@@ -32,6 +32,11 @@ internal static class RaceWindow
     public const int RoomFound = 24;                            // a connection's sender found room for what its writer waits with, and is about to end that wait (RingOutput)
     public const int AskedQuietly = 30;                         // something that is in no hurry was asked of a connection, which is about to be posted to its ring without waking it (RingConnection)
     public const int WriterFound = 29;                          // whoever has something to say to a connection's writer found it waiting, and is about to end that wait (RingOutput)
+    public const int ConnectionLeaving = 32;                    // a connection is about to leave its ring for another (RingConnection)
+    public const int ConnectionSentOn = 33;                     // a connection was posted to a ring that it has left, which is about to send it on (RingConnection)
+    public const int AcceptorJoining = 34;                      // one more ring is about to be asked to accept (RingListener)
+    public const int ReaderFound = 35;                          // a ring took the mark of a reader that waits, and is about to give it what came (RingInput)
+    public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and says no more that one is on its way (IdleRings)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
@@ -52,8 +57,11 @@ internal static class RaceWindow
     // ---- What the kernel refuses ---------------------------------------------------------------------------------
     // It is out of memory, a card cuts no datagrams, a peer is gone: what a machine at rest never answers
 
-    /// <summary>Whether an operation of a socket is refused as it is given to the ring: the kernel takes nothing more.</summary>
+    /// <summary>Whether an operation of a socket, or its cancellation, is refused as it is given to the ring: the kernel takes nothing more.</summary>
     public static Func<StreamOp, bool>? RefusesHook;
+
+    /// <summary>Whether the cancellation of an operation on a file is refused so.</summary>
+    public static Func<RingThread, bool>? RefusesCancelHook;
 
     /// <summary>Whether the kernel misses an operation of a socket that it is asked to end, as when that one is between two tries.</summary>
     public static Func<StreamOp, bool>? MissesHook;
@@ -68,7 +76,10 @@ internal static class RaceWindow
     public static Func<bool>? BuffersHook;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && (userData & UringEngine.CancelMark) == 0 && hook(UringEngine.OpOf(userData));
+    public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && hook(UringEngine.OpOf(userData));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool RefusesCancel(RingThread ring) => Enabled && RefusesCancelHook is { } hook && hook(ring);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool Misses(StreamOp op) => Enabled && MissesHook is { } hook && hook(op);

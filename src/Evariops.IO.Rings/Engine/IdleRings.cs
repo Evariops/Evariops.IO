@@ -55,18 +55,24 @@ internal sealed class IdleRings(RingPool pool)
     {
         if (Volatile.Read(ref Looking) != 0)
             return true;
-        if (!Any)
-            return false;
-        if (Interlocked.CompareExchange(ref Looking, 1, 0) != 0)
-            return true;
-        int rings = pool.CodeRingCount;
-        for (int i = 1; i <= rings; i++)
+        while (Any)
         {
-            if (pool.CodeRingAt((after + i) % rings) is { OffersItself: true } ring && ring.TryCall())
+            if (Interlocked.CompareExchange(ref Looking, 1, 0) != 0)
                 return true;
+            int rings = pool.CodeRingCount;
+            for (int i = 1; i <= rings; i++)
+            {
+                if (pool.CodeRingAt((after + i) % rings) is { OffersItself: true } ring && ring.TryCall())
+                    return true;
+            }
+
+            // They all woke. But one that gave something meanwhile was told that a ring was on its way, and sleeps on that, for a second: it is looked for again, now that nobody is told so any more
+            Looked();
+            RaceWindow.At(RaceWindow.NobodyToWake);
+            if (!IsAnythingWaiting)
+                return false;
         }
 
-        Looked();
         return false;
     }
 }

@@ -500,7 +500,7 @@ nothing for them.
 | `evariops.io.rings.routing.contended` | Linux: 1 while the ring threads wait long and often for a processor (other processes, the application's own threads, a CPU quota), and every ring is active; 0 otherwise. A 1 on a quiet machine is worth reporting. |
 | `evariops.io.rings.routing.flows_moved` | Linux: flows of ordinary code that a saturated ring sent to an idle one (deep flows, such as a `Task.WhenAll` over many reads, gather on a few rings otherwise). |
 | `evariops.io.rings.thread_pool.stalls` | The thread pool stopped starting work for 1 ms or more. Threads named `Evariops.IO continuations` in a dump mean it lasted 100 ms or more. |
-| `evariops.io.rings.wait_timeouts` | Waits that ended on their one-second safety timeout with operations in flight. Should stay at 0. |
+| `evariops.io.rings.wait_timeouts` | Sleeps of a ring that lasted their whole second, and after which there was something to do: a wake-up was lost. Should stay at 0, but for one in twenty thousand (what comes just then counts too). |
 | `evariops.io.rings.submissions`, `evariops.io.rings.operations.submitted` | System calls that handed operations to the kernel, and the operations they handed over: their ratio is the operations per submission. Direct calls are not among them. On worker threads (io_uring unavailable), one per operation. |
 | `evariops.io.rings.kernel_calls`, `evariops.io.rings.wakeups`, `evariops.io.rings.sleeps` | System calls the rings made to submit or to wait; wake-ups other threads sent to a sleeping ring (a system call each); times a ring went to sleep. |
 | `evariops.io.rings.posted` | Work items the rings took from their inboxes: work handed to a ring by another thread (or posted by a ring to itself). Each one moves its state between processors: per request, the hand-offs a request makes. |
@@ -562,8 +562,8 @@ An operation that never completes, or a flow that stops, has few causes. In orde
    keep your continuations meanwhile and run them on threads of their own (`Evariops.IO continuations` in a dump).
 4. **`operations.waiting` growing with nothing held.** The pool is saturated: set `QueueLimit`, and shed on
    `pool.Waiting`.
-5. **`wait_timeouts` growing.** An operation slower than a second, or a lost wake-up (Linux 7.2 and 7.3 before their
-   fixes).
+5. **`wait_timeouts` growing.** Wake-ups are lost (Linux 7.2 and 7.3 before their fixes), and what came waits for up to
+   a second.
 
 With no listener at all, a dump shows the same: a thread named `Evariops.IO ring N` in your code is a held ring.
 

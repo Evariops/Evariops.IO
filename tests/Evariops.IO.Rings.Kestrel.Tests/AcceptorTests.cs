@@ -116,6 +116,48 @@ public sealed class AcceptorTests
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
     }
 
+    // The ring that was to join had stopped by the time it was asked to: the exception went up through the thread of the one that asked, and ended the process
+    [RingsFact]
+    public async Task A_ring_that_stops_as_it_joins_leaves_the_others_to_accept()
+    {
+        const int Clients = 400;
+        (RingPool pool, KestrelListener listener, IPEndPoint at, Socket[] clients) = await ListenToARush(rings: 16, Clients);
+        var accepted = new List<ConnectionContext>();
+        int joins = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.AcceptorJoining)
+                return;
+            joins++;
+            int first = listener.Rings.FirstRing.Index - pool.RingCount;
+            RingThread joining = pool.CodeRing((first + 4) % pool.CodeRingCount); // the same one each time, for it never has its place
+            joining.Stop();
+            SpinWait.SpinUntil(() => joining.Exited.IsCompleted, Served.Guard);
+        };
+        Task accepting = AcceptAll(listener, accepted);
+        try
+        {
+            await Wire.Until(() => accepted.Count == Clients, "Not every connection that waited is accepted");
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+
+        Assert.True(joins > 1);
+        Assert.Equal(1, listener.Rings.AcceptorCount);
+        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard); // it is counted no more
+        await accepting.WaitAsync(Served.Guard);
+        using (var again = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp))
+            again.Bind(at); // its socket is closed: the address is free
+        foreach (Socket client in clients)
+            client.Dispose();
+        foreach (ConnectionContext connection in accepted)
+            await connection.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+    }
+
     // Nothing told that a server under a rush accepted with one ring where it should have had four
     [RingsFact]
     public async Task A_ring_that_cannot_join_is_said_once_and_the_others_go_on()

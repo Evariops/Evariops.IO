@@ -678,6 +678,21 @@ public class ServerTests
             Encoding.ASCII.GetString((await client.Answer()).Body));
     }
 
+    // A program that the application starts meanwhile had it too, and kept the connection open for as long as it ran: its client learnt of the end 2.5 s late
+    [RingsFact]
+    public async Task The_socket_of_a_connection_is_not_inherited_by_a_program_that_is_started()
+    {
+        await using Served server = await Start(context =>
+        {
+            Socket socket = context.Features.Get<IConnectionSocketFeature>()!.Socket;
+            string flags = File.ReadLines($"/proc/self/fdinfo/{socket.Handle}").First(l => l.StartsWith("flags:", StringComparison.Ordinal))[6..].Trim();
+            return context.Response.WriteAsync((Convert.ToInt64(flags, 8) & Convert.ToInt64("02000000", 8)) != 0 ? "closed there" : "inherited"); // O_CLOEXEC
+        });
+        using Socket client = await server.Connect();
+        await client.Get();
+        Assert.Equal("closed there", Encoding.ASCII.GetString((await client.Answer()).Body));
+    }
+
     // An application that uses the connection's socket itself makes it non-blocking: the kernel then ends a receive that
     // finds nothing instead of waiting, and a ring that asked again at once would do nothing else
     [RingsFact]

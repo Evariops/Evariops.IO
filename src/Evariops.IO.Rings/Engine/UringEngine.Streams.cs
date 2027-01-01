@@ -34,11 +34,14 @@ internal sealed partial class UringEngine
         PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), isEmpty ? IORING_RECVSEND_POLL_FIRST : (ushort)0, IOSQE_BUFFER_SELECT);
 
     /// <summary>
-    /// Receives the whole of <paramref name="length"/> bytes where the reader wants them: one completion, once all of them came, or with what did before the stream ended or the operation was cancelled.
-    /// <paramref name="isEmpty"/>: as for <see cref="ReceiveOnce"/>.
+    /// Receives where the reader wants it: one completion, with what had come, up to <paramref name="length"/> bytes. <paramref name="isEmpty"/>: as for <see cref="ReceiveOnce"/>.
     /// </summary>
+    /// <remarks>
+    /// The kernel is never asked for the whole (MSG_WAITALL), here or to send. It tries each time that the socket is ready, 127 times at most, then has a thread of its own wait for the rest, which sleeps there for as long as the peer
+    /// is slow, and nothing bounds how many: a client that sent its body by pieces of 100 bytes cost one.
+    /// </remarks>
     public bool ReceiveInto(int fd, int stream, nint address, int length, bool isEmpty) =>
-        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, MSG_WAITALL, StreamData(stream, StreamOp.Receive), isEmpty ? IORING_RECVSEND_POLL_FIRST : (ushort)0);
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive), isEmpty ? IORING_RECVSEND_POLL_FIRST : (ushort)0);
 
     /// <summary>
     /// Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>).
@@ -46,13 +49,13 @@ internal sealed partial class UringEngine
     public bool Receive(int fd, int stream, nint address, int length) =>
         PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive));
 
-    /// <summary>Sends the whole of a buffer: one completion, once all of it left or the stream failed.</summary>
+    /// <summary>Sends a buffer: one completion, with what the socket took, once it took something, or the stream failed.</summary>
     public bool Send(int fd, int stream, nint address, int length) =>
-        PrepStream(IORING_OP_SEND, fd, (ulong)address, (uint)length, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
+        PrepStream(IORING_OP_SEND, fd, (ulong)address, (uint)length, MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
 
-    /// <summary>Sends the whole of several buffers, as the <paramref name="count"/> vectors at <paramref name="vectors"/> describe them, which the kernel copies as it takes the entry (Linux 6.17): they may come from <see cref="Scratch"/>.</summary>
+    /// <summary>The same of several buffers, as the <paramref name="count"/> vectors at <paramref name="vectors"/> describe them, which the kernel copies as it takes the entry (Linux 6.17): they may come from <see cref="Scratch"/>.</summary>
     public bool SendVectors(int fd, int stream, nint vectors, int count) =>
-        PrepStream(IORING_OP_SEND, fd, (ulong)vectors, (uint)count, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send), IORING_SEND_VECTORIZED);
+        PrepStream(IORING_OP_SEND, fd, (ulong)vectors, (uint)count, MSG_NOSIGNAL, StreamData(stream, StreamOp.Send), IORING_SEND_VECTORIZED);
 
     /// <summary>Sends datagrams: one completion, once they left or did not. <paramref name="message"/>, a <see cref="MsgHdr"/>, stays where it is until then.</summary>
     public bool SendDatagrams(int fd, int stream, nint message) =>
@@ -92,15 +95,17 @@ internal sealed partial class UringEngine
     internal const ulong CancelMark = 1UL << (StreamOpShift + 4); // the id of that answer: the operation's, with this
     private const int OneAsked = 1 << 8;
     private int[] _streamOps = [];                                 // by stream: those of its operations that the kernel has, a bit each, and above, those that it was asked to end
-    private readonly List<ulong> _missed = [];
+    private readonly List<ulong> _missed = [];                     // those to ask about again: it did not find them, or took no more
 
-    /// <summary>Asks the kernel to end an operation, whose completion then comes, whatever it is doing. False when there is none, or its completion has come already, or the kernel takes nothing more.</summary>
+    /// <summary>Asks the kernel to end an operation, whose completion then comes, whatever it is doing: if the kernel takes nothing more, it is asked again before the ring sleeps. False when there is none, or its completion has come already.</summary>
     public bool Cancel(int stream, StreamOp op)
     {
         if ((uint)stream >= (uint)_streamOps.Length || (_streamOps[stream] & (1 << (int)op)) == 0)
             return false;
         _streamOps[stream] |= OneAsked << (int)op;
-        return AskEnd(StreamData(stream, op));
+        if (!AskEnd(StreamData(stream, op)))
+            _missed.Add(StreamData(stream, op));
+        return true;
     }
 
     private bool AskEnd(ulong operation) =>
@@ -126,13 +131,15 @@ internal sealed partial class UringEngine
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void AskMissedAgain()
     {
-        foreach (ulong operation in _missed)
+        int kept = 0;
+        for (int i = 0; i < _missed.Count; i++)
         {
-            if ((_streamOps[(int)(uint)operation] & (OneAsked << (int)OpOf(operation))) != 0)
-                AskEnd(operation);
+            ulong operation = _missed[i];
+            if ((_streamOps[(int)(uint)operation] & (OneAsked << (int)OpOf(operation))) != 0 && !AskEnd(operation))
+                _missed[kept++] = operation;
         }
 
-        _missed.Clear();
+        _missed.RemoveRange(kept, _missed.Count - kept);
     }
 
     /// <summary>Fills one entry; false when the kernel takes nothing more (it is out of memory).</summary>

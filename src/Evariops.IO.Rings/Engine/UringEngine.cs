@@ -719,8 +719,15 @@ internal sealed partial class UringEngine : RingEngine
     /// Submits what was built and sleeps, in one system call. The wait is bounded (a lost wake-up costs one
     /// second, not a hung ring). If the kernel takes only part of the submission it returns without waiting.
     /// </summary>
-    public override unsafe void Sleep(long nanoseconds, bool safety)
+    public override unsafe void Sleep(long nanoseconds)
     {
+        if (_missed.Count > 0)
+        {
+            AskMissedAgain(); // the kernel took nothing more as they were asked
+            if (_missed.Count > 0)
+                nanoseconds = Math.Min(nanoseconds, 1_000_000);
+        }
+
         if (!_wakeArmed)
         {
             ArmWake(); // the kernel took nothing when it was armed last: no other thread could wake the ring, for good
@@ -730,10 +737,7 @@ internal sealed partial class UringEngine : RingEngine
 
         kernel_timespec timeout = new() { tv_sec = nanoseconds / 1_000_000_000, tv_nsec = nanoseconds % 1_000_000_000 };
         io_uring_getevents_arg arg = new() { ts = (ulong)&timeout };
-        int r = Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg));
-        if (r == -ETIME && _inFlight > 0 && safety)
-            WaitTimeouts++; // an idle ring times out every second; with operations in flight, it hints at a lost wake-up
-        Submitted(r);
+        Submitted(Enter((uint)_unsubmitted, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, (nint)(&arg), (nuint)sizeof(io_uring_getevents_arg)));
     }
 
     public override unsafe bool HasCompletions =>

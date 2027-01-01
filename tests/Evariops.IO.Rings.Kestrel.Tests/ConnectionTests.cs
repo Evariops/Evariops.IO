@@ -384,7 +384,7 @@ public class ConnectionTests
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
         await client.ConnectAsync(listener.LocalEndpoint);
         Socket accepted = await listener.AcceptSocketAsync();
-        var connection = new RingConnection(ring, Interop.Linux.dup((int)accepted.Handle), 1 << 20, 1 << 16, servesOnRing: true, KestrelHost.OfCalls);
+        var connection = new RingConnection(ring, Interop.Linux.Duplicate((int)accepted.Handle), 1 << 20, 1 << 16, servesOnRing: true, KestrelHost.OfCalls);
         accepted.Dispose();
         using var runs = new ManualResetEventSlim();
         using var posted = new ManualResetEventSlim();

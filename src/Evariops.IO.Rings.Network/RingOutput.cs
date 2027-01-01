@@ -611,7 +611,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         if (_awaiter.IsSet)
-            ThrowMisuse(); // to who flushes: as its wait began, nobody would be there to catch it, and the process would end
+            ThrowMisuse(); // at once, before anything is handed over
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         long unflushed = _unflushed;
@@ -701,7 +701,11 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     void IValueTaskSource<FlushResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
-            ThrowMisuse();
+        {
+            RingAwaiter.Refuse(this, continuation, state);
+            return;
+        }
+
         _awaiter.Set(continuation, state, flags);
         _waited = true;
         _waiter = connection.Waiter;
@@ -727,7 +731,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
 
     FlushResult IValueTaskSource<FlushResult>.GetResult(short token)
     {
-        if (token != _version || !IsLentBack) // asked too early, it would say that the memory is free
+        if (token != _version || RingAwaiter.IsRefused(this) || !IsLentBack) // asked too early, it would say that the memory is free
             ThrowMisuse();
         _version++;
         if (_waited)
@@ -1048,7 +1052,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (_toSend is null)
             SubmitNext();
         else
-            SendAll(onRing: true); // more blocks than one call takes, or a send cut short
+            connection.AwaitRoom(onRing: true); // the kernel was given all of it, and took a part: the socket is full
     }
 
     /// <summary>Ring thread: the socket takes bytes again, or the wait for that was cancelled.</summary>
@@ -1106,6 +1110,13 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             Finish();
         else
             ResumeWriter();
+    }
+
+    /// <summary>Any thread, in the place of the ring that was to send, and has stopped: nothing more leaves, and the sender's part ends.</summary>
+    public void EndWithoutRing()
+    {
+        _over = true;
+        SendAll(onRing: false);
     }
 
     [DoesNotReturn]

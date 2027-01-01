@@ -36,7 +36,7 @@ internal static class RingMetrics
         Counter("evariops.io.rings.ordinary_code.debts", "{continuation}", "Continuations of ordinary code longer than the inline budget on a ring with many operations waiting: inlining paused on that ring for 100 times their excess (ResumeMode.Ring).", r => Volatile.Read(ref r.InlineDebts));
         Counter("evariops.io.rings.ordinary_code.faulty_handed_over", "{continuation}", "Continuations handed to the thread pool because their async method held a ring for 25 ms or more not long ago (ResumeMode.Ring).", r => Volatile.Read(ref r.FaultyHandOffs));
         Counter("evariops.io.rings.thread_pool.stalls", "{stall}", "Times a ring found that the thread pool started nothing it handed over, and kept its continuations.", r => Volatile.Read(ref r.PoolStalls));
-        Counter("evariops.io.rings.wait_timeouts", "{wait}", "Waits with operations in flight that ended on their one-second safety timeout: should stay at zero.", r => r.WaitTimeouts);
+        Counter("evariops.io.rings.wait_timeouts", "{wait}", "Sleeps of a ring that lasted their whole second, and after which there was something to do: a wake-up was lost. Should stay at zero, but for one in twenty thousand.", r => r.WaitTimeouts);
 
         // The routing of ordinary callers (Linux, adaptive rings): the regulation's decisions, so that a service sees whether
         // a threshold fires on its machine (rings that come and go, contention on a quiet machine). Windows: every ring

@@ -117,6 +117,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
             {
                 if (Interlocked.CompareExchange(ref _stack, null, seen) != seen)
                     continue;
+                RaceWindow.At(RaceWindow.ReaderFound);
                 Hold(segment); // until it is resumed, what the reader holds is ours
                 Resume();
                 return true;
@@ -290,7 +291,11 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     void IValueTaskSource<ReadResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
-            ThrowMisuse();
+        {
+            RingAwaiter.Refuse(this, continuation, state);
+            return;
+        }
+
         if (_tail is { Borrows: true })
             KeepOwnCopy();
         _awaiter.Set(continuation, state, flags);
@@ -319,7 +324,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
 
     ReadResult IValueTaskSource<ReadResult>.GetResult(short token)
     {
-        if (token != _version)
+        if (token != _version || RingAwaiter.IsRefused(this))
             ThrowMisuse();
         _version++;
         if (_waited)
@@ -708,12 +713,10 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     /// <summary>Any thread: the ring has stopped, and sees to no read any more.</summary>
     public void RefuseRead(Exception failure) => _direct?.Refuse(failure);
 
-    /// <summary>The connection is over: what a read that nobody awaited had goes back.</summary>
+    /// <summary>The connection is over: what a read that nobody awaited had goes back, and what the ring gave a reader that waited as the connection was disposed of (<see cref="Add"/>), behind <see cref="Complete"/>.</summary>
     public void LetGo()
     {
-        if (_direct is not { } read)
-            return;
-        read.LetGo();
+        _direct?.LetGo();
         ReleaseHeld();
     }
 

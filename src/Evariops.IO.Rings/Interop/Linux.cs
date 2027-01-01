@@ -483,9 +483,16 @@ internal static class Linux
 
     private const int F_GETFL = 3;
     private const int F_SETFL = 4;
+    private const int F_DUPFD_CLOEXEC = 1030;
 
     [DllImport(Libc)]
     private static extern int fcntl(int fd, int command, nint argument);
+
+    /// <summary>Another descriptor of the same open file, or -1: one that a program started meanwhile does not inherit, as it does that of dup, and keeps the file open with.</summary>
+    public static int Duplicate(int fd) => FcntlOrError(fd, F_DUPFD_CLOEXEC, 0);
+
+    [DllImport(Libc, EntryPoint = "fcntl", SetLastError = true)]
+    private static extern int FcntlOrError(int fd, int command, nint argument);
 
     /// <summary>The flags of the open file (O_NONBLOCK), or -1.</summary>
     public static int GetFlags(int fd) => fcntl(fd, F_GETFL, 0);
@@ -522,7 +529,6 @@ internal static class Linux
     public const int TCP_NODELAY = 1;
     public const int TCP_INFO = 11;
     public const int MSG_DONTWAIT = 0x40;
-    public const int MSG_WAITALL = 0x100;
     public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
     public const int SHUT_WR = 1;
@@ -569,9 +575,6 @@ internal static class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int getpeername(int fd, nint address, nint length);
-
-    [DllImport(Libc, SetLastError = true)]
-    public static extern int dup(int fd);
 
     // ---- eventfd, mmap ----------------------------------------------------------------------------
 

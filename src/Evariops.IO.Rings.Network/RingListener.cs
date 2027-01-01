@@ -57,7 +57,8 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         SharedLocalEndPoint = EndPoint is IPEndPoint bound && (bound.Address.Equals(IPAddress.Any) || bound.Address.Equals(IPAddress.IPv6Any)) ? null : EndPoint;
         _acceptors = new Acceptor?[Math.Max(1, loads.Pool.CodeRingCount / RingsPerAcceptor)];
         _acceptors[0] = new Acceptor(this, loads.Pool.NextStreamRing(), socket);
-        _acceptors[0]!.Begin();
+        if (!_acceptors[0]!.TryBegin())
+            throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");
     }
 
     /// <summary>The connections of each ring, then those of all of them (tests).</summary>
@@ -65,6 +66,9 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
     /// <summary>Those that were accepted, and that nobody took (tests).</summary>
     internal int WaitingCount => (Volatile.Read(ref _box) as RingConnection)?.CountBelow ?? 0;
+
+    /// <summary>The ring that accepted first (tests).</summary>
+    internal RingThread FirstRing => _acceptors[0]!.Ring;
 
     /// <summary>The rings that were made to accept (tests).</summary>
     internal int AcceptorCount => Volatile.Read(ref _joined);
@@ -150,8 +154,15 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             return;
         }
 
+        // Counted first: it may begin and end before this goes on, and the address would be said to be free
         Interlocked.Increment(ref _left);
-        acceptor.Begin();
+        RaceWindow.At(RaceWindow.AcceptorJoining);
+        if (!acceptor.TryBegin())
+        {
+            acceptor.NeverBegan();
+            return;
+        }
+
         Volatile.Write(ref _acceptors[place], acceptor);
         Volatile.Write(ref _joined, place + 1);
         Interlocked.MemoryBarrier(); // against who ends them all, which says so, then looks at the places: one side sees the other
@@ -241,7 +252,15 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
         public RingThread Ring => _ring;
 
-        public void Begin() => _ring.Post(_begin);
+        /// <summary>False when its ring has stopped meanwhile.</summary>
+        public bool TryBegin() => _begin.TryPost(_ring);
+
+        /// <summary>Whoever made it, as its ring had stopped.</summary>
+        public void NeverBegan()
+        {
+            _socket.Dispose();
+            Over();
+        }
 
         // ---- Accepting (the ring's thread) ----------------------------------------------------------------------
 
@@ -535,7 +554,11 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     void IValueTaskSource<IRingConnection?>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
     {
         if (token != _version || _awaiter.IsSet)
-            throw new InvalidOperationException("Concurrent accepts are not supported.");
+        {
+            RingAwaiter.Refuse(this, continuation, state);
+            return;
+        }
+
         _awaiter.Set(continuation, state, flags);
         if (Interlocked.CompareExchange(ref _box, s_waiting, null) is not null)
             System.Threading.ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
@@ -543,7 +566,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
     IRingConnection? IValueTaskSource<IRingConnection?>.GetResult(short token)
     {
-        if (token != _version)
+        if (token != _version || RingAwaiter.IsRefused(this))
             throw new InvalidOperationException("Concurrent accepts are not supported.");
         _version++;
         TryTake(out RingConnection? connection);
