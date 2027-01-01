@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 
 namespace Evariops.IO.Rings.Network.Tests;
 
@@ -80,6 +81,127 @@ public sealed class DatagramTests
         }
 
         Assert.InRange(receiver.Ended, 4, 5);
+    }
+
+    /// <summary>Keeps all that comes, for a test to read and to give back.</summary>
+    private sealed class Keeper : IRingDatagramReceiver
+    {
+        public readonly ConcurrentQueue<IMemoryOwner<byte>?> Kept = new();
+        public readonly ConcurrentQueue<Exception> Refused = new();
+        public RingDatagramPort? Port;
+        public bool TriesAgain;
+
+        void IRingDatagramReceiver.Receive(RingDatagramPort port, Span<byte> datagrams, int size, RingDatagramMark mark, in RingDatagramPath from)
+        {
+            Port = port;
+            IMemoryOwner<byte>? kept = port.TryKeep();
+            if (kept is not null && !Unsafe.AreSame(ref kept.Memory.Span[0], ref datagrams[0]))
+                Refused.Enqueue(new InvalidOperationException("It was copied."));
+            if (TriesAgain)
+                Refuses(() => port.TryKeep());
+            Kept.Enqueue(kept);
+        }
+
+        void IRingDatagramReceiver.EndReceive(RingDatagramPort port)
+        {
+            if (TriesAgain)
+                Refuses(() => port.TryKeep());
+        }
+
+        public void Refuses(Action action) => Refused.Enqueue(Record.Exception(action)!);
+
+        public async Task<IMemoryOwner<byte>?> NextAsync()
+        {
+            for (long end = Stopwatch.GetTimestamp() + (long)(s_guard.TotalSeconds * Stopwatch.Frequency); ; await Task.Delay(1))
+            {
+                if (Kept.TryDequeue(out IMemoryOwner<byte>? one))
+                    return one;
+                Assert.True(Stopwatch.GetTimestamp() < end);
+            }
+        }
+    }
+
+    private static byte[] Numbered(int number) => [.. BitConverter.GetBytes(number), .. Bytes(50 + number % 1000)];
+
+    private static byte[] ArrayOf(IMemoryOwner<byte> kept) => System.Runtime.InteropServices.MemoryMarshal.TryGetArray(kept.Memory, out ArraySegment<byte> segment) ? segment.Array! : throw new InvalidOperationException();
+
+    /// <summary>What a receiver keeps stays as it came, where it came, while the ring receives much more than it has buffers; and serves again once it is given back, by any thread.</summary>
+    [UringFact]
+    public async Task What_is_kept_stays_as_it_came()
+    {
+        var receiver = new Keeper();
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        var arrays = new HashSet<byte[]>();
+        for (int round = 0; round < 10; round++)
+        {
+            var kept = new List<IMemoryOwner<byte>>();
+            for (int i = 0; i < 100; i++)
+            {
+                await client.SendAsync(Numbered(100 * round + i));
+                kept.Add((await receiver.NextAsync())!);
+            }
+
+            for (int i = 0; i < 100; i++)
+                Assert.Equal(Numbered(100 * round + i), kept[i].Memory.ToArray());
+            Assert.Equal(100, kept.Select(ArrayOf).Distinct().Count());
+            arrays.UnionWith(kept.Select(ArrayOf));
+            Parallel.ForEach(kept, static one => one.Dispose());
+            Assert.Throws<ObjectDisposedException>(() => kept[0].Memory);
+        }
+
+        Assert.Empty(receiver.Refused);
+        Assert.InRange(arrays.Count, 100, 999); // some serve again: no more wait for that than the kernel has
+    }
+
+    /// <summary>There is a bound to what is kept, and room again as soon as some of it is given back. Who gives the same back twice frees nothing of anybody else.</summary>
+    [UringFact]
+    public async Task No_more_than_so_many_are_kept()
+    {
+        var receiver = new Keeper();
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        var kept = new List<IMemoryOwner<byte>>();
+        for (int i = 0; i < DatagramBuffers.MostKept; i++)
+        {
+            await client.SendAsync(Numbered(i));
+            kept.Add((await receiver.NextAsync())!);
+        }
+
+        for (int i = 0; i < 2; i++)
+        {
+            await client.SendAsync(Numbered(0));
+            Assert.Null(await receiver.NextAsync());
+        }
+
+        kept[0].Dispose();
+        await client.SendAsync(Numbered(1000));
+        IMemoryOwner<byte>? next = await receiver.NextAsync();
+        Assert.Equal(Numbered(1000), next!.Memory.ToArray());
+        kept[0].Dispose();
+        await client.SendAsync(Numbered(1001));
+        Assert.Null(await receiver.NextAsync());
+        Assert.Equal(Numbered(1000), next.Memory.ToArray());
+    }
+
+    [UringFact]
+    public async Task It_is_kept_while_it_is_given_and_once()
+    {
+        var receiver = new Keeper { TriesAgain = true };
+        IMemoryOwner<byte>? kept;
+        await using (IRingDatagramEndpoint endpoint = Bind(receiver))
+        {
+            using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+            await client.SendAsync(Numbered(7));
+            kept = await receiver.NextAsync();
+            receiver.Refuses(() => receiver.Port!.TryKeep());
+        }
+
+        Assert.Equal(3, receiver.Refused.Count); // again, once all was given, and by another thread
+        Assert.All(receiver.Refused, static e => Assert.IsType<InvalidOperationException>(e));
+        Assert.Equal(Numbered(7), kept!.Memory.ToArray()); // the endpoint is over, and its memory is not
+        kept.Dispose();
+        kept.Dispose();
     }
 
     /// <summary>What a receiver finds out after the moment that it is told was so when it was asked.</summary>

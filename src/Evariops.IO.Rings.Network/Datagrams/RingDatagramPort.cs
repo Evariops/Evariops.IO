@@ -34,6 +34,8 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     private DatagramBuffers? _buffers;
     private readonly List<DatagramRoom> _onRing = []; // the rooms that have a place among its streams: for as long as they are kept, and not at each datagram (200 instructions)
     private bool _isReceiving, _isDeferred, _isEnding, _isOver;
+    private int _given = None, _givenLength; // the buffer that the receiver is given now
+    private const int None = -1;
 
     internal RingDatagramPort(RingThread ring, Socket socket, IRingDatagramReceiver receiver, ConnectionHost host)
     {
@@ -51,6 +53,22 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     /// (<see cref="IRingConnection.CameBefore"/>). To be asked while it is given.
     /// </summary>
     public long CameBefore => _ring.TookInAt;
+
+    /// <summary>
+    /// For the receiver, while it is given datagrams, and once for those: they stay where the kernel wrote them for as long as it likes, and nobody copies them. It is for who cannot read them now, as another thread has to do
+    /// with their client. The ring goes on with other memory meanwhile. Null: 256 are kept already, and what follows may as well be lost.
+    /// </summary>
+    /// <returns>All of the bytes that it is given. It is disposed of once they are read, by any thread: as long as it is not, this has 64 KB in memory, however few came.</returns>
+    /// <exception cref="InvalidOperationException">The receiver is given nothing now, or has kept it already.</exception>
+    public IMemoryOwner<byte>? TryKeep()
+    {
+        if (!_ring.IsCurrent || _given == None)
+            throw new InvalidOperationException("Datagrams are kept by the receiver, once, while it is given them.");
+        IMemoryOwner<byte>? kept = _buffers!.TryKeep(_given, _givenLength);
+        if (kept is not null)
+            _given = None;
+        return kept;
+    }
 
     /// <summary>
     /// Has <paramref name="action"/> run by the ring of this port once <paramref name="after"/> has passed, as the receiver is: a protocol over UDP has its times to keep, and no other thread is woken for them.
@@ -235,6 +253,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
             _ring.Defer(this);
         }
 
+        (_given, _givenLength) = (buffer, length);
         try
         {
             _receiver.Receive(this, RawMemory.Span(at + DatagramBuffers.Head, length), size, mark, new RingDatagramPath(name, local));
@@ -242,6 +261,10 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
         catch (Exception e)
         {
             _host.CallbackFailed(e); // an exception here would end the process: this is a ring's thread
+        }
+        finally
+        {
+            _given = None;
         }
     }
 
