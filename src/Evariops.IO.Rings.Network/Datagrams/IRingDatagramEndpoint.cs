@@ -19,7 +19,7 @@ public interface IRingDatagramReceiver
 {
     /// <summary>Something has come: a datagram, or several of one client side by side, that the kernel has put together.</summary>
     /// <param name="port">The port of that ring, by which to answer.</param>
-    /// <param name="datagrams">Their bytes. They may be written over, and are another's once this returns.</param>
+    /// <param name="datagrams">Their bytes. They may be written over, and are another's once this returns, unless they are kept (<see cref="RingDatagramPort.TryKeep"/>).</param>
     /// <param name="size">The bytes of each, but for the last, which may have less.</param>
     /// <param name="mark">What the routers on their way say, of each of them.</param>
     /// <param name="from">Who sent them, and to which address of this machine.</param>

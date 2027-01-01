@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Evariops.IO.Rings.Interop;
@@ -6,7 +7,8 @@ namespace Evariops.IO.Rings.Network;
 
 /// <summary>
 /// The buffers that a port of UDP receives into. Each takes one datagram, or as many as the kernel puts together: it has room for the largest, and the pages that nothing is
-/// written to cost nothing. They are read as soon as they come, and go back at once: a few are enough.
+/// written to cost nothing. They are read as soon as they come, and go back at once: a few are enough. One that is not read at once is kept by whoever is to read it, and another takes its place
+/// (<see cref="TryKeep"/>): the kernel always has all of them.
 /// </summary>
 [SupportedOSPlatform("linux")]
 internal sealed unsafe class DatagramBuffers
@@ -15,19 +17,35 @@ internal sealed unsafe class DatagramBuffers
     public const int NameLength = 32, ControlLength = 128, Head = 16 + NameLength + ControlLength;
 
     private const int Entries = 32, Size = Head + 65_536; // a power of 2; and no datagram is larger, nor are those that come together
+    private const int MostSpare = Entries;
+
+    /// <summary>Those that are kept at the most: 16 MB. A receiver that is so late loses what follows, as the kernel would have it.</summary>
+    public const int MostKept = 256;
+
+    /// <summary>The memory of a buffer.</summary>
+    private sealed class Block
+    {
+        public readonly byte[] Bytes = GC.AllocateUninitializedArray<byte>(Size, pinned: true);
+        public Block? Next; // among those that wait
+    }
 
     private readonly UringEngine _uring;
     private readonly io_uring_buf* _entries;
-    private readonly nint _memory;
-    private readonly byte[] _keeps = GC.AllocateUninitializedArray<byte>(Entries * Size, pinned: true);
+    private readonly Block[] _blocks = new Block[Entries]; // that the kernel has, or what it wrote there is being read
+    private Block? _spare;  // the ring's thread
+    private int _spares, _kept;
+    private Block? _back;   // any thread: those that were kept, and are read
     private ushort _tail;
 
     private DatagramBuffers(UringEngine uring, ushort group, nint entries)
     {
-        (_uring, Group, _memory) = (uring, group, RawMemory.AddressOfPinned(_keeps));
+        (_uring, Group) = (uring, group);
         _entries = (io_uring_buf*)entries;
         for (int i = 0; i < Entries; i++)
+        {
+            _blocks[i] = new Block();
             Lend(i);
+        }
     }
 
     public ushort Group { get; }
@@ -47,7 +65,7 @@ internal sealed unsafe class DatagramBuffers
         return null;
     }
 
-    public nint AddressOf(int buffer) => _memory + buffer * Size;
+    public nint AddressOf(int buffer) => RawMemory.AddressOfPinned(_blocks[buffer].Bytes);
 
     /// <summary>Ring thread: the kernel may write there again.</summary>
     public void Lend(int buffer)
@@ -57,6 +75,58 @@ internal sealed unsafe class DatagramBuffers
         entry->len = Size;
         entry->bid = (ushort)buffer;
         Volatile.Write(ref _entries->tail, ++_tail);
+    }
+
+    /// <summary>Ring thread: so many bytes of what came into that buffer stay where they are, whoever reads them and whenever, until he gives them back. Null: too many are kept already.</summary>
+    public IMemoryOwner<byte>? TryKeep(int buffer, int length)
+    {
+        TakeBack();
+        if (_kept == MostKept)
+            return null;
+        Block block = _blocks[buffer], other = _spare ?? new Block();
+        if (_spare is not null)
+            (_spare, other.Next, _spares) = (other.Next, null, _spares - 1);
+        _blocks[buffer] = other;
+        _kept++;
+        return new Kept(this, block, length);
+    }
+
+    private void TakeBack()
+    {
+        if (Volatile.Read(ref _back) is null)
+            return;
+        for (Block? block = Interlocked.Exchange(ref _back, null); block is not null;)
+        {
+            Block? next = block.Next;
+            _kept--;
+            block.Next = null;
+            if (_spares < MostSpare)
+                (block.Next, _spare, _spares) = (_spare, block, _spares + 1);
+            block = next;
+        }
+    }
+
+    /// <summary>What was kept, for whoever has it. The object is of this one time: who gives it back twice does not give back what somebody else has by then.</summary>
+    private sealed class Kept(DatagramBuffers from, Block block, int length) : IMemoryOwner<byte>
+    {
+        private Block? _block = block;
+
+        public Memory<byte> Memory => MemoryMarshal.CreateFromPinnedArray((_block ?? throw new ObjectDisposedException(nameof(Memory), "These datagrams were given back.")).Bytes, Head, length);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _block, null) is not { } block)
+                return;
+            Block? last = Volatile.Read(ref from._back);
+            while (true)
+            {
+                block.Next = last;
+                Block? now = Interlocked.CompareExchange(ref from._back, block, last); // the ring takes all of them at once: none is there twice
+                if (now == last)
+                    return;
+                last = now;
+            }
+        }
     }
 
     /// <summary>Ring thread, once the kernel receives no more.</summary>
