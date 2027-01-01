@@ -217,6 +217,24 @@ public sealed class BlockedRingTests : IAsyncLifetime
         await Until(() => Volatile.Read(ref rang), "It never rang");
     }
 
+    /// <summary>It came due while its code blocked, and that code puts it off before it could run: it runs once, at its new time.</summary>
+    [UringFact]
+    public async Task An_alarm_that_came_due_in_code_that_blocks_can_still_be_put_off()
+    {
+        var rang = new List<long>();
+        long again = 0;
+        await OnRing(() =>
+        {
+            RingAlarm alarm = RingAlarm.TrySet(TimeSpan.FromMilliseconds(5), _ => rang.Add(Environment.TickCount64))!;
+            Task.Delay(30).Wait();
+            again = Environment.TickCount64;
+            Assert.True(alarm.TrySetAgain(TimeSpan.FromMilliseconds(200)));
+        });
+        await Until(() => Volatile.Read(ref rang).Count > 0, "It never rang");
+        await Task.Delay(50);
+        Assert.InRange(Assert.Single(rang) - again, 190, 5000);
+    }
+
     // The gate by which the tests would see the next such fault
     [UringFact]
     public async Task No_other_code_may_enter_a_ring_where_code_blocks()

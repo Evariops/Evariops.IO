@@ -248,7 +248,11 @@ internal sealed partial class RingThread
 
     private sealed class LateAlarm(RingThread ring, RingAlarm alarm) : RingWorkItem
     {
-        public override void Execute() => alarm.Fire(ring);
+        public override void Execute()
+        {
+            if (alarm.HeapIndex < 0) // otherwise the code that blocked has set it again since
+                alarm.Fire(ring);
+        }
 
         internal override bool RunsCode => true; // the code may block once more before this has run
     }
@@ -257,7 +261,7 @@ internal sealed partial class RingThread
     private void FireAlarmsWhileBlocked()
     {
         long now = Stopwatch.GetTimestamp();
-        while (_alarmCount > 0 && _alarms[0].Deadline <= now)
+        while (IsFirstDue(now))
         {
             RingAlarm alarm = RemoveAlarmAt(0);
             if (alarm.OfTheLibrary)

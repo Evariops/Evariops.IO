@@ -195,6 +195,43 @@ public sealed class EndingTests : IAsyncLifetime
         Assert.True(Stopwatch.GetElapsedTime(start) < TimeSpan.FromMilliseconds(900));
     }
 
+    /// <summary>What tells of the end is made for the first who asks: one who asks just as the connection ends, whom nobody has seen then, is told all the same.</summary>
+    [UringTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Whoever_asks_whether_it_is_over_as_it_ends_is_told(bool whetherItIsClosed)
+    {
+        await using IRingListener listener = Listen();
+        (Socket client, RingConnection server) = await PairAsync(listener);
+        int asked = 0;
+        RaceWindow.Hook = site =>
+        {
+            if (site != RaceWindow.EndAsked || Interlocked.Exchange(ref asked, 1) != 0)
+                return;
+            client.Dispose();
+            Task ending = server.DisposeAsync().AsTask();
+            Assert.True(SpinWait.SpinUntil(() => ending.IsCompleted, s_guard));
+        };
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (!whetherItIsClosed)
+                    return server.Ended;
+                var told = new TaskCompletionSource();
+                server.Closed.Register(told.SetResult);
+                return told.Task;
+            }).WaitAsync(s_guard);
+            Assert.Equal(1, asked);
+            Assert.True(server.Closed.IsCancellationRequested);
+            Assert.True(server.Ended.IsCompleted);
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+        }
+    }
+
     // ---- A client that is lost ------------------------------------------------------------------------------------
 
     private static int Option(RingConnection connection, int level, int name)

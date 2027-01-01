@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -176,11 +177,13 @@ internal sealed class Block : IMemoryOwner<byte>
     /// <summary>A block of <paramref name="size"/> bytes at least, empty.</summary>
     public static Block Rent(int size)
     {
-        Block block = size <= Large ? BlockStock.Rent(size)
-            : new Block(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size); // asked for in one piece: not kept
+        Block block = size <= Large ? BlockStock.Rent(size) : LargerBlocks.Rent(size);
         Volatile.Write(ref block._holders, 1);
         return block;
     }
+
+    /// <summary>One that is cut from no other's memory.</summary>
+    public static Block Allocate(int size) => new(GC.AllocateUninitializedArray<byte>(size, pinned: true), 0, size);
 
     /// <summary>Any thread: one of its holders neither writes nor sends it any more.</summary>
     public void Return()
@@ -210,7 +213,9 @@ internal sealed class Block : IMemoryOwner<byte>
             return;
         }
 
-        if (Capacity is Small or Medium or Large)
+        if (Capacity > Large)
+            LargerBlocks.Return(this);
+        else if (Capacity is Small or Medium or Large)
             BlockStock.Return(this);
     }
 
@@ -361,6 +366,7 @@ internal static class BlockStock
         }
 
         FreeBlocks.Trim(before);
+        LargerBlocks.Trim(before);
     }
 
     /// <summary>An object nothing refers to: the runtime runs its finalizer after a collection, a full one once it is old.</summary>
@@ -477,5 +483,69 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
 
         (_crate, _other) = (_other, _crate);
         (_count, _otherCount) = (0, _count);
+    }
+}
+
+/// <summary>
+/// Free blocks of more than <see cref="Block.Large"/>, for who asks for the memory of a whole answer at once: of 128 KiB to 1 MiB, by powers of two. One by one on shelves that all threads share: what that costs is nothing beside writing so many bytes.
+/// Each was a new one, and memory of that size comes back with a full collection alone: 454 of them for 5,000 answers of 300 KB. What is longer still is not kept.
+/// </summary>
+[SupportedOSPlatform("linux")]
+internal static class LargerBlocks
+{
+    private const int Sizes = 4, Longest = Block.Large << Sizes;
+    private const int KeptOfEach = 16 << 20; // bytes: 128 blocks of the shortest, 16 of the longest
+
+    private static readonly Block?[][] s_shelves = [.. Enumerable.Range(1, Sizes).Select(static i => new Block?[KeptOfEach / (Block.Large << i)])];
+    private static long s_usedAt; // when one last came to a shelf, or left it
+
+    private static int ShelfOf(int size) => BitOperations.Log2((uint)(size - 1)) - BitOperations.Log2(Block.Large);
+
+    /// <summary>One of <paramref name="size"/> bytes at least.</summary>
+    public static Block Rent(int size)
+    {
+        if (size > Longest)
+            return Block.Allocate(size);
+        int shelf = ShelfOf(size);
+        Block?[] places = s_shelves[shelf];
+        for (int i = 0; i < places.Length; i++) // from the first place on, as they come back: the same few are used again, and the others can go
+        {
+            if (Volatile.Read(ref places[i]) is null || Interlocked.Exchange(ref places[i], null) is not { } block)
+                continue;
+            Volatile.Write(ref s_usedAt, Environment.TickCount64);
+            block.Next = null;
+            return block;
+        }
+
+        return Block.Allocate((Block.Large * 2) << shelf);
+    }
+
+    /// <summary>Any thread: the collector takes what the shelf has no place for.</summary>
+    public static void Return(Block block)
+    {
+        if (block.Capacity > Longest)
+            return;
+        Block?[] places = s_shelves[ShelfOf(block.Capacity)];
+        for (int i = 0; i < places.Length; i++)
+        {
+            if (Volatile.Read(ref places[i]) is not null || Interlocked.CompareExchange(ref places[i], block, null) is not null)
+                continue;
+            Volatile.Write(ref s_usedAt, Environment.TickCount64);
+            return;
+        }
+    }
+
+    public static void Trim(long before)
+    {
+        if (Volatile.Read(ref s_usedAt) > before)
+            return;
+        foreach (Block?[] places in s_shelves)
+        {
+            for (int i = 0; i < places.Length; i++)
+            {
+                if (Volatile.Read(ref places[i]) is not null)
+                    Interlocked.Exchange(ref places[i], null);
+            }
+        }
     }
 }

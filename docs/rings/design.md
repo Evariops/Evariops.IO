@@ -58,7 +58,8 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
 - **Ring alarms** (`RingAlarm`): a one-shot timer set on the calling thread's ring, run there at its time unless it was
   cancelled first, for the timers a request arms and nearly always drops (a hedge: one more read when the others are
   late). A binary heap by time that only the ring thread touches: each turn runs the alarms due, and a sleep ends at the
-  next one's time at the latest (a sleep its alarm ended is no lost wake-up). Cancelled on the ring, an alarm leaves the
+  next one's time at the latest (a sleep its alarm ended is no lost wake-up). Set again for later (`TrySetAgain`), it stays where it is, with
+  its new time beside the one that gives it that place, and goes to its new one when it reaches the top: putting off a time that nearly never comes is two writes and the reading of a clock. Cancelled on the ring, an alarm leaves the
   heap at once; from another thread, an atomic state settles which of the cancellation and the ring wins, and the ring
   drops the alarm when it comes to it. The object store armed a `Task.Delay` and its cancellation source for each read of
   a part, and cancelled it: a task, a timer of the runtime whose thread was woken to re-arm it, and the cancellation,

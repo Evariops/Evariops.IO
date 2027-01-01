@@ -45,9 +45,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private readonly RingOutput _output;
     private readonly RingListener? _listener; // null: this process made the connection
     private readonly ConnectionHost _host;
-    private readonly CancellationTokenSource _closed = new();
-    private readonly TaskCompletionSource _ended = new(); // ended by Follows alone: Kestrel, which waits for it, goes on from there
-    private TaskCompletionSource? _endedForOthers;        // the same for the application (IRingConnectionFeature.Ended), once asked for
+
+    // Made for who asks for them: one that waits for its next request needs neither (ClosedForOthers, EndOf)
+    private CancellationTokenSource? _closed;
+    private TaskCompletionSource? _endedForServer; // ended by Follows alone: Kestrel, which waits for it, goes on from there
+    private TaskCompletionSource? _endedForOthers; // the same for the application (IRingConnectionFeature.Ended)
+    private int _isClosed, _hasEnded;              // said before whoever asked is told
 
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive...
@@ -88,7 +91,6 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         _host = host;
         _endsOnReset = host.EndsOnReset;
         _countsThreadTime = host.CountsThreadTime;
-        Closed = _closed.Token;
         _ring = ring;
         Descriptor = descriptor;
         ServesOnRing = servesOnRing;
@@ -188,7 +190,22 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         return failed == 0 && length == asked ? *(long*)(info + at) : null;
     }
 
-    public CancellationToken Closed { get; }
+    public CancellationToken Closed => Volatile.Read(ref _isClosed) == 0 ? ClosedForOthers() : new CancellationToken(canceled: true);
+
+    private CancellationToken ClosedForOthers()
+    {
+        CancellationTokenSource? closed = Volatile.Read(ref _closed);
+        if (closed is null)
+        {
+            RaceWindow.At(RaceWindow.EndAsked);
+            var made = new CancellationTokenSource();
+            closed = Interlocked.CompareExchange(ref _closed, made, null) ?? made; // a full fence, before it looks once more
+            if (Volatile.Read(ref _isClosed) != 0)
+                CancelClosed(); // TellClosed may have looked before this was there, and another may have taken it since
+        }
+
+        return closed.Token;
+    }
 
     private bool _endsOnReset;
 
@@ -249,10 +266,9 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         }
 
         BoundSending(_closeTimeout);
-        await _ended.Task.ConfigureAwait(false);
+        await EndedForServer.ConfigureAwait(false);
         _output.LetGo(); // of what a write that nobody awaited had lent
         _input.LetGo();
-        _closed.Dispose();
     }
 
     private readonly int _closeTimeout; // milliseconds; 0: none
@@ -890,16 +906,21 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
     private void TellClosed()
     {
+        Interlocked.Exchange(ref _isClosed, 1); // a full fence, before it looks who asked
+        CancelClosed();
+        ReceivingOver();
+    }
+
+    private void CancelClosed()
+    {
         try
         {
-            _closed.Cancel();
+            Volatile.Read(ref _closed)?.Cancel();
         }
         catch (AggregateException e)
         {
             _host.CallbackFailed(e); // the application's own affair: the connection still ends
         }
-
-        ReceivingOver();
     }
 
     private void ReceivingOver()
@@ -1128,27 +1149,32 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     /// </summary>
     private void SetEnded()
     {
-        _ended.TrySetResult();
-        Volatile.Read(ref _endedForOthers)?.TrySetResult(); // read after the end: one made meanwhile sees it (EndedForOthers)
+        Interlocked.Exchange(ref _hasEnded, 1); // a full fence, before it looks who waits
+        Volatile.Read(ref _endedForServer)?.TrySetResult();
+        Volatile.Read(ref _endedForOthers)?.TrySetResult();
     }
 
     /// <summary>The end as the server waits for it (<see cref="DisposeAsync"/>): who waits for it goes on where the connection ended.</summary>
-    internal Task EndedForServer => _ended.Task;
+    internal Task EndedForServer => EndOf(ref _endedForServer, TaskCreationOptions.None);
 
     /// <summary>
     /// The end as others wait for it: they go on on the thread pool. Once it ended, nothing waits that would go on on the ring: no task need be made.
     /// </summary>
-    internal Task Ended => Volatile.Read(ref _endedForOthers)?.Task ?? (_ended.Task.IsCompleted ? Task.CompletedTask : EndedForOthers());
+    internal Task Ended => EndOf(ref _endedForOthers, TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Any thread: what <c>IRingConnectionFeature.Ended</c> gives while the connection lives, made the first time it is asked for.</summary>
-    private Task EndedForOthers()
+    /// <summary>Any thread: made the first time it is asked for, while the connection lives.</summary>
+    private Task EndOf(ref TaskCompletionSource? place, TaskCreationOptions goesOn)
     {
-        var made = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Interlocked.CompareExchange(ref _endedForOthers, made, null) is { } first)
-            return first.Task;
-        if (_ended.Task.IsCompleted) // SetEnded may have looked before this was there
-            made.TrySetResult();
-        return made.Task;
+        if (Volatile.Read(ref _hasEnded) != 0)
+            return Task.CompletedTask;
+        if (Volatile.Read(ref place) is { } seen)
+            return seen.Task;
+        RaceWindow.At(RaceWindow.EndAsked);
+        var made = new TaskCompletionSource(goesOn);
+        TaskCompletionSource its = Interlocked.CompareExchange(ref place, made, null) ?? made;
+        if (Volatile.Read(ref _hasEnded) != 0)
+            its.TrySetResult(); // SetEnded may have looked before this was there, and another may wait for it since
+        return its.Task;
     }
 
     private void Leave()

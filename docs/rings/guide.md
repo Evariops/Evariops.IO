@@ -327,7 +327,9 @@ A timer that ring code arms and nearly always drops (start one more read when th
 its time unless `Cancel` (or `Dispose`) came first, from any thread. Ordinary code gets null, wherever it was resumed: arm a
 timer of .NET there. It costs the alarm and its place in the ring's heap: no task, no cancellation source, no lock, nothing
 for the thread pool, no timer thread to wake. A `Task.Delay` cancelled from a ring costs all of these, its cancellation
-thrown on the thread pool. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
+thrown on the thread pool. One whose time moves on with each message, as the end of a silence does, is kept: `TrySetAgain(after)`, on its
+ring, sets it anew, whether it waits, ran or was cancelled there, and allocates nothing. No more than 64 alarms run before the ring looks at the
+rest of its work, however many are due together. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
 then wakes for nothing); one of a ring that stops never runs.
 
 What code on rings keeps to use again (buffers, parsers, counts) need not be shared between them: a `RingLocal<T>`, made once in a

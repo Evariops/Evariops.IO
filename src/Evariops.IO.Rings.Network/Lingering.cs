@@ -38,6 +38,7 @@ internal sealed class Lingering : IRingStream
     private sealed class OfRing
     {
         public readonly List<Lingering> Sockets = [];
+        private RingAlarm? _alarm;
         private bool _looks;
 
         public void Add(Lingering one)
@@ -58,7 +59,10 @@ internal sealed class Lingering : IRingStream
         private void LookLater()
         {
             _looks = true;
-            RingAlarm.TrySetHere(s_everySecond, static s => ((OfRing)s!).Look(), this)!.OfTheLibrary = true;
+            if (_alarm is null)
+                (_alarm = RingAlarm.TrySetHere(s_everySecond, static s => ((OfRing)s!).Look(), this)!).OfTheLibrary = true;
+            else
+                _alarm.TrySetAgain(s_everySecond);
         }
 
         private void Look()
