@@ -284,6 +284,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
     {
         if (!_completed)
         {
+            _core.ThrowIfAwaited(); // a write waits for a buffer: it has more to give
             _completed = true;
             bool padded = false;
             try
@@ -740,7 +741,7 @@ public sealed class RingWriter : IBufferWriter<byte>, IAsyncDisposable, IOpTarge
 
     private void Arm()
     {
-        _core.Reset();
+        _core.Rearm();
         RingThread? current = RingThread.Current;
         _core.RunAsynchronously = (current is null || current.Pool != _file.Pool)
             && _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;

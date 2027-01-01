@@ -180,7 +180,11 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
     }
 
     /// <summary>Stops the enumeration: cancels what is still in flight and gives the buffers back.</summary>
-    public ValueTask DisposeAsync() => _mode == Mode.Pump ? PumpDispose() : DirectDispose();
+    public ValueTask DisposeAsync()
+    {
+        _core.ThrowIfAwaited();
+        return _mode == Mode.Pump ? PumpDispose() : DirectDispose();
+    }
 
     // =============================================================================================
     // Direct mode: everything on the ring thread. A consumer that has left it is brought back first (HopItem, DisposeItem)
@@ -195,7 +199,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             return new ValueTask<bool>(hasBlock);
         Grow();
         Refill();
-        _core.Reset();
+        _core.Rearm();
         _waiting = Waiting.MoveNext;
         return new ValueTask<bool>(this, _core.Version);
     }
@@ -206,14 +210,14 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
         {
             if (Interlocked.Exchange(ref _disposeQueued, 1) != 0)
                 return default;
-            _core.Reset();
+            _core.Rearm();
             _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
             short version = _core.Version;
             return _ring.TryPost(_disposeItem ??= new DisposeItem(this)) ? new ValueTask(this, version) : default; // a stopped ring: nothing left to stop
         }
         if (TryDispose())
             return default;
-        _core.Reset();
+        _core.Rearm();
         _waiting = Waiting.Dispose;
         return new ValueTask(this, _core.Version);
     }
@@ -230,7 +234,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
 
     private short HopVersion(RingWorkItem item)
     {
-        _core.Reset();
+        _core.Rearm();
         _core.RunAsynchronously = _file.Pool.Options.ExternalContinuations != ExternalContinuations.Inline;
         short version = _core.Version;
         _ring.Post(item);
@@ -326,7 +330,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             SchedulePump();
         }
 
-        _core.Reset();
+        _core.Rearm();
         _core.RunAsynchronously = true; // never resume the consumer inline on the ring
         short version = _core.Version;
 
@@ -518,7 +522,7 @@ internal sealed class BlockEnumerator : IAsyncEnumerator<IoBlock>, IValueTaskSou
             Release(op);
         }
 
-        _core.Reset();
+        _core.Rearm();
         _core.RunAsynchronously = true;
         short version = _core.Version;
         return _ring.TryPost(_disposeItem ??= new DisposeItem(this)) ? new ValueTask(this, version) : default; // a stopped ring: nothing left to stop

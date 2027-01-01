@@ -94,6 +94,8 @@ What .NET's own `File.OpenHandle` does, for the same reasons and on every system
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
 - **An `IoBlock` is valid until the next iteration**, and throws after it. Copy what must outlive it.
+- **A scan, a stream and a writer serve one caller at a time.** A second call while one waits throws an `InvalidOperationException`, and the
+  first goes on. A file takes as many calls at once as you like.
 - **Fewer, larger operations are cheaper.** The kernel path of an operation costs about the same CPU whatever its
   size, so read 64 KiB once rather than 4 KiB sixteen times when you need the range anyway.
 - **Scans adapt to their consumer.** A scan starts with one 128 KiB request in flight. Each time the consumer has
