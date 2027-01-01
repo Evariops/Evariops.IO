@@ -203,7 +203,7 @@ internal sealed partial class RingThread
     // What serves the network on the rings counts here, for the metrics of the pool (RingMetrics): at the ends of a connection's life, and not at what it receives or sends.
     // Single writer: the ring thread. A connection may begin on one ring and end on another: only their sum tells how many there are
     internal static readonly string[] ConnectionKinds = ["accepted", "made"];
-    internal static readonly string[] ConnectionEnds = ["closed", "reset", "cut"];
+    internal static readonly string[] ConnectionEnds = ["closed", "reset", "cut", "lost"];
     internal readonly long[] ConnectionsBegun = new long[ConnectionKinds.Length];
     internal readonly long[] ConnectionsEnded = new long[ConnectionKinds.Length * ConnectionEnds.Length]; // by kind, then by end
     internal long AcceptFailures;
@@ -401,6 +401,9 @@ internal sealed partial class RingThread
 
     /// <summary>Whether the ring runs on worker threads (Linux without io_uring, macOS).</summary>
     internal bool OnThreads => _engine is ThreadEngine;
+
+    /// <summary>The same, for one that may have its io_uring later: another is made then (<see cref="RingPool.TryCodeRing"/>).</summary>
+    internal bool OnThreadsForNow => _engine is ThreadEngine { IsForNow: true };
 
     /// <summary>Room in the ring's queues of waiting operations (tests).</summary>
     internal int WaitCapacity => _slotWaits.Capacity + _bufferWaits.Capacity;

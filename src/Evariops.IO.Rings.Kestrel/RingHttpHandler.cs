@@ -26,6 +26,12 @@ public sealed class RingHttpHandler : HttpMessageHandler
     internal const long MaxReadBufferSize = 1024 * 1024; // of an answer that nobody reads: then its server waits
     internal const long MaxWriteBufferSize = 64 * 1024;
 
+    /// <summary>
+    /// How long a server may be silent before its machine is asked whether it is there, as <see cref="RingConnectionOptions.KeepAlive"/>: 60 s by default, and a connection whose server is lost ends two minutes after it was heard
+    /// last, with the call that waits for it. Null: nobody asks. For the connections that are made from then on.
+    /// </summary>
+    public TimeSpan? KeepAlive { get; set; } = TimeSpan.FromSeconds(60);
+
     private readonly Action<SocketsHttpHandler>? _configure;
     private readonly SocketsHttpHandler _ordinary;
     private readonly HttpMessageInvoker _onSockets;
@@ -185,7 +191,7 @@ public sealed class RingHttpHandler : HttpMessageHandler
         if (handler.UseCookies)
             handler.CookieContainer = _ordinary.CookieContainer; // a cookie got on one ring is sent from the others
         handler.ConnectCallback = async (context, cancellationToken) => new RingStream(
-            await RingDial.Connect(ring ?? Apart.Rings!.NextStreamRing(), context.DnsEndPoint, servesOnRing: ring is not null, cancellationToken).ConfigureAwait(false));
+            await RingDial.Connect(ring ?? Apart.Rings!.NextStreamRing(), context.DnsEndPoint, servesOnRing: ring is not null, RingConnectionOptions.SecondsOf(KeepAlive), cancellationToken).ConfigureAwait(false));
         return new HttpMessageInvoker(handler);
     }
 

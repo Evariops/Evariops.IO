@@ -28,51 +28,7 @@ namespace Evariops.IO.Rings.Kestrel
     }
 
     /// <summary>The settings of Kestrel's connections on the rings (<see cref="Microsoft.AspNetCore.Hosting.RingWebHostBuilderExtensions.UseRings"/>).</summary>
-    public sealed class RingKestrelOptions
-    {
-        /// <summary>
-        /// The pool whose rings carry the connections; null, <see cref="RingPool.Shared"/>. The files the application reads
-        /// with the same pool while it serves a request are then read by the ring that serves it.
-        /// </summary>
-        public RingPool? Pool { get; set; }
-
-        /// <summary>
-        /// Whether Kestrel goes on on the thread pool when bytes arrive. False, the default: on the ring that received them,
-        /// without a thread hop. An application that blocks or computes there for long, more than once in a while, is then served
-        /// on the thread pool for a hundred times as long. True: always on the thread pool.
-        /// </summary>
-        public bool ResumeOnThreadPool { get; set; }
-
-        /// <summary>
-        /// The bytes received and not read yet by the application past which a connection stops receiving, until half of them
-        /// are read; null, no bound. 1 MiB by default, as with Kestrel's sockets.
-        /// </summary>
-        public long? MaxReadBufferSize { get; set; } = 1024 * 1024;
-
-        /// <summary>
-        /// The bytes written by the application and not sent yet past which its flushes wait, until half of them are sent;
-        /// null, no bound. 64 KiB by default, as with Kestrel's sockets.
-        /// </summary>
-        public long? MaxWriteBufferSize { get; set; } = 64 * 1024;
-
-        /// <summary>
-        /// The bytes that the kernel holds of a connection without having sent them, past which it takes no more (TCP_NOTSENT_LOWAT). What is on its way does
-        /// not count. Null, the default: as many as it likes, some megabytes for a client that does not read.
-        /// </summary>
-        public int? MaxUnsentSize { get; set; }
-
-        /// <summary>
-        /// How long a connection that Kestrel is done with goes on with a client that takes nothing of what is left to send, before it is cut. One that is slow
-        /// takes all the time that it needs. 60 s by default; null, no limit, as with Kestrel's sockets.
-        /// </summary>
-        public TimeSpan? CloseTimeout { get; set; } = TimeSpan.FromSeconds(60);
-
-        /// <summary>The connections that wait to be accepted, for each address: the kernel keeps that many, and the rings as many. 512 by default, as with Kestrel's sockets.</summary>
-        public int Backlog { get; set; } = 512;
-
-        /// <summary>Whether what is written leaves at once rather than wait for more (TCP_NODELAY). True by default, as with Kestrel's sockets.</summary>
-        public bool NoDelay { get; set; } = true;
-    }
+    public sealed class RingKestrelOptions : RingConnectionOptions;
 }
 
 namespace Microsoft.AspNetCore.Hosting

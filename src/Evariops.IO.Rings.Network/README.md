@@ -42,8 +42,10 @@ static async Task Echo(IRingConnection connection)
   `AcceptAsync` gives it. How many it serves at once is its own to bound: call `AcceptAsync` again once there is room.
 - **`DisposeAsync` always ends.** It sends what was written, for as long as the client goes on taking it. One that takes nothing any more is cut after `RingTransportOptions.CloseTimeout`, 60 s by
   default; `Abort` cuts it at once.
-- **`EndSending` ends one side only**: a server that refuses a body says so, then reads what its client still sends. Closed at once, the
-  connection would be reset, and the client could lose the response.
+- **A client gets the whole of an answer, whatever it still sends.** The server does not wait for it: the socket stays on the ring until the client has finished, or has had the answer for a second. `EndSending` is for
+  a server that wants to read what comes after its answer.
+- **A client that vanishes is found.** One that lost its power, or its network, never says so: its connection ends as one that was reset, two minutes after it was heard last (`RingTransportOptions.KeepAlive`, 60 s by
+  default, then three questions).
 - **A slow client is not a silent one**: while a flush waits, `BytesAcknowledged` grows for the first, and not for the second. A server that looks at it once a second knows
   which of them to cut.
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
@@ -51,7 +53,7 @@ static async Task Echo(IRingConnection connection)
 
 ## Watching it
 
-The meter `Evariops.IO.Rings` (`AddMeter` in OpenTelemetry, or `dotnet-counters`) tells how many connections live on the rings, how those that ended did (closed, reset by the client, cut by the server), how
+The meter `Evariops.IO.Rings` (`AddMeter` in OpenTelemetry, or `dotnet-counters`) tells how many connections live on the rings, how those that ended did (closed, reset by the client, cut by the server, or lost), how
 often accepting failed, and how many datagrams were received and lost, those that the kernel dropped included. [The guide](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#monitoring) lists
 them all. Nothing is counted at each read or write, and nothing is summed unless someone collects them.
 
@@ -181,7 +183,7 @@ port.Send(memory, length, 1200, from, RingDatagramMark.None);
 - **Several datagrams travel as one**, both ways, where the kernel can (`UDP_SEGMENT`, `UDP_GRO`): they lie one behind the other, each of `size` bytes but for the
   last. Where it cannot, they leave one by one.
 - **What comes is yours until `Receive` returns, or for as long as you keep it.** When another thread is to read it, `TryKeep` has it stay where the kernel wrote it, and the ring goes on with other memory. Dispose of
-  what it gives once it is read, from any thread. Each takes 64 KB until then, however few bytes came, and 256 are kept at the most: `TryKeep` gives null past that.
+  what it gives once it is read, from any thread. Each takes 64 KB until then, however few bytes came, and each port keeps 256 at the most, so 16 MB for each ring that receives: `TryKeep` gives null past that.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
 - **`Send` is for any thread, and copies nothing.** From a span, the datagrams leave before it returns, and the bytes are yours again. It gives how many left: fewer than all if the socket is full, and the rest is
   yours to send again or to forget.

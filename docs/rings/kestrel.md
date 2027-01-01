@@ -322,10 +322,16 @@ Kestrel expects a read to throw when the client resets the connection. A protoco
 between that and a client that closes: with `EndsOnReset`, of `IRingConnectionFeature`, the read is over and throws nothing. In a small server of ours,
 whose connections lasted ten requests, those exceptions took 14 % of the time spent outside the kernel.
 
-A client that still sends when its connection is closed, because its body was too large for instance (413), is told by a reset, as with
-Kestrel's sockets. The kernel sends one by itself when it closes a socket with bytes in it. But a receive that is armed takes them out
-after the shutdown, and the close found nothing to tell: one client in three waited for room on a connection that was no more, for up to
-a minute. The transport now asks for the reset when it receives bytes after the shutdown, which costs the other connections nothing.
+A client may still send when its connection is closed: a body that was too large (413), a frame of HTTP/2 that gives room. The kernel resets
+a connection that is closed then, and the client loses what it had not read of the answer: with an answer of 1 MiB and 4 KiB sent a
+millisecond after the request, all of 400 clients did, here as on Kestrel's sockets. So the connection ends for Kestrel, which waits for
+nobody, and its socket stays on the ring, which drops what comes. It is closed as the client closes its side, or once that one's machine has
+had all of the answer for a second: a client that goes on with a body of gigabytes learns by the reset that nobody wants it.
+
+A client whose machine or network is gone never says so. The kernel asks one that says nothing for 60 s whether it is there, three times,
+and its connection ends two minutes after it was heard last (`KeepAlive`). With something on its way, the kernel gives up after as long, and not
+after a quarter of an hour. A client that is there and reads nothing is not concerned, and a network that comes back in between is found
+within ten seconds. Kestrel reads such an end as a reset; `evariops.io.rings.connections.ended` counts it as `lost`.
 
 A read that waits as the server completes the reader fails, with an `InvalidOperationException`, and so does any read after that. The
 loop that receives from a WebSocket often waits so when the request returns: it ends, and what follows it runs.

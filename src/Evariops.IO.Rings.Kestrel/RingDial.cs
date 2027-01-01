@@ -17,6 +17,7 @@ internal sealed class RingDial : RingWorkItem, IRingStream
     private readonly IPAddress[] _addresses;
     private readonly int _port;
     private readonly bool _servesOnRing;
+    private readonly int _keepAlive; // seconds; 0: none
     private readonly TaskCompletionSource<RingConnection> _made = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // The ring's thread
@@ -26,18 +27,18 @@ internal sealed class RingDial : RingWorkItem, IRingStream
     private bool _givenUp;
     private int _errno;           // of the last address
 
-    private RingDial(RingThread ring, IPAddress[] addresses, int port, bool servesOnRing) =>
-        (_ring, _addresses, _port, _servesOnRing) = (ring, addresses, port, servesOnRing);
+    private RingDial(RingThread ring, IPAddress[] addresses, int port, bool servesOnRing, int keepAlive) =>
+        (_ring, _addresses, _port, _servesOnRing, _keepAlive) = (ring, addresses, port, servesOnRing, keepAlive);
 
     /// <summary>
     /// Any thread. Fails as .NET's sockets do, with a <see cref="SocketException"/>. <paramref name="servesOnRing"/>: whether what
-    /// waits for the connection goes on on the ring, or on the thread pool.
+    /// waits for the connection goes on on the ring, or on the thread pool. <paramref name="keepAlive"/>: <see cref="RingConnectionOptions.KeepAlive"/>, in seconds.
     /// </summary>
-    public static async Task<RingConnection> Connect(RingThread ring, DnsEndPoint to, bool servesOnRing, CancellationToken cancellationToken)
+    public static async Task<RingConnection> Connect(RingThread ring, DnsEndPoint to, bool servesOnRing, int keepAlive, CancellationToken cancellationToken)
     {
         IPAddress[] addresses = IPAddress.TryParse(to.Host, out IPAddress? address) ? [address]
             : await Dns.GetHostAddressesAsync(to.Host, to.AddressFamily, cancellationToken).ConfigureAwait(false);
-        var dial = new RingDial(ring, addresses, to.Port, servesOnRing);
+        var dial = new RingDial(ring, addresses, to.Port, servesOnRing, keepAlive);
         if (!ring.TryPost(dial))
             throw Stopped();
         using (cancellationToken.UnsafeRegister(static s => ((RingDial)s!).GiveUp(), dial)) // after the dial itself in the ring's inbox
@@ -98,6 +99,7 @@ internal sealed class RingDial : RingWorkItem, IRingStream
             return Marshal.GetLastPInvokeError();
         int on = 1;
         _ = setsockopt(_descriptor, IPPROTO_TCP, TCP_NODELAY, (nint)(&on), sizeof(int)); // as HttpClient's own connections
+        RingConnection.AskWhetherItIsThere(_descriptor, _keepAlive);
         UringEngine uring = _ring.Uring!;
         nint kept = uring.Scratch(address.Length);
         if (kept == 0)

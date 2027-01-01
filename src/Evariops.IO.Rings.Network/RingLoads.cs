@@ -50,17 +50,18 @@ internal sealed class RingLoads(RingPool pool, Action<string>? carriesNone = nul
         {
             while (Fewest(first, share, accepting) is var best and >= 0)
             {
-                RingThread made = pool.CodeRing(best);
-                Volatile.Write(ref _rings[best], made);
-                if (!made.OnThreads)
+                RingThread? made = pool.TryCodeRing(best);
+                if (made is not null)
+                    Volatile.Write(ref _rings[best], made);
+                if (made is { OnThreads: false })
                 {
                     ring = made;
                     break;
                 }
 
-                // It was refused its io_uring, and is passed over from now on: each ring is asked once
+                // It was refused its io_uring, and is passed over: from now on, or until it is asked for again, if what it lacks may come back
                 if (carriesNone is not null && Interlocked.Exchange(ref _saidWhy, 1) == 0)
-                    carriesNone(made.Backend);
+                    carriesNone(pool.BackendWithoutStreams);
             }
         }
         catch (Exception)
@@ -89,6 +90,10 @@ internal sealed class RingLoads(RingPool pool, Action<string>? carriesNone = nul
                 // too: far better than one that has been for long. The ring that accepts is held by nobody
                 if (made != accepting && made.IsHeld)
                     count += made.IsStuck(Stopwatch.GetTimestamp()) ? int.MaxValue / 2 : int.MaxValue / 4;
+            }
+            else if (pool.IsRefused(at))
+            {
+                continue;
             }
 
             if (count < fewest)

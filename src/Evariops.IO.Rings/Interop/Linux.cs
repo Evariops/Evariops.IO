@@ -354,6 +354,7 @@ internal static class Linux
     public const int ETIME = 62;
     public const int EOPNOTSUPP = 95;
     public const int EADDRNOTAVAIL = 99;
+    public const int ENONET = 64;
     public const int ENETUNREACH = 101;
     public const int ECONNABORTED = 103;
     public const int ECONNRESET = 104;
@@ -362,6 +363,7 @@ internal static class Linux
     public const int ENOBUFS = 105;
     public const int ETIMEDOUT = 110;
     public const int ECONNREFUSED = 111;
+    public const int EHOSTDOWN = 112;
     public const int EHOSTUNREACH = 113;
     public const int EALREADY = 114;
     public const int EDQUOT = 122;
@@ -533,7 +535,9 @@ internal static class Linux
     public const int IPPROTO_TCP = 6;
     public const int TCP_NODELAY = 1;
     public const int TCP_INFO = 11;
+    public const int MSG_TRUNC = 0x20;
     public const int MSG_DONTWAIT = 0x40;
+    public const nuint SIOCOUTQ = 0x5411;
     public const int MSG_MORE = 0x8000;
     public const int MSG_NOSIGNAL = 0x4000;
     public const int SHUT_WR = 1;
@@ -577,6 +581,12 @@ internal static class Linux
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int getsockname(int fd, nint address, nint length);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern nint recv(int fd, nint buffer, nuint length, int flags);
+
+    [DllImport(Libc, SetLastError = true)]
+    public static extern int ioctl(int fd, nuint request, nint argument);
 
     [DllImport(Libc, SetLastError = true)]
     public static extern int getpeername(int fd, nint address, nint length);

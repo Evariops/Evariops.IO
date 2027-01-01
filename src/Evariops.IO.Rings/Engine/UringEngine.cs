@@ -73,7 +73,7 @@ internal sealed partial class UringEngine : RingEngine
         {
             int errno = Marshal.GetLastPInvokeError();
             FreeSlab();
-            throw new UringUnavailableException(SetupFailure(errno));
+            throw new UringUnavailableException(SetupFailure(errno), isForNow: IsForNow(errno));
         }
 
         _enterFd = _fd;
@@ -112,7 +112,7 @@ internal sealed partial class UringEngine : RingEngine
 
             _eventFd = eventfd(0, EFD_CLOEXEC);
             if (_eventFd < 0)
-                throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
+                throw new UringUnavailableException($"eventfd failed: {ErrorMessage(Marshal.GetLastPInvokeError())}", isForNow: true);
             _wakeValue = RawMemory.AlignedAlloc(64, 64);
         }
         catch
@@ -124,6 +124,12 @@ internal sealed partial class UringEngine : RingEngine
     }
 
     private static string? s_refusal;
+
+    /// <summary>Whether the kernel may say otherwise later: it has no descriptor, or no locked memory left for the process right now.</summary>
+    private static bool IsForNow(int errno) => errno is ENOMEM or EMFILE or ENFILE or EAGAIN;
+
+    /// <summary>Whether the last <see cref="Refusal"/> was one of those: it is not kept.</summary>
+    public static bool IsRefusalForNow => s_refusal is null;
 
     /// <summary>
     /// Null when this process can create an io_uring, otherwise why not (probed once). Switched off by the
@@ -165,7 +171,7 @@ internal sealed partial class UringEngine : RingEngine
         if (fd < 0)
         {
             int errno = Marshal.GetLastPInvokeError();
-            transient = errno is ENOMEM or EMFILE or EAGAIN;
+            transient = IsForNow(errno);
             return errno switch
             {
                 ENOSYS => "the kernel has no io_uring, or a seccomp profile hides it (Podman, CRI-O, gVisor)",
@@ -237,7 +243,7 @@ internal sealed partial class UringEngine : RingEngine
     {
         nint address = mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, _fd, offset);
         if (address == MAP_FAILED)
-            throw new UringUnavailableException($"mmap of the ring failed: {ErrorMessage(Marshal.GetLastPInvokeError())}");
+            throw new UringUnavailableException($"mmap of the ring failed: {ErrorMessage(Marshal.GetLastPInvokeError())}", isForNow: true);
         return address;
     }
 

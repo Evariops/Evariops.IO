@@ -52,6 +52,7 @@ public sealed partial class RingPool : IAsyncDisposable
         _nextCodeRing.Value = -1;
         _rings = new RingThread[Options.Rings];
         _codeRings = new RingThread?[Options.Rings + 1];
+        _refusedUntil = new long[_codeRings.Length];
         Idle = new IdleRings(this);
         _scanWindows = new ScanWindow?[Math.Max(32, Options.Rings)];
         _watchTurns = new long[_rings.Length];
@@ -276,15 +277,17 @@ public sealed partial class RingPool : IAsyncDisposable
     {
         int count = CodeRingCount;
         int first = (int)((uint)Interlocked.Increment(ref _nextCodeRing.Value) % (uint)count);
-        RingThread ring = CodeRing(first);
-        for (int k = 1; k < count && !StartsCode(ring); k++)
+        RingThread? ring = TryCodeRing(first);
+        for (int k = 1; k < count && (ring is null || !StartsCode(ring)); k++)
         {
-            RingThread other = CodeRing((first + k) % count);
+            if (TryCodeRing((first + k) % count) is not { } other)
+                continue;
             if (StartsCode(other))
                 return other;
+            ring ??= other;
         }
 
-        return ring;
+        return ring ?? CodeRing(first); // none has its io_uring: on worker threads, rather than not at all
 
         bool StartsCode(RingThread one) => one != besides && !one.IsHeld && !one.IsBlocked;
     }
@@ -300,8 +303,7 @@ public sealed partial class RingPool : IAsyncDisposable
         RingThread? held = null;
         for (int k = 0; k < count; k++)
         {
-            RingThread ring = CodeRing((first + k) % count);
-            if (ring.OnThreads)
+            if (TryCodeRing((first + k) % count) is not { OnThreads: false } ring)
                 continue;
             if (!ring.IsHeld && !ring.IsBlocked)
                 return ring;
@@ -424,12 +426,33 @@ public sealed partial class RingPool : IAsyncDisposable
         return ring ?? CreateCodeRing(index);
     }
 
+    // A ring that was refused its io_uring for want of descriptors, or of memory, ran on worker threads from then on: it carried no connection until the process ended, for a shortage of a moment
+    private readonly long[] _refusedUntil;
+    internal static long RefusedFor = 5 * Stopwatch.Frequency; // tests shorten it
+    private string? _whyRefused;
+
+    /// <summary>The same for what needs io_uring, or may do with another ring: null if the kernel refuses it for now. It is not made then, and is asked for again a few seconds later.</summary>
+    internal RingThread? TryCodeRing(int index) => Volatile.Read(ref _codeRings[index]) ?? (IsRefused(index) ? null : CreateCodeRing(index, orNone: true));
+
+    /// <summary>Whether <see cref="TryCodeRing"/> would say no without asking.</summary>
+    internal bool IsRefused(int index) => Volatile.Read(ref _refusedUntil[index]) is not 0 and var until && Stopwatch.GetTimestamp() < until;
+
+    private RingThread CreateCodeRing(int index) => CreateCodeRing(index, orNone: false)!;
+
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private RingThread CreateCodeRing(int index)
+    private RingThread? CreateCodeRing(int index, bool orNone)
     {
         if (Volatile.Read(ref _disposed) != 0)
             ThrowDisposed();
         var ring = new RingThread(this, _rings.Length + index, Options, _threadsReason, codeRing: true, streams: Volatile.Read(ref _carriesStreams));
+        if (orNone && ring.OnThreadsForNow)
+        {
+            _whyRefused = ring.Backend;
+            ring.DisposeUnstarted();
+            Volatile.Write(ref _refusedUntil[index], Stopwatch.GetTimestamp() + Volatile.Read(ref RefusedFor));
+            return null;
+        }
+
         try
         {
             ring.Start();
@@ -486,7 +509,7 @@ public sealed partial class RingPool : IAsyncDisposable
         for (int i = 0; i < CodeRingCount; i++)
         {
             if (CodeRingAt(i) is not { } made)
-                return !CodeRing(i).OnThreads; // refused now, the next ones would be too
+                return TryCodeRing(i) is { OnThreads: false }; // refused now, the next ones would be too
             if (!made.OnThreads)
                 return true;
         }
@@ -495,7 +518,7 @@ public sealed partial class RingPool : IAsyncDisposable
     }
 
     /// <summary>What runs in the place of io_uring, when <see cref="TryCarryStreams"/> says no: of the code ring that was refused, when the others were not.</summary>
-    internal string BackendWithoutStreams => _threadsReason is null && CodeRings.FirstOrDefault(r => r.OnThreads) is { } refused ? refused.Backend : Backend;
+    internal string BackendWithoutStreams => _threadsReason is not null ? Backend : CodeRings.FirstOrDefault(r => r.OnThreads)?.Backend ?? _whyRefused ?? Backend;
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");

@@ -22,7 +22,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
     // Those that accept, each in its place once it is there. The first is from the start, and tells the address
     private readonly Acceptor?[] _acceptors;
-    private readonly RingTransportOptions _options;
+    private readonly RingConnectionOptions _options;
     private int _joined = 1; // the places taken: written by whoever has _joining
     private int _joining;    // 1: a ring is making one more
     private bool _saidWhy;   // that one could not join, and why: said once, for it is tried again every 64 connections. Written as _joined
@@ -43,7 +43,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     private RingAwaiter _awaiter;
     private short _version;
 
-    public RingListener(RingLoads loads, Socket socket, RingTransportOptions options, ConnectionHost host)
+    public RingListener(RingLoads loads, Socket socket, RingConnectionOptions options, ConnectionHost host)
     {
         _loads = loads;
         _options = options;
@@ -84,7 +84,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     private const int Rush = 64;
 
     /// <summary>The socket of an address: it is bound as if it were alone, so that an address in use is refused, then others may join it.</summary>
-    public static Socket Bind(IPEndPoint address, RingTransportOptions options, bool joins)
+    public static Socket Bind(IPEndPoint address, RingConnectionOptions options, bool joins)
     {
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
@@ -94,6 +94,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             socket.NoDelay = options.NoDelay; // the connections it accepts are born with it
             if (options.MaxUnsentSize is { } unsent and > 0)
                 socket.SetRawSocketOption(IPPROTO_TCP, TCP_NOTSENT_LOWAT, BitConverter.GetBytes(unsent));
+            RingConnection.AskWhetherItIsThere((int)socket.Handle, options.KeepAliveSeconds);
             if (joins)
                 Share(socket);
             socket.Bind(address);
@@ -135,10 +136,10 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         {
             RingPool pool = _loads.Pool;
             int at = _acceptors[0]!.Ring.Index - pool.RingCount + place * RingsPerAcceptor;
-            RingThread ring = pool.CodeRing(at % pool.CodeRingCount);
-            for (int next = 1; ring.OnThreads && next < RingsPerAcceptor; next++) // it carries no socket: one of those behind it does, or none
-                ring = pool.CodeRing((at + next) % pool.CodeRingCount);
-            if (ring.OnThreads)
+            RingThread? ring = pool.TryCodeRing(at % pool.CodeRingCount);
+            for (int next = 1; ring is not { OnThreads: false } && next < RingsPerAcceptor; next++) // it carries no socket: one of those behind it does, or none
+                ring = pool.TryCodeRing((at + next) % pool.CodeRingCount);
+            if (ring is not { OnThreads: false })
                 return;
             acceptor = new Acceptor(this, ring, Bind((IPEndPoint)EndPoint, _options, joins: true));
         }

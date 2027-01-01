@@ -22,10 +22,11 @@ internal sealed partial class ThreadEngine : RingEngine
     private int _closing;
     private readonly string _reason;
 
-    public ThreadEngine(int submissionQueueSize, RingPoolOptions options, string reason)
+    public ThreadEngine(int submissionQueueSize, RingPoolOptions options, string reason, bool isForNow = false)
         : base(options.Buffers, options.BufferSize)
     {
         _reason = reason;
+        IsForNow = isForNow;
         _work = new Work[submissionQueueSize];
         for (int i = 0; i < _work.Length; i++)
             _work[i] = new Work(this);
@@ -46,6 +47,9 @@ internal sealed partial class ThreadEngine : RingEngine
 
     /// <summary>The futex word, for atomic operations (valid until the last reference is released: see <see cref="RingEngine.ReleaseWake"/>).</summary>
     private unsafe ref int SignalWord => ref *(int*)_signal;
+
+    /// <summary>Whether the ring has this engine for want of something that it may have later.</summary>
+    public bool IsForNow { get; }
 
     public override string Description => Describe(_reason);
 

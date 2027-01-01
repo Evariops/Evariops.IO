@@ -33,8 +33,8 @@ internal class ConnectionHost(Action<Exception>? failed) : IDisposable
     /// <summary>The connection was cut from this side: what its reader gets.</summary>
     public virtual Exception Cut(string reason) => new ConnectionCutException(reason);
 
-    /// <summary>The peer reset the connection.</summary>
-    public virtual Exception Reset(Exception cause) => new PeerResetException(cause);
+    /// <summary>The peer has left: it reset the connection, or is lost (<see cref="WasReset"/>, <see cref="IsLost"/>).</summary>
+    public virtual Exception Left(string how, Exception cause) => new PeerLeftException(how, cause);
 
     /// <summary>On the thread pool: the ring goes on.</summary>
     private void Tell(Exception failure)
@@ -47,9 +47,10 @@ internal class ConnectionHost(Action<Exception>? failed) : IDisposable
     {
     }
 
-    protected const string WasReset = "The peer reset the connection.";
+    public const string WasReset = "The peer reset the connection.";
+    public const string IsLost = "The peer is lost: its machine, or its network, answers no more.";
 
     private sealed class ConnectionCutException(string message) : OperationCanceledException(message);
 
-    private sealed class PeerResetException(Exception cause) : IOException(WasReset, cause);
+    private sealed class PeerLeftException(string how, Exception cause) : IOException(how, cause);
 }

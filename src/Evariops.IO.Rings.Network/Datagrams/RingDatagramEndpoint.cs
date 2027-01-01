@@ -17,7 +17,7 @@ internal sealed class RingDatagramEndpoint : IRingDatagramEndpoint
         try
         {
             // A ring that was refused its io_uring runs on worker threads, and carries no socket
-            RingThread[] rings = [.. Enumerable.Range(0, pool.CodeRingCount).Select(pool.CodeRing).Where(static r => !r.OnThreads).Take(mostPorts)];
+            RingThread[] rings = [.. Enumerable.Range(0, pool.CodeRingCount).Select(pool.TryCodeRing).OfType<RingThread>().Where(static r => !r.OnThreads).Take(mostPorts)];
             for (int i = 0; i < rings.Length; i++)
             {
                 sockets.Add(RingDatagramPort.Open(address, joins: i > 0));

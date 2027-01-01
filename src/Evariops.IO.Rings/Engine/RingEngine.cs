@@ -147,7 +147,7 @@ internal abstract class RingEngine : IDisposable
         if (options.LinuxBackend == LinuxBackend.Threads)
             return new ThreadEngine(submissionQueueSize, options, "threads requested by the options");
         if (UringEngine.Refusal() is { } refusal)
-            return new ThreadEngine(submissionQueueSize, options, refusal);
+            return new ThreadEngine(submissionQueueSize, options, refusal, UringEngine.IsRefusalForNow);
         try
         {
             RaceWindow.At(RaceWindow.UringCreating);
@@ -155,7 +155,7 @@ internal abstract class RingEngine : IDisposable
         }
         catch (UringUnavailableException e)
         {
-            return new ThreadEngine(submissionQueueSize, options, e.Message);
+            return new ThreadEngine(submissionQueueSize, options, e.Message, e.IsForNow);
         }
     }
 
@@ -381,4 +381,8 @@ internal abstract class RingEngine : IDisposable
 }
 
 /// <summary>io_uring cannot be used by this process: the pool falls back to <see cref="ThreadEngine"/>.</summary>
-internal sealed class UringUnavailableException(string reason) : Exception(reason);
+internal sealed class UringUnavailableException(string reason, bool isForNow = false) : Exception(reason)
+{
+    /// <summary>It lacks something that it may have later.</summary>
+    public bool IsForNow { get; } = isForNow;
+}
