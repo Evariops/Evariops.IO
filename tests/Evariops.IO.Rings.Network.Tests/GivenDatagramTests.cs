@@ -244,6 +244,81 @@ public sealed class GivenDatagramTests : IAsyncLifetime
         Assert.True(refused > 0, "Nothing was refused: this test says nothing");
     }
 
+    /// <summary>Through a card that cuts none, the socket is full after some of them: the ring waits for room with the next one, and the others leave behind it.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Those_that_leave_one_by_one_wait_for_room_too(bool onRing)
+    {
+        await using Pair pair = await Make();
+        pair.Port.SendsTogether = false;
+        int calls = 0;
+        RaceWindow.CallHook = () => Interlocked.Increment(ref calls) is 3 or 5 ? EAGAIN : 0;
+        var given = new Rented([.. Enumerable.Range(0, 7500).Select(static i => (byte)(i % 251))]);
+        await pair.Does(onRing, () => pair.Port.Send(given, 7500, 1000, pair.To, RingDatagramMark.None));
+        for (int at = 0; at < 7500; at += 1000)
+            Assert.Equal(Enumerable.Range(at, Math.Min(1000, 7500 - at)).Select(static i => (byte)(i % 251)), await pair.Receives());
+        await IsBackOnce(given);
+        Assert.Equal(8, calls); // one for each: the third and the fifth then left by the ring
+        Assert.Equal(0, _pool.CodeRing(0).DatagramsNotSent);
+    }
+
+    // ---- Those that are not given ------------------------------------------------------------------------------
+
+    /// <summary>They leave from where they are, or not at all: when the socket is full, whoever sends is told how many did, and nothing of the others leaves later.</summary>
+    [UringTheory]
+    [InlineData(true, 500, true, 1, 0)]
+    [InlineData(false, 500, true, 1, 0)]
+    [InlineData(true, 4500, true, 1, 0)] // together
+    [InlineData(false, 4500, true, 1, 0)]
+    [InlineData(true, 4500, false, 1, 0)] // one by one
+    [InlineData(true, 4500, false, 3, 2000)]
+    [InlineData(false, 4500, false, 5, 4000)]
+    [InlineData(false, 4500, false, 6, 4500)] // there was room
+    public async Task What_finds_no_room_is_the_callers(bool onRing, int length, bool together, int full, int expected)
+    {
+        await using Pair pair = await Make();
+        pair.Port.SendsTogether = together;
+        byte[] bytes = [.. Enumerable.Range(0, length).Select(static i => (byte)(i % 251))];
+        int calls = 0, left = -1;
+        await pair.Does(onRing, () =>
+        {
+            RaceWindow.CallHook = () => ++calls == full ? EAGAIN : 0;
+            left = pair.Port.Send(bytes, 1000, pair.To);
+            RaceWindow.CallHook = null;
+            bytes.AsSpan().Fill(0xDD); // they are the caller's again
+        });
+        Assert.Equal(expected, left);
+        for (int at = 0; at < left; at += 1000)
+            Assert.Equal(Enumerable.Range(at, Math.Min(1000, length - at)).Select(static i => (byte)(i % 251)), await pair.Receives());
+        await Task.Delay(30);
+        Assert.Equal(0, pair.Client.Available);
+        Assert.Equal(0, _pool.CodeRing(0).DatagramsNotSent); // nothing is lost: the caller has it
+        Assert.Equal(0, pair.Port.RoomsKept);
+    }
+
+    /// <summary>What the network refuses has left, as far as its sender is concerned, and is counted among what was lost. So is what is sent once the port has ended.</summary>
+    [UringTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_is_refused_is_lost_and_counted(bool onRing)
+    {
+        await using Pair pair = await Make();
+        RingThread ring = _pool.CodeRing(0);
+        var bytes = new byte[2500];
+        int left = 0;
+        await pair.Does(onRing, () =>
+        {
+            RaceWindow.CallHook = static () => EPERM;
+            left = pair.Port.Send(bytes, 1000, pair.To);
+            RaceWindow.CallHook = null;
+        });
+        Assert.Equal((2500, 3), (left, ring.DatagramsNotSent));
+        await pair.Endpoint.DisposeAsync();
+        await pair.Does(onRing, () => left = pair.Port.Send(bytes.AsSpan(0, 100), 1000, pair.To));
+        Assert.Equal((100, 4), (left, ring.DatagramsNotSent));
+    }
+
     /// <summary>The address is let go, or the pool is disposed, with hundreds on their way, then more that nobody will send.</summary>
     [UringTheory]
     [InlineData(true)]
@@ -319,9 +394,11 @@ public sealed class GivenDatagramTests : IAsyncLifetime
 
     /// <summary>Nothing is made for a send, but what the application makes.</summary>
     [UringTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task It_makes_no_object(bool onRing)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task It_makes_no_object(bool onRing, bool isGiven)
     {
         const int Count = 5_000;
         await using Pair pair = await Make();
@@ -333,13 +410,19 @@ public sealed class GivenDatagramTests : IAsyncLifetime
             {
                 long before = GC.GetAllocatedBytesForCurrentThread();
                 for (int i = 0; i < Count; i++)
-                    pair.Port.Send(given, 1200, 1200, pair.To, RingDatagramMark.None);
+                {
+                    if (isGiven)
+                        pair.Port.Send(given, 1200, 1200, pair.To, RingDatagramMark.None);
+                    else
+                        pair.Port.Send(given.Memory.Span, 1200, pair.To);
+                }
+
                 allocated = GC.GetAllocatedBytesForCurrentThread() - before;
             });
             await Until(() => given.Unpins == given.Pins, "Some are pinned still");
         }
 
         Assert.InRange(allocated / Count, 0, 1);
-        Assert.Equal(3 * Count, given.Pins);
+        Assert.Equal(isGiven ? 3 * Count : 0, given.Pins);
     }
 }

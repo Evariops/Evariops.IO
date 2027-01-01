@@ -191,11 +191,9 @@ public sealed class DatagramTests
 
     /// <summary>What a rush needed is kept for a while, and no longer.</summary>
     [UringTheory]
-    [InlineData(true, false)]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    [InlineData(false, true)]
-    public async Task What_a_rush_needed_is_let_go(bool onRing, bool isGiven)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_a_rush_needed_is_let_go(bool onRing)
     {
         const int Rush = 500;
         using var over = new ManualResetEventSlim();
@@ -206,12 +204,7 @@ public sealed class DatagramTests
                 void Rushes(RingDatagramPath to)
                 {
                     for (int i = 0; i < Rush; i++) // on the ring, none has left when the last one is sent
-                    {
-                        if (isGiven)
-                            port.Send(MemoryPool<byte>.Shared.Rent(1), 1, 1, to, RingDatagramMark.None);
-                        else
-                            port.Send([1], 1, to);
-                    }
+                        port.Send(MemoryPool<byte>.Shared.Rent(1), 1, 1, to, RingDatagramMark.None);
 
                     over.Set();
                 }
