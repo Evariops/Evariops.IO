@@ -610,6 +610,8 @@ internal sealed class RingOutput(RingConnection connection, long limit)
 
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
+        if (_awaiter.IsSet)
+            ThrowMisuse(); // to who flushes: as its wait began, nobody would be there to catch it, and the process would end
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         long unflushed = _unflushed;

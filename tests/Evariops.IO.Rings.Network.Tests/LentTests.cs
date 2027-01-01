@@ -484,6 +484,25 @@ public sealed class LentTests : IAsyncLifetime
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
+    /// <summary>The same of a flush: who flushes while another waits is told so himself, and can catch it. What he has written leaves with the next one.</summary>
+    [UringFact]
+    public async Task A_second_flush_is_refused_to_who_asks_for_it()
+    {
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        byte[] memory = Bytes(32 << 20);
+        server.Output.Write(memory);
+        Task<FlushResult> first = server.Output.FlushAsync().AsTask();
+        Assert.False(first.IsCompleted); // the client takes nothing
+        server.Output.Write("behind"u8);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await server.Output.FlushAsync());
+        Same(memory, await Exactly(client, memory.Length));
+        await first.WaitAsync(s_guard);
+        await server.Output.FlushAsync();
+        Same("behind"u8.ToArray(), await Exactly(client, 6));
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
     [UringFact]
     public async Task Nothing_is_written_once_the_connection_is_over()
     {
