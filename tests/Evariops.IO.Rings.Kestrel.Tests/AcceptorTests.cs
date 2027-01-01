@@ -42,6 +42,13 @@ public sealed class AcceptorTests
         Socket[] waiting = await Connect(at, clients);
         if (descriptors is { } left)
         {
+            for (int i = 0; i < rings; i++) // each opens files of its own as it starts
+            {
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                pool.CodeRing(i).Post(new Starts(started));
+                await started.Task.WaitAsync(Served.Guard);
+            }
+
             int next = Interop.Linux.Duplicate((int)socket.Handle); // the lowest number that is free
             Interop.Linux.close(next);
             int most = next + left;
@@ -82,7 +89,10 @@ public sealed class AcceptorTests
     private static async Task AcceptAll(KestrelListener listener, List<ConnectionContext> accepted)
     {
         while (await listener.AcceptAsync() is { } connection)
-            accepted.Add(connection);
+        {
+            lock (accepted)
+                accepted.Add(connection);
+        }
     }
 
     [RingsTheory]
@@ -309,6 +319,11 @@ public sealed class AcceptorTests
         }
     }
 
+    private sealed class Starts(TaskCompletionSource started) : RingWorkItem
+    {
+        public override void Execute() => started.SetResult();
+    }
+
     private sealed class Wakes : RingWorkItem
     {
         public override void Execute()
@@ -337,33 +352,49 @@ public sealed class AcceptorTests
         (RingPool pool, KestrelListener listener, _, Socket[] clients) = await ListenToARush(rings, Clients, log: log, descriptors: Free);
         var accepted = new List<ConnectionContext>();
         Task accepting = AcceptAll(listener, accepted);
-        long failures = 0;
-        await Wire.Until(() => (failures = pool.CodeRings.Sum(static r => r.AcceptFailures)) > 0, "It never said that few descriptors are left");
-        int most = accepted.Count;
-        Assert.InRange(most, Free / 3, Free + 1); // the rings that are made meanwhile have some too
-        await Task.Delay(250);
-        Assert.InRange(accepted.Count, most, Free + 1);
-        Assert.Contains("could not be accepted", log.ToString(), StringComparison.Ordinal);
-        if (rings > 1) // nor while code holds the ring that accepts, in whose place another does
+        try
         {
-            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            listener.Rings.FirstRing.Post(new Holds(700, held));
-            for (RingThread another = pool.CodeRings.First(r => r != listener.Rings.FirstRing); !held.Task.IsCompleted; await Task.Delay(2))
-                another.Post(new Wakes()); // whichever is awake sees to the others
-            Assert.InRange(accepted.Count, most, Free + 1);
+            long failures = 0;
+            await Wire.Until(() => (failures = pool.CodeRings.Sum(static r => r.AcceptFailures)) > 0, "It never said that few descriptors are left");
+            await Wire.Until(() => accepted.Count >= Free / 2, "Few are accepted"); // it says so before the loop has them all
+            await Task.Delay(250);
+            AssertTheLastAreFree();
+            Assert.Contains("could not be accepted", log.ToString(), StringComparison.Ordinal);
+            if (rings > 1) // nor while code holds the ring that accepts, in whose place another does
+            {
+                var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                listener.Rings.FirstRing.Post(new Holds(700, held));
+                for (RingThread another = pool.CodeRings.First(r => r != listener.Rings.FirstRing); !held.Task.IsCompleted; await Task.Delay(2))
+                    another.Post(new Wakes()); // whichever is awake sees to the others
+                AssertTheLastAreFree();
+            }
+
+            for (int gone = 0; gone < Clients; gone++) // those that waited come as others leave
+            {
+                await Wire.Until(() => accepted.Count > gone, $"{gone} have left, and no other came");
+                clients[gone].Dispose();
+                await accepted[gone].DisposeAsync().AsTask().WaitAsync(Served.Guard);
+            }
+
+            await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
+            await accepting.WaitAsync(Served.Guard);
+            await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+            await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+        }
+        finally
+        {
+            Array.ForEach(clients, static c => c.Dispose());
+            await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard); // one that failed would go on accepting, and take the descriptors of the next test
         }
 
-        for (int gone = 0; gone < Clients; gone++) // those that waited come as others leave
+        // Their numbers say it, and not how many connections there are: one more comes for each file that the rest of the process closes meanwhile. Each ring may have asked for one before another took the last
+        void AssertTheLastAreFree()
         {
-            await Wire.Until(() => accepted.Count > gone, $"{gone} have left, and no other came");
-            clients[gone].Dispose();
-            await accepted[gone].DisposeAsync().AsTask().WaitAsync(Served.Guard);
+            int kept = RingListener.MostDescriptors - Math.Clamp(RingListener.MostDescriptors / 16, 32, 1024), last, count;
+            lock (accepted)
+                (last, count) = (accepted.Max(static c => Served.RingsOf(c).Descriptor), accepted.Count);
+            Assert.True(last <= kept + rings + 1 && count < Clients, $"{count} connections, the last of which has descriptor {last}: those from {kept} on are kept");
         }
-
-        await listener.UnbindAsync().AsTask().WaitAsync(Served.Guard);
-        await accepting.WaitAsync(Served.Guard);
-        await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
-        await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
     }
 
     /// <summary>Another program of the same user, which would share the address: before, it had half of the connections, and neither of the two was told.</summary>

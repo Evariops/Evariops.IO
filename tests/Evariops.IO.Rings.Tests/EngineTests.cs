@@ -707,13 +707,24 @@ public sealed class EngineTests : IAsyncLifetime
         Assert.Equal(lost, ring.WaitTimeouts);
     }
 
+    private sealed class Holds(ManualResetEventSlim begun, ManualResetEventSlim release) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            begun.Set();
+            release.Wait();
+        }
+    }
+
     // The end of each ring is told through the thread pool. Its threads were all taken: after five seconds the disposal failed for rings that had stopped long before, and named none
     [Fact]
     public async Task A_pool_whose_rings_have_stopped_stops_however_late_the_thread_pool_is()
     {
-        using var release = new ManualResetEventSlim();
+        using ManualResetEventSlim release = new(), begun = new(), goesOn = new();
         var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         RingThread[] rings = [pool.CodeRing(0), pool.CodeRing(1)];
+        rings[0].Post(new Holds(begun, goesOn));
+        Assert.True(begun.Wait(TimeSpan.FromSeconds(30)));
         int count = ThreadPool.ThreadCount + Environment.ProcessorCount + 64; // more than it has, and than it makes meanwhile
         using var gone = new CountdownEvent(count);
         for (int i = 0; i < count; i++)
@@ -727,6 +738,7 @@ public sealed class EngineTests : IAsyncLifetime
 
         long start = Stopwatch.GetTimestamp();
         Task stopping = pool.DisposeAsync().AsTask();
+        goesOn.Set(); // the disposal waits by now: with one processor, the rings had sometimes stopped before it did
         bool haveStopped = SpinWait.SpinUntil(() => rings.All(static r => r.Exited.IsCompleted), 4_000);
         while (!stopping.IsCompleted && Stopwatch.GetElapsedTime(start).TotalSeconds < 20)
             Thread.Sleep(20); // a thread that the pool adds meanwhile sees first that the time is over, and the end of the rings last

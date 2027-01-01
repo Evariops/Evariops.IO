@@ -191,7 +191,7 @@ public sealed class RingHttpClientTests
     [RingsTheory]
     [InlineData(false)]
     [InlineData(true)]
-    public Task What_checks_a_certificate_has_the_context_of_its_request(bool shared) => OnRing(async _ =>
+    public async Task What_checks_a_certificate_has_the_context_of_its_request(bool shared)
     {
         await using Served back = await Echo(static l => l.UseHttps(new HttpsConnectionAdapterOptions
         {
@@ -212,14 +212,20 @@ public sealed class RingHttpClientTests
             },
         };
         int calls = 0;
-        for (; calls < 5 || (calls < 500 && !seen.Contains("told")); calls++) // on a machine at work, .NET may check five in a row on the pool
+        for (int requests = 0; requests < 50 && !seen.Contains("told"); requests++) // one that other threads resumed twice stays with them, whatever it calls next: the next one begins on the ring again
         {
-            using var http = new RingHttpClient(h => h.SslOptions = shared ? options : new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = options.RemoteCertificateValidationCallback });
-            Assert.Equal("||||", (await http.GetStringAsync($"https://localhost:{back.At.Port}/")) + "|");
+            await OnRing(async _ =>
+            {
+                for (int i = 0; i < 5; i++, calls++)
+                {
+                    using var http = new RingHttpClient(h => h.SslOptions = shared ? options : new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = options.RemoteCertificateValidationCallback });
+                    Assert.Equal("||||", (await http.GetStringAsync($"https://localhost:{back.At.Port}/")) + "|");
+                }
+            });
         }
 
         Assert.True(seen.Count == calls && seen.Contains("told") && !seen.Contains("untold"), string.Join(' ', seen));
-    });
+    }
 
     private static readonly System.Security.Cryptography.X509Certificates.X509Certificate2 s_certificate = ServerTests.Certificate();
 
