@@ -222,8 +222,8 @@ public sealed class FaultyDiskTests : IAsyncLifetime
         using var answers = new ManualResetEventSlim();
         RaceWindow.FileAnswerHook = (op, status, bytes) =>
         {
-            if (op.File == file && !answers.IsSet)
-                Thread.Sleep(300); // the ring that reads is held: the block does not come
+            if (op.File == file)
+                answers.Wait(s_guard); // the ring that reads is held: the block does not come before it is said
             return (status, bytes);
         };
         if (onRing)
@@ -243,10 +243,8 @@ public sealed class FaultyDiskTests : IAsyncLifetime
             for (int i = 0; i < 2; i++)
             {
                 using var giveUp = new CancellationTokenSource(20);
-                long start = Environment.TickCount64;
-                OperationCanceledException given = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask());
+                OperationCanceledException given = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask().WaitAsync(s_guard / 3)); // the device says nothing for longer than that
                 Assert.Equal(giveUp.Token, given.CancellationToken);
-                Assert.InRange(Environment.TickCount64 - start, 0, 250);
             }
 
             answers.Set();
@@ -257,7 +255,7 @@ public sealed class FaultyDiskTests : IAsyncLifetime
             answers.Reset();
             stream.Position = 0;
             using (var giveUp = new CancellationTokenSource(20))
-                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask());
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => stream.ReadAsync(back, giveUp.Token).AsTask().WaitAsync(s_guard / 3));
             stream.Position = 1_000_000;
             answers.Set();
             int read = await stream.ReadAsync(back);

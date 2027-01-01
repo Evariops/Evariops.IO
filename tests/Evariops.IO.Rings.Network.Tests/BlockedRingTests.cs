@@ -189,12 +189,18 @@ public sealed class BlockedRingTests : IAsyncLifetime
         {
             ring = Environment.CurrentManagedThreadId;
             for (int i = 0; i < 3; i++)
-                port!.Send(new Given(() => (on, disposed) = (Environment.CurrentManagedThreadId, disposed + 1)), 100, 100, path, RingDatagramMark.None); // it leaves with the batch: once the code waits
+                port!.Send(new Given(Disposed), 100, 100, path, RingDatagramMark.None); // it leaves with the batch: once the code waits
             SpinWait.SpinUntil(() => false, 1);
             Task.Delay(100).Wait();
             Assert.NotEqual(ring, on);
         });
         await Until(() => Volatile.Read(ref disposed) == 3, $"{disposed} of 3 were disposed of");
+
+        void Disposed() // on three threads of the thread pool at once
+        {
+            Volatile.Write(ref on, Environment.CurrentManagedThreadId);
+            Interlocked.Increment(ref disposed);
+        }
     }
 
     // It was set aside as it came due, and ran as the same code blocked once more: on the same thread, it entered the lock a second time
