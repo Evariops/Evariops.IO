@@ -380,9 +380,14 @@ public sealed class SoakTests : IDisposable
                     continue;
                 _wrong.Enqueue("A datagram came back wrong");
             }
-            catch (Exception e) when (e is OperationCanceledException or SocketException)
+            catch (OperationCanceledException)
             {
-                // lost, or the port is over
+                // lost
+            }
+            catch (SocketException)
+            {
+                if (_stops)
+                    return; // the port is over: refused at once, it asked again at once, and kept a thread of the thread pool for itself as the pool of rings stopped
             }
         }
     }

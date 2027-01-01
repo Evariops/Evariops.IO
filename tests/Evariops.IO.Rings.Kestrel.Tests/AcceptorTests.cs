@@ -82,7 +82,10 @@ public sealed class AcceptorTests
     private static async Task AcceptAll(KestrelListener listener, List<ConnectionContext> accepted)
     {
         while (await listener.AcceptAsync() is { } connection)
-            accepted.Add(connection);
+        {
+            lock (accepted)
+                accepted.Add(connection);
+        }
     }
 
     [RingsTheory]
@@ -339,10 +342,9 @@ public sealed class AcceptorTests
         Task accepting = AcceptAll(listener, accepted);
         long failures = 0;
         await Wire.Until(() => (failures = pool.CodeRings.Sum(static r => r.AcceptFailures)) > 0, "It never said that few descriptors are left");
-        int most = accepted.Count;
-        Assert.InRange(most, Free / 3, Free + 1); // the rings that are made meanwhile have some too
+        Assert.InRange(accepted.Count, Free / 3, Clients - 1); // the rings that are made meanwhile have some too
         await Task.Delay(250);
-        Assert.InRange(accepted.Count, most, Free + 1);
+        AssertTheLastAreFree();
         Assert.Contains("could not be accepted", log.ToString(), StringComparison.Ordinal);
         if (rings > 1) // nor while code holds the ring that accepts, in whose place another does
         {
@@ -350,7 +352,7 @@ public sealed class AcceptorTests
             listener.Rings.FirstRing.Post(new Holds(700, held));
             for (RingThread another = pool.CodeRings.First(r => r != listener.Rings.FirstRing); !held.Task.IsCompleted; await Task.Delay(2))
                 another.Post(new Wakes()); // whichever is awake sees to the others
-            Assert.InRange(accepted.Count, most, Free + 1);
+            AssertTheLastAreFree();
         }
 
         for (int gone = 0; gone < Clients; gone++) // those that waited come as others leave
@@ -364,6 +366,15 @@ public sealed class AcceptorTests
         await accepting.WaitAsync(Served.Guard);
         await listener.DisposeAsync().AsTask().WaitAsync(Served.Guard);
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
+
+        // Their numbers say it, and not how many connections there are: one more comes for each file that the rest of the process closes meanwhile
+        void AssertTheLastAreFree()
+        {
+            int kept = RingListener.MostDescriptors - Math.Clamp(RingListener.MostDescriptors / 16, 32, 1024), last, count;
+            lock (accepted)
+                (last, count) = (accepted.Max(static c => Served.RingsOf(c).Descriptor), accepted.Count);
+            Assert.True(last <= kept + 1 && count < Clients, $"{count} connections, the last of which has descriptor {last}: those from {kept} on are kept");
+        }
     }
 
     /// <summary>Another program of the same user, which would share the address: before, it had half of the connections, and neither of the two was told.</summary>
