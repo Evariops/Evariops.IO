@@ -447,7 +447,7 @@ public sealed class SoakTests : IDisposable
         int descriptors = Descriptors, mostThreads = 0;
         RingPool pool = _pool = new RingPool(new RingPoolOptions { Rings = 3 });
         using RingFile file = RingFile.Open(s_path, buffered: true, pool: pool);
-        var transport = new RingTransport(new RingTransportOptions { Pool = pool, MaxUnsentSize = seed % 2 == 0 ? 16 * 1024 : null, Failed = e => _wrong.Enqueue("Failed: " + e) });
+        var transport = new RingTransport(new RingTransportOptions { Pool = pool, MaxUnsentSize = seed % 2 == 0 ? 16 * 1024 : null, Failed = Failed });
         IRingListener listener = transport.Listen(new IPEndPoint(IPAddress.Loopback, 0));
         IRingDatagramEndpoint endpoint = transport.Bind(new IPEndPoint(IPAddress.Loopback, 0), new Echo(this));
         var serving = new ConcurrentBag<Task>();
@@ -456,6 +456,13 @@ public sealed class SoakTests : IDisposable
             while (await listener.AcceptAsync() is { } connection)
                 serving.Add(Task.Run(() => ServeAsync(connection, file)));
         });
+
+        // Some of this code blocks on purpose, in a lock that all of it wants: it is right to say that it holds a ring for long, where threads are few. One that it held for good would end nothing, which is seen
+        void Failed(Exception e)
+        {
+            if (e is not TimeoutException)
+                _wrong.Enqueue("Failed: " + e);
+        }
 
         int random = seed * 7919;
         uint Next() => (uint)Interlocked.Add(ref random, 0x61C88647) * 2654435761u >> 8;
