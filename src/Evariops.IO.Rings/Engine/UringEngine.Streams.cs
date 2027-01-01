@@ -29,20 +29,30 @@ internal sealed partial class UringEngine
     public bool ReceiveAlways(int fd, int stream) =>
         PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), IORING_RECV_MULTISHOT, IOSQE_BUFFER_SELECT);
 
+    /// <summary>The same, once: nothing is left to be cancelled for what comes next to go elsewhere. <paramref name="isEmpty"/>: the socket has nothing yet, as the last completion said, and the kernel does not try in vain.</summary>
+    public bool ReceiveOnce(int fd, int stream, bool isEmpty) =>
+        PrepStream(IORING_OP_RECV, fd, 0, 0, 0, StreamData(stream, StreamOp.Receive), isEmpty ? IORING_RECVSEND_POLL_FIRST : (ushort)0, IOSQE_BUFFER_SELECT);
+
     /// <summary>
-    /// Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>), or what comes is awaited (<paramref name="isWhole"/>): one completion then, once
-    /// all of it came, or with what did before the stream ended or the operation was cancelled.
+    /// Receives the whole of <paramref name="length"/> bytes where the reader wants them: one completion, once all of them came, or with what did before the stream ended or the operation was cancelled.
+    /// <paramref name="isEmpty"/>: as for <see cref="ReceiveOnce"/>.
     /// </summary>
-    public bool Receive(int fd, int stream, nint address, int length, bool isWhole = false) =>
-        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, isWhole ? (uint)MSG_WAITALL : 0, StreamData(stream, StreamOp.Receive));
+    public bool ReceiveInto(int fd, int stream, nint address, int length, bool isEmpty) =>
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, MSG_WAITALL, StreamData(stream, StreamOp.Receive), isEmpty ? IORING_RECVSEND_POLL_FIRST : (ushort)0);
+
+    /// <summary>
+    /// Receives once, into memory of the stream's own: the socket is known to have something (<see cref="AwaitBytes"/>).
+    /// </summary>
+    public bool Receive(int fd, int stream, nint address, int length) =>
+        PrepStream(IORING_OP_RECV, fd, (ulong)address, (uint)length, 0, StreamData(stream, StreamOp.Receive));
 
     /// <summary>Sends the whole of a buffer: one completion, once all of it left or the stream failed.</summary>
     public bool Send(int fd, int stream, nint address, int length) =>
         PrepStream(IORING_OP_SEND, fd, (ulong)address, (uint)length, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
 
-    /// <summary>Sends the whole of several buffers: <paramref name="message"/> comes from <see cref="Scratch"/>.</summary>
-    public bool SendMessage(int fd, int stream, nint message) =>
-        PrepStream(IORING_OP_SENDMSG, fd, (ulong)message, 1, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send));
+    /// <summary>Sends the whole of several buffers, as the <paramref name="count"/> vectors at <paramref name="vectors"/> describe them, which the kernel copies as it takes the entry (Linux 6.17): they may come from <see cref="Scratch"/>.</summary>
+    public bool SendVectors(int fd, int stream, nint vectors, int count) =>
+        PrepStream(IORING_OP_SEND, fd, (ulong)vectors, (uint)count, MSG_WAITALL | MSG_NOSIGNAL, StreamData(stream, StreamOp.Send), IORING_SEND_VECTORIZED);
 
     /// <summary>Sends datagrams: one completion, once they left or did not. <paramref name="message"/>, a <see cref="MsgHdr"/>, stays where it is until then.</summary>
     public bool SendDatagrams(int fd, int stream, nint message) =>
@@ -151,7 +161,7 @@ internal sealed partial class UringEngine
     private int _scratchUsed;
 
     /// <summary>
-    /// Memory for the header and the vectors of a message, or for an address: the kernel copies them as it takes the entry
+    /// Memory for the vectors of a send, or for an address: the kernel copies them as it takes the entry
     /// (IORING_FEAT_SUBMIT_STABLE), so all of it is free again once nothing waits to be submitted. 0: none is left, the
     /// kernel takes no entry.
     /// </summary>

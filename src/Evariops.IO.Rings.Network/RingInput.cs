@@ -529,13 +529,11 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
 
     // ---- Reading where the reader wants -------------------------------------------------------------------
 
-    /// <summary>
-    /// From this many bytes on, the kernel is asked to put them where they go. Below, those that came to the ring's buffers are copied: to have the kernel stop using these, and then use them again, costs as much.
-    /// </summary>
-    internal const int WorthReceiving = 64 * 1024;
-
     /// <summary>What the kernel is asked for at once. It copies on the ring's thread, and all that has come: a socket may have tens of megabytes, for which the other connections would wait.</summary>
     private const int MostAtOnce = 1 << 20;
+
+    /// <summary>The bytes that had come before a read was asked for, and were copied to where it wanted them (whoever has what was received; tests).</summary>
+    internal long Copied;
 
     private DirectRead? _direct;  // made for the first of these reads
     private DirectRead? _running; // ring thread: the one that it sees to. What the reader has is the ring's until it is over
@@ -590,6 +588,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         }
 
         to = new SequencePosition(last, index);
+        Copied += copied;
         return copied;
     }
 
@@ -622,13 +621,12 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
         }
     }
 
-    /// <summary>Ring thread: what the kernel is to fill next, if it is worth asking.</summary>
+    /// <summary>Ring thread: what the kernel is to fill next, if a read waits.</summary>
     public bool HasRoom(out nint address, out int length)
     {
         (address, length) = _running is { } read ? read.Left : default;
-        bool isWorthIt = length >= WorthReceiving;
         length = Math.Min(length, MostAtOnce);
-        return isWorthIt;
+        return length > 0;
     }
 
     /// <summary>Ring thread: the kernel has let go of the memory of the read, where it put this many <paramref name="bytes"/>.</summary>
