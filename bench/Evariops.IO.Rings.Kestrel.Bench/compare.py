@@ -13,7 +13,11 @@ a container of Docker's: the threads of the rings would (CAP_SYS_NICE), which co
 is a gateway: it asks another one, that runs beside the load on the client's processors, for each answer. With `ws` and `room` a
 request is a message that a WebSocket receives: its own that comes back, or one of 64 bytes to everyone, whose latency is then
 that of the last to get it; with `sr16` and `sr64`, one of SignalR's hubs sends it back. Needs wrk, h2load for HTTP/2 and a C
-compiler for WebSockets (websocket.c); `idle` measures the memory of connections that wait.
+compiler for WebSockets (websocket.c) and for a given rate (rate.c); `idle` measures the memory of connections that wait.
+
+client % is how much of its processors the load used: near 100, the figures are those of the client, and no server is told from another. The scenarios `at...` ask at a given rate, well below what the servers can: each request has its time and
+is timed from there, so that one which waited behind a server that had stopped counts for as long as it waited. They tell how even the service is (p99.9, and worst: the mean of the connection that waited most) and what it costs
+when the server is not full, which is how most of them live; with `beside...`, other connections take answers of 16 MiB meanwhile.
 """
 import argparse, math, os, re, resource, socket, statistics, subprocess, sys, tempfile, time, urllib.request
 
@@ -42,6 +46,8 @@ SCENARIOS = {
     'room200': ('/ws/room', 200, 1, 'ws room'), 'room1k': ('/ws/room', 1000, 1, 'ws room'),
     'sr16': ('/signalr', 16, 2, 'ws signalr'), 'sr64': ('/signalr', 64, 2, 'ws signalr'),
     'call1': ('/call/plaintext', 1, 1, ''), 'call16': ('/call/plaintext', 16, 2, ''), 'call64': ('/call/plaintext', 64, 2, ''),
+    'at64': ('/plaintext', 64, 2, 'rate 50000'), 'at1k': ('/plaintext', 1024, 2, 'rate 50000'), 'at64k': ('/bytes/65536', 32, 2, 'rate 4000'),
+    'beside4': ('/plaintext', 64, 1, 'rate 10000 4 /bytes/16777216'), 'beside16': ('/plaintext', 64, 1, 'rate 10000 16 /bytes/16777216'),
     'call64k': ('/call/bytes/65536', 32, 2, ''), 'callup1m': ('/send/1048576', 16, 2, ''), 'callh2': ('/call/plaintext', 16, 4, 'h2'), 'callh2one': ('/call/plaintext', 64, 1, 'h2'),
 }
 PIPELINE = 'init=function(args) local r={} for i=1,16 do r[i]=wrk.format(nil) end all=table.concat(r) end\nrequest=function() return all end\n'
@@ -92,7 +98,7 @@ def load(server, scenario, seconds, args, scripts):
     path, connections, threads, extra = SCENARIOS[scenario]
     client = ['taskset', '-c', args.client_cpus]
     tls, extra = extra.startswith('tls'), extra.removeprefix('tls').lstrip()
-    h2 = extra.startswith('h2')
+    h2, more = extra.startswith('h2'), {}
     base = f'https://127.0.0.1:{server.port + 2}' if tls else f'http://127.0.0.1:{server.port + h2}'
     if h2:
         with tempfile.NamedTemporaryFile() as body:
@@ -108,6 +114,11 @@ def load(server, scenario, seconds, args, scripts):
                              capture_output=True, text=True, check=True).stdout
         requests, elapsed, middle, high = map(float, out.split())
         failed = 0
+    elif extra.startswith('rate '):
+        out = subprocess.run(client + [scripts['rate'], str(server.port), path, str(connections), str(threads), str(seconds)] + extra.split()[1:],
+                             capture_output=True, text=True, check=True).stdout
+        requests, elapsed, middle, high, highest, worst, beside = map(float, out.split())
+        failed, more = 0, {'p99.9 us': highest, 'worst us': worst} | ({'beside MB/s': beside} if beside else {})
     else:
         options = ['-s', scripts[extra]] if extra in scripts else ['-H', 'Connection: close'] if extra == 'close' else []
         out = subprocess.run(client + ['wrk', '--latency', '-d', f'{seconds}s', '-c', str(connections), '-t', str(threads)] + options + [base + path],
@@ -116,18 +127,29 @@ def load(server, scenario, seconds, args, scripts):
         middle, high = (microseconds(re.search(p + r'%\s+(\S+)', out[out.index('Latency Distribution'):])[1]) for p in ('50', '99'))
         errors = re.search(r'Non-2xx or 3xx responses: (\d+)', out)
         failed = int(errors[1]) if errors else 0
-    return requests, elapsed, middle, high, failed
+    return requests, elapsed, middle, high, failed, more
+
+
+def processors(cpus):
+    """How many `taskset -c` is given: 2,3 or 0-7,16-23."""
+    return sum(int(last or first) - int(first) + 1 for first, _, last in (part.partition('-') for part in cpus.split(',')))
+
+
+def used_by_clients():
+    """The seconds of processor of the clients that ended so far."""
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return used.ru_utime + used.ru_stime
 
 
 def measure(server, scenario, seconds, args, scripts):
     allocated, collections, paused = map(int, server.get('/stats').split())
-    cpu = server.cpu()
-    requests, elapsed, middle, high, failed = load(server, scenario, seconds, args, scripts)
-    cpu = server.cpu() - cpu
+    cpu, client, start = server.cpu(), used_by_clients(), time.monotonic()
+    requests, elapsed, middle, high, failed, more = load(server, scenario, seconds, args, scripts)
+    cpu, client = server.cpu() - cpu, (used_by_clients() - client) / (time.monotonic() - start) / processors(args.client_cpus) * 100
     after, collected, stopped = map(int, server.get('/stats').split())
     if failed:
         print(f'  {server.name}: {failed} requests failed', file=sys.stderr)
-    return {'req/s': requests / elapsed, 'p50 us': middle or None, 'p99 us': high or None, 'cpu us': cpu / requests, 'alloc B': (after - allocated) / requests,
+    return {'req/s': requests / elapsed, 'p50 us': middle or None, 'p99 us': high or None} | more | {'cpu us': cpu / requests, 'client %': client, 'alloc B': (after - allocated) / requests,
             'gc/M': (collected - collections) / requests * 1e6, 'pause us/K': (stopped - paused) / requests * 1e3, 'MB': server.memory() / 1e6}
 
 
@@ -160,7 +182,7 @@ def idle(servers, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('scenarios', nargs='*', help='all but idle by default: ' + ' '.join(SCENARIOS) + ' idle')
-    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, rings-nospin, rings-max, ring-calls: the first is what the others are compared to')
+    parser.add_argument('--servers', default='sockets,inline,rings', help='sockets, inline, rings, rings-pool, rings-nospin, rings-max, rings-unsent (MaxUnsentSize of 128 KiB), ring-calls: the first is what the others are compared to')
     parser.add_argument('--framework', default='net11.0')
     parser.add_argument('--rounds', type=int, default=3)
     parser.add_argument('--seconds', type=int, default=2)
@@ -183,6 +205,9 @@ def main():
         if any(SCENARIOS[s][3].startswith('ws ') for s in args.scenarios or SCENARIOS if s != 'idle'):
             scripts['ws'] = f'{folder}/websocket'
             subprocess.run(['cc', '-O2', '-pthread', f'{HERE}/websocket.c', '-o', scripts['ws']], check=True)
+        if any(SCENARIOS[s][3].startswith('rate ') for s in args.scenarios or SCENARIOS if s != 'idle'):
+            scripts['rate'] = f'{folder}/rate'
+            subprocess.run(['cc', '-O2', '-pthread', f'{HERE}/rate.c', '-o', scripts['rate']], check=True)
         servers, behind = [], None
         try:
             if any(s.startswith('call') for s in args.scenarios or SCENARIOS):
@@ -197,7 +222,7 @@ def main():
                 for server in servers:
                     load(server, scenario, args.warmup, args, scripts)
                 decimals = {'cpu us': 1}
-                compared = ('req/s', 'p50 us', 'p99 us', 'cpu us')
+                compared = ('req/s', 'p50 us', 'p99 us', 'p99.9 us', 'worst us', 'beside MB/s', 'cpu us')
                 results = {server: [] for server in servers}
                 for r in range(args.rounds):
                     for server in servers if r % 2 == 0 else servers[::-1]:
