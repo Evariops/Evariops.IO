@@ -52,6 +52,41 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     /// </summary>
     public long CameBefore => _ring.TookInAt;
 
+    /// <summary>
+    /// Has <paramref name="action"/> run by the ring of this port once <paramref name="after"/> has passed, as the receiver is: a protocol over UDP has its times to keep, and no other thread is woken for them.
+    /// From the thread of that ring alone, as while it runs the receiver: null on any other, for the caller to set a timer of its own. As for every <see cref="RingAlarm"/>, one of a ring that stops never runs,
+    /// and an exception that escapes the action stops the process.
+    /// </summary>
+    public RingAlarm? TrySetAlarm(TimeSpan after, Action<object?> action, object? state = null) => _ring.IsCurrent ? RingAlarm.TrySetHere(after, action, state) : null;
+
+    /// <summary>
+    /// Any thread: has <paramref name="action"/> run by the ring of this port, once it has handled what it has at hand, as the code that serves the connections of TCP is. It may be the application's: a piece that
+    /// holds the ring for long keeps its sockets waiting meanwhile, and has those that follow run by the thread pool for a time. So are all once the ring has stopped. An exception that escapes the action stops
+    /// the process.
+    /// </summary>
+    public void Serve(Action<object?> action, object? state = null)
+    {
+        ArgumentNullException.ThrowIfNull(action);
+        if (!_ring.IsCurrent)
+        {
+            if (!_ring.TryPost(new Served(this, action, state)))
+                ThreadPool.UnsafeQueueUserWorkItem(action, state, preferLocal: false);
+        }
+        else if (_ring.TakesStreamCode)
+        {
+            _ring.RunSoon(action, state, context: null, request: false);
+        }
+        else
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(action, state, preferLocal: false);
+        }
+    }
+
+    private sealed class Served(RingDatagramPort port, Action<object?> action, object? state) : RingWorkItem
+    {
+        public override void Execute() => port.Serve(action, state);
+    }
+
     // ---- Its socket ------------------------------------------------------------------------------------------
 
     /// <summary>
