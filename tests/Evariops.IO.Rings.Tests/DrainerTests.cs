@@ -133,11 +133,16 @@ public sealed class DrainerTests
             using (new StarvedThreadPool())
             {
                 Begin();
-                using var first = new ManualResetEventSlim();
+                using ManualResetEventSlim first = new(), blocked = new();
                 Piece.Queue(first.Wait); // those that follow are taken together
-                Piece blocks = Piece.Queue(gate.Wait);
+                Piece blocks = Piece.Queue(() =>
+                {
+                    blocked.Set();
+                    gate.Wait();
+                });
                 Piece[] behind = [.. Enumerable.Range(0, 8).Select(_ => Piece.Queue(Nothing))];
                 first.Set();
+                Assert.True(blocked.Wait(Eventually.Guard)); // on a busy machine, later than what it is given to be late
                 Thread.Sleep(20);
                 Piece.Queue(Nothing).Ends();
                 foreach (Piece piece in behind)
