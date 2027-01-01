@@ -176,6 +176,9 @@ internal sealed partial class RingThread
         _deferred[_deferredCount++] = item;
     }
 
+    /// <summary>Ring thread, for an item that runs: whether nothing else of its batch was deferred.</summary>
+    internal bool DefersNothingElse => _deferredCount == 1;
+
     /// <summary>
     /// Runs what was deferred so far. What these items defer in turn waits for the next batch: one that always defers again
     /// does not keep the ring from its completions.

@@ -9,7 +9,7 @@ namespace Evariops.IO.Rings.Network.Tests;
 [Collection("Alone")] // some hold a ring, or count what the whole process allocates
 public sealed class LentTests : IAsyncLifetime
 {
-    private const int Lent = 128 * 1024; // from there on
+    private const int AtOnce = RingOutput.LeavesAtOnce; // below, it waits for the end of the ring's batch
     private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(20);
 
     private readonly RingPool _pool = new(new RingPoolOptions { Rings = 1 });
@@ -73,14 +73,14 @@ public sealed class LentTests : IAsyncLifetime
 
     // ---- What is sent ----------------------------------------------------------------------------------------
 
-    /// <summary>Each size on each side of the limit, behind a head and before something else: every byte arrives in its place, from the pool as from the ring.</summary>
+    /// <summary>However short it is, behind a head and before something else: it is not copied, and every byte arrives in its place, from the pool as from the ring.</summary>
     [UringTheory]
-    [InlineData(0, 0)]
-    [InlineData(1, 0)]
-    [InlineData(Lent - 1, 0)]
-    [InlineData(Lent, Lent)]
-    [InlineData(20 << 20, 20 << 20)]
-    public async Task It_leaves_after_what_was_written_and_before_what_comes_next(int length, int lent)
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(AtOnce - 1)]
+    [InlineData(AtOnce)]
+    [InlineData(20 << 20)]
+    public async Task It_leaves_after_what_was_written_and_before_what_comes_next(int length)
     {
         byte[] content = Bytes(length), head = Bytes(300, 2), end = Bytes(5_000, 3);
         foreach (bool onRing in new[] { false, true })
@@ -93,7 +93,7 @@ public sealed class LentTests : IAsyncLifetime
             await serving.WaitAsync(s_guard);
             byte[] each = [.. head, .. content, .. end];
             Same([.. each, .. each], got);
-            Assert.Equal(2 * lent, server.Direct.FromMemory);
+            Assert.Equal(2 * length, server.Direct.FromMemory);
             await server.DisposeAsync().AsTask().WaitAsync(s_guard);
         }
 
@@ -116,33 +116,134 @@ public sealed class LentTests : IAsyncLifetime
         }
     }
 
-    /// <summary>Frames, each with its head. Few bytes, or many small pieces, are copied: all of them arrive in order.</summary>
+    /// <summary>Frames, each with its head: none is copied, however many and however short they are, and all of them arrive in order.</summary>
     [UringTheory]
-    [InlineData(1, 100, false)]
-    [InlineData(4, 16_384, false)]
+    [InlineData(1, 1, false)]
+    [InlineData(1, 16_384, false)]
     [InlineData(200, 1_000, false)]
-    [InlineData(16, 16_384, true)]
-    [InlineData(100, 16_384, true)] // more than one call takes
-    [InlineData(3, 1 << 20, true)]
-    public async Task Pieces_leave_one_behind_the_other(int frames, int size, bool isLent)
+    [InlineData(500, 1_000, true)]
+    [InlineData(508, 30, false)] // as many as one call takes: 1,016
+    [InlineData(2_000, 30, true)] // more
+    [InlineData(100, 16_384, true)]
+    [InlineData(3, 1 << 20, false)]
+    public async Task Pieces_leave_one_behind_the_other(int frames, int size, bool ofOneArray)
+    {
+        foreach (bool onRing in new[] { false, true })
+        {
+            (Socket client, RingConnection server) = await PairAsync();
+            using Socket _ = client;
+            byte[] heads = Bytes(9 * frames, 1), bodies = Bytes(size * frames, 2);
+            var pieces = new List<ReadOnlyMemory<byte>> { default }; // nothing, which is no end
+            for (int i = 0; i < frames; i++)
+            {
+                pieces.Add(ofOneArray ? heads.AsMemory(9 * i, 9) : heads[(9 * i)..(9 * i + 9)]);
+                pieces.Add(ofOneArray ? bodies.AsMemory(size * i, size) : bodies[(size * i)..(size * i + size)]);
+            }
+
+            pieces.Add(default);
+            byte[] all = [.. pieces.SelectMany(static p => p.ToArray())], before = Bytes(20, 3);
+            Task<byte[]> receiving = Exactly(client, 2 * (before.Length + all.Length));
+            var serving = new TaskCompletionSource<Task>();
+            if (onRing)
+                Assert.True(server.Ring.TryPost(new OnRing(() => serving.SetResult(Serve()))));
+            else
+                serving.SetResult(Serve());
+            Same([.. before, .. all, .. before, .. all], await receiving);
+            await (await serving.Task).WaitAsync(s_guard);
+            Assert.Equal(2 * all.Length, server.Direct.FromMemory);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+            async Task Serve()
+            {
+                for (int i = 0; i < 2; i++)
+                {
+                    server.Output.Write(before);
+                    await server.WriteLentAsync(pieces.ToArray());
+                }
+            }
+        }
+    }
+
+    /// <summary>Short pieces, to a client that takes some bytes at a time: the kernel stops anywhere, in the middle of one or between two, and goes on from there.</summary>
+    [UringFact]
+    public async Task Pieces_of_which_a_part_left_go_on_from_there()
     {
         (Socket client, RingConnection server) = await PairAsync();
         using Socket _ = client;
+        client.ReceiveBufferSize = 64 * 1024;
+        byte[] content = Bytes(6_000_000);
         var pieces = new List<ReadOnlyMemory<byte>>();
-        for (int i = 0; i < frames; i++)
+        var random = new Random(4);
+        for (int at = 0, length; at < content.Length; at += length)
         {
-            pieces.Add(Bytes(9, i));
-            pieces.Add(Bytes(size, 1_000 + i));
+            length = Math.Min(random.Next(1, 20_000), content.Length - at);
+            pieces.Add(content.AsMemory(at, length));
         }
 
-        pieces.Add(default); // nothing, which is no end
-        byte[] all = [.. pieces.SelectMany(static p => p.ToArray())];
-        Task<byte[]> receiving = Exactly(client, 2 * all.Length);
-        for (int i = 0; i < 2; i++)
-            await server.WriteLentAsync(pieces.ToArray()).AsTask().WaitAsync(s_guard);
-        Same([.. all, .. all], await receiving);
-        Assert.Equal(isLent ? 2 * all.Length : 0, server.Direct.FromMemory);
+        Task<FlushResult> writing = server.WriteLentAsync(pieces.ToArray()).AsTask();
+        Assert.False(writing.IsCompleted);
+        var got = new byte[content.Length];
+        for (int at = 0; at < got.Length;)
+            at += await client.ReceiveAsync(got.AsMemory(at, Math.Min(random.Next(1, 50_000), got.Length - at))).AsTask().WaitAsync(s_guard);
+        Same(content, got);
+        await writing.WaitAsync(s_guard);
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    /// <summary>
+    /// Several connections answer in the same batch of their ring, which hands all of their sends to the kernel at once, pieces that are lent and blocks that are written. Their clients are slow: the kernel takes a part,
+    /// waits for room by itself, and goes on in the middle of a piece.
+    /// </summary>
+    [UringFact]
+    public async Task Sends_of_one_batch_wait_for_room_in_the_kernel()
+    {
+        const int Rounds = 700, Connections = 4; // 11 MB each: more than the sockets hold
+        var pairs = new List<(Socket Client, RingConnection Server)>();
+        for (int i = 0; i < Connections; i++)
+            pairs.Add(await PairAsync());
+        await Task.WhenAll(pairs.Select(async (pair, which) =>
+        {
+            (Socket client, RingConnection server) = pair;
+            using Socket _ = client;
+            client.ReceiveBufferSize = 32 * 1024;
+            byte[] content = Bytes(16_000, which);
+            var serving = new TaskCompletionSource<Task>();
+            Assert.True(server.Ring.TryPost(new OnRing(() => serving.SetResult(Serve()))));
+            for (long sent = -1; sent != server.BytesSent; await Task.Delay(50)) // until it is stuck
+                sent = server.BytesSent;
+            Assert.InRange(server.BytesSent, 1, Rounds * 16_000 - 1);
+            for (int i = 0; i < Rounds; i++)
+            {
+                byte[] got = await Exactly(client, content.Length);
+                Same(content, got);
+                if (i % 40 == 0)
+                    await Task.Delay(3);
+            }
+
+            await (await serving.Task).WaitAsync(s_guard);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+            async Task Serve()
+            {
+                for (int i = 0; i < Rounds; i++)
+                {
+                    if (i % 2 == 0)
+                    {
+                        server.Output.Write(content.AsSpan(0, 1_000));
+                        await server.WriteLentAsync([content.AsMemory(1_000, 9), content.AsMemory(1_009, 8_000), content.AsMemory(9_009, 1), content.AsMemory(9_010)]);
+                        continue;
+                    }
+
+                    for (int at = 0; at < content.Length; at += 4_000) // a block of 4 KiB, then another
+                    {
+                        content.AsSpan(at, 4_000).CopyTo(server.Output.GetSpan(4_000));
+                        server.Output.Advance(4_000);
+                    }
+
+                    await server.Output.FlushAsync();
+                }
+            }
+        }));
     }
 
     // ---- Whose the memory is -----------------------------------------------------------------------------------
@@ -417,6 +518,87 @@ public sealed class LentTests : IAsyncLifetime
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
+    /// <summary>Hundreds of small arrays, between others that die: the collector would move each of them, and something else would take its place, while the kernel has not read them yet.</summary>
+    [UringFact]
+    public async Task The_collector_moves_none_of_what_is_lent()
+    {
+        const int Count = 1_500, Size = 20_000; // more than the sockets hold
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        Task<FlushResult> writing = Lend();
+        Assert.False(writing.IsCompleted);
+        var others = new List<byte[]>();
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            for (int k = 0; k < 2_000; k++)
+            {
+                others.Add(new byte[Size]);
+                others[^1].AsSpan().Fill(0xDD);
+            }
+        }
+
+        for (int i = 0; i < Count; i++)
+            Assert.Equal(-1, (await Exactly(client, Size)).AsSpan().IndexOfAnyExcept((byte)(1 + i % 200)));
+        await writing.WaitAsync(s_guard);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+
+        Task<FlushResult> Lend()
+        {
+            var pieces = new ReadOnlyMemory<byte>[Count];
+            for (int i = 0; i < Count; i++)
+            {
+                var piece = new byte[Size];
+                piece.AsSpan().Fill((byte)(1 + i % 200));
+                pieces[i] = piece;
+                GC.KeepAlive(new byte[Size]);
+            }
+
+            return server.WriteLentAsync(pieces).AsTask();
+        }
+    }
+
+    /// <summary>What says where the memory is serves the next writes, of any connection: it keeps nothing of this one.</summary>
+    [UringTheory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(40, true)]
+    [InlineData(40, false)]
+    public async Task Nobody_keeps_what_was_lent(int pieces, bool onRing)
+    {
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        Task<long> taking = Drain(client);
+        WeakReference[] lent = [];
+        if (onRing)
+        {
+            var serving = new TaskCompletionSource<Task<WeakReference[]>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Assert.True(server.Ring.TryPost(new OnRing(() => serving.SetResult(Lend()))));
+            lent = await (await serving.Task).WaitAsync(s_guard);
+        }
+        else
+        {
+            lent = await Lend().WaitAsync(s_guard);
+        }
+
+        for (int i = 0; i < 100 && lent.Any(static l => l.IsAlive); i++) // what the awaits of this test refer to still, and no more than for a moment
+        {
+            await Task.Delay(10);
+            GC.Collect();
+        }
+
+        Assert.DoesNotContain(lent, static l => l.IsAlive);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        Assert.Equal(pieces * 30_000L, await taking);
+
+        async Task<WeakReference[]> Lend()
+        {
+            byte[][] arrays = [.. Enumerable.Range(0, pieces).Select(static _ => new byte[30_000])];
+            await server.WriteLentAsync([.. arrays.Select(static a => (ReadOnlyMemory<byte>)a)]);
+            return [.. arrays.Select(static a => new WeakReference(a))];
+        }
+    }
+
     /// <summary>A write that nobody awaited: its memory is let go with the connection at the latest.</summary>
     [UringFact]
     public async Task What_nobody_awaited_is_let_go_all_the_same()
@@ -442,11 +624,13 @@ public sealed class LentTests : IAsyncLifetime
 
     // ---- What it costs -----------------------------------------------------------------------------------------
 
-    /// <summary>No object for a write, however long it waits. Of a hundred pieces, those that say where each is go from the thread that writes to the ring that sends by the crate, and a crate of sixteen is an array.</summary>
+    /// <summary>No object for a write, however long it waits and however many its pieces are.</summary>
     [UringTheory]
-    [InlineData(1, 0)]
-    [InlineData(100, 100 * 152 / 16)]
-    public async Task A_write_allocates_nothing(int pieces, int crates)
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(100, false)]
+    [InlineData(1_000, true)]
+    public async Task A_write_allocates_nothing(int pieces, bool isPinned)
     {
         const int Size = 2 << 20, Writes = 200;
         (Socket client, RingConnection server) = await PairAsync();
@@ -467,20 +651,20 @@ public sealed class LentTests : IAsyncLifetime
             }
         });
         taker.Start();
-        byte[] memory = GC.AllocateArray<byte>(Size, pinned: true);
-        ReadOnlyMemory<byte>[] all = [.. Enumerable.Range(0, pieces).Select(p => (ReadOnlyMemory<byte>)System.Runtime.InteropServices.MemoryMarshal.CreateFromPinnedArray(memory, p * (Size / pieces), Size / pieces))];
+        byte[] memory = GC.AllocateArray<byte>(Size, isPinned);
+        ReadOnlyMemory<byte>[] all = [.. Enumerable.Range(0, pieces).Select(p => (ReadOnlyMemory<byte>)memory.AsMemory(p * (Size / pieces), Size / pieces))];
         Task<long> measuring;
         using (ExecutionContext.SuppressFlow()) // the test's own context, which each wait would carry in an object
             measuring = Task.Run(Measure);
         long each = await measuring.WaitAsync(s_guard);
-        Assert.True(each < crates + 150, $"{each} bytes for each write"); // what the test host does meanwhile is counted too
+        Assert.True(each < 150, $"{each} bytes for each write"); // what the test host does meanwhile is counted too
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
         Assert.True(taker.Join(s_guard));
 
         async Task<long> Measure()
         {
             long least = long.MaxValue;
-            for (int round = 0; round < 20 && least >= crates + 150; round++) // the first ones run code that is not optimized yet, which allocates
+            for (int round = 0; round < 20 && least >= 150; round++) // the first ones run code that is not optimized yet, which allocates
             {
                 long before = GC.GetTotalAllocatedBytes(precise: true);
                 for (int i = 0; i < Writes; i++)

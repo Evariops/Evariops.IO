@@ -106,7 +106,7 @@ app.MapGet("/video", context =>
 });
 ```
 
-**Large responses from memory leave without a copy too**: a piece of 128 KiB or more written to `Response.Body`, as `Results.Bytes` does,
+**Large responses from memory leave without a copy too**: a piece of more than 16 KiB written to `Response.Body`, as `Results.Bytes` does,
 in clear over HTTP/1.1 and with a `Content-Length`. The write ends once the kernel took it all, and the memory is yours again then.
 
 A large file is sent as it is when it leaves: one that is modified in place during a response arrives as a mix of both contents,

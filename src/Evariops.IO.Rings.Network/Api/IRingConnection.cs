@@ -43,8 +43,8 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     CancellationToken Closed { get; }
 
     /// <summary>
-    /// Fills memory with what the peer sends: first with what had come, then the kernel writes the rest there, without a copy. For a body whose length is known. What comes behind it is read from
-    /// <see cref="IDuplexPipe.Input"/>, as before.
+    /// Fills memory with what the peer sends. What comes from now on, however short, the kernel writes there: nothing is copied but what had come before this was called. For a body whose length is known. What
+    /// comes behind it is read from <see cref="IDuplexPipe.Input"/>, as before, where the kernel wrote it.
     /// </summary>
     /// <remarks>
     /// The memory is left alone until this ends, as for any read that is awaited. This ends once nobody writes there any more, and never before, however the connection ends meanwhile. It is a read: nothing else is read until then,
@@ -56,19 +56,19 @@ public interface IRingConnection : IDuplexPipe, IAsyncDisposable
     ValueTask<int> ReadIntoAsync(Memory<byte> destination, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Sends memory from where it is, without a copy, after what was written to <see cref="IDuplexPipe.Output"/> and with it: a head written there leaves in the same call. Below
-    /// 128 KiB a copy costs less, and it is copied.
+    /// Sends memory from where it is, without a copy, however short it is, after what was written to <see cref="IDuplexPipe.Output"/> and with it: a head written there leaves in the same call.
     /// </summary>
     /// <remarks>
     /// The memory is left alone until this ends, as for any write that is awaited. This ends once nobody reads that memory any more, and never before, however the connection ends meanwhile: it can be
-    /// filled again at once. It is a flush: nothing else is written until then, and <see cref="PipeWriter.CancelPendingFlush"/> does not shorten it.
+    /// filled again at once. It is a flush: nothing else is written until then, and <see cref="PipeWriter.CancelPendingFlush"/> does not shorten it. Many short answers that are to leave together are best made in
+    /// the memory of <see cref="IDuplexPipe.Output"/>, which is sent from where it is as well.
     /// </remarks>
     /// <param name="memory">What is sent.</param>
     /// <param name="cancellationToken">Gives the write up. Its peer has a part of it by then, and would take what comes next for the rest: the connection is cut.</param>
     /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>
     ValueTask<FlushResult> WriteLentAsync(ReadOnlyMemory<byte> memory, CancellationToken cancellationToken = default);
 
-    /// <summary>The same for several pieces, that leave one behind the other: frames, each with its head. They are copied if they have less than 128 KiB together, or less than 4 KiB each as a mean.</summary>
+    /// <summary>The same for several pieces, that leave one behind the other: frames, each with its head. A call to the kernel takes a thousand of them.</summary>
     /// <param name="pieces">What is sent. The pieces themselves are left alone until this ends, and not this list of them.</param>
     /// <param name="cancellationToken">Gives the write up, and cuts the connection.</param>
     /// <returns>What a flush gives (<see cref="FlushResult.IsCompleted"/>: the connection has ended).</returns>

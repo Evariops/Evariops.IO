@@ -24,13 +24,15 @@ internal sealed class LentMemory(int pieces = 1)
             Volatile.Read(ref _back)?.TrySetResult();
     }
 
-    /// <summary>The writer, once: over when the memory is its own again.</summary>
-    public Task UntilBack()
+    /// <summary>The writer: over when the memory is its own again.</summary>
+    public async Task UntilBack()
     {
-        if (IsBack)
-            return Task.CompletedTask;
-        var back = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        Interlocked.Exchange(ref _back, back); // said, then the count is looked at again: one side sees the other
-        return IsBack ? Task.CompletedTask : back.Task;
+        while (!IsBack) // whoever gave the last piece of an earlier write back may be late to say so, and say it to this one
+        {
+            var back = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Interlocked.Exchange(ref _back, back); // said, then the count is looked at again: one side sees the other
+            if (!IsBack)
+                await back.Task.ConfigureAwait(false);
+        }
     }
 }

@@ -85,7 +85,12 @@ Windows (1.075M against 1.063M random reads per second from 32 threads).
   that blocks leaves the ring at work ([kestrel.md](kestrel.md#where-a-request-runs)).
 - **Memory of the application** that a connection sends from, or receives into (`WriteLentAsync`, `ReadIntoAsync`): the call ends once the kernel has let go of it, whatever became of the connection. For a send, the
   connection's own wait is held back until the last piece has come home, so that no path can end it early. A receive is the ring's alone from when it begins: it copies what had come, ends the receive that fills its own
-  buffers, has the kernel write the rest where it goes, and starts the other again. Whoever gives it up asks the ring. Lent from 128 KiB on, received from 64 KiB on: below, a copy costs less.
+  buffers, has the kernel write the rest where it goes, and starts the other again. Whoever gives it up asks the ring. **Neither copies what it is given, whatever its length**: whoever calls them has chosen. What made short ones
+  cost more than a copy is gone instead: all the pieces of a write are one description, that one call to the kernel takes; the handles that keep an array where it is are made once, and kept with the block that says where; a send
+  that is alone in its batch leaves by a call of its own, since its writer waits for it; a reader that says where its bytes go has one receive at a time, so that none is cancelled for the next; and the kernel is told when
+  the socket is known to be empty. To measure it, the bytes must not leave from the same place each time: where the kernel copies to a place that is 1 to 160 bytes further in its page than the source, AMD's Zen 4 takes up to
+  sixteen times as long (`rep movsb`), which an application meets now and then (3.6 % of random places), and a benchmark always or never. A stream of .NET's (`Response.Body`, the connection of an `HttpClient`) does not say what comes next: what it writes is lent from where the connection sends at once (16 KiB), and
+  below is written in the memory that is sent, to leave with what follows.
 - **An operation that is to end**: the kernel does not find one that is between two tries, and says so. The engine knows which operations of a socket the kernel has, and asks again until that one has ended.
 - **Three packages**: Evariops.IO.Rings has the rings, and files on them (`Files/`); Evariops.IO.Rings.Network has the network, and Evariops.IO.Rings.Kestrel gives its
   connections to ASP.NET Core. The files are not in a package of their own: a server that sends one reads it with a `RingFile`, so that nobody would do without that package,

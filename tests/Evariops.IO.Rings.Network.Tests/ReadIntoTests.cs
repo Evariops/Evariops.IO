@@ -9,7 +9,6 @@ namespace Evariops.IO.Rings.Network.Tests;
 [Collection("Alone")] // some hold a ring, or count what the whole process allocates
 public sealed class ReadIntoTests : IAsyncLifetime
 {
-    private const int Direct = 64 * 1024; // left to come, from there on the kernel writes it
     private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(20);
 
     private readonly RingPool _pool = new(new RingPoolOptions { Rings = 2 });
@@ -25,6 +24,7 @@ public sealed class ReadIntoTests : IAsyncLifetime
     public async Task DisposeAsync()
     {
         RaceWindow.BuffersHook = null;
+        RaceWindow.AnswerHook = null;
         if (_listener is not null)
             await _listener.DisposeAsync();
         await _pool.DisposeAsync();
@@ -75,8 +75,9 @@ public sealed class ReadIntoTests : IAsyncLifetime
     [UringTheory]
     [InlineData(0, true)]
     [InlineData(1, true)]
-    [InlineData(Direct - 1, false)]
-    [InlineData(Direct, false)]
+    [InlineData(2, false)]
+    [InlineData(5_000, false)]
+    [InlineData(70_000, false)]
     [InlineData(300_000, true)]
     [InlineData(300_000, false)]
     [InlineData(5 << 20, true)]
@@ -129,6 +130,144 @@ public sealed class ReadIntoTests : IAsyncLifetime
                 Same(end, await Next(server, end.Length));
             }
         }
+    }
+
+    private static async Task On(RingConnection server, bool onRing, Func<Task> serve)
+    {
+        if (!onRing)
+        {
+            await Task.Run(serve);
+            return;
+        }
+
+        var serving = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(server.Ring.TryPost(new OnRing(() => serving.SetResult(serve()))));
+        await await serving.Task.WaitAsync(s_guard);
+    }
+
+    /// <summary>What comes once a read was asked for goes where it wants, however short it is: nothing is copied, be it after another such read or after a head that the input gave.</summary>
+    [UringTheory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(700, true)]
+    [InlineData(700, false)]
+    [InlineData(200_000, true)]
+    [InlineData(200_000, false)]
+    public async Task What_comes_after_a_read_was_asked_for_is_not_copied(int length, bool onRing)
+    {
+        const int Rounds = 6;
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        int asked = 0;
+        Task serving = On(server, onRing, async () =>
+        {
+            for (int i = 0; i < Rounds; i++)
+            {
+                var body = new byte[length];
+                if (i % 3 == 2) // two in a row, then one behind a head
+                    Same(Bytes(10, i), await Next(server, 10));
+                ValueTask<int> read = server.ReadIntoAsync(body);
+                Interlocked.Increment(ref asked);
+                Assert.Equal(length, await read);
+                Same(Bytes(length, 100 + i), body);
+            }
+        });
+        for (int i = 0; i < Rounds; i++)
+        {
+            if (i % 3 == 2)
+                await SendAll(client, Bytes(10, i));
+            await Until(() => Volatile.Read(ref asked) == i + 1 && server.ReceivesForRead, "The kernel was not given the memory of the read");
+            await SendAll(client, Bytes(length, 100 + i));
+        }
+
+        await serving.WaitAsync(s_guard);
+        Assert.Equal(0, ((RingInput)server.Input).Copied);
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
+    /// <summary>Nothing is received while the reader may ask for its next read: what the peer does then is seen all the same, whether the reader goes on or not.</summary>
+    [UringTheory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task What_a_peer_does_between_two_reads_is_seen(bool onRing, bool endsWithTheInput)
+    {
+        foreach (string does in new[] { "ends", "resets", "sends" })
+        {
+            (Socket client, RingConnection server) = await PairAsync();
+            using Socket _ = client;
+            Task serving = On(server, onRing, async () =>
+            {
+                var body = new byte[100];
+                Assert.Equal(100, await server.ReadIntoAsync(body));
+                if (endsWithTheInput)
+                    await Next(server, 10);
+            });
+            await SendAll(client, Bytes(100));
+            if (endsWithTheInput)
+            {
+                await Task.Delay(5);
+                await SendAll(client, Bytes(10));
+            }
+
+            await serving.WaitAsync(s_guard); // nobody reads any more
+            long before = server.BytesReceived;
+            switch (does)
+            {
+                case "ends":
+                    client.Shutdown(SocketShutdown.Send);
+                    break;
+                case "resets":
+                    client.Close(0);
+                    break;
+                default:
+                    await SendAll(client, Bytes(30_000));
+                    await Until(() => server.BytesReceived == before + 30_000, "What comes is not received");
+                    continue;
+            }
+
+            await Until(() => ((IRingConnection)server).Closed.IsCancellationRequested, "Nobody saw that the peer " + does);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
+    }
+
+    /// <summary>A connection whose reader says no more where its bytes go is as any other again: one receive for all that comes.</summary>
+    [UringFact]
+    public async Task A_reader_that_says_no_more_where_has_one_receive_for_all()
+    {
+        const uint More = 2; // IORING_CQE_F_MORE
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        var kinds = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        RaceWindow.AnswerHook = (op, result, flags) =>
+        {
+            if (op == StreamOp.Receive && result > 0)
+                kinds.Enqueue((flags & More) != 0);
+            return result;
+        };
+        int seen = 0;
+        Task serving = On(server, onRing: true, async () =>
+        {
+            Assert.Equal(100, await server.ReadIntoAsync(new byte[100]));
+            for (int i = 0; i < 4; i++)
+            {
+                await Next(server, 10);
+                Interlocked.Increment(ref seen);
+            }
+        });
+        await Until(() => server.ReceivesForRead, "The kernel was not given the memory of the read");
+        await SendAll(client, Bytes(100));
+        for (int i = 0; i < 4; i++)
+        {
+            await Until(() => kinds.Count == i + 1 && Volatile.Read(ref seen) == i, "It did not come");
+            await Task.Delay(5);
+            await SendAll(client, Bytes(10));
+        }
+
+        await serving.WaitAsync(s_guard);
+        Assert.Equal([false, false, true, true, true], kinds); // where it goes, once in case the next read says so too, and then as any other
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
     /// <summary>One read of the body after the other, of any length, with those of the input among them. A reader that is behind has the ring stop receiving: the next read starts it again.</summary>

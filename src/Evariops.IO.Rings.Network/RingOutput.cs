@@ -28,6 +28,13 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private const int DeferredAtMost = 16 * 1024;
 
     /// <summary>
+    /// For a stream of .NET's, whose writer does not say what comes next: from this length on, what it writes leaves at once, and from where it is. Less than that is kept back, to leave with what follows; the write
+    /// is over by then, and those bytes are written in the memory that is sent. From where they are, they would be a packet each: pieces of 200 bytes cost ten to thirty times as much, and a call to another
+    /// server, whose head leaves before its body, 13 % more.
+    /// </summary>
+    public const int LeavesAtOnce = DeferredAtMost + 1;
+
+    /// <summary>
     /// The same for a connection with TLS: a full record, 16,384 bytes and some 22 around them. The rest of the response comes
     /// one flush later. Without TLS a response of that size is whole, and waiting for the others costs it a tenth of its latency.
     /// </summary>
@@ -50,8 +57,8 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private long _unflushed;       // since the last flush
     private int _completed;        // 1: the writer is done, all it wrote is handed over
     private bool _lends;           // the next flush, or the one that waits, ends when all is sent: the application's memory is in it
-    private LentMemory? _lent;     // what WriteLentAsync lends, one write after the other: no flush ends before all of it is back
-    private MemoryHandle[] _pins = []; // that memory, which the collector leaves where it is...
+    private LentMemory? _lent;     // that memory, one write after the other: no flush ends before all of it is back
+    private MemoryHandle[] _pins = []; // what of it the application was asked to pin...
     private int _pinned;           // ... and in how many pieces: whoever puts 0 back lets go of them, once
 
     // The sender
@@ -74,7 +81,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private short _version;
     private bool _waited; // the writer left its thread, unless there was room at once
 
-    private bool _cuts;   // the flush at hand, once given up, has the connection cut: its peer has a part of what it sends (WriteLentAsync)
+    private bool _cuts;   // the flush at hand, once given up, has the connection cut: its peer has a part of the memory that is lent
 
     /// <summary>What a flush's token cancels: that wait, and no later one.</summary>
     private sealed class TokenOfWait(RingOutput output, int wait, bool cuts)
@@ -174,143 +181,154 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         TryWrite(writer, Block.OfFile(file, position, length), length);
 
     /// <summary>
-    /// The length from which on a copy of the application's memory costs more than to hold it and to wait for the socket.
-    /// Against a copy, at the same number of requests per second: at 128 KiB, 15 % less processor time, median and p99 lower by
-    /// 14 and 12 %; at 256 KiB, 22, 13 and 14 %. At 64 KiB, 4 % less processor time, and a p99 up to twice as long once the
-    /// client is the slower of the two: not worth it.
+    /// As a piece of a file, memory of the application, sent from where it is. The next flush ends once nobody reads it any more, and <see cref="EndLent"/> is then called, however that flush ended. False: nothing is
+    /// written, for something else stands between, or for the last one is not back: its write was not awaited.
     /// </summary>
-    public const int WorthLending = 128 * 1024;
-
-    /// <summary>
-    /// The writer: sends <paramref name="memory"/> from where it is, and ends once nobody reads it any more, whatever became
-    /// of the connection. Null when something stands between it and the socket: nothing is written, and it must be copied.
-    /// </summary>
-    public async ValueTask<FlushResult?> WriteLent(PipeWriter writer, ReadOnlyMemory<byte> memory, CancellationToken cancellationToken)
+    public bool TryWriteMemory(PipeWriter writer, ReadOnlyMemory<byte> memory)
     {
-        using MemoryHandle pinned = memory.Pin();
-        var lent = new LentMemory();
-        if (!TryWriteMemory(writer, lent, AddressOf(pinned), memory.Length))
-            return null;
-        bool isFlushed = false;
+        if (!IsLentBack)
+            return false;
+        LetGo();
+        LentMemory lent = _lent ??= new LentMemory(0);
+        Block block = Block.OfMemory(lent, 0, 0);
+        bool isWritten = false;
         try
         {
-            FlushResult flushed = await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-            isFlushed = true;
-            return flushed;
+            lent.Lend(1);
+            block.Add(Hold(memory, block), memory.Length);
+            (Block piece, block) = (block, null!);
+            isWritten = TryWrite(writer, piece, memory.Length);
         }
         finally
         {
-            if (!lent.IsBack)
-                await TakeBack(lent, isFlushed).ConfigureAwait(false);
+            block?.Return(); // it could not be pinned
+            if (!isWritten)
+                LetGo();
         }
+
+        if (isWritten)
+            FromMemory += memory.Length;
+        return _lends = isWritten;
     }
 
-    private static unsafe nint AddressOf(MemoryHandle pinned) => (nint)pinned.Pointer;
-
-    /// <summary>
-    /// As a piece of a file, memory of the application, pinned at <paramref name="address"/>. The next flush ends once all is sent, and
-    /// <see cref="LentMemory.UntilBack"/> tells when the memory is the application's again. When this is false, it is.
-    /// </summary>
-    public bool TryWriteMemory(PipeWriter writer, LentMemory lent, nint address, int length)
+    /// <summary>The writer, once the flush behind <see cref="TryWriteMemory"/> is over, or was given up. Over when nobody can read that memory any more, and not before: at once, unless the server kept that flush to itself.</summary>
+    public ValueTask EndLent(bool isFlushed)
     {
-        if (!TryWrite(writer, Block.OfMemory(lent, address, length), length))
-            return false;
-        FromMemory += length;
-        return _lends = true;
+        if (!IsLentBack)
+            return new ValueTask(TakeBack(isFlushed));
+        LetGo();
+        return default;
     }
 
-    /// <summary>
-    /// The writer, when its flush ended before the kernel took all of <paramref name="lent"/>: the flush was given up, or the
-    /// connection ended. Over when nobody can read that memory any more, and not before.
-    /// </summary>
-    public Task TakeBack(LentMemory lent, bool isFlushed)
+    private async Task TakeBack(bool isFlushed)
     {
+        LentMemory lent = _lent!;
         bool isHere = _last?.Lent == lent; // the server, which had cut the connection, flushed nothing: no sender has it
         if (isHere)
+        {
             lent.GiveBack();
+            _lent = null; // that block is told by it that it is not to be sent: what is lent next has another
+        }
+
         if (isHere || !isFlushed) // these bytes will miss; and a peer that takes none would hold them for as long as it wants
             GiveUp();
-        return lent.UntilBack();
+        await lent.UntilBack().ConfigureAwait(false);
+        LetGo();
     }
-
-    /// <summary>Below this many bytes a piece, a call to the kernel for every <see cref="Vectors"/> of them costs more than to copy them side by side.</summary>
-    private const int LeastPieces = 4096;
 
     /// <summary>
     /// The writer: sends <paramref name="pieces"/> from where they are, one behind the other, after what was written and with it. The wait is the connection's own, which nothing ends as long as one of them
-    /// may be read: neither the end of the connection, nor the token, which cuts it. Where a copy costs less, they are copied.
+    /// may be read: neither the end of the connection, nor the token, which cuts it.
     /// </summary>
     public ValueTask<FlushResult> WriteLentAsync(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_completed != 0, this);
-        if (_awaiter.IsSet || _lent is { IsBack: false })
+        if (_awaiter.IsSet || !IsLentBack)
             ThrowMisuse(); // before anything is written: the memory of the one that waits is the kernel's
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         LetGo(); // of a write that nobody awaited
-
-        long length = 0;
-        foreach (ReadOnlyMemory<byte> piece in pieces)
-            length += piece.Length;
-        if (_over)
-        {
-            // The flush says so
-        }
-        else if (length >= WorthLending && length / pieces.Length >= LeastPieces)
-        {
-            Lend(pieces);
-            FromMemory += length;
-        }
-        else
-        {
-            foreach (ReadOnlyMemory<byte> piece in pieces)
-                this.Write(piece.Span);
-        }
-
+        long length = _over ? 0 : Lend(pieces); // the flush says that it is over
+        FromMemory += length;
         return Flush(now: length > DeferredAtMost, cuts: true, cancellationToken);
     }
 
-    private void Lend(ReadOnlySpan<ReadOnlyMemory<byte>> pieces)
+    private long Lend(ReadOnlySpan<ReadOnlyMemory<byte>> pieces)
     {
         LentMemory lent = _lent ??= new LentMemory(0);
-        if (_pins.Length < pieces.Length)
-            _pins = new MemoryHandle[pieces.Length];
-        int pinned = 0;
+        Block? first = null, last = null;
+        int blocks = 0;
         try
         {
-            for (; pinned < pieces.Length; pinned++)
-                _pins[pinned] = pieces[pinned].Pin(); // the application's code, for memory that it manages itself
-        }
-        finally
-        {
-            Volatile.Write(ref _pinned, pinned);
-            if (pinned < pieces.Length)
-                LetGo(); // nothing was written
-        }
-
-        lent.Lend(pieces.Length);
-        int written = 0;
-        try
-        {
-            for (; written < pieces.Length; written++)
+            for (int next = 0; next < pieces.Length; blocks++)
             {
-                Block block = Block.OfMemory(lent, AddressOf(_pins[written]), pieces[written].Length);
+                Block block = pieces.Length == 1 ? Block.OfMemory(lent, 0, 0) : Block.OfPieces(lent, Math.Min(pieces.Length - next, LentPieces.Most));
+                if (first is null)
+                    first = block;
+                else
+                    last!.Next = block;
+                last = block;
+                Describe(pieces, ref next, block);
                 block.Written = block.Capacity;
-                Append(block);
-                _building += block.Written;
             }
         }
         catch
         {
-            lent.Lend(written); // no memory for the rest: what is there goes back, and what it was to follow is of no use alone
-            Discard();
+            Return(first); // nothing was written
             LetGo();
-            GiveUp();
             throw;
+        }
+
+        lent.Lend(blocks); // all of them at once: until then, nobody has one
+        long length = 0;
+        while (first is not null)
+        {
+            Block block = first;
+            first = block.Next;
+            block.Next = null;
+            length += block.Written;
+            if (block.Written > 0)
+                Append(block);
+            else
+                block.Return();
+        }
+
+        _building += length;
+        return length;
+    }
+
+    /// <summary>Has <paramref name="block"/> stand for the pieces from <paramref name="next"/> on, as many as one call sends.</summary>
+    private void Describe(ReadOnlySpan<ReadOnlyMemory<byte>> pieces, ref int next, Block block)
+    {
+        for (int count = 0; next < pieces.Length && count < LentPieces.Most; next++)
+        {
+            ReadOnlyMemory<byte> piece = pieces[next];
+            if (piece.IsEmpty)
+                continue;
+            if (piece.Length > int.MaxValue - block.Capacity)
+                return; // it begins the next one
+            block.Add(Hold(piece, block), piece.Length);
+            count++;
         }
     }
 
-    /// <summary>Any thread, once nobody reads it: the collector may move the memory that was lent.</summary>
+    /// <summary>
+    /// The address of a piece, which stays there until nobody reads it. The block sees to that for an array. Memory that the application manages itself, it is asked to pin, here and not where others are at work:
+    /// <see cref="LetGo"/>.
+    /// </summary>
+    private unsafe nint Hold(ReadOnlyMemory<byte> piece, Block block)
+    {
+        if (MemoryMarshal.TryGetArray(piece, out ArraySegment<byte> segment))
+            return block.Hold(segment.Array!) + segment.Offset;
+        int count = _pinned;
+        if (count == _pins.Length)
+            Array.Resize(ref _pins, Math.Max(4, count * 2));
+        _pins[count] = piece.Pin();
+        Volatile.Write(ref _pinned, count + 1);
+        return (nint)_pins[count].Pointer;
+    }
+
+    /// <summary>Any thread, once nobody reads it: what the application pinned is its own again.</summary>
     internal void LetGo()
     {
         if (Volatile.Read(ref _pinned) == 0)
@@ -595,7 +613,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         long unflushed = _unflushed;
-        return Flush(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent), cuts: false, cancellationToken);
+        return Flush(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent), cuts: _lends, cancellationToken);
     }
 
     private ValueTask<FlushResult> Flush(bool now, bool cuts, CancellationToken cancellationToken)
@@ -625,8 +643,8 @@ internal sealed class RingOutput(RingConnection connection, long limit)
 
     private bool HasNews => _over || Volatile.Read(ref _cancelled) != 0;
 
-    /// <summary>Whether nobody reads what <see cref="WriteLentAsync"/> lent, nor will. Read before what else a wait is for: who gives the last piece back says the rest after it, then looks for who waits.</summary>
-    private bool IsLentBack => _lent is null || _lent.IsBack;
+    /// <summary>Whether nobody reads the memory that was lent, nor will. Read before what else a wait is for: who gives the last piece back says the rest after it, then looks for who waits.</summary>
+    internal bool IsLentBack => _lent is null || _lent.IsBack;
 
     /// <summary>Whether the flush that waits is over. While memory of the application is lent, nothing but its return ends it.</summary>
     private bool IsFlushed => IsLentBack && (HasNews || HasRoom);
@@ -772,7 +790,10 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (!_deferred)
             return; // it left already
         _deferred = false;
-        SubmitNext();
+        if (!IsLentBack && connection.Ring.DefersNothingElse)
+            SendAll(onRing: true); // the writer waits for its memory: it goes on from here, and not after one more call to the kernel
+        else
+            SubmitNext();
     }
 
     /// <summary>
@@ -881,14 +902,14 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             {
                 sent = SendFile(block, asked);
             }
-            else if (block.Next is null)
+            else if (block.Next is null && block.Pieces is null)
             {
                 sent = send(connection.Descriptor, block.Address + block.Start, (nuint)asked, MSG_DONTWAIT | MSG_NOSIGNAL);
             }
             else
             {
-                int count = Describe(block, vectors, out asked, out bool isWhole);
-                MsgHdr message = new() { msg_iov = (nint)vectors, msg_iovlen = (nuint)count };
+                IoVec* all = Describe(block, vectors, out int count, out asked, out bool isWhole);
+                MsgHdr message = new() { msg_iov = (nint)all, msg_iovlen = (nuint)count };
                 sent = sendmsg(connection.Descriptor, (nint)(&message), MSG_DONTWAIT | MSG_NOSIGNAL | (isWhole ? 0 : MSG_MORE));
             }
 
@@ -935,26 +956,37 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         return -1;
     }
 
-    /// <summary>The blocks of the chain that one call sends; <paramref name="isWhole"/> is false when a piece of a file follows them, or memory that was taken back.</summary>
-    private static unsafe int Describe(Block first, IoVec* vectors, out long bytes, out bool isWhole)
+    /// <summary>
+    /// What one call sends of the chain, as the kernel is told it: in <paramref name="vectors"/>, or where pieces of the application's memory are described already. <paramref name="isWhole"/> is false when
+    /// more follows that this call cannot take: a piece of a file, memory that was taken back, or other pieces.
+    /// </summary>
+    private static unsafe IoVec* Describe(Block first, IoVec* vectors, out int count, out long bytes, out bool isWhole)
     {
-        int count = 0;
+        count = 0;
         bytes = 0;
-        isWhole = true;
+        isWhole = false;
         for (Block? block = first; block is not null && count < Vectors; block = block.Next)
         {
             if (block.IsFile || block.Lent is { IsBack: true })
+                return vectors;
+            int length = block.End - block.Start;
+            if (block.Pieces is { } pieces)
             {
-                isWhole = false;
-                break;
+                if (count > LentPieces.MostInFront)
+                    return vectors;
+                IoVec* all = pieces.InFront(vectors, count);
+                count += pieces.Count;
+                bytes += length;
+                isWhole = block.Next is null;
+                return all;
             }
 
-            int length = block.End - block.Start;
             vectors[count++] = new IoVec { iov_base = block.Address + block.Start, iov_len = (nuint)length };
             bytes += length;
         }
 
-        return count;
+        isWhole = true;
+        return vectors;
     }
 
     /// <summary>The socket took <paramref name="bytes"/> more: the blocks that left go back.</summary>
@@ -970,7 +1002,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         }
 
         if (left > 0)
-            _toSend!.Start += (int)left;
+            _toSend!.Skip((int)left);
         Interlocked.Exchange(ref _sent, _sent + bytes); // a full fence before the writer's wait is looked at (OnCompleted)
     }
 
@@ -988,17 +1020,14 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         UringEngine uring = connection.Ring.Uring!;
         if (first.IsFile || first.Lent is { IsBack: true })
             return false;
-        if (first.Next is null)
+        if (first.Next is null && first.Pieces is null)
             return connection.Sending(uring.Send(connection.Descriptor, connection.Stream, first.Address + first.Start, first.End - first.Start));
-        nint scratch = uring.Scratch(sizeof(MsgHdr) + Vectors * sizeof(IoVec));
-        if (scratch == 0)
+        nint room = uring.Scratch(Vectors * sizeof(IoVec));
+        if (room == 0)
             return false;
-        var vectors = (IoVec*)(scratch + sizeof(MsgHdr));
-        int count = Describe(first, vectors, out _, out bool isWhole);
-        if (!isWhole)
-            return false; // a piece of a file leaves by a call of its own: they go together
-        *(MsgHdr*)scratch = new MsgHdr { msg_iov = (nint)vectors, msg_iovlen = (nuint)count };
-        return connection.Sending(uring.SendMessage(connection.Descriptor, connection.Stream, scratch));
+        IoVec* vectors = Describe(first, (IoVec*)room, out int count, out _, out bool isWhole);
+        return isWhole // else a piece of a file, perhaps, leaves by a call of its own: they go together
+            && connection.Sending(uring.SendVectors(connection.Descriptor, connection.Stream, (nint)vectors, count));
     }
 
     /// <summary>Ring thread: the kernel's answer to a send it was handed.</summary>

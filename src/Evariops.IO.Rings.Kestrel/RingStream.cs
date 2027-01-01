@@ -72,7 +72,7 @@ internal sealed class RingStream(RingConnection connection) : Stream
 
     // ---- Writing ------------------------------------------------------------------------------------------
 
-    /// <summary>Ends once the bytes are the connection's to send, and fewer than its limit wait to be.</summary>
+    /// <summary>What leaves at once leaves from where it is, and the write ends once the kernel took it. The rest is the connection's to send, and the write ends unless more than its limit waits to be.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
@@ -80,9 +80,7 @@ internal sealed class RingStream(RingConnection connection) : Stream
         Enter(ref _writer, "writes");
         try
         {
-            FlushResult flushed = buffer.Length >= RingOutput.WorthLending
-                ? (await connection.Direct.WriteLent(_output, buffer, cancellationToken).ConfigureAwait(false))!.Value
-                : await _output.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
+            FlushResult flushed = await (buffer.Length >= RingOutput.LeavesAtOnce ? connection.WriteLentAsync(buffer, cancellationToken) : _output.WriteAsync(buffer, cancellationToken)).ConfigureAwait(false);
             if (flushed.IsCompleted)
                 throw new IOException(connection.Reason?.Message ?? "The connection ended.", connection.Reason);
         }

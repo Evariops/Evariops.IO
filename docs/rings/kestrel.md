@@ -252,15 +252,17 @@ told a client that does not count the bytes that it had them all.
 
 ### Large pieces of memory
 
-With `UseRingFiles` too, a piece of 128 KiB or more that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
+With `UseRingFiles` too, a piece of more than 16 KiB that the application writes to `Response.Body`, as `Results.Bytes` does, is sent
 from where it is: nothing copies it into the connection's blocks.
 
 - **The memory is the application's again when the write ends**, as with any stream. The write therefore ends once the kernel took its
   last byte, where a smaller one ends when 32 KiB are left to send.
 - **A write that is given up** (its token, a client that left) ends once nobody can read that memory any more. The connection is cut
   for that, as Kestrel does: a peer that takes nothing would keep the memory for as long as it wants.
-- **Smaller pieces are copied.** Sent from where it is, a piece of 128 KiB takes 15 % less CPU than its copy, and its p99 is 12 % lower at
-  the same load. At 64 KiB there are 4 % of CPU to win, and the p99 was up to twice as long with a client as busy as it can be.
+- **Smaller pieces are the connection's**: Kestrel writes them in its memory, where they wait for what comes next, and all of it leaves as one. Sent from where
+  they are, they would each be a packet of their own, for which the application would wait: a response written by pieces of 200 bytes cost ten to thirty times as
+  much, one written by pieces of 4 KiB three to four times. Above 16 KiB nothing waits, and nothing is copied: 2 to 4 % less CPU at 24 and 32 KiB, 6 % at 48,
+  7 to 8 % at 64, 14 to 21 % at 96.
 - **So is what goes through something else first**: TLS, HTTP/2, a response without a `Content-Length`, a body that the application
   put in place of the server's, `Response.BodyWriter`.
 

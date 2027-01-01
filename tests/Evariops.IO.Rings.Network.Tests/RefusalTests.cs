@@ -666,7 +666,7 @@ public sealed class RefusalTests : IDisposable
     // ---- Datagrams --------------------------------------------------------------------------------------------
 
     /// <summary>Answers each datagram with several, from the ring or from elsewhere.</summary>
-    private sealed class Answers(int count, int size, bool onRing) : IRingDatagramReceiver
+    private sealed class Answers(int count, int size, bool onRing, bool isGiven = true) : IRingDatagramReceiver
     {
         public volatile RingDatagramPort? Port;
 
@@ -687,7 +687,19 @@ public sealed class RefusalTests : IDisposable
             var all = new byte[count * size];
             for (int i = 0; i < all.Length; i++)
                 all[i] = Sample(i);
-            port.Send(all, size, to);
+            if (isGiven)
+                port.Send(new Made(all), all.Length, size, to, RingDatagramMark.None);
+            else
+                Assert.Equal(all.Length, port.Send(all, size, to));
+        }
+
+        private sealed class Made(byte[] bytes) : System.Buffers.IMemoryOwner<byte>
+        {
+            public Memory<byte> Memory => bytes;
+
+            public void Dispose()
+            {
+            }
         }
 
         public void EndReceive(RingDatagramPort port)
@@ -718,24 +730,27 @@ public sealed class RefusalTests : IDisposable
 
     /// <summary>A card that cuts no datagrams says EIO: they leave one by one, those too, and nobody asks it again.</summary>
     [UringTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task Datagrams_leave_one_by_one_through_a_card_that_does_not_cut_them(bool onRing)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Datagrams_leave_one_by_one_through_a_card_that_does_not_cut_them(bool onRing, bool isGiven)
     {
-        var receiver = new Answers(5, 1000, onRing);
+        bool byRing = onRing && isGiven;
+        var receiver = new Answers(5, 1000, onRing, isGiven);
         (IRingDatagramEndpoint endpoint, Socket client, ConcurrentQueue<Exception> said) = Bind(receiver);
         await using IRingDatagramEndpoint _ = endpoint;
         using Socket __ = client;
         await AssertAnswered(client, 5, 1000);
         Assert.True(receiver.Port!.SendsTogether);
         int failures = 0, calls = 0;
-        if (onRing)
+        if (byRing)
             RaceWindow.AnswerHook = (op, result, _) => op == StreamOp.Send && Interlocked.Increment(ref failures) == 1 ? -EIO : result;
         else
             RaceWindow.CallHook = () => Interlocked.Increment(ref calls) == 1 ? EIO : 0;
         await client.SendAsync(new byte[1]);
         var buffer = new byte[2000];
-        for (int d = 0; d < (onRing ? 10 : 5); d++) // from the ring they had left already, whatever the kernel is made to say
+        for (int d = 0; d < (byRing ? 10 : 5); d++) // from the ring they had left already, whatever the kernel is made to say
             Assert.Equal(1000, await client.ReceiveAsync(buffer).WaitAsync(s_guard));
         Heal();
         Assert.False(receiver.Port!.SendsTogether);

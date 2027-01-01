@@ -31,7 +31,7 @@ internal enum RingWaiter : byte
 /// flushes when it is another (<see cref="RingOutput"/>).
 /// </summary>
 [SupportedOSPlatform("linux")]
-internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStream, IMovesBetweenRings
+internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStream, IRingDeferred, IMovesBetweenRings
 {
     /// <summary>The one accepted before it, among those Kestrel has not taken yet (<see cref="RingListener"/>).</summary>
     public RingConnection? Below;
@@ -51,6 +51,9 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     // The ring's thread
     private bool _receiving;      // the kernel holds the receive...
     private bool _receivesForRead; // ... which goes where the reader wants it (DirectRead)
+    private bool _receivesOnce;   // ... or to the ring's buffers, and no more than once: the reader is one that says where (ReceiveNext)
+    private bool _receivesSoon;   // at the end of the batch
+    private bool _readsInto;      // what came last went where the reader wanted it, and nothing came since
     private Block? _receivesInto; // the block of a receive without the ring's buffers
     private bool _hasBytes;       // the socket has something to read: bytes, or its end
     private bool _sending;        // the kernel holds a send
@@ -437,7 +440,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     }
 
     private bool MayMove => _moveTo is { } to && to != _ring && !to.StreamsStopped && !_ring.StreamsStopped && !_ring.IsBlocked // code of it may be waiting there
-        && !_input.IsReading && !_cut && !_noMore && !Volatile.Read(ref _shut) && !_sending && !_awaitsRoom && !_awaitsBytes && _receivesInto is null && _output.IsLeftToOthers;
+        && !_input.IsReading && !_cut && !_noMore && !Volatile.Read(ref _shut) && !_sending && !_awaitsRoom && !_awaitsBytes && _receivesInto is null && !_receivesSoon && _output.IsLeftToOthers;
 
     private void Move()
     {
@@ -493,18 +496,49 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     public void AskRead()
     {
         if (_ring.IsCurrent)
+        {
+            _readsInto = ServesOnRing;
             _input.SeeToRead();
+        }
         else
+        {
             Ask(Asked.Read);
+        }
     }
 
-    /// <summary>Ring thread: what comes next goes to that read. The receive that puts it into the ring's buffers ends first, if the rest is worth it: what comes until then is copied.</summary>
+    /// <summary>Ring thread: what comes next goes to that read. The receive that puts it into the ring's buffers ends first, if there is one: what comes until then is copied.</summary>
     public void ReceiveForRead()
     {
         if (!_receiving)
             Receive();
         else if (!_receivesForRead && !_awaitsBytes && _input.HasRoom(out _, out _))
             StopReceiving();
+    }
+
+    /// <summary>
+    /// Ring thread: something came, and nothing is received any more. A reader that says where its bytes go is about to say it again, in the code that runs before the batch ends: what would be received until then
+    /// would be copied, and its receive cancelled. So such a connection receives once at a time, until something comes that no such read follows. Against a receive that stays, and is cancelled for each of these
+    /// reads, an exchange with a body of 2 KB costs 15 % less.
+    /// </summary>
+    private void ReceiveNext(bool waits)
+    {
+        if (!waits || _input.IsReading)
+        {
+            Receive();
+        }
+        else if (!_receivesSoon)
+        {
+            _receivesSoon = true;
+            _ring.Defer(this);
+        }
+    }
+
+    /// <summary>Ring thread, at the end of the batch.</summary>
+    void IRingDeferred.RunDeferred()
+    {
+        _receivesSoon = false;
+        if (!_input.IsPaused)
+            Receive();
     }
 
     public void StopReceiving() => _ring.Uring!.Cancel(Stream, StreamOp.Receive);
@@ -515,7 +549,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         if (_input.HasRoom(out nint address, out int length))
         {
-            _receiving = _receivesForRead = _ring.Uring!.Receive(Descriptor, Stream, address, length, isWhole: true);
+            _receiving = _receivesForRead = _ring.Uring!.ReceiveInto(Descriptor, Stream, address, length, isEmpty: !_hasBytes);
             if (!_receiving)
                 ReceivingFailed(ENOMEM);
             return;
@@ -527,7 +561,8 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             return;
         }
 
-        _receiving = _ring.Uring!.ReceiveAlways(Descriptor, Stream);
+        _receivesOnce = _readsInto;
+        _receiving = _receivesOnce ? _ring.Uring!.ReceiveOnce(Descriptor, Stream, isEmpty: !_hasBytes) : _ring.Uring!.ReceiveAlways(Descriptor, Stream);
         if (!_receiving)
             ReceivingFailed(ENOMEM);
     }
@@ -599,6 +634,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
     private void Received(int result, uint flags)
     {
         bool follows = true; // the reader does
+        bool waits = _receivesForRead || _receivesOnce; // what is received next, for the reader to say where
         if (_receivesForRead)
         {
             _receivesForRead = _receiving = false;
@@ -624,12 +660,13 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
             _hasBytes = (flags & IORING_CQE_F_SOCK_NONEMPTY) != 0;
             if ((flags & IORING_CQE_F_MORE) == 0)
-                _receiving = false;
+                _receiving = _receivesOnce = false;
+            _readsInto = false;
             follows = _input.Add(segment); // Kestrel goes on from here: it serves the request
         }
         else if ((flags & IORING_CQE_F_MORE) == 0)
         {
-            _receiving = false;
+            _receiving = _receivesOnce = false;
         }
 
         if (_receiving)
@@ -686,7 +723,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
                 break;
             case < 0 or ENOBUFS or EINTR or ECANCELED: // for the kernel's own reasons, or because the reader was behind
                 if (follows && !_input.IsPaused)
-                    Receive();
+                    ReceiveNext(waits && result > 0);
                 break;
             default:
                 ReceivingFailed(-result);
