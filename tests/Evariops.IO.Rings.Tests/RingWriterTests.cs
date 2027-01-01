@@ -261,7 +261,7 @@ public sealed class RingWriterTests : IAsyncLifetime
         using (RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, pool: pool))
         await using (RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096))
         {
-            using var until = new ManualResetEventSlim();
+            var until = new ManualResetEventSlim(); // not disposed of: its ring may still be on its way to it, or back
             pool.Rings[0].Post(new Held(until)); // nothing is written meanwhile
             await writer.WriteAsync(content.AsMemory(0, 2 * 4096));
             for (int i = 0; i < 3; i++) // each wait has its own
@@ -292,7 +292,7 @@ public sealed class RingWriterTests : IAsyncLifetime
         {
             using RingFile file = RingFile.Open(NewPath(), FileMode.CreateNew, FileAccess.ReadWrite, pool: pool);
             await using RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096);
-            using var until = new ManualResetEventSlim();
+            var until = new ManualResetEventSlim(); // not disposed of: its ring may still be on its way to it, or back
             using var giveUp = new CancellationTokenSource();
             var waits = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int resumedOn = 0;
