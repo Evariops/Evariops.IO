@@ -625,6 +625,8 @@ internal sealed partial class UringEngine : RingEngine
     {
         Volatile.Write(ref *_sqTail, _sqLocalTail); // release: the kernel reads the entries only after it sees the tail
         KernelCalls++;
+        if (RaceWindow.Enabled && RaceWindow.Takes(toSubmit) is var taken && taken != toSubmit)
+            return taken == 0 ? -EAGAIN : io_uring_enter(_enterFd, taken, 0, flags | _enterFlags, arg, argSize);
         return io_uring_enter(_enterFd, toSubmit, minComplete, flags | _enterFlags, arg, argSize);
     }
 

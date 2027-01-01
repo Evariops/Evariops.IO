@@ -123,6 +123,101 @@ public sealed class MovingTests
         }
     }
 
+    // A ring looked for one that sleeps, and found none any more. Meanwhile another gave something, was told that a ring was on its way, and slept on
+    // that: nobody came, and the request waited for the second that a sleep lasts
+    [RingsFact]
+    public async Task What_a_ring_gives_never_waits_for_one_that_is_not_coming()
+    {
+        var goesOn = new bool[Rings * 2];
+        var began = new bool[Rings * 2];
+        await using Served server = await Start(async context =>
+        {
+            if (int.TryParse(context.Request.Path.Value!.AsSpan(1), out int mine))
+            {
+                Volatile.Write(ref began[mine], true);
+                while (Volatile.Read(ref goesOn[mine]))
+                    await Task.Yield(); // one piece of code after the other: its ring does not sleep meanwhile
+            }
+
+            await context.Response.WriteAsync("done");
+        });
+        Socket[] clients = await Connect(server, Rings * 2);
+        int[][] on = [.. Enumerable.Range(0, clients.Length).GroupBy(i => RingOf(server, i)).Select(ring => ring.ToArray())];
+        Assert.Equal(Rings, on.Length);
+        Assert.All(on, ring => Assert.Equal(2, ring.Length));
+        (int[] looker, int[] giver, int sleeper, int other) = (on[0], on[1], on[2][0], on[3][0]);
+        RingThread looks = RingOf(server, looker[0]), gives = RingOf(server, giver[0]), sleeps = RingOf(server, sleeper);
+
+        void Keep(int client)
+        {
+            Volatile.Write(ref goesOn[client], true);
+            clients[client].Send(Encoding.ASCII.GetBytes($"GET /{client} HTTP/1.1\r\nHost: a\r\n\r\n"));
+        }
+
+        void Until(Func<bool> condition, string what)
+        {
+            for (long end = Environment.TickCount64 + 10_000; !condition(); Thread.Yield())
+            {
+                if (Environment.TickCount64 > end)
+                    throw new TimeoutException(what);
+            }
+        }
+
+        bool AnySleeps() => Enumerable.Range(0, Rings).Any(i => server.Pool.CodeRingAt(i) is { OffersItself: true });
+        Exception? failed = null;
+        int step = 0;
+        long since = 0;
+        RaceWindow.Hook = site =>
+        {
+            try
+            {
+                if (RingThread.Current != looks)
+                    return;
+                if (site == RaceWindow.SleeperSeen && step == 0)
+                {
+                    step = 1; // all the others wake, for their own clients
+                    Array.ForEach([giver[0], sleeper, other], Keep);
+                    Until(() => Volatile.Read(ref began[giver[0]]) && Volatile.Read(ref began[sleeper]) && Volatile.Read(ref began[other]) && !AnySleeps(), "They do not wake");
+                }
+                else if (site == RaceWindow.NobodyToWake && step == 1)
+                {
+                    step = 2; // one of them sleeps again, another gives it something, and sleeps in its turn
+                    Volatile.Write(ref goesOn[sleeper], false);
+                    Until(() => sleeps.OffersItself, "It does not sleep");
+                    Keep(giver[1]);
+                    Until(() => Volatile.Read(ref gives.Given) > 0, "It does not give");
+                    Array.Clear(goesOn);
+                    Thread.Sleep(50); // its other answer has left
+                    Until(() => gives.OffersItself, "It does not sleep on what it gave");
+                    since = Environment.TickCount64;
+                }
+            }
+            catch (Exception e)
+            {
+                failed = e;
+                Array.Clear(goesOn);
+            }
+        };
+        try
+        {
+            Array.ForEach(looker, Keep);
+            foreach (int client in (int[])[.. looker, .. giver, sleeper, other])
+                Assert.Equal("done", Encoding.ASCII.GetString((await clients[client].Answer()).Body));
+            long took = Environment.TickCount64 - since;
+            RaceWindow.Hook = null;
+            Assert.Null(failed);
+            Assert.Equal(2, step);
+            Assert.Equal(0, server.Pool.CodeRings.Sum(r => r.WaitTimeouts));
+            Assert.True(took < 700, $"What was given waited {took} ms");
+        }
+        finally
+        {
+            RaceWindow.Hook = null;
+            Array.Clear(goesOn);
+            Array.ForEach(clients, c => c.Dispose());
+        }
+    }
+
     // It would keep any other as busy, and go from one to the next for ever
     [RingsFact]
     public async Task A_connection_that_keeps_its_ring_busy_by_itself_stays()

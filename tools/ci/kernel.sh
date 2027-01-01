@@ -37,18 +37,37 @@ cat > "$work/disk/run.sh" <<'RUN'
 # As an ordinary user, with the locked memory that one has; the machine has no data on cultures, and the tests need their names alone
 if [ "$(id -u)" = 0 ]; then
   chown -R 1000:1000 /disk
-  exec prlimit --memlock=8388608:8388608 setpriv --reuid=1000 --regid=1000 --clear-groups "$0"
+  # A small disk that is frozen and thawed without end, as for snapshots of it: FrozenDiskTests. It is left thawed
+  mkdir -p /small && mount /dev/vdc /small && chmod 777 /small
+  {
+    freezes=0
+    while [ ! -e /disk/over ]; do
+      fsfreeze --freeze /small && freezes=$((freezes + 1))
+      sleep 0.01
+      fsfreeze --unfreeze /small
+      sleep 0.03
+    done
+    echo "$freezes freezes"
+  } &
+  EVARIOPS_IO_FROZEN_DISK=/small prlimit --memlock=8388608:8388608 setpriv --reuid=1000 --regid=1000 --clear-groups "$0"
+  passed=$?
+  touch /disk/over
+  wait
+  umount /small
+  [ $passed = 0 ] && echo "THE TESTS PASSED"
+  exit $passed
 fi
 echo "Linux $(uname -r)"
 export DOTNET_ROOT=/disk/dotnet PATH=/disk/dotnet:$PATH HOME=/disk/home DOTNET_NOLOGO=1 DOTNET_CLI_TELEMETRY_OPTOUT=1 LANG=C.UTF-8 \
   DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 DOTNET_SYSTEM_GLOBALIZATION_PREDEFINED_CULTURES_ONLY=0
 mkdir -p "$HOME"
-FILTER=$(cat /disk/filter) NO_BUILD=1 ENGINES=uring /disk/repo/tools/linux/test.sh net11.0 && echo "THE TESTS PASSED"
+FILTER=$(cat /disk/filter) NO_BUILD=1 ENGINES=uring /disk/repo/tools/linux/test.sh net11.0
 RUN
 chmod +x "$work/disk/run.sh"
 printf '%s' "${FILTER:-}" > "$work/disk/filter"
 truncate --size=16G "$work/disk.img" # which takes what is written to it alone
 mkfs.ext4 -q -F -d "$work/disk" "$work/disk.img"
+truncate --size=1G "$work/small.img" && mkfs.ext4 -q -F "$work/small.img"
 
 # systemd runs one command, then turns the machine off. What else the system would mount or set up needs modules, or a network
 command="/bin/sh -c 'mkdir -p /disk && mount /dev/vdb /disk && /disk/run.sh > /dev/ttyS0 2>&1; umount /disk'"
@@ -56,6 +75,7 @@ qemu-img create -q -f qcow2 -b "$work/image.qcow2" -F qcow2 "$work/system.qcow2"
 timeout "${LIMIT:-900}" qemu-system-x86_64 -enable-kvm -cpu host -smp "$(($(nproc) < 8 ? $(nproc) : 8))" -m 6G -display none -monitor none -no-reboot -serial "file:$work/console.txt" \
   -nic none -kernel "$work/vmlinuz" \
   -append "root=/dev/vda1 rw console=ttyS0 fstab=no cloud-init=disabled systemd.mask=serial-getty@ttyS0.service systemd.run_success_action=poweroff systemd.run_failure_action=poweroff systemd.run=\"$command\"" \
-  -drive "file=$work/system.qcow2,if=virtio,cache=unsafe" -drive "file=$work/disk.img,if=virtio,format=raw,cache=unsafe" || true
+  -drive "file=$work/system.qcow2,if=virtio,cache=unsafe" -drive "file=$work/disk.img,if=virtio,format=raw,cache=unsafe" \
+  -drive "file=$work/small.img,if=virtio,format=raw,cache=unsafe,throttling.bps-write=150000000" || true # slow enough for writes to be under way when it is frozen
 tr -d '\r' < "$work/console.txt" | sed -n '/^Linux [0-9]/,/^THE TESTS PASSED/p' | grep -avE '^\[ *[0-9.]+\]|cloud-init' || tail -40 "$work/console.txt"
 grep -aq "^THE TESTS PASSED" "$work/console.txt"

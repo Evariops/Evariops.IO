@@ -101,6 +101,7 @@ internal sealed partial class RingThread
         [FieldOffset(104)] public long IdleSince;      // start of the current wait, 0 when working
         [FieldOffset(112)] public int BuffersWanted;   // operations wait for a slab buffer: returning one must wake the ring
         [FieldOffset(120)] public int Offers;          // 1 while it sleeps and would take a connection from another ring, 2 once it was called for one, 0 awake (RingThread.Balance)
+        [FieldOffset(124)] public int LeftQuietly;     // 1 once something that is in no hurry was given to it without waking it, until it is about to sleep again (RingThread.Loop)
         [FieldOffset(116)] public int Crowd;           // completions of sockets per wake-up lately, in 16ths (RingThread.Streams)
 
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
@@ -389,6 +390,9 @@ internal sealed partial class RingThread
     /// Sleeps that lasted as long as one may (<see cref="RingEngine.SafetyNanoseconds"/>), and after which there was something to do: nobody had woken the ring for it, or the wake-up was lost. Written by the ring.
     /// </summary>
     internal long WaitTimeouts;
+
+    /// <summary>What was left to it without waking it is as if its wake-up had been lost (tests).</summary>
+    internal void ForgetWhatWasLeftQuietly() => Volatile.Write(ref _shared.LeftQuietly, 0);
 
     private bool _sleepsToTheLimit, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, and whether the last one lasted that long
 

@@ -402,13 +402,14 @@ internal sealed partial class RingThread
 
     /// <summary>
     /// What came just as the sleep ended counts too: once in twenty thousand sleeps, if what comes has no regard for the clock. It was counted with operations in flight, whether there was something to do or not: a slow device counted,
-    /// and a ring that has nothing but sockets never did.
+    /// and a ring that has nothing but sockets never did. What is in no hurry was left there without a wake-up (<see cref="TryPostWithoutWaking"/>): nothing is known then.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void NoteLostWake()
     {
         _sleptOut = false;
-        Volatile.Write(ref WaitTimeouts, WaitTimeouts + 1);
+        if (Volatile.Read(ref _shared.LeftQuietly) == 0)
+            Volatile.Write(ref WaitTimeouts, WaitTimeouts + 1);
     }
 
     private void Submit()
@@ -533,6 +534,8 @@ internal sealed partial class RingThread
         // Against a lost wake-up: a poster pushes (a full fence) then reads Sleeping; the ring writes Sleeping, then
         // reads the inbox behind a full fence. One of the two sees the other. The same for whoever has something to give (RingThread.Balance).
         OfferItself();
+        if (_shared.LeftQuietly != 0)
+            _shared.LeftQuietly = 0;
         Volatile.Write(ref _shared.Sleeping, 1);
         Interlocked.MemoryBarrier();
         if (!InboxEmpty || !ReturnedBuffersEmpty || IsCalled)

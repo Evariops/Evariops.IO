@@ -59,6 +59,7 @@ internal sealed class IdleRings(RingPool pool)
         {
             if (Interlocked.CompareExchange(ref Looking, 1, 0) != 0)
                 return true;
+            RaceWindow.At(RaceWindow.SleeperSeen);
             int rings = pool.CodeRingCount;
             for (int i = 1; i <= rings; i++)
             {
@@ -67,8 +68,8 @@ internal sealed class IdleRings(RingPool pool)
             }
 
             // They all woke. But one that gave something meanwhile was told that a ring was on its way, and sleeps on that, for a second: it is looked for again, now that nobody is told so any more
-            Looked();
             RaceWindow.At(RaceWindow.NobodyToWake);
+            Looked();
             if (!IsAnythingWaiting)
                 return false;
         }

@@ -337,7 +337,7 @@ public sealed class EngineTests : IAsyncLifetime
 
         RingWriter writer = file.CreateWriter(0, parallelism: 2, bufferCount: 4, bufferSize: 256 * 1024);
         await writer.WriteAsync(data.AsMemory(0, 1 << 20));
-        Assert.True(file.Length >= 64 << 20, $"the file should be extended ahead ({file.Length})");
+        Assert.True(await Eventually.Until(() => file.Length >= 64 << 20), $"the file should be extended ahead ({file.Length})"); // a ring asks for it, and the writes behind it wait, not their writer
         await writer.WriteAsync(data.AsMemory(1 << 20));
         await writer.CompleteAsync();
         await writer.DisposeAsync();
@@ -665,15 +665,21 @@ public sealed class EngineTests : IAsyncLifetime
             await Task.Delay(10);
         await Task.Delay(2_300); // two that last, with nothing to do after them
         Assert.Equal(0, ring.WaitTimeouts);
-        var item = new Nothing();
-        for (int i = 0; i < 300 && !ring.IsAsleep; i++)
-            await Task.Delay(10);
-        Assert.True(ring.TryPostWithoutWaking(item)); // as if the wake-up had been lost
-        await item.HasRun.Task.WaitAsync(TimeSpan.FromSeconds(20));
-        item = new Nothing();
-        ring.Post(item); // it has counted by then
-        await item.HasRun.Task;
-        Assert.Equal(1, ring.WaitTimeouts);
+        foreach (bool isLost in new[] { false, true })
+        {
+            var item = new Nothing();
+            for (int i = 0; i < 300 && !ring.IsAsleep; i++)
+                await Task.Delay(10);
+            Assert.True(ring.TryPostWithoutWaking(item)); // what is in no hurry waits for the end of the sleep
+            if (isLost)
+                ring.ForgetWhatWasLeftQuietly(); // as if it had been in a hurry, and its wake-up lost
+            await item.HasRun.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            item = new Nothing();
+            ring.Post(item); // it has counted by then
+            await item.HasRun.Task;
+            Assert.Equal(isLost ? 1 : 0, ring.WaitTimeouts);
+        }
+
         for (int i = 0; i < 20; i++) // one that wakes it counts for nothing
         {
             var next = new Nothing();

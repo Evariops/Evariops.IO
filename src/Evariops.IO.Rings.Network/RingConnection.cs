@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Runtime.Versioning;
@@ -258,7 +259,7 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
 
     /// <summary>
     /// What is left waits for the peer, which may never take it. The kernel, which asks a peer without room again and again, is told when to give up: the send that waits then fails. One
-    /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call.
+    /// that takes something, however little, is asked anew. Nothing of ours looks at the clock, and only what is left costs a call. A peer that still sends is seen to as it does (<see cref="SeeThatItTakes"/>).
     /// </summary>
     /// <param name="most">How long it may take nothing, in milliseconds; 0: as long as it likes.</param>
     internal unsafe void BoundSending(int most)
@@ -266,9 +267,29 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         const int TCP_USER_TIMEOUT = 18;
         if (most == 0 || _output.IsFinished || !TryHold())
             return;
+        _longestStill = most * (Stopwatch.Frequency / 1000);
         Volatile.Write(ref _isBounded, true);
         _ = setsockopt(Descriptor, IPPROTO_TCP, TCP_USER_TIMEOUT, (nint)(&most), sizeof(int));
         DirectionOver();
+    }
+
+    private long _longestStill;                            // in ticks
+    private long _taken = -1, _takenAt, _seenToAt;          // what the peer had acknowledged, since when, and the next look (the ring's thread)
+
+    /// <summary>
+    /// Ring thread: something came from a peer that is to take what is left. Each packet of its own puts the question of the kernel off by a fifth of a second, and one that sent more often than that was never asked: it kept its connection
+    /// for as long as it liked. But whoever does this wakes the ring: it is looked at then.
+    /// </summary>
+    private void SeeThatItTakes()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now < _seenToAt || _output.IsFinished || BytesAcknowledged is not { } taken)
+            return;
+        if (taken != _taken)
+            (_taken, _takenAt) = (taken, now);
+        else if (now - _takenAt >= _longestStill)
+            CutFor("The peer still sends, and takes nothing of what was left for it.");
+        _seenToAt = now + _longestStill / 8;
     }
 
     /// <summary>
@@ -685,7 +706,12 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         bool follows = true; // the reader does
         bool waits = _receivesForRead || _receivesOnce; // what is received next, for the reader to say where
         if (result > 0)
+        {
             Volatile.Write(ref _cameBefore, _ring.TookInAt);
+            if (Volatile.Read(ref _isBounded))
+                SeeThatItTakes();
+        }
+
         if (_receivesForRead)
         {
             _receivesForRead = _receiving = false;

@@ -279,6 +279,7 @@ internal sealed partial class RingThread
     {
         if (!TryPush(item))
             return false;
+        Volatile.Write(ref _shared.LeftQuietly, 1); // after it is there: a ring that is about to sleep forgets this, then looks at what there is
         if (_stopping)
             Wake(); // it waits for this, perhaps. Pushed (a full fence) before this is read: if not, the stop's own wake comes after it
         return true;

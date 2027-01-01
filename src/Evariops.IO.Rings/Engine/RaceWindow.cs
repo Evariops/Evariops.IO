@@ -37,7 +37,9 @@ internal static class RaceWindow
     public const int AcceptorJoining = 34;                      // one more ring is about to be asked to accept (RingListener)
     public const int ReaderFound = 35;                          // a ring took the mark of a reader that waits, and is about to give it what came (RingInput)
     public const int FileCutting = 36;                          // a writer that ends has said that its file is about to be cut, and has not asked its ring for it yet (RingFile)
-    public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and says no more that one is on its way (IdleRings)
+    public const int SleeperSeen = 37;                          // a ring with something to give has seen one that sleeps, and is about to call it (IdleRings)
+    public const int EndAsked = 38;                             // somebody asks for what tells the end of a connection, which has not ended, and is about to leave his name (RingConnection)
+    public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and is about to say no more that one is on its way (IdleRings)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;
@@ -61,6 +63,9 @@ internal static class RaceWindow
     /// <summary>Whether an operation of a socket, or its cancellation, is refused as it is given to the ring: the kernel takes nothing more.</summary>
     public static Func<StreamOp, bool>? RefusesHook;
 
+    /// <summary>How many of the operations that a ring submits the kernel takes: 0, and it says EAGAIN; fewer than all, and it does not wait either.</summary>
+    public static Func<uint, uint>? SubmitHook;
+
     /// <summary>Whether the cancellation of an operation on a file is refused so.</summary>
     public static Func<RingThread, bool>? RefusesCancelHook;
 
@@ -81,6 +86,9 @@ internal static class RaceWindow
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool Refuses(ulong userData) => Enabled && RefusesHook is { } hook && userData >= UringEngine.StreamBase && hook(UringEngine.OpOf(userData));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint Takes(uint submitted) => Enabled && submitted > 0 && SubmitHook is { } hook ? Math.Min(hook(submitted), submitted) : submitted;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool RefusesCancel(RingThread ring) => Enabled && RefusesCancelHook is { } hook && hook(ring);

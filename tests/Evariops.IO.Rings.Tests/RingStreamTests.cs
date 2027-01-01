@@ -39,14 +39,13 @@ public sealed class RingStreamTests : IAsyncLifetime
     public async Task A_stream_that_was_forgotten_gives_its_window_back()
     {
         using RingFile file = Open(NewContentFile(Content(4 << 20)));
-        await Forget(50);
-        long most = _pool.NativeBytes;
-        for (int round = 0; round < 5; round++)
+        const long OfFifty = 50 * (256 << 10); // three hundred forgotten ones kept six times as much
+        for (int round = 0; round < 6; round++)
         {
             await Forget(50);
-            for (long end = Environment.TickCount64 + 20_000; _pool.NativeBytes > most; await Task.Delay(10)) // the windows of some serve the next ones, and the rest is freed
+            for (long end = Environment.TickCount64 + 20_000; _pool.NativeBytes > OfFifty; await Task.Delay(10)) // the windows of some serve the next ones, and the rest is freed
             {
-                Assert.True(Environment.TickCount64 < end, $"{_pool.NativeBytes} bytes, and {most} for the first fifty");
+                Assert.True(Environment.TickCount64 < end, $"{_pool.NativeBytes} bytes");
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
             }

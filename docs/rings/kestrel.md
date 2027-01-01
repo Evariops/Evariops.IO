@@ -312,7 +312,8 @@ connections the same way, then stops its rings.
 
 A connection that Kestrel is done with sends what is left, and that depends on its client: one that reads no more held it for ever. It is cut once the client's kernel has
 acknowledged nothing new for `CloseTimeout`, 60 s by default (what nginx allows with `send_timeout`). A slow client is not cut, since what it reads is acknowledged. The kernel counts that time
-(`TCP_USER_TIMEOUT`), set as the connection ends if something is left: no timer of ours.
+(`TCP_USER_TIMEOUT`), set as the connection ends if something is left: no timer of ours. A client that takes nothing and still sends keeps the kernel from counting, for each of its packets puts that off: it is looked at as what it sends
+comes.
 
 A client that stops sending (`shutdown`) has left as far as Kestrel is concerned, on its own sockets as here: the request is
 aborted, and what the application writes from then on goes nowhere. What the kernel took by then still reaches the client,
