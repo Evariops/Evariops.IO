@@ -59,6 +59,7 @@ public sealed class OneAtATimeTests : IAsyncLifetime
         await OneIsTold(async () => await writer.WriteAsync(other.AsMemory(2 * 4096)), async () => await writer.WriteAsync(new byte[10]), async () => await writer.FlushAsync(), async () => await writer.CompleteAsync());
         await writer.CompleteAsync();
         await writer.DisposeAsync();
+        _file.Dispose(); // Windows lets nobody else open it before
         Assert.Equal(other, (await File.ReadAllBytesAsync(_path))[..other.Length]);
     }
 
@@ -107,6 +108,7 @@ public sealed class OneAtATimeTests : IAsyncLifetime
         _answers.Set();
         await writing.WaitAsync(Eventually.Guard);
         await writer.DisposeAsync();
+        _file.Dispose();
         Assert.Equal(_content, await File.ReadAllBytesAsync(_path));
     }
 
