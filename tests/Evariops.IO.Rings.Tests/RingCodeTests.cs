@@ -1189,10 +1189,12 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         int taken = 0;
         bool Take() => Interlocked.CompareExchange(ref taken, 1, 0) == 0;
         var attempts = new List<Task>();
-        for (int k = 0; k < 100 && Volatile.Read(ref taken) == 0; k++)
+        long start = Environment.TickCount64;
+        while (Volatile.Read(ref taken) == 0)
         {
-            if (k > 0)
-                await Task.Delay(20); // the backoff after an overrun lasts 100 times the overrun
+            Assert.True(Environment.TickCount64 - start < Eventually.Guard.TotalMilliseconds, "No attempt resumed on a service ring");
+            if (attempts.Count > 0)
+                await Task.Delay(20); // the backoff after an overrun lasts 100 times the overrun: some seconds, for a ring that waited for its processor
             attempts.Add(Task.Run(() => code(Take)));
             await Task.WhenAny(attempts[^1], Task.Delay(50));
         }
