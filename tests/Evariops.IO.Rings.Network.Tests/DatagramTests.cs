@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 
@@ -79,6 +80,31 @@ public sealed class DatagramTests
         }
 
         Assert.InRange(receiver.Ended, 4, 5);
+    }
+
+    /// <summary>What a receiver finds out after the moment that it is told was so when it was asked.</summary>
+    [UringFact]
+    public async Task A_datagram_had_come_by_the_moment_that_is_told()
+    {
+        var told = new ConcurrentQueue<(long CameBefore, long Given)>();
+        var receiver = new Receiver
+        {
+            Does = (port, bytes, size, from) =>
+            {
+                told.Enqueue((port.CameBefore, Stopwatch.GetTimestamp()));
+                Receiver.Answer(port, bytes, size, from);
+            },
+        };
+        await using IRingDatagramEndpoint endpoint = Bind(receiver);
+        using Socket client = Connect(IPAddress.Loopback, endpoint.Address.Port);
+        for (int i = 0; i < 200; i++)
+        {
+            long sent = Stopwatch.GetTimestamp();
+            await client.SendAsync(Bytes(10));
+            await ReceiveAsync(client);
+            Assert.True(told.TryDequeue(out (long CameBefore, long Given) one));
+            Assert.InRange(one.CameBefore, sent, one.Given);
+        }
     }
 
     /// <summary>A machine has several addresses, and a client hears from the one that it speaks to.</summary>

@@ -46,6 +46,12 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     /// <summary>What the receiver keeps of this port, for the next time that something comes to it.</summary>
     public object? State { get; set; }
 
+    /// <summary>
+    /// A moment (<see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>) by which what the receiver is given now had come, as had what the ring took in with it for other sockets
+    /// (<see cref="IRingConnection.CameBefore"/>). To be asked while it is given.
+    /// </summary>
+    public long CameBefore => _ring.TookInAt;
+
     // ---- Its socket ------------------------------------------------------------------------------------------
 
     /// <summary>
