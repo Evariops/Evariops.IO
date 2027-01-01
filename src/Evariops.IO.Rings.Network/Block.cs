@@ -23,10 +23,12 @@ internal sealed class Block : IMemoryOwner<byte>
     private readonly int _offset;
     private readonly Block? _of;  // the block this one is a part of (Part)
     private readonly bool _isBare;  // no memory of its own: it stands for one of these, then for another
+    private HeldArrays? _held;      // where the memory of the application is (OfMemory), if it is in arrays
     private SafeFileHandle? _file;  // a piece of a file, sent from the system's cache (OfFile)...
     private long _position;         // ... from there on
     private int _holders;         // the last to be done with it gives it back; 0: it is free
     public LentMemory? Lent { get; private set; } // memory of the application, sent from where it is (OfMemory)
+    public LentPieces? Pieces { get; } // of such memory, when it is made for several of them (OfPieces)
     public nint Address { get; private set; }
     public int Capacity { get; private set; }
 
@@ -55,10 +57,11 @@ internal sealed class Block : IMemoryOwner<byte>
         Start = start;
     }
 
-    private Block()
+    private Block(LentPieces? pieces)
     {
         _array = [];
         _isBare = true;
+        Pieces = pieces;
     }
 
     /// <summary>
@@ -89,6 +92,36 @@ internal sealed class Block : IMemoryOwner<byte>
         block.Capacity = length;
         Volatile.Write(ref block._holders, 1);
         return block;
+    }
+
+    /// <summary>The same for several pieces of it, as many as <paramref name="count"/> at most, none of which is there yet (<see cref="Add"/>).</summary>
+    public static Block OfPieces(LentMemory lent, int count)
+    {
+        Block block = BlockStock.RentForPieces();
+        block.Lent = lent;
+        block.Pieces!.Begin(count);
+        Volatile.Write(ref block._holders, 1);
+        return block;
+    }
+
+    /// <summary>The writer: it stands for that memory too, behind what it has; for that alone, if it is not made for several (<see cref="OfMemory"/>).</summary>
+    public void Add(nint address, int length)
+    {
+        if (Pieces is { } pieces)
+            pieces.Add(address, length);
+        else
+            Address = address;
+        Capacity += length;
+    }
+
+    /// <summary>The address of an array of the application, which the collector leaves there until the block goes back.</summary>
+    public nint Hold(byte[] array) => (_held ??= new HeldArrays()).Hold(array);
+
+    /// <summary>The sender: the kernel took that many bytes of what was left.</summary>
+    public void Skip(int bytes)
+    {
+        Start += bytes;
+        Pieces?.Skip(bytes);
     }
 
     public bool IsFile => _file is not null;
@@ -170,6 +203,7 @@ internal sealed class Block : IMemoryOwner<byte>
             Lent = null;
             Address = 0;
             Capacity = 0;
+            _held?.LetGo();
             BlockStock.Return(this);
             file?.DangerousRelease();
             lent?.GiveBack();
@@ -186,10 +220,10 @@ internal sealed class Block : IMemoryOwner<byte>
     void IDisposable.Dispose() => Interlocked.Exchange(ref RentedFrom, null)?.Return(this);
 
     /// <summary>Fills <paramref name="blocks"/> with new ones that have no memory of their own.</summary>
-    public static void AllocateBare(Block?[] blocks)
+    public static void AllocateBare(Block?[] blocks, bool forPieces)
     {
         for (int i = 0; i < blocks.Length; i++)
-            blocks[i] = new Block();
+            blocks[i] = new Block(forPieces ? new LentPieces() : null);
     }
 
     /// <summary>Fills <paramref name="blocks"/> with new ones, cut from one array and aligned on its pages: a file that bypasses the system's cache is read straight into them.</summary>
@@ -231,12 +265,12 @@ internal static class BlockStock
     /// <summary>Blocks of the three sizes, and those without memory.</summary>
     private sealed class Kept
     {
-        public readonly FreeBlocks Small = new(Block.Small, 16, FreeBlocks.SmallShelves), Medium = new(Block.Medium, 8, FreeBlocks.MediumShelves), Large = new(Block.Large, 4, FreeBlocks.LargeShelves), Bare = new(FreeBlocks.NoMemory, 16, FreeBlocks.BareShelves);
+        public readonly FreeBlocks Small = new(Block.Small, 16, FreeBlocks.SmallShelves), Medium = new(Block.Medium, 8, FreeBlocks.MediumShelves), Large = new(Block.Large, 4, FreeBlocks.LargeShelves), Bare = new(FreeBlocks.NoMemory, 16, FreeBlocks.BareShelves), ForPieces = new(FreeBlocks.Several, 4, FreeBlocks.ShelvesForPieces);
         public long UsedAt;
 
         public FreeBlocks Of(int size) => size <= Block.Small ? Small : size <= Block.Medium ? Medium : Large;
 
-        public FreeBlocks Of(Block block) => block.IsBare ? Bare : Of(block.Capacity);
+        public FreeBlocks Of(Block block) => !block.IsBare ? Of(block.Capacity) : block.Pieces is null ? Bare : ForPieces;
     }
 
     /// <summary>A block of <paramref name="size"/> bytes at least, of <see cref="Block.Large"/> at most.</summary>
@@ -257,6 +291,17 @@ internal static class BlockStock
             return (t_ofRing ??= new Kept()).Bare.Rent();
         Kept kept = Take();
         Block block = kept.Bare.Rent();
+        PutBack(kept);
+        return block;
+    }
+
+    /// <summary>The same, for several pieces of memory (<see cref="Block.OfPieces"/>).</summary>
+    public static Block RentForPieces()
+    {
+        if (RingThread.Current is not null)
+            return (t_ofRing ??= new Kept()).ForPieces.Rent();
+        Kept kept = Take();
+        Block block = kept.ForPieces.Rent();
         PutBack(kept);
         return block;
     }
@@ -340,8 +385,8 @@ internal static class BlockStock
 [SupportedOSPlatform("linux")]
 internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
 {
-    public static readonly Block?[]?[] SmallShelves = new Block?[]?[64], MediumShelves = new Block?[]?[32], LargeShelves = new Block?[]?[32], BareShelves = new Block?[]?[32];
-    public const int NoMemory = 0;
+    public static readonly Block?[]?[] SmallShelves = new Block?[]?[64], MediumShelves = new Block?[]?[32], LargeShelves = new Block?[]?[32], BareShelves = new Block?[]?[32], ShelvesForPieces = new Block?[]?[32];
+    public const int NoMemory = 0, Several = -1;
 
     private static long s_usedAt; // when a crate last came to a shelf, or left one
 
@@ -353,6 +398,7 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
         Clear(MediumShelves);
         Clear(LargeShelves);
         Clear(BareShelves);
+        Clear(ShelvesForPieces);
 
         static void Clear(Block?[]?[] shelves)
         {
@@ -400,8 +446,8 @@ internal sealed class FreeBlocks(int size, int perCrate, Block?[]?[] shelves)
 
             if (_otherCount == 0)
             {
-                if (size == NoMemory)
-                    Block.AllocateBare(_other);
+                if (size <= NoMemory)
+                    Block.AllocateBare(_other, forPieces: size == Several);
                 else
                     Block.Allocate(_other, size);
                 _otherCount = _other.Length;

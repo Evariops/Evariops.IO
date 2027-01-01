@@ -815,15 +815,14 @@ public class ConnectionTests
             Assert.True(found.Wait(Guard));
             token.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first.WaitAsync(Guard));
-            var lent = new LentMemory();
-            Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+            Assert.True(connection.Direct.TryWriteMemory(pair.Output, memory));
             Task second = pair.Output.FlushAsync().AsTask();
             goOn.Set();
             await Until(() => connection.BytesSent > sent.Length, "The second is not sent");
             Assert.False(second.IsCompleted);
             Same(memory, await pair.Client.Exactly(memory.Length).WaitAsync(Guard));
             await second.WaitAsync(Guard);
-            Assert.True(lent.IsBack);
+            Assert.True(connection.Direct.IsLentBack);
         }
         finally
         {
@@ -843,27 +842,38 @@ public class ConnectionTests
     {
         await using Pair pair = await Pair.Make();
         var connection = RingsOf(pair.Server);
-        byte[] memory = GC.AllocateArray<byte>(32 << 20, pinned: true); // more than the sockets hold
-        var lent = new LentMemory();
+        byte[] memory = new byte[32 << 20]; // more than the sockets hold
         using var token = new CancellationTokenSource();
         using var goOn = new ManualResetEventSlim();
-        Assert.True(connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length));
+        Assert.True(connection.Direct.TryWriteMemory(pair.Output, memory));
+        Assert.False(connection.Direct.TryWriteMemory(pair.Output, memory)); // the last one is not back
         if (!isHandedOver)
             token.Cancel();
-        ValueTask<FlushResult> flush = pair.Output.FlushAsync(token.Token);
+        Task flush = pair.Output.FlushAsync(token.Token).AsTask();
         Assert.Equal(!isHandedOver, flush.IsCompleted);
-        Assert.True(connection.Ring.TryPost(new OnRing(() => goOn.Wait(Guard))));
+        using var held = new ManualResetEventSlim();
+        Assert.True(connection.Ring.TryPost(new OnRing(() =>
+        {
+            held.Set();
+            goOn.Wait(Guard);
+        })));
         try
         {
+            Assert.True(held.Wait(Guard)); // else the ring cuts the connection before it is held
             token.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush.AsTask().WaitAsync(Guard));
-            Assert.False(lent.IsBack);
-            Task back = connection.Direct.TakeBack(lent, isFlushed: false);
-            Assert.Equal(!isHandedOver, back.IsCompleted);
+            await Task.Delay(50);
+            Assert.Equal(!isHandedOver, flush.IsCompleted);
+            Assert.False(connection.Direct.IsLentBack);
+            if (isHandedOver)
+                goOn.Set();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => flush.WaitAsync(Guard));
+            Assert.Equal(isHandedOver, connection.Direct.IsLentBack);
+            ValueTask back = connection.Direct.EndLent(isFlushed: false);
+            Assert.True(back.IsCompleted);
+            await back;
+            Assert.True(connection.Direct.IsLentBack);
             if (!isHandedOver)
                 pair.Output.Complete(); // the server's part: what it wrote and did not flush leaves, before the ring cut anything
-            goOn.Set();
-            await back.WaitAsync(Guard);
         }
         finally
         {
@@ -886,8 +896,7 @@ public class ConnectionTests
         string path = Path.Combine(AppContext.BaseDirectory, $"cut-{Guid.NewGuid():n}");
         File.WriteAllBytes(path, new byte[100_000]);
         Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path);
-        byte[] memory = GC.AllocateArray<byte>(100_000, pinned: true);
-        var lent = new LentMemory();
+        byte[] memory = new byte[100_000];
         int writer = Environment.CurrentManagedThreadId;
         RaceWindow.Hook = site =>
         {
@@ -901,7 +910,7 @@ public class ConnectionTests
         };
         try
         {
-            Assert.True(isMemory ? connection.Direct.TryWriteMemory(pair.Output, lent, System.Runtime.InteropServices.Marshal.UnsafeAddrOfPinnedArrayElement(memory, 0), memory.Length)
+            Assert.True(isMemory ? connection.Direct.TryWriteMemory(pair.Output, memory)
                 : connection.Direct.TryWriteFile(pair.Output, file, 0, 100_000));
             Assert.True((await pair.Output.FlushAsync().AsTask().WaitAsync(Guard)).IsCompleted);
         }
@@ -912,7 +921,8 @@ public class ConnectionTests
 
         if (isMemory)
         {
-            await connection.Direct.TakeBack(lent, isFlushed: true).WaitAsync(Guard);
+            await connection.Direct.EndLent(isFlushed: true).AsTask().WaitAsync(Guard);
+            Assert.True(connection.Direct.IsLentBack);
             return;
         }
 

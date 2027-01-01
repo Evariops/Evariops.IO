@@ -7,7 +7,7 @@ namespace Evariops.IO.Rings.Kestrel;
 
 /// <summary>
 /// The body of a response, and its stream: the server's own, but for what leaves without a copy. Files are sent by
-/// <see cref="RingFiles"/>. A large piece of memory written to the stream is sent from where it is: the caller of a stream
+/// <see cref="RingFiles"/>. Memory written to the stream is sent from where it is, unless it is kept back for what comes next (<see cref="RingOutput.LeavesAtOnce"/>): the caller of a stream
 /// leaves that memory alone until its write ends, and this one ends once the kernel took the bytes.
 /// </summary>
 [SupportedOSPlatform("linux")]
@@ -30,7 +30,7 @@ internal sealed class RingBody(HttpContext context, IHttpResponseBodyFeature bod
     // ---- Memory of the application ------------------------------------------------------------------------
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
-        buffer.Length >= RingOutput.WorthLending && !cancellationToken.IsCancellationRequested && DirectOutput(buffer.Length) is { } output
+        buffer.Length >= RingOutput.LeavesAtOnce && !cancellationToken.IsCancellationRequested && DirectOutput(buffer.Length) is { } output
             ? Lend(output, buffer, cancellationToken)
             : body.Stream.WriteAsync(buffer, cancellationToken);
 
@@ -40,11 +40,26 @@ internal sealed class RingBody(HttpContext context, IHttpResponseBodyFeature bod
             ? RingFiles.DirectOutput(context, request)
             : null;
 
+    // Each await comes back to the context of the request: where there is one, .NET hands what wants none to the thread pool
     private async ValueTask Lend(RingOutput output, ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken)
     {
         await body.StartAsync(cancellationToken); // the memory of the response is the connection's from there on
-        if (await output.WriteLent(body.Writer, buffer, cancellationToken) is null)
+        if (!output.TryWriteMemory(body.Writer, buffer))
+        {
             await body.Stream.WriteAsync(buffer, cancellationToken);
+            return;
+        }
+
+        bool isFlushed = false;
+        try
+        {
+            await body.Writer.FlushAsync(cancellationToken);
+            isFlushed = true;
+        }
+        finally
+        {
+            await output.EndLent(isFlushed);
+        }
     }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)

@@ -11,10 +11,10 @@ using static Evariops.IO.Rings.Kestrel.Tests.Wire;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
 
-/// <summary>Large pieces of the application's memory as responses: sent from where they are, and its own again once the write ends.</summary>
+/// <summary>The application's memory as responses: what leaves at once is sent from where it is, and is its own again once the write ends.</summary>
 public sealed class LentMemoryTests
 {
-    private const int Lent = 128 * 1024; // from there on
+    private const int Lent = RingOutput.LeavesAtOnce; // from there on
 
     private static Task<Served> StartLending(RequestDelegate serve, Action<ListenOptions>? listen = null, Action<WebApplication>? before = null, Action<WebApplication>? after = null) =>
         Start(serve, listen, pipeline: app =>
@@ -41,8 +41,8 @@ public sealed class LentMemoryTests
     [InlineData(new[] { Lent }, Lent)]
     [InlineData(new[] { 20 << 20 }, 20 << 20)]
     [InlineData(new[] { 10, Lent, 3_000, 1 << 20, 1 << 20, 5 }, Lent + (2 << 20))]
-    [InlineData(new[] { 100_000, 100_000, 150_000, 100_000 }, 150_000)]
-    public async Task A_large_piece_of_memory_leaves_from_where_it_is(int[] pieces, int lent)
+    [InlineData(new[] { 10_000, 10_000, 150_000, 10_000 }, 150_000)]
+    public async Task What_leaves_at_once_leaves_from_where_it_is(int[] pieces, int lent)
     {
         byte[] content = Bytes(pieces.Sum());
         await using Served server = await StartLending(async context =>
