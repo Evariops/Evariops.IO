@@ -68,7 +68,8 @@ internal sealed partial class RingThread
                 inflight[id] = null;
                 FreeId(id);
                 op.InflightId = -1;
-                Finish(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes); // may resume an awaiter inline (and recycle op)
+                (int status, int bytes) = RaceWindow.Answer(op, ReadAtEndIsZero(cqe.Status, op.Kind), cqe.Bytes);
+                Finish(op, status, bytes); // may resume an awaiter inline (and recycle op)
             }
 
             RunDue(); // RingThread.Requests: from here on, nothing of this batch is in the middle of anything
@@ -91,14 +92,23 @@ internal sealed partial class RingThread
     {
         if (ReferenceEquals(op, _soloProbe))
             SoloProbeDone(status);
-        if (bytes != op.Length && status >= 0 && op.Kind is OpKind.Write or OpKind.WriteGather)
+        if (bytes != op.Length && status >= 0 && op.Kind <= OpKind.WriteGather)
         {
-            WriteRest(op, bytes);
-            return;
+            if (op.Kind is OpKind.Write or OpKind.WriteGather)
+            {
+                WriteRest(op, bytes);
+                return;
+            }
+
+            if (bytes > 0 && IsNotTheEnd(op, bytes))
+            {
+                GoOn(op, bytes);
+                return;
+            }
         }
 
-        if (op.Written != 0)
-            bytes = op.EndRest(bytes);
+        if (op.Before != 0)
+            bytes = op.EndRest(bytes, isWhole: status >= 0);
         if (_abandoned && status == HRESULT_OPERATION_ABORTED && !op.CancellationToken.IsCancellationRequested)
             status = IoOp.StatusPoolDisposed; // cancelled by the stop of its pool, not by its token
         if (op.Watch is not null)
@@ -109,8 +119,14 @@ internal sealed partial class RingThread
             _cancelsWanted--;
         }
 
-        if (status < 0 && op.Kind is not (OpKind.Read or OpKind.ReadScatter))
-            op.File!.NoteFailure(op.Kind, op.WriteThrough, status); // before anybody hears of it
+        if (op.Kind is not (OpKind.Read or OpKind.ReadScatter))
+        {
+            if (status < 0)
+                op.File!.NoteFailure(op.Kind, op.WriteThrough, status); // before anybody hears of it
+            else if (bytes > 0 && op.Kind is OpKind.Write or OpKind.WriteGather) // before it is counted no more: a cut that finds nothing under way goes by it
+                op.File!.NoteWritten(op.Target is null ? op.Offset + bytes : op.End);
+        }
+
         if (op.FlushLeader)
             FlushLeaderDone(op, status);
         op.Complete(status, bytes);
@@ -124,9 +140,33 @@ internal sealed partial class RingThread
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void WriteRest(IoOp op, int bytes)
     {
+        if (bytes == 0)
+            Finish(op, WriteFault, 0);
+        else
+            GoOn(op, bytes);
+    }
+
+    private const int WriteFault = unchecked((int)0x8007001D); // ERROR_WRITE_FAULT
+
+    /// <summary>
+    /// A read gave fewer bytes than it was asked for: whether the file has more. One that a disk fails in the middle of gives what comes before, without a word, as does one of 2 GiB or more: taken for the end of the file, a scan
+    /// ended there, and a copy was short, with no error. Read on, the rest comes, or the error. One more call to the kernel, for a short read alone: to read again instead would be one more round trip at the end of each file.
+    /// What is no file has no length, and no more to give. Windows fails such a read as a whole.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsNotTheEnd(IoOp op, int bytes)
+    {
+        RingFile file = op.File!;
+        return !OperatingSystem.IsWindows() && (bytes & (file.Alignment - 1)) == 0 // the end, for a file that bypasses the cache: it is read by whole sectors
+            && op.Offset + bytes < file.LengthOfData();
+    }
+
+    /// <summary>The rest of an operation that transferred a part is issued, as the same operation: it ends as one, with all its bytes or with the reason.</summary>
+    private void GoOn(IoOp op, int bytes)
+    {
         if (!op.Advance(bytes))
         {
-            Finish(op, unchecked((int)0x8007001D) /* ERROR_WRITE_FAULT */, 0); // nothing at all, or less than a page of a gather (Windows)
+            Finish(op, WriteFault, 0); // less than a page of a gather (Windows)
             return;
         }
 
@@ -217,7 +257,7 @@ internal sealed partial class RingThread
         Debug.Assert(IsCurrent);
         if (op.WantsBuffer && op.Buffer < 0 && _bufferWaits.Count > 0)
             WaitForBuffer(op); // behind the operations that already wait for one
-        else if (_slotWaits.Count > 0)
+        else if (_slotWaits.Count > 0 && op.Kind != OpKind.Truncate)
             WaitForSlot(op);
         else
             Start(op);
@@ -272,7 +312,11 @@ internal sealed partial class RingThread
         // result of the previous one was read: a dependent flow (a commit loop, a chain of lookups). The I/O
         // ring has nothing to batch for it; a synchronous call is the shortest path through the kernel.
         // The streak saturates (a ring that runs only solo operations would otherwise wrap it after 2^31 of them).
-        if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0)
+        if (op.Kind > OpKind.WriteGather)
+        {
+            // Says nothing of how fast the device is
+        }
+        else if (_engine.InFlight == 0 && _slotWaits.Count == 0 && _bufferWaits.Count == 0)
         {
             if ((_soloStreak > DirectAfter || ++_soloStreak > DirectAfter) && _directIo && TryDirect(op))
                 return Outcome.Started;
@@ -318,7 +362,10 @@ internal sealed partial class RingThread
 
     private void WaitForSlot(IoOp op)
     {
-        _slotWaits.Enqueue(op);
+        if (op.Kind == OpKind.Truncate)
+            _slotWaits.EnqueueFirst(op); // behind a write that waits for this very cut, neither would ever start
+        else
+            _slotWaits.Enqueue(op);
         if (op.CancellationToken.CanBeCanceled && op.Watch is null)
             Watch(op); // a cancellation ends it where it waits
     }
@@ -384,6 +431,14 @@ internal sealed partial class RingThread
             op.WaitsIn = what;
             _items[_tail++ & (_items.Length - 1)] = op;
             Count++;
+        }
+
+        /// <summary>In front of all those that wait.</summary>
+        public void EnqueueFirst(IoOp op)
+        {
+            if (_tail - _head == _items.Length)
+                MakeRoom();
+            PutBack(op);
         }
 
         /// <summary>Takes out the first one (there is one).</summary>

@@ -305,6 +305,7 @@ public sealed class RingStream : Stream
         if (_disposed)
             return;
         _disposed = true;
+        GC.SuppressFinalize(this);
         try
         {
             if (_writer is not null)
@@ -321,6 +322,13 @@ public sealed class RingStream : Stream
             if (_ownsFile)
                 _file.Dispose();
         }
+    }
+
+    /// <summary>A stream that was forgotten: what was read ahead for it goes back. The rings keep what they read, for whoever is to take it, and it kept that window and its file for as long as the pool.</summary>
+    ~RingStream()
+    {
+        _ = _blocks?.DisposeAsync(); // its ring sees to it, or has stopped
+        _ = _stale?.DisposeAsync();
     }
 
     /// <summary>

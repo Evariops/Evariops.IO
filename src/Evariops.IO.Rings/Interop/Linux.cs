@@ -220,10 +220,12 @@ internal static class Linux
     public const byte IORING_OP_ACCEPT = 13;
     public const byte IORING_OP_ASYNC_CANCEL = 14;
     public const byte IORING_OP_CONNECT = 16;
+    public const byte IORING_OP_FALLOCATE = 17;
     public const byte IORING_OP_READ = 22;
     public const byte IORING_OP_WRITE = 23;
     public const byte IORING_OP_SEND = 26;
     public const byte IORING_OP_RECV = 27;
+    public const byte IORING_OP_FTRUNCATE = 55;
 
     // In the entry's ioprio
     public const ushort IORING_RECVSEND_POLL_FIRST = 1 << 0;
@@ -425,6 +427,9 @@ internal static class Linux
     public static extern int fallocate(int fd, int mode, long offset, long length);
 
     [DllImport(Libc, SetLastError = true)]
+    public static extern int ftruncate(int fd, long length);
+
+    [DllImport(Libc, SetLastError = true)]
     public static extern int fdatasync(int fd);
 
     /// <summary>lseek(fd, 0, SEEK_CUR): fails with ESPIPE on a pipe, a FIFO or a socket, where pread has no meaning.</summary>
@@ -604,6 +609,7 @@ internal static class Linux
     [DllImport(Libc, SetLastError = true)]
     public static extern int madvise(nint address, nuint length, int advice);
 
+    public const int RLIMIT_FSIZE = 1;
     public const int RLIMIT_MEMLOCK = 8;
 
     [DllImport(Libc, SetLastError = true)]

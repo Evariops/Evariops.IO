@@ -38,7 +38,7 @@ internal sealed partial class RingThread
         }
 
         op.UseSlot = Index;
-        if (op.Kind is OpKind.Write or OpKind.WriteGather && op.Target is null) // a RingWriter counts its own, padding left out
+        if (op.Kind is OpKind.Write or OpKind.WriteGather && op.Target is null && op.Length != 0) // a RingWriter counts its own, padding left out
             file.NoteWrite(op.Offset + op.Length);
 
         if (onRing)

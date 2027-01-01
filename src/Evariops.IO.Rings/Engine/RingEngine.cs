@@ -177,7 +177,7 @@ internal abstract class RingEngine : IDisposable
 
     /// <summary>The memory of an operation: its slab buffer, or the caller's memory (scatter/gather: the segment list).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    protected nint MemoryOf(IoOp op) => op.Buffer >= 0 ? Buffer(op.Buffer) : op.Address;
+    protected nint MemoryOf(IoOp op) => op.Buffer >= 0 ? Buffer(op.Buffer) + op.Before : op.Address;
 
     // ---- Building -----------------------------------------------------------------------------------
 

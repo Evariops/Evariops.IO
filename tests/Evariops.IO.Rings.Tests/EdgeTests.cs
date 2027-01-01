@@ -198,6 +198,7 @@ public sealed class EdgeTests : IAsyncLifetime
         using RingMemory data = RingMemory.Allocate(4096);
         data.GetSpan().Fill(0xAA);
 
+#pragma warning disable EVA1003 // opened there on purpose: nothing is submitted in between
         int written = await pool.Run(async () =>
         {
             RingFile file = RingFile.Open(target, FileMode.Open, FileAccess.ReadWrite, pool: pool);
@@ -214,6 +215,7 @@ public sealed class EdgeTests : IAsyncLifetime
                     other.Dispose();
             }
         });
+#pragma warning restore EVA1003
 
         Assert.Equal(4096, written);
         Assert.Equal(0xAA, File.ReadAllBytes(target)[4096]); // the write reached its file

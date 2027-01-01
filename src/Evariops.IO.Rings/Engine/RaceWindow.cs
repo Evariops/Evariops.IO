@@ -36,6 +36,7 @@ internal static class RaceWindow
     public const int ConnectionSentOn = 33;                     // a connection was posted to a ring that it has left, which is about to send it on (RingConnection)
     public const int AcceptorJoining = 34;                      // one more ring is about to be asked to accept (RingListener)
     public const int ReaderFound = 35;                          // a ring took the mark of a reader that waits, and is about to give it what came (RingInput)
+    public const int FileCutting = 36;                          // a writer that ends has said that its file is about to be cut, and has not asked its ring for it yet (RingFile)
     public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and says no more that one is on its way (IdleRings)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
@@ -66,6 +67,9 @@ internal static class RaceWindow
     /// <summary>Whether the kernel misses an operation of a socket that it is asked to end, as when that one is between two tries.</summary>
     public static Func<StreamOp, bool>? MissesHook;
 
+    /// <summary>What an operation on a file ends with, for what the system said (its status, and its bytes): a part, as when a page of it cannot be read, or an error.</summary>
+    public static Func<IoOp, int, int, (int Status, int Bytes)>? FileAnswerHook;
+
     /// <summary>What an operation of a socket ends with, for what the kernel said (its result, and its flags).</summary>
     public static Func<StreamOp, int, uint, int>? AnswerHook;
 
@@ -86,6 +90,9 @@ internal static class RaceWindow
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Answer(StreamOp op, int result, uint flags) => Enabled && AnswerHook is { } hook ? hook(op, result, flags) : result;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static (int Status, int Bytes) Answer(IoOp op, int status, int bytes) => Enabled && FileAnswerHook is { } hook ? hook(op, status, bytes) : (status, bytes);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int CallError() => Enabled && CallHook is { } hook ? hook() : 0;

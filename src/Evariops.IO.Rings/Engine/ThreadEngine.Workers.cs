@@ -8,7 +8,7 @@ namespace Evariops.IO.Rings;
 // consumers) and a process-wide set of threads that block in the system calls.
 internal sealed partial class ThreadEngine
 {
-    private enum Kind : byte { Read, Write, ReadV, WriteV, Flush, FlushAll }
+    private enum Kind : byte { Read, Write, ReadV, WriteV, Flush, FlushAll, Allocate, Truncate }
 
     private const int Queued = 0, Running = 1, Cancelled = 2;
 
@@ -18,6 +18,7 @@ internal sealed partial class ThreadEngine
         public Kind Kind;
         public int Fd;
         public long Offset;
+        public long End;
         public nint Address;              // the data, or the iovecs of ReadV and WriteV
         public int Length;
         public bool DSync;
@@ -37,6 +38,8 @@ internal sealed partial class ThreadEngine
                     Kind.Write => Write(Fd, Address, (nuint)Length, Offset, DSync),
                     Kind.ReadV => ReadVectors(Fd, Address, Length, Offset),
                     Kind.WriteV => WriteVectors(Fd, Address, Length, Offset, DSync),
+                    Kind.Allocate => Interop.Linux.fallocate(Fd, 0, Offset, End - Offset), // never on macOS, as the next one
+                    Kind.Truncate => Interop.Linux.ftruncate(Fd, Offset),
                     _ => Flush(Fd, everything: Kind == Kind.FlushAll),
                 };
             }
@@ -45,7 +48,7 @@ internal sealed partial class ThreadEngine
             if (r < 0)
                 engine.Complete(this, StatusFromErrno(Marshal.GetLastPInvokeError()), 0);
             else
-                engine.Complete(this, 0, Kind is Kind.Flush or Kind.FlushAll ? 0 : (int)r);
+                engine.Complete(this, 0, Kind >= Kind.Flush ? 0 : (int)r);
         }
 
         /// <summary>The ring cancelled it before a worker took it: it completes, cancelled, without its system call.</summary>

@@ -283,6 +283,50 @@ public sealed class RingWriterTests : IAsyncLifetime
         Assert.Equal(content, await File.ReadAllBytesAsync(path));
     }
 
+    // Ordinary code goes on on the ring that completes what it waits for. Nothing completes a wait that is cancelled: it went on inside the call to Cancel, on the thread of whoever cancels, and in the locks they have
+    [Fact]
+    public async Task Who_cancels_a_wait_does_not_run_what_follows_it()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 1 });
+        for (int i = 0; i < 10; i++)
+        {
+            using RingFile file = RingFile.Open(NewPath(), FileMode.CreateNew, FileAccess.ReadWrite, pool: pool);
+            await using RingWriter writer = file.CreateWriter(0, parallelism: 1, bufferCount: 2, bufferSize: 4096);
+            using var until = new ManualResetEventSlim();
+            using var giveUp = new CancellationTokenSource();
+            var waits = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int resumedOn = 0;
+            Task flow = Task.Run(Flow); // without the context of the test, which would take it back
+            await waits.Task.WaitAsync(Eventually.Guard);
+            int canceller = await Task.Run(() =>
+            {
+                giveUp.Cancel();
+                return resumedOn == Environment.CurrentManagedThreadId ? -1 : Environment.CurrentManagedThreadId;
+            });
+            await flow.WaitAsync(Eventually.Guard);
+            until.Set();
+            Assert.NotEqual(-1, canceller);
+
+            async Task Flow()
+            {
+                while (RingThread.Current is null)
+                    (await file.ReadAsync(0, 4096)).Dispose(); // on the ring from here, unless it ended before it was awaited
+                RingThread.Current.Post(new Held(until)); // it takes no completion after this piece
+                await writer.WriteAsync(new byte[2 * 4096]);
+                ValueTask wait = writer.FlushAsync(giveUp.Token);
+                waits.SetResult();
+                try
+                {
+                    await wait;
+                }
+                catch (OperationCanceledException)
+                {
+                    resumedOn = Environment.CurrentManagedThreadId;
+                }
+            }
+        }
+    }
+
     // The writes that end and the token that cancels race for each wait: it ends once, one way or the other
     [Fact]
     public async Task Waits_cancelled_as_buffers_come_back_lose_nothing()

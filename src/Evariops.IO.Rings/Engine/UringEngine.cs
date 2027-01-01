@@ -545,7 +545,7 @@ internal sealed partial class UringEngine : RingEngine
             int registered;
             if (op.Buffer >= 0)
             {
-                address = (ulong)Buffer(op.Buffer);
+                address = (ulong)MemoryOf(op);
                 registered = perChunk == 0 ? -1 : perChunk == BufferCount ? 0 : op.Buffer / perChunk; // one region: no division
             }
             else
@@ -567,6 +567,8 @@ internal sealed partial class UringEngine : RingEngine
             OpKind.Read => Prep(IORING_OP_READ, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, 0, userData, 0, fixedFile),
             OpKind.Write => Prep(IORING_OP_WRITE, fd, (ulong)MemoryOf(op), (uint)op.Length, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             OpKind.ReadScatter => Prep(IORING_OP_READV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.Allocate => Prep(IORING_OP_FALLOCATE, fd, (ulong)(op.End - op.Offset), 0, (ulong)op.Offset, 0, userData, 0, fixedFile),
+            OpKind.Truncate => Prep(IORING_OP_FTRUNCATE, fd, 0, 0, (ulong)op.Offset, 0, userData, 0, fixedFile),
             OpKind.WriteGather => Prep(IORING_OP_WRITEV, fd, (ulong)op.Address, (uint)op.Segments, (ulong)op.Offset, dsync, userData, 0, fixedFile),
             _ => (FlushMode)op.FlushMode switch
             {

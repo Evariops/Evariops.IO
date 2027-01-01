@@ -89,7 +89,8 @@ What .NET's own `File.OpenHandle` does, for the same reasons and on every system
 - **The end of the file is 0 bytes**, as with every read API of .NET: a read that crosses the end is short, one that
   starts at or past it returns 0 (an empty lease, which holds no buffer; a block of length 0 in `ReadManyAsync`). A
   loop that reads until 0 ends. On an unbuffered file keep the offsets aligned: advance by the length asked for, and
-  stop at the first short or empty read.
+  stop at the first short or empty read. A read is short there and nowhere else: when the system gives a part of what
+  was asked for (2 GiB or more, a page that the disk cannot read), the rest is read too, or the read fails.
 - **Leases are borrowed memory.** A ring has `Buffers` of them (32 by default). Holding leases across long work or
   other awaits makes the next reads of that ring wait for a buffer.
 - **An `IoBlock` is valid until the next iteration**, and throws after it. Copy what must outlive it.
@@ -316,6 +317,9 @@ are not concerned. The library does not move or interrupt the code, but it says 
   `RingCodeHeld` of the event source `Evariops-IO-Rings` (`dotnet-trace`, `dotnet-monitor`, an `EventListener`):
   while it lasts, by the other rings, or when it ends;
 - `pool.Run` places new code on a code ring that is not held, nor blocked by a request, at that moment;
+- a synchronous call that changes a file (`File.Delete`, `File.WriteAllText`, `RingFile.Open` to create one, `SetLength`) is worse
+  than slow there: a file system that is frozen for a snapshot holds it until the thaw, and on Linux 6.18 the freeze waits for
+  the writes of that ring, which can no longer see to them. Neither ends. What the library does of itself goes through the ring;
 - the analyzer reports blocking calls written in a lambda or local function given to `pool.Run` (`EVA1003`, below).
 
 A timer that ring code arms and nearly always drops (start one more read when the others are late, say) is a
@@ -419,7 +423,7 @@ The package includes an analyzer that reports these at compile time:
 |---|---|---|
 | `EVA1001` | Error | `Result`, `Wait`, `GetAwaiter().GetResult()`, `Task.WaitAll` or `Task.WaitAny` on an operation of Evariops.IO.Rings or Evariops.IO.Rings.Network (the pipes of a connection too), directly or through `AsTask()`, `ConfigureAwait`, `Task.WhenAll` or a local variable. Reading the result of a task that was awaited or tested with `IsCompleted`, or in the continuation given to it (`ContinueWith`, `OnCompleted`), is fine. |
 | `EVA1002` | Error | A synchronous `using`, `Dispose()`, `Close()`, `Read`, `Write` or `CopyTo` on a `RingStream`. |
-| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
+| `EVA1003` | Warning | A blocking call written in ring code (a lambda or a local function given to `pool.Run`): `Thread.Sleep`, a `lock` (also `Monitor`, `Lock`, `ReaderWriterLockSlim`), a wait on a task, a wait handle or a slim primitive, the result of a task not awaited, a synchronous file call, `RingFile.Open`, `SetLength` and `TrySetValidLength` included. Not what only tries, with a timeout of zero, nor a `MemoryStream`. |
 
 `EVA1001` and `EVA1002` follow Evariops.IO.Rings's own operations, not your methods that wrap them; `EVA1003` looks at
 the code given to `pool.Run`, not at the methods it calls. To change a severity, set for instance

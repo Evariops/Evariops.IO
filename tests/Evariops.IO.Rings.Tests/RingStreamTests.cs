@@ -34,6 +34,33 @@ public sealed class RingStreamTests : IAsyncLifetime
     private RingFile Open(string path, bool buffered = false) =>
         RingFile.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, buffered, _pool);
 
+    // What was read ahead for it waited in its ring, which kept the stream's window and its file for as long as the pool: 25 MiB for a hundred
+    [Fact]
+    public async Task A_stream_that_was_forgotten_gives_its_window_back()
+    {
+        using RingFile file = Open(NewContentFile(Content(4 << 20)));
+        await Forget(50);
+        long most = _pool.NativeBytes;
+        for (int round = 0; round < 5; round++)
+        {
+            await Forget(50);
+            for (long end = Environment.TickCount64 + 20_000; _pool.NativeBytes > most; await Task.Delay(10)) // the windows of some serve the next ones, and the rest is freed
+            {
+                Assert.True(Environment.TickCount64 < end, $"{_pool.NativeBytes} bytes, and {most} for the first fifty");
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        async Task Forget(int count)
+        {
+            var buffer = new byte[100];
+            for (int i = 0; i < count; i++)
+                Assert.Equal(100, await file.CreateReadStream().ReadAsync(buffer));
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

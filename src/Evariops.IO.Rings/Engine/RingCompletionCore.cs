@@ -332,7 +332,8 @@ internal struct RingCompletionCore
     private static Way ChooseWithoutRing(object? scheduler, bool runAsynchronously) =>
         scheduler is not null ? Way.Scheduler
         : runAsynchronously ? Way.Pool
-        : RingThread.Current is { IsBlocked: true } ? Way.Aside
+        : RingThread.Current is not { } here ? Way.Pool // another thread ends the wait, which was cancelled: it is in the middle of something, and may hold a lock
+        : here.IsBlocked ? Way.Aside
         : Way.Here; // the awaiter lives on the ring that completes it (a scan, a log, a writer completing code of its ring)
 
     /// <summary>

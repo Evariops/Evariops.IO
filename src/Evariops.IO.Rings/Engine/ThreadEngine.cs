@@ -81,10 +81,13 @@ internal sealed partial class ThreadEngine : RingEngine
             OpKind.Write => (Kind.Write, MemoryOf(op), op.Length),
             OpKind.ReadScatter => (Kind.ReadV, op.Address, op.Segments),
             OpKind.WriteGather => (Kind.WriteV, op.Address, op.Segments),
+            OpKind.Allocate => (Kind.Allocate, 0, 0),
+            OpKind.Truncate => (Kind.Truncate, 0, 0),
             _ => ((FlushMode)op.FlushMode == FlushMode.Full ? Kind.FlushAll : Kind.Flush, 0, 0),
         };
         w.Fd = (int)file;
         w.Offset = op.Offset;
+        w.End = op.End;
         w.DSync = op.WriteThrough && op.Kind is OpKind.Write or OpKind.WriteGather;
         w.UserData = userData;
         _built.Add(w);

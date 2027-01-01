@@ -13,6 +13,12 @@ internal enum OpKind : byte
     Flush,
     ReadScatter,
     WriteGather,
+
+    /// <summary>Linux: room is made for the file's bytes from <see cref="IoOp.Offset"/> to <see cref="IoOp.End"/>, its length included.</summary>
+    Allocate,
+
+    /// <summary>Linux: the file ends at <see cref="IoOp.Offset"/>. It waits for nothing in its ring: what waits there may wait for it.</summary>
+    Truncate,
 }
 
 /// <summary>
@@ -36,7 +42,8 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
     public RingFile? File;
     public long Offset;
     public int Length;
-    public int Written;               // by the calls before this one, when the system wrote a part (RingThread.WriteRest)
+    public long End;                  // of an Allocate; and of a RingWriter's write: where its data ends, padding left out
+    public int Before;                // the bytes of the calls before this one, when the system transferred a part (RingThread.GoOn)
     public int Buffer = -1;           // slab buffer, -1 when the caller provides the memory
     public int Slot = -1;             // chunk of a scan window (the memory is then Address)
     public bool Direct;               // completed by a synchronous call on the ring thread (see RingThread.TryDirect)
@@ -117,10 +124,10 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
 
     public void UnpinPages() => _pages?.Unpin();
 
-    /// <summary>The first <paramref name="bytes"/> are written: the operation is the rest. False when it is still the whole.</summary>
+    /// <summary>The first <paramref name="bytes"/> are written, or read: the operation is the rest. False when it is still the whole.</summary>
     public bool Advance(int bytes)
     {
-        if (Kind == OpKind.WriteGather)
+        if (Kind is OpKind.WriteGather or OpKind.ReadScatter)
         {
             bytes = _pages!.Skip(bytes);
             Address = _pages.Address;
@@ -130,19 +137,24 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
             Address += bytes;
         }
 
-        Written += bytes;
+        Before += bytes;
         Offset += bytes;
         Length -= bytes;
         return bytes != 0;
     }
 
-    /// <summary>The operation is the whole write again. Returns the bytes written in all, <paramref name="bytes"/> by the last call.</summary>
-    public int EndRest(int bytes)
+    /// <summary>
+    /// The operation is the whole one again. Returns the bytes transferred in all, <paramref name="bytes"/> by the last call. Its offset is again that of the first, if it <paramref name="isWhole"/>: a failure is that of the
+    /// part that failed.
+    /// </summary>
+    public int EndRest(int bytes, bool isWhole)
     {
-        int written = Written;
-        Written = 0;
-        Length += written;
-        return written + bytes;
+        int before = Before;
+        Before = 0;
+        Length += before;
+        if (isWhole)
+            Offset -= before;
+        return before + bytes;
     }
 
     /// <summary>An operation requested from outside the ring arrives here, on the ring thread.</summary>
@@ -295,7 +307,7 @@ internal sealed class IoOp : RingWorkItem, IValueTaskSource, IValueTaskSource<in
         CancellationToken = default;
         Watch = null;
         CancelWanted = false;
-        Written = 0;
+        Before = 0;
         Core.Reset();
     }
 
