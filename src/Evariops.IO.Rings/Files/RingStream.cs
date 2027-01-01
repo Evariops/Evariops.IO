@@ -37,6 +37,7 @@ public sealed class RingStream : Stream
     private BlockEnumerator? _stale;
     private Task<bool>? _moving, _staleMoving; // the wait for the next block, when a read gave it up: the window goes on, and the next read has the block
     private Task? _ending;                 // the end of a stale window, the same
+    private int _isMoving;                 // 1 while a read waits for the next block
     private ReadOnlyMemory<byte> _block;   // current block (borrowed from the ring until the next block)
     private long _blockOffset;
     private ReadOnlyMemory<byte> _rest;    // unread part of _block
@@ -88,6 +89,7 @@ public sealed class RingStream : Stream
         {
             ThrowIfNotSeekable();
             ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ThrowIfMoving();
             if (!_block.IsEmpty && value >= _blockOffset && value <= _blockOffset + _block.Length)
                 _rest = _block[(int)(value - _blockOffset)..]; // inside the current block: no I/O
             else
@@ -170,6 +172,27 @@ public sealed class RingStream : Stream
     private async ValueTask<bool> NextBlockAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (Interlocked.Exchange(ref _isMoving, 1) != 0)
+            RingCompletionCore.ThrowConcurrent();
+        try
+        {
+            return await MoveAsync(cancellationToken);
+        }
+        finally
+        {
+            Volatile.Write(ref _isMoving, 0);
+        }
+    }
+
+    private void ThrowIfMoving()
+    {
+        if (Volatile.Read(ref _isMoving) != 0)
+            RingCompletionCore.ThrowConcurrent();
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> MoveAsync(CancellationToken cancellationToken)
+    {
         while (true)
         {
             if (_blocks is null)
@@ -369,6 +392,7 @@ public sealed class RingStream : Stream
     {
         if (_disposed)
             return;
+        ThrowIfMoving();
         _disposed = true;
         GC.SuppressFinalize(this);
         try

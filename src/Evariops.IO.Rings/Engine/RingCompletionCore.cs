@@ -40,6 +40,28 @@ internal struct RingCompletionCore
 
     private int _dispatches;
 
+    /// <summary>Whether somebody waits for this, and has not been told.</summary>
+    public readonly bool IsAwaited => Volatile.Read(in _continuation) is { } continuation && !ReferenceEquals(continuation, s_completed);
+
+    /// <summary>
+    /// For what is waited for again and again, by one caller at a time: as <see cref="Reset"/>, unless somebody waits. Two reads or two writes at once are a mistake, and the second is told. Before, it took the place of the first, which
+    /// waited for good, without a word. A wait that nobody awaited is let go.
+    /// </summary>
+    public void Rearm()
+    {
+        ThrowIfAwaited();
+        Reset();
+    }
+
+    public readonly void ThrowIfAwaited()
+    {
+        if (IsAwaited)
+            ThrowConcurrent();
+    }
+
+    [DoesNotReturn, MethodImpl(MethodImplOptions.NoInlining)]
+    public static void ThrowConcurrent() => throw new InvalidOperationException("One call at a time: another one, on the same stream, writer or scan, has not ended.");
+
     public void Reset()
     {
         Version++;
@@ -224,7 +246,7 @@ internal struct RingCompletionCore
         handedBy?.NoteStarted();
         if (_scheduler is { } scheduler)
         {
-            Schedule(scheduler, continuation, state); // handed over so that the application's scheduler is called off the ring (Dispatch)
+            Schedule(scheduler, continuation, state, _executionContext); // handed over so that the application's scheduler is called off the ring (Dispatch)
             return;
         }
 
@@ -393,18 +415,20 @@ internal struct RingCompletionCore
                 // Another ring's context: the library's own post (one CAS into that ring's inbox). Any other context or
                 // scheduler is the application's code, and a ring runs none: its Post goes through the thread pool (RunQueued).
                 if (_scheduler is RingSynchronizationContext or RingRequestContext || RingThread.Current is null)
-                    Schedule(_scheduler!, continuation, state);
+                    Schedule(_scheduler!, continuation, state, _executionContext);
                 else
                     Hand(carrier, continuation, state);
                 break;
         }
     }
 
-    /// <summary>The continuation goes to the awaiter's context or task scheduler.</summary>
-    private static void Schedule(object scheduler, Action<object?> continuation, object? state)
+    /// <summary>The continuation goes to the awaiter's context or task scheduler, in the execution context that it flows, if it flows one.</summary>
+    private static void Schedule(object scheduler, Action<object?> continuation, object? state, ExecutionContext? flowed)
     {
         if (scheduler is SynchronizationContext context)
-            context.Post(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state));
+            context.Post(static s => ((Invocation)s!).Invoke(), new Invocation(continuation, state, flowed));
+        else if (flowed is not null)
+            Task.Factory.StartNew(s_invoke, new Invocation(continuation, state, flowed), CancellationToken.None, TaskCreationOptions.DenyChildAttach, (TaskScheduler)scheduler);
         else
             Task.Factory.StartNew(continuation, state, CancellationToken.None, TaskCreationOptions.DenyChildAttach, (TaskScheduler)scheduler);
     }
