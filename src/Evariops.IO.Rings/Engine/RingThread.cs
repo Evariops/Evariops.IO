@@ -395,7 +395,7 @@ internal sealed partial class RingThread
     /// <summary>What was left to it without waking it is as if its wake-up had been lost (tests).</summary>
     internal void ForgetWhatWasLeftQuietly() => Volatile.Write(ref _shared.LeftQuietly, 0);
 
-    private bool _sleepsToTheLimit, _foundSomething, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, whether something was there as it ended, and whether the last one lasted that long though something had come
+    private bool _sleepsToTheLimit, _foundSomething, _timeIsOver, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, whether something was there as it ended, whether the system said that its time was over, and whether the last one lasted that long though something had come
 
     /// <summary>A ring whose thread never started: its engine and slab are released.</summary>
     internal void DisposeUnstarted()
