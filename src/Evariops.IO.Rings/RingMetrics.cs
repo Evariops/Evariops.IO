@@ -92,7 +92,7 @@ internal static class RingMetrics
             "TCP connections that live on the rings now, by kind: accepted by a server, or made by RingHttpHandler.");
         TaggedCounter("evariops.io.rings.connections.ended", "{connection}", "Connections that ended, by kind and by how: closed in order, reset by the peer, cut from this side (aborted, given up, a client that takes nothing any more), or lost: the peer's machine, or its network, answers no more.",
             ends, (r, i) => Volatile.Read(ref r.ConnectionsEnded[i]));
-        Counter("evariops.io.rings.accept_failures", "{failure}", "Times that accepting failed, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections.", r => Volatile.Read(ref r.AcceptFailures));
+        Counter("evariops.io.rings.accept_failures", "{failure}", "Times that no connection was accepted, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections.", r => Volatile.Read(ref r.AcceptFailures));
         Counter("evariops.io.rings.datagrams.received", "{datagram}", "UDP datagrams given to their receiver.", r => Volatile.Read(ref r.DatagramsReceived));
         TaggedCounter("evariops.io.rings.datagrams.lost", "{datagram}", "UDP datagrams lost on this machine: received by the kernel and dropped, for their receiver did not follow (looked at once a second), or refused by the kernel as they were sent.",
             [([new("evariops.io.rings.direction", "receive")], 0), ([new("evariops.io.rings.direction", "send")], 1)], static (r, i) => i == 0 ? Volatile.Read(ref r.DatagramsNotTaken) : Volatile.Read(ref r.DatagramsNotSent));

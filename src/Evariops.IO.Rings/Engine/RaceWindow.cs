@@ -34,6 +34,7 @@ internal static class RaceWindow
     public const int WriterFound = 29;                          // whoever has something to say to a connection's writer found it waiting, and is about to end that wait (RingOutput)
     public const int ConnectionLeaving = 32;                    // a connection is about to leave its ring for another (RingConnection)
     public const int ConnectionSentOn = 33;                     // a connection was posted to a ring that it has left, which is about to send it on (RingConnection)
+    public const int AcceptorBinding = 39;                      // one more ring is to accept, and its socket is about to be bound (RingListener; failures injected)
     public const int AcceptorJoining = 34;                      // one more ring is about to be asked to accept (RingListener)
     public const int ReaderFound = 35;                          // a ring took the mark of a reader that waits, and is about to give it what came (RingInput)
     public const int FileCutting = 36;                          // a writer that ends has said that its file is about to be cut, and has not asked its ring for it yet (RingFile)

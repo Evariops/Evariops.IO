@@ -56,6 +56,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         EndPoint = socket.LocalEndPoint!;
         SharedLocalEndPoint = EndPoint is IPEndPoint bound && (bound.Address.Equals(IPAddress.Any) || bound.Address.Equals(IPAddress.IPv6Any)) ? null : EndPoint;
         _acceptors = new Acceptor?[Math.Max(1, loads.Pool.CodeRingCount / RingsPerAcceptor)];
+        LookAtTheLimit();
         _acceptors[0] = new Acceptor(this, loads.Pool.NextStreamRing(), socket);
         if (!_acceptors[0]!.TryBegin())
             throw new ObjectDisposedException(nameof(RingPool), "The pool was disposed.");
@@ -83,7 +84,7 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
     /// <summary>The connections a ring accepts without a sleep before another one joins it: a count, not a time.</summary>
     private const int Rush = 64;
 
-    /// <summary>The socket of an address: it is bound as if it were alone, so that an address in use is refused, then others may join it.</summary>
+    /// <summary>The socket of an address: the first is alone there, and any other program is refused, until one of this listener's joins it (<see cref="JoinAt"/>).</summary>
     public static Socket Bind(IPEndPoint address, RingConnectionOptions options, bool joins)
     {
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
@@ -98,8 +99,6 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             if (joins)
                 Share(socket);
             socket.Bind(address);
-            if (!joins)
-                Share(socket);
             socket.Listen(options.Backlog);
             return socket;
         }
@@ -141,6 +140,8 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
                 ring = pool.TryCodeRing((at + next) % pool.CodeRingCount);
             if (ring is not { OnThreads: false })
                 return;
+            RaceWindow.At(RaceWindow.AcceptorBinding);
+            _acceptors[0]!.Share();
             acceptor = new Acceptor(this, ring, Bind((IPEndPoint)EndPoint, _options, joins: true));
         }
         catch (ObjectDisposedException) // the pool stops, and those there are with it
@@ -171,6 +172,24 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             acceptor.AskEnd();
         else
             acceptor.AskAccept(); // the loop may have asked them all to go on just before this one had its place
+    }
+
+    // ---- When few descriptors are left ------------------------------------------------------------------------
+    // .NET opens a file for each thread that it makes, and ends the process when it cannot: a thousand clients that stayed were the end of a server that could have 1,024 files. So the last descriptors are not for connections: the kernel
+    // keeps those that come then, until others have left. Nothing is counted: the number of a descriptor is the lowest that is free, and says it all. Asked to accept for ever, the kernel would take all that waits before anybody
+    // sees the first of them: near the end it is asked for one at a time.
+    private int _fewAreLeftFrom, _oneByOneFrom; // numbers of descriptors
+
+    /// <summary>As if the process could have no more (tests); 0: as it is.</summary>
+    internal static int MostDescriptors;
+
+    /// <summary>Any thread: how many the process may have, which may change while it runs.</summary>
+    private void LookAtTheLimit()
+    {
+        int limit = MostDescriptors > 0 ? MostDescriptors : getrlimit(RLIMIT_NOFILE, out Interop.RLimit its) == 0 && its.rlim_cur < int.MaxValue ? (int)its.rlim_cur : int.MaxValue;
+        int few = limit - Math.Clamp(limit / 16, 32, 1024);
+        Volatile.Write(ref _oneByOneFrom, (int)Math.Max(0, few - (long)_most * _acceptors.Length));
+        Volatile.Write(ref _fewAreLeftFrom, few);
     }
 
     // ---- When nobody takes the connections --------------------------------------------------------------------
@@ -237,6 +256,8 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         private bool _accepting; // the kernel holds the operation
         private bool _pausing;   // it was asked to end, for the listener is full
         private bool _ending;
+        private bool _waits;     // it is to accept again a little later
+        private int _last;       // the number of the descriptor that came last, or of the next one
         private int _accepted;   // since the ring last slept
         private long _sleeps;
 
@@ -245,13 +266,16 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             _listener = listener;
             _ring = ring;
             _socket = socket;
-            _descriptor = (int)socket.Handle;
+            _descriptor = _last = (int)socket.Handle;
             _begin = new Request(static a => a.Start(), this);
             _again = new Request(static a => a.Accept(), this);
             _end = new Request(static a => a.End(), this);
         }
 
         public RingThread Ring => _ring;
+
+        /// <summary>Any thread: others may listen beside it from here on. One that is over throws.</summary>
+        public void Share() => RingListener.Share(_socket);
 
         /// <summary>False when its ring has stopped meanwhile.</summary>
         public bool TryBegin() => _begin.TryPost(_ring);
@@ -294,24 +318,45 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
 
         private void Accept()
         {
-            if (_accepting || _ending || _listener.IsFull)
+            if (_accepting || _ending || _waits || _listener.IsFull)
                 return;
-            _accepting = _ring.Uring!.AcceptAlways(_descriptor, _stream);
+            if (FewAreLeft())
+            {
+                AcceptLater(EMFILE);
+                return;
+            }
+
+            _accepting = _last >= _listener._oneByOneFrom ? _ring.Uring!.AcceptOnce(_descriptor, _stream) : _ring.Uring!.AcceptAlways(_descriptor, _stream);
             if (!_accepting)
                 AcceptLater(ENOMEM);
+        }
+
+        /// <summary>Whether the descriptors that are left are for the rest of the process. Asked of the kernel only if the last one said so.</summary>
+        private bool FewAreLeft()
+        {
+            if (_last < Volatile.Read(ref _listener._fewAreLeftFrom))
+                return false;
+            _listener.LookAtTheLimit();
+            int next = Interop.Linux.Duplicate(_descriptor);
+            if (next < 0)
+                return true;
+            _ = close(next);
+            _last = next;
+            return next >= _listener._fewAreLeftFrom;
         }
 
         void IRingStream.Completed(StreamOp op, int result, uint flags)
         {
             if (result >= 0)
             {
+                _last = result;
                 _listener.Accepted(result, _ring);
                 CountRush();
             }
 
             if ((flags & IORING_CQE_F_MORE) != 0)
             {
-                if (_listener.IsFull && !_pausing)
+                if ((_listener.IsFull || _last >= _listener._oneByOneFrom) && !_pausing)
                     _pausing = _ring.Uring!.Cancel(_stream, StreamOp.Accept); // those that come until then are taken all the same
                 return;
             }
@@ -389,7 +434,11 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
                 int flags = GetFlags(_descriptor);
                 SetFlags(_descriptor, flags | O_NONBLOCK);
                 while (!_listener.IsFull && accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
+                {
                     _listener.Accepted(accepted, _ring);
+                    if (accepted >= _listener._fewAreLeftFrom)
+                        break; // one each time at most, until the ring is back and looks at what is left
+                }
 
                 SetFlags(_descriptor, flags);
                 return true;
@@ -405,7 +454,19 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
         {
             _ring.AcceptFailures++;
             _listener.Host.Refused(_listener.EndPoint, ErrorMessage(errno), s_afterRefusal.TotalMilliseconds);
-            RingAlarm.TrySetHere(s_afterRefusal, static s => ((Acceptor)s!).Accept(), this)!.OfTheLibrary = true;
+            _waits = true;
+            if (_later is null)
+                (_later = RingAlarm.TrySetHere(s_afterRefusal, static s => ((Acceptor)s!).AcceptNow(), this)!).OfTheLibrary = true;
+            else
+                _later.TrySetAgain(s_afterRefusal);
+        }
+
+        private RingAlarm? _later;
+
+        private void AcceptNow()
+        {
+            _waits = false;
+            Accept();
         }
 
         void IRingStream.RingStopping() => End();

@@ -620,6 +620,7 @@ internal static class Linux
     public static extern int madvise(nint address, nuint length, int advice);
 
     public const int RLIMIT_FSIZE = 1;
+    public const int RLIMIT_NOFILE = 7;
     public const int RLIMIT_MEMLOCK = 8;
 
     [DllImport(Libc, SetLastError = true)]

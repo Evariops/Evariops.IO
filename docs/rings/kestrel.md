@@ -16,11 +16,15 @@ accepts for as long as the address is bound (a multishot accept).
 One ring that accepts for all the others ends up with more to do than they have: at 180,000 connections a second it worked 82 % of the time, and the
 fifteen others 57 %. So a ring that accepts 64 connections in a row without sleeping has another one listen on the address beside it (`SO_REUSEPORT`), one for
 four rings at most: a server that its clients do not rush keeps one, and the kernel deals the connections out between those there are. The first
-binds the address as if it were alone, so that one in use is refused as ever. When another cannot join (no descriptor or no thread left), those there
+has the address for itself, so that one in use is refused as ever, and no other program can share it, until a second ring joins. When another cannot join (no descriptor or no thread left), those there
 are go on, and the server's log says why, once for each address.
 
 The rings accept no more than the server takes: once as many connections wait for it as the backlog says, they stop, and the kernel keeps the next ones, then refuses. Nothing is received
 from a connection before it is taken. Without this, 200 clients of a server that took none of them cost it 191 MB, with a backlog of 16.
+
+Nor do connections take the last descriptors that the process may have (`RLIMIT_NOFILE`): a sixteenth of them, from 32 to 1,024, are left to the rest of it, and the kernel keeps the connections that come then until others have left. .NET opens a
+file for each thread that it makes, and ends the process when it cannot. With 1,024 descriptors, 1,300 clients that stay were the end of every server tried, on these rings as on .NET's sockets; now they wait. The log says so, and
+`evariops.io.rings.accept_failures` counts it. Nothing is counted for that: the number of a descriptor is the lowest that is free.
 
 Kestrel asks a transport for a `PipeReader` and a `PipeWriter`. Its sockets put a `Pipe` behind each: a lock at every step,
 a copy of the bookkeeping on both sides, and a thread hop between the two halves. Here the reader and the writer are the

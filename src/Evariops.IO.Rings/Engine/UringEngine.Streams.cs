@@ -84,6 +84,10 @@ internal sealed partial class UringEngine
     public bool AcceptAlways(int fd, int stream) =>
         PrepStream(IORING_OP_ACCEPT, fd, 0, 0, SOCK_CLOEXEC, StreamData(stream, StreamOp.Accept), IORING_ACCEPT_MULTISHOT);
 
+    /// <summary>One connection, and no other before it is asked again.</summary>
+    public bool AcceptOnce(int fd, int stream) =>
+        PrepStream(IORING_OP_ACCEPT, fd, 0, 0, SOCK_CLOEXEC, StreamData(stream, StreamOp.Accept));
+
     /// <summary>One completion, once the socket is connected or cannot be: <paramref name="address"/>, a sockaddr, comes from <see cref="Scratch"/>.</summary>
     public bool Connect(int fd, int stream, nint address, int length) =>
         PrepStream(IORING_OP_CONNECT, fd, (ulong)address, 0, 0, StreamData(stream, StreamOp.Connect), offset: (ulong)length);
