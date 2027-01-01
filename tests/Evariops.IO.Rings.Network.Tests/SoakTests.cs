@@ -21,6 +21,7 @@ public sealed class SoakTests : IDisposable
     private static readonly byte[] s_bytes = Random(4 * Most, 7);
     private static readonly string s_path = Path.Combine(AppContext.BaseDirectory, "soak-" + Environment.ProcessId);
     private static readonly object s_gate = new();
+    private static readonly ManualResetEvent s_never = new(false);
     private static readonly RingLocal<List<int>> s_ofRing = new(static () => []);
 
     private static double Seconds => double.TryParse(Environment.GetEnvironmentVariable("EVARIOPS_IO_SOAK_SECONDS"), CultureInfo.InvariantCulture, out double given) ? given : 3;
@@ -33,6 +34,7 @@ public sealed class SoakTests : IDisposable
 
     public void Dispose()
     {
+        _isOver = _stops = true; // when it failed, its clients are still there: they would go on through the tests after it
         RaceWindow.Hook = null;
         RaceWindow.SubmitHook = null;
         RingOutput.Share = _share;
@@ -180,7 +182,7 @@ public sealed class SoakTests : IDisposable
                 {
                     List<int>? mine = s_ofRing.Current;
                     mine?.Clear();
-                    Task.Delay(1).Wait();
+                    s_never.WaitOne(2); // ends by itself. A task that the thread pool ends would wait for one of its threads, when all of them wait for this lock: most of the run went so, and the end of the pool with it
                     if (mine is { Count: > 0 })
                         _wrong.Enqueue("Other code ran inside one that blocks");
                 }
@@ -285,6 +287,8 @@ public sealed class SoakTests : IDisposable
             {
                 if (!isCut && !_stops)
                     _wrong.Enqueue($"{e.GetType().Name} {(e as SocketException)?.SocketErrorCode}: {doing}");
+                if (_stops && e is SocketException { SocketErrorCode: SocketError.ConnectionRefused })
+                    return; // nobody listens any more: it would ask without end
             }
         }
     }

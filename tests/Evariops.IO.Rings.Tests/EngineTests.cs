@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace Evariops.IO.Rings.Tests;
 
 /// <summary>A test of the Linux backend: skipped elsewhere.</summary>
@@ -665,19 +667,34 @@ public sealed class EngineTests : IAsyncLifetime
             await Task.Delay(10);
         await Task.Delay(2_300); // two that last, with nothing to do after them
         Assert.Equal(0, ring.WaitTimeouts);
-        foreach (bool isLost in new[] { false, true })
+        long lost = 0;
+        foreach (bool isLost in new[] { false, true, true, true })
         {
-            var item = new Nothing();
-            for (int i = 0; i < 300 && !ring.IsAsleep; i++)
-                await Task.Delay(10);
-            Assert.True(ring.TryPostWithoutWaking(item)); // what is in no hurry waits for the end of the sleep
-            if (isLost)
-                ring.ForgetWhatWasLeftQuietly(); // as if it had been in a hurry, and its wake-up lost
-            await item.HasRun.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            item = new Nothing();
-            ring.Post(item); // it has counted by then
-            await item.HasRun.Task;
-            Assert.Equal(isLost ? 1 : 0, ring.WaitTimeouts);
+            long before;
+            TimeSpan waited;
+            int attempts = 0;
+            do
+            {
+                Assert.True(++attempts < 20, "Something else always ends the sleep");
+                await Task.Delay(50); // a wake-up that comes as the ring wakes by itself ends its next sleep at once
+                for (int i = 0; i < 300 && !ring.IsAsleep; i++)
+                    await Task.Delay(10);
+                before = ring.WaitTimeouts;
+                var item = new Nothing();
+                long start = Stopwatch.GetTimestamp();
+                Assert.True(ring.TryPostWithoutWaking(item)); // what is in no hurry waits for the end of the sleep
+                if (isLost)
+                    ring.ForgetWhatWasLeftQuietly(); // as if it had been in a hurry, and its wake-up lost
+                await item.HasRun.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                waited = Stopwatch.GetElapsedTime(start);
+                item = new Nothing();
+                ring.Post(item); // it has counted by then
+                await item.HasRun.Task;
+            }
+            while (waited.TotalSeconds < 0.7);
+
+            lost = ring.WaitTimeouts;
+            Assert.True(lost == before + (isLost ? 1 : 0), $"{lost} are counted, and {before} before: the sleep was {(isLost ? "" : "not ")}to count, and lasted {waited.TotalMilliseconds:F1} ms after it");
         }
 
         for (int i = 0; i < 20; i++) // one that wakes it counts for nothing
@@ -687,7 +704,37 @@ public sealed class EngineTests : IAsyncLifetime
             await next.HasRun.Task;
         }
 
-        Assert.Equal(1, ring.WaitTimeouts);
+        Assert.Equal(lost, ring.WaitTimeouts);
+    }
+
+    // The end of each ring is told through the thread pool. Its threads were all taken: after five seconds the disposal failed for rings that had stopped long before, and named none
+    [Fact]
+    public async Task A_pool_whose_rings_have_stopped_stops_however_late_the_thread_pool_is()
+    {
+        using var release = new ManualResetEventSlim();
+        var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        RingThread[] rings = [pool.CodeRing(0), pool.CodeRing(1)];
+        int count = ThreadPool.ThreadCount + Environment.ProcessorCount + 64; // more than it has, and than it makes meanwhile
+        using var gone = new CountdownEvent(count);
+        for (int i = 0; i < count; i++)
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                release.Wait();
+                gone.Signal();
+            }, null);
+        }
+
+        long start = Stopwatch.GetTimestamp();
+        Task stopping = pool.DisposeAsync().AsTask();
+        bool haveStopped = SpinWait.SpinUntil(() => rings.All(static r => r.Exited.IsCompleted), 4_000);
+        while (!stopping.IsCompleted && Stopwatch.GetElapsedTime(start).TotalSeconds < 20)
+            Thread.Sleep(20); // a thread that the pool adds meanwhile sees first that the time is over, and the end of the rings last
+        TimeSpan lasted = Stopwatch.GetElapsedTime(start);
+        release.Set();
+        gone.Wait();
+        await stopping.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(haveStopped && lasted.TotalSeconds > 4.5, $"The rings {(haveStopped ? "have" : "have not")} stopped, and the disposal lasted {lasted.TotalSeconds:F1} s: this test shows nothing");
     }
 
     [Fact]
