@@ -69,7 +69,7 @@ internal readonly struct RingPoolStatistics
 
     /// <summary>
     /// Sleeps of a ring that lasted their whole second, and after which there was something to do: a wake-up was lost (Linux 7.2 and 7.3 before their fixes).
-    /// Should stay at zero, but for one in twenty thousand: what comes just as the second ends counts too.
+    /// Should stay at zero, but for one in twenty thousand: what the system completes just as the second ends counts too.
     /// </summary>
     public long WaitTimeouts { get; }
 

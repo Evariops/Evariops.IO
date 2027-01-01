@@ -235,6 +235,23 @@ public sealed class BlockedRingTests : IAsyncLifetime
         Assert.InRange(Assert.Single(rang) - again, 190, 5000);
     }
 
+    // The ring waits for a second before it gives up what its code holds, and found that to do as it woke: this was counted as a wake-up that was lost
+    [UringFact]
+    public async Task What_a_ring_does_for_the_time_that_has_passed_is_no_wake_up_that_was_lost()
+    {
+        using var blocks = new ManualResetEventSlim();
+        Task serving = OnRing(() =>
+        {
+            blocks.Set();
+            Task.Delay(2500).Wait();
+        });
+        Assert.True(blocks.Wait(s_guard));
+        RingThread ring = Assert.Single(_pool.CodeRings);
+        await _pool.DisposeAsync().AsTask().WaitAsync(s_guard);
+        await serving.ContinueWith(static t => t.Exception, TaskScheduler.Default).WaitAsync(s_guard); // its connection was cut
+        Assert.Equal(0, ring.WaitTimeouts);
+    }
+
     // The gate by which the tests would see the next such fault
     [UringFact]
     public async Task No_other_code_may_enter_a_ring_where_code_blocks()

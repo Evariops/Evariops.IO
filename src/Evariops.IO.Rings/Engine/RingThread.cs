@@ -107,6 +107,7 @@ internal sealed partial class RingThread
         // The inbox: a lock-free stack (Treiber) that any thread pushes onto with one CAS; the ring thread takes
         // it whole and reverses it (first in, first out). On a line of its own: every poster writes it.
         [FieldOffset(128)] public RingWorkItem? InboxHead;
+        [FieldOffset(136)] public long WokenAt;       // when a thread last woke it: that one has just posted something, and has this line
 
         // Linux: the ring thread's time waiting for a processor (schedstat run delay, ns) at its last sample, -1 before the
         // first: a hold is qualified against it (RingThread.Held). With it, the time the thread had run and when that was:
@@ -394,7 +395,7 @@ internal sealed partial class RingThread
     /// <summary>What was left to it without waking it is as if its wake-up had been lost (tests).</summary>
     internal void ForgetWhatWasLeftQuietly() => Volatile.Write(ref _shared.LeftQuietly, 0);
 
-    private bool _sleepsToTheLimit, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, and whether the last one lasted that long
+    private bool _sleepsToTheLimit, _foundSomething, _sleptOut; // ring thread: whether nothing else is to end the sleep at hand, whether something was there as it ended, and whether the last one lasted that long though something had come
 
     /// <summary>A ring whose thread never started: its engine and slab are released.</summary>
     internal void DisposeUnstarted()

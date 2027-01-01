@@ -198,6 +198,7 @@ internal sealed partial class RingThread
     {
         if (Interlocked.Exchange(ref _shared.Sleeping, 0) == 1)
         {
+            Volatile.Write(ref _shared.WokenAt, Stopwatch.GetTimestamp());
             RaceWindow.At(RaceWindow.WakeTaken);
             _engine.Wake();
         }
