@@ -326,6 +326,10 @@ for the thread pool, no timer thread to wake. A `Task.Delay` cancelled from a ri
 thrown on the thread pool. An alarm cancelled from another thread stays in the ring's heap until its time (a ring asleep
 then wakes for nothing); one of a ring that stops never runs.
 
+What code on rings keeps to use again (buffers, parsers, counts) need not be shared between them: a `RingLocal<T>`, made once in a
+static field, gives each ring an object of its own, `Current`, that only its thread ever has, without an atomic operation. It is null on a
+thread that is no ring, which needs a stock that is synchronized. Ask for it again after an `await`: the code may have gone on elsewhere.
+
 The async methods that ring code calls return a `RingTask` (or `RingTask<T>`) when their caller awaits them, and a
 `RingFlow` when it starts them and leaves them: `async RingTask<int> ReadRecordAsync(...)`. Their builder takes each
 method's box from its thread's own stock and gives it back when the result is read, so a ring that carries dozens of
