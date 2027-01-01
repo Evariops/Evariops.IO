@@ -190,6 +190,18 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
         return failed == 0 && length == asked ? *(long*)(info + at) : null;
     }
 
+    /// <summary>The sender: whether the kernel still has the connection, as far as it knows.</summary>
+    public unsafe bool IsThere
+    {
+        get
+        {
+            const byte TCP_CLOSE = 7;
+            byte state = TCP_CLOSE; // the first of a tcp_info
+            int length = 1;
+            return getsockopt(Descriptor, IPPROTO_TCP, TCP_INFO, (nint)(&state), (nint)(&length)) == 0 && state != TCP_CLOSE;
+        }
+    }
+
     public CancellationToken Closed => Volatile.Read(ref _isClosed) == 0 ? ClosedForOthers() : new CancellationToken(canceled: true);
 
     private CancellationToken ClosedForOthers()
@@ -952,11 +964,11 @@ internal sealed class RingConnection : RingWorkItem, IRingConnection, IRingStrea
             _output.OnRoom(_cut ? -ECANCELED : -ENOMEM);
     }
 
-    /// <summary>The sender: the socket refused the bytes.</summary>
-    public void SendFailed(int errno)
+    /// <summary>The sender: the socket refused the bytes, or the file that they are in did not give them.</summary>
+    public void SendFailed(int errno, bool isOfFile)
     {
         Exception failure = new IOException(ErrorMessage(errno), StatusFromErrno(errno));
-        string? how = HowItLeft(errno);
+        string? how = isOfFile ? null : HowItLeft(errno);
         if (how is not null)
             _reset = failure = _host.Left(how, failure);
         Interlocked.CompareExchange(ref _reason, failure, null);

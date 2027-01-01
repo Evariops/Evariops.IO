@@ -298,6 +298,24 @@ public sealed class AcceptorTests
         await pool.DisposeAsync().AsTask().WaitAsync(Served.Guard);
     }
 
+    private sealed class Holds(int milliseconds, TaskCompletionSource over) : RingWorkItem
+    {
+        public override void Execute() => RingThread.Current!.RunSoon((Action<object?>)(static s => ((Holds)s!).Hold()), this, null, request: false); // as code of a connection
+
+        private void Hold()
+        {
+            Thread.Sleep(milliseconds);
+            over.SetResult();
+        }
+    }
+
+    private sealed class Wakes : RingWorkItem
+    {
+        public override void Execute()
+        {
+        }
+    }
+
     private sealed class Unhooked : IDisposable
     {
         public void Dispose()
@@ -326,6 +344,14 @@ public sealed class AcceptorTests
         await Task.Delay(250);
         Assert.InRange(accepted.Count, most, Free + 1);
         Assert.Contains("could not be accepted", log.ToString(), StringComparison.Ordinal);
+        if (rings > 1) // nor while code holds the ring that accepts, in whose place another does
+        {
+            var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            listener.Rings.FirstRing.Post(new Holds(700, held));
+            for (RingThread another = pool.CodeRings.First(r => r != listener.Rings.FirstRing); !held.Task.IsCompleted; await Task.Delay(2))
+                another.Post(new Wakes()); // whichever is awake sees to the others
+            Assert.InRange(accepted.Count, most, Free + 1);
+        }
 
         for (int gone = 0; gone < Clients; gone++) // those that waited come as others leave
         {

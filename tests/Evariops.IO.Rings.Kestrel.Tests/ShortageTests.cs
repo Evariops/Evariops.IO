@@ -329,6 +329,22 @@ public class ShortageTests
         }
     }
 
+    /// <summary>One ring is refused for a moment, and another carries connections: the server goes on with the rings, where it went back to .NET's sockets for good.</summary>
+    [RingsFact]
+    public async Task A_ring_that_is_refused_does_not_hide_the_one_that_has_io_uring()
+    {
+        (RingPool pool, IDisposable refusing) = ShortOfLockedMemory(rings: 3, carrying: 0, isForNow: true);
+        await using RingPool its = pool;
+        using (refusing)
+            Assert.False(pool.TryCarryStreams());
+        Assert.True(pool.IsRefused(0));
+        Assert.True(pool.TryCarryStreams()); // the next one has it, and the first is not asked for again so soon
+        Assert.False(pool.CodeRings.Single().OnThreads);
+        Assert.Null(pool.CodeRingAt(0));
+        Assert.True(pool.TryCarryStreams());
+        Assert.Single(pool.CodeRings);
+    }
+
     private static int Times(string text, string part) => text.Split(part).Length - 1;
 
     [RingsTheory]

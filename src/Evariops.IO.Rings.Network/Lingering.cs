@@ -26,7 +26,9 @@ internal sealed class Lingering : IRingStream
     private readonly OfRing _all;
     private readonly RingThread _ring;
     private readonly int _descriptor, _stream;
-    private readonly long _until;
+    private readonly long _most;  // how long it may take nothing, in ticks
+    private long _until;
+    private int _left = int.MaxValue; // what it had not acknowledged, as of the last look
     private int _place;
     private StreamOp _waitsBy;  // for what comes, or the end
     private bool _waits;
@@ -79,7 +81,8 @@ internal sealed class Lingering : IRingStream
     private Lingering(OfRing all, RingThread ring, int descriptor, int stream, int milliseconds)
     {
         (_all, _ring, _descriptor, _stream) = (all, ring, descriptor, stream);
-        _until = Stopwatch.GetTimestamp() + milliseconds * (Stopwatch.Frequency / 1000);
+        _most = milliseconds * (Stopwatch.Frequency / 1000);
+        _until = Stopwatch.GetTimestamp() + _most;
     }
 
     /// <summary>Ring thread: those that it has (tests).</summary>
@@ -92,7 +95,7 @@ internal sealed class Lingering : IRingStream
     /// <param name="descriptor">The socket. It has sent its end.</param>
     /// <param name="stream">The place.</param>
     /// <param name="waitsBy">What the kernel holds there already to receive, if it does.</param>
-    /// <param name="milliseconds">How long it stays at most, for a peer that never takes the rest.</param>
+    /// <param name="milliseconds">How long it stays for a peer that takes nothing of the rest: one that is slow has all the time that it needs.</param>
     public static Lingering? TryTake(RingThread ring, int descriptor, int stream, StreamOp? waitsBy, int milliseconds)
     {
         OfRing all = s_ofRing.Current!;
@@ -166,18 +169,21 @@ internal sealed class Lingering : IRingStream
         if (_isToClose)
             return;
         bool before = _isAcknowledged;
-        _isAcknowledged = HasAcknowledged();
+        int left = Left();
+        _isAcknowledged = left <= 1; // the end left out
+        if (left < _left)
+            (_left, _until) = (left, now + _most);
         if (now >= _until || (before && _isAcknowledged))
             End();
         else if (!_waits)
             Wait();
     }
 
-    /// <summary>Whether the peer's machine has all that was sent, the end left out.</summary>
-    private unsafe bool HasAcknowledged()
+    /// <summary>The bytes that the peer's machine has not said it has, the end counted for one.</summary>
+    private unsafe int Left()
     {
         int left = 0;
-        return ioctl(_descriptor, SIOCOUTQ, (nint)(&left)) != 0 || left <= 1;
+        return ioctl(_descriptor, SIOCOUTQ, (nint)(&left)) == 0 ? left : 0;
     }
 
     private void End()

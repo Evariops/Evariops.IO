@@ -195,6 +195,78 @@ public sealed class EndingTests : IAsyncLifetime
         Assert.True(Stopwatch.GetElapsedTime(start) < TimeSpan.FromMilliseconds(900));
     }
 
+    // All of it was with the kernel, and a client that took it slowly lost the end once CloseTimeout had passed
+    [UringFact]
+    public async Task A_client_that_is_slow_has_all_the_time_that_it_needs()
+    {
+        const int Answer = 3 << 20, Each = 150_000;
+        await using IRingListener listener = Listen(options => options.CloseTimeout = TimeSpan.FromSeconds(1));
+        (Socket client, RingConnection server) = await PairAsync(listener, receives: 64 * 1024);
+        using Socket _ = client;
+        var answer = new byte[Answer];
+        new Random(4).NextBytes(answer);
+        Task serving = Task.Run(async () =>
+        {
+            await server.WriteLentAsync(answer);
+            await server.DisposeAsync();
+        });
+        var got = new byte[Answer];
+        for (int at = 0; at < Answer;)
+        {
+            client.Send(new byte[10]); // and it still sends: closed meanwhile, the kernel would reset it
+            for (int end = Math.Min(Answer, at + Each); at < end;)
+            {
+                int n = await client.ReceiveAsync(got.AsMemory(at, end - at)).AsTask().WaitAsync(s_guard);
+                Assert.NotEqual(0, n);
+                at += n;
+            }
+
+            await Task.Delay(200);
+        }
+
+        Assert.Equal(answer, got);
+        await serving.WaitAsync(s_guard);
+        client.Dispose();
+        await Until(() => Sockets <= 1, () => $"{Sockets} sockets are left on the rings");
+    }
+
+    /// <summary>A file of another machine that answers no more: the numbers of the errors are those of a peer that is lost. The client is there, and has not all of its answer: it must see that.</summary>
+    [UringTheory]
+    [InlineData(ETIMEDOUT)]
+    [InlineData(EHOSTUNREACH)]
+    [InlineData(5)] // EIO
+    public async Task A_file_that_fails_is_not_taken_for_a_client_that_is_lost(int error)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "remote-" + Guid.NewGuid().ToString("N"));
+        await File.WriteAllBytesAsync(path, new byte[300_000]);
+        try
+        {
+            await using IRingListener listener = Listen();
+            (Socket client, RingConnection server) = await PairAsync(listener);
+            using Socket _ = client;
+            using RingFile file = RingFile.Open(path, buffered: true, pool: _pool);
+            RingThread ring = server.Ring;
+            long[] before = [.. ring.ConnectionsEnded];
+            RaceWindow.CallHook = () => error;
+            using (var source = new RingFileSource(file))
+            {
+                Assert.True(await source.WriteAsync(server, 0, 300_000) > 0);
+                await server.Output.FlushAsync().AsTask().WaitAsync(s_guard);
+            }
+
+            SocketException seen = await Assert.ThrowsAsync<SocketException>(async () => Assert.NotEqual(0, await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard)));
+            Assert.Equal(SocketError.ConnectionReset, seen.SocketErrorCode);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            await Until(() => ring.ConnectionsEnded.Sum() > before.Sum(), () => "Its end is not counted");
+            Assert.Equal(before[2] + 1, ring.ConnectionsEnded[2]); // cut
+        }
+        finally
+        {
+            RaceWindow.CallHook = null;
+            File.Delete(path);
+        }
+    }
+
     /// <summary>What tells of the end is made for the first who asks: one who asks just as the connection ends, whom nobody has seen then, is told all the same.</summary>
     [UringTheory]
     [InlineData(false)]

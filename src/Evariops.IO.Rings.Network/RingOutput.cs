@@ -694,7 +694,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     ValueTaskSourceStatus IValueTaskSource<FlushResult>.GetStatus(short token)
     {
         if (token != _version)
-            ThrowMisuse();
+            return ValueTaskSourceStatus.Faulted; // GetResult says why: not everybody who asks this can catch it (ValueTask.AsTask)
         return IsFlushed ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
     }
 
@@ -936,7 +936,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             long most = until - _sent, asked = Math.Min(block.End - block.Start, most);
             if (block.Lent is { IsBack: true })
                 return ECANCELED; // taken back: what follows it would come in its place
-            if (RaceWindow.CallError() is > 0 and var refused)
+            if (!block.IsFile && RaceWindow.CallError() is > 0 and var refused)
                 return refused;
             if (block.IsFile)
             {
@@ -983,18 +983,27 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (blocks)
             SetFlags(connection.Descriptor, flags | O_NONBLOCK);
         long position = block.Position, since = Stopwatch.GetTimestamp();
-        nint sent = sendfile(connection.Descriptor, block.Descriptor, (nint)(&position), (nuint)asked);
+        int errno = RaceWindow.CallError();
+        nint sent = errno == 0 ? sendfile(connection.Descriptor, block.Descriptor, (nint)(&position), (nuint)asked) : -1;
+        if (sent < 0)
+        {
+            errno = errno == 0 ? Marshal.GetLastPInvokeError() : errno;
+            _isOfFile = errno is not (EAGAIN or EINTR or EPIPE or ECONNRESET) && connection.IsThere; // the call says what went wrong on either side by the same numbers: a file of another machine may time out too
+        }
+
         if (connection.Ring is { IsCurrent: true } ring)
             ring.ExcludeSending(since); // a hundred microseconds and more for 1 MiB
         if (sent > 0)
             FromFiles += sent;
         if (blocks)
             SetFlags(connection.Descriptor, flags);
-        if (sent != 0)
+        if (sent > 0)
             return sent;
-        Marshal.SetLastPInvokeError(ENODATA); // the file is shorter than it was
+        Marshal.SetLastPInvokeError(sent < 0 ? errno : ENODATA); // the file is shorter than it was
         return -1;
     }
+
+    private bool _isOfFile; // the sender: what failed last is the file that it sends, and not the socket
 
     /// <summary>
     /// What one call sends of the chain, as the kernel is told it: in <paramref name="vectors"/>, or where pieces of the application's memory are described already. <paramref name="isWhole"/> is false when
@@ -1109,7 +1118,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     /// <summary>The sender: the socket failed. Nothing is sent any more.</summary>
     private void Fail(int errno)
     {
-        connection.SendFailed(errno);
+        connection.SendFailed(errno, _isOfFile);
         _over = true;
         ResumeWriter(); // it learns it from the flush that waits, or from its next one
     }

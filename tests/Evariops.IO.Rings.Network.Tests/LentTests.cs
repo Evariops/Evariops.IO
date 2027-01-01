@@ -532,6 +532,46 @@ public sealed class LentTests : IAsyncLifetime
         static async Task Wait<T>(ValueTask<T> what) => await what;
     }
 
+    /// <summary>The same through tasks, the first flush being over by the time that the second is told: what asks then how far that one is cannot catch anything.</summary>
+    [UringFact]
+    public async Task A_second_flush_is_told_even_once_the_first_is_over()
+    {
+        (Socket client, RingConnection server) = await PairAsync();
+        using Socket _ = client;
+        byte[] memory = Bytes(32 << 20);
+        server.Output.Write(memory);
+        using var isOver = new ManualResetEventSlim();
+        RaceWindow.Hook = site =>
+        {
+            if (site == RaceWindow.WaitRefused)
+                isOver.Wait(s_guard);
+        };
+        try
+        {
+            ValueTask<FlushResult> one = server.Output.FlushAsync(), other = server.Output.FlushAsync();
+            Task<FlushResult> first = one.AsTask(), second = other.AsTask();
+            Same(memory, await Exactly(client, memory.Length));
+            await first.WaitAsync(s_guard);
+            isOver.Set();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => second.WaitAsync(s_guard));
+
+            isOver.Reset(); // and the same of two reads
+            ValueTask<ReadResult> oneRead = server.Input.ReadAsync(), otherRead = server.Input.ReadAsync();
+            Task<ReadResult> read = oneRead.AsTask(), again = otherRead.AsTask();
+            client.Send("asked"u8);
+            server.Input.AdvanceTo((await read.WaitAsync(s_guard)).Buffer.End);
+            isOver.Set();
+            await Assert.ThrowsAsync<InvalidOperationException>(() => again.WaitAsync(s_guard));
+        }
+        finally
+        {
+            isOver.Set();
+            RaceWindow.Hook = null;
+        }
+
+        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+    }
+
     [UringFact]
     public async Task Nothing_is_written_once_the_connection_is_over()
     {

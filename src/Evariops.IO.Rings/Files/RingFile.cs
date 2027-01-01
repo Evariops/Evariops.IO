@@ -940,7 +940,7 @@ public sealed class RingFile : IDisposable
         // cache (an O_DIRECT request over cached pages is handed to a worker thread).
         int zfd = Linux.open($"/proc/self/fd/{fd}", Linux.O_WRONLY | Linux.O_CLOEXEC, 0);
         if (zfd < 0)
-            return false;
+            return Failed(start, length);
         try
         {
             if (!WriteZeros(zfd, start, length) || Linux.fdatasync(zfd) != 0)

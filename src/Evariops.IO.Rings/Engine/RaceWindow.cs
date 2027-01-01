@@ -40,6 +40,7 @@ internal static class RaceWindow
     public const int FileCutting = 36;                          // a writer that ends has said that its file is about to be cut, and has not asked its ring for it yet (RingFile)
     public const int SleeperSeen = 37;                          // a ring with something to give has seen one that sleeps, and is about to call it (IdleRings)
     public const int EndAsked = 38;                             // somebody asks for what tells the end of a connection, which has not ended, and is about to leave his name (RingConnection)
+    public const int WaitRefused = 40;                          // a second wait was refused, and whoever began it is about to be told (RingAwaiter)
     public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and is about to say no more that one is on its way (IdleRings)
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 

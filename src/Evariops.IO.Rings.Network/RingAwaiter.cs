@@ -52,6 +52,7 @@ internal struct RingAwaiter
         Volatile.Write(ref s_refused, true);
         System.Threading.ThreadPool.UnsafeQueueUserWorkItem(static r =>
         {
+            RaceWindow.At(RaceWindow.WaitRefused);
             t_refused = r.source;
             try
             {

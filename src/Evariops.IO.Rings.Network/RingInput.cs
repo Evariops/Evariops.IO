@@ -284,7 +284,7 @@ internal sealed class RingInput(RingConnection connection, long limit) : PipeRea
     ValueTaskSourceStatus IValueTaskSource<ReadResult>.GetStatus(short token)
     {
         if (token != _version)
-            ThrowMisuse();
+            return ValueTaskSourceStatus.Faulted; // GetResult says why: not everybody who asks this can catch it (ValueTask.AsTask)
         return HasNews || Volatile.Read(ref _stack) is not (null or Wait) ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
     }
 

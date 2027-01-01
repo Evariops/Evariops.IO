@@ -316,4 +316,32 @@ public sealed class RingAlarmTests
         Assert.InRange(before, 0, 1000);
         Assert.True(await Eventually.Until(() => Volatile.Read(ref ran) == Count), "They did not all run");
     }
+
+    /// <summary>Another thread gives it up as it runs: it does not set itself again, on a state that is disposed of by then.</summary>
+    [Fact]
+    public async Task An_alarm_that_is_given_up_as_it_runs_is_not_set_again()
+    {
+        await using var pool = Pool();
+        int ran = 0;
+        bool? again = null;
+        bool gaveUp = true;
+        await pool.Run(() =>
+        {
+            RingAlarm alarm = null!;
+            alarm = RingAlarm.TrySet(TimeSpan.Zero, _ =>
+            {
+                ran++;
+                var other = new Thread(() => gaveUp = alarm.Cancel());
+                other.Start();
+                other.Join();
+                again = alarm.TrySetAgain(TimeSpan.Zero);
+            })!;
+            return ValueTask.CompletedTask;
+        });
+        Assert.True(await Eventually.Until(() => pool.CodeRings.Any() && Volatile.Read(ref ran) > 0), "It never ran");
+        await Task.Delay(50);
+        Assert.False(gaveUp); // it ran
+        Assert.False(again);
+        Assert.Equal(1, ran);
+    }
 }

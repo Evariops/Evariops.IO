@@ -508,10 +508,14 @@ public sealed partial class RingPool : IAsyncDisposable
         Volatile.Write(ref _carriesStreams, true);
         for (int i = 0; i < CodeRingCount; i++)
         {
-            if (CodeRingAt(i) is not { } made)
-                return TryCodeRing(i) is { OnThreads: false }; // refused now, the next ones would be too
-            if (!made.OnThreads)
+            if (CodeRingAt(i) is { OnThreads: false })
                 return true;
+        }
+
+        for (int i = 0; i < CodeRingCount; i++)
+        {
+            if (CodeRingAt(i) is null && !IsRefused(i))
+                return TryCodeRing(i) is { OnThreads: false }; // refused now, the next ones would be too
         }
 
         return false;

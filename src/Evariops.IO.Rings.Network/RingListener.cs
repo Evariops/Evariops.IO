@@ -433,11 +433,13 @@ internal sealed class RingListener : IRingListener, IValueTaskSource<IRingConnec
             {
                 int flags = GetFlags(_descriptor);
                 SetFlags(_descriptor, flags | O_NONBLOCK);
-                while (!_listener.IsFull && accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
+                int next = Interop.Linux.Duplicate(_descriptor); // the number that the next one would have
+                if (next >= 0)
+                    _ = close(next);
+                while (next >= 0 && next < Volatile.Read(ref _listener._fewAreLeftFrom) && !_listener.IsFull && accept4(_descriptor, 0, 0, SOCK_CLOEXEC) is var accepted and >= 0)
                 {
                     _listener.Accepted(accepted, _ring);
-                    if (accepted >= _listener._fewAreLeftFrom)
-                        break; // one each time at most, until the ring is back and looks at what is left
+                    next = accepted + 1;
                 }
 
                 SetFlags(_descriptor, flags);

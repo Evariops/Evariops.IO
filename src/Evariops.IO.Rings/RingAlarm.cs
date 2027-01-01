@@ -76,33 +76,33 @@ public sealed class RingAlarm : IDisposable
     public bool TrySetAgain(TimeSpan after)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(after, TimeSpan.Zero);
-        if (!_ring.IsCurrent || Volatile.Read(ref _status) == GivenUp)
+        if (!_ring.IsCurrent)
             return false;
+        int status = Volatile.Read(ref _status);
+        if (status == GivenUp || (status != Armed && Interlocked.CompareExchange(ref _status, Armed, status) != status))
+            return false; // the last: by another thread, just now
         Deadline = DeadlineOf(after);
-        if (Volatile.Read(ref _status) is Fired or Cancelled)
-            Volatile.Write(ref _status, Armed); // no other thread changes these
         _ring.ArmAgain(this);
         return true;
     }
 
     /// <summary>
-    /// Any thread: cancels the alarm. True when it will not run; false when it ran or runs already, or was cancelled before. It keeps its state, for it may be set again, unless it is cancelled from another thread than its ring's.
+    /// Any thread: cancels the alarm. True when it will not run; false when it ran or runs already, or was cancelled before. It keeps its state, for it may be set again, unless it is cancelled from another thread than its ring's: that is for good, even while it runs.
     /// </summary>
     public bool Cancel()
     {
-        bool onRing = _ring.IsCurrent;
-        if (Interlocked.CompareExchange(ref _status, onRing ? Cancelled : GivenUp, Armed) != Armed)
-            return false;
-        if (onRing)
+        if (_ring.IsCurrent)
         {
+            if (Interlocked.CompareExchange(ref _status, Cancelled, Armed) != Armed)
+                return false;
             _ring.Disarm(this);
-        }
-        else
-        {
-            _action = null; // the ring reads them only once it has taken the alarm, which it no longer can
-            _state = null;
+            return true;
         }
 
+        if (Interlocked.Exchange(ref _status, GivenUp) != Armed) // even one that runs at this moment: it is not set again
+            return false;
+        _action = null; // the ring reads them only once it has taken the alarm, which it no longer can
+        _state = null;
         return true;
     }
 

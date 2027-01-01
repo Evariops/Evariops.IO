@@ -286,6 +286,31 @@ public sealed class FaultyDiskTests : IAsyncLifetime
         }
     }
 
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    private static extern int setrlimit(int resource, in Interop.RLimit limit);
+
+    /// <summary>Without a descriptor left, the zeros cannot be written: the file is as long as it was. The room made for them had made it longer.</summary>
+    [LinuxFact]
+    public void A_file_that_cannot_be_made_longer_is_as_long_as_it_was()
+    {
+        const int RLIMIT_NOFILE = 7;
+        (RingFile file, byte[] content) = Open(100_000, buffered: true, FileAccess.ReadWrite);
+        using RingFile _ = file;
+        Assert.Equal(0, Interop.Linux.getrlimit(RLIMIT_NOFILE, out Interop.RLimit limit));
+        bool isLonger;
+        Assert.Equal(0, setrlimit(RLIMIT_NOFILE, limit with { rlim_cur = 3 }));
+        try
+        {
+            isLonger = file.TrySetValidLength(1 << 20);
+        }
+        finally
+        {
+            Assert.Equal(0, setrlimit(RLIMIT_NOFILE, limit));
+        }
+
+        Assert.Equal(isLonger ? 1 << 20 : content.Length, file.Length); // a kernel that writes the zeros itself needs none
+    }
+
     // ---- Where a file ends ------------------------------------------------------------------------------------
 
     // Each said where it would end, and was taken for data though it wrote nothing: the file kept 38 MiB of zeros, that the writer had asked room for

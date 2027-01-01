@@ -90,7 +90,7 @@ internal sealed class DirectRead(RingConnection connection, RingInput input) : I
     ValueTaskSourceStatus IValueTaskSource<int>.GetStatus(short token)
     {
         if (token != _version)
-            ThrowMisuse();
+            return ValueTaskSourceStatus.Faulted; // GetResult says why: not everybody who asks this can catch it (ValueTask.AsTask)
         return Volatile.Read(ref _state) == Over ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
     }
 
