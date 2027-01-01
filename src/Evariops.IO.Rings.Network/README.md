@@ -68,6 +68,7 @@ The library copies nothing of what it is given, whatever its length:
 | `Input.ReadAsync` | Where the kernel wrote them: read them there |
 | `ReadIntoAsync` | In your memory, where the kernel writes them |
 | `RingDatagramPort.Send` | In your memory, from where they leave |
+| `IRingDatagramReceiver.Receive`, `RingDatagramPort.TryKeep` | Where the kernel wrote them: read them there, then or later |
 
 Two things do copy, for that is what they are asked for: `Output.WriteAsync(memory)`, which is over before the bytes have left, and a `ReadIntoAsync` for bytes that have come before it is called. The kernel copies
 on its side, between your memory and its packets.
@@ -179,6 +180,8 @@ port.Send(memory, length, 1200, from, RingDatagramMark.None);
 - **Each ring has a port of its own at the address**, and the kernel shares the clients among them: what one sends always comes to the same ring.
 - **Several datagrams travel as one**, both ways, where the kernel can (`UDP_SEGMENT`, `UDP_GRO`): they lie one behind the other, each of `size` bytes but for the
   last. Where it cannot, they leave one by one.
+- **What comes is yours until `Receive` returns, or for as long as you keep it.** When another thread is to read it, `TryKeep` has it stay where the kernel wrote it, and the ring goes on with other memory. Dispose of
+  what it gives once it is read, from any thread. Each takes 64 KB until then, however few bytes came, and 256 are kept at the most: `TryKeep` gives null past that.
 - **An answer leaves from the address that the client sent to**, on a machine that has several: `RingDatagramPath` has both.
 - **`Send` is for any thread, and copies nothing.** From a span, the datagrams leave before it returns, and the bytes are yours again. It gives how many left: fewer than all if the socket is full, and the rest is
   yours to send again or to forget.
