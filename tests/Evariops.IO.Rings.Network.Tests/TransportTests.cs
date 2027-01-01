@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Net;
 using System.Net.Sockets;
@@ -51,9 +52,10 @@ public sealed class TransportTests
 
     private static async Task<byte[]> ReadToEndAsync(Socket client)
     {
-        await using var stream = new NetworkStream(client);
         var all = new MemoryStream();
-        await stream.CopyToAsync(all).WaitAsync(s_guard);
+        var piece = new byte[64 * 1024];
+        for (int n; (n = await client.ReceiveAsync(piece).WaitAsync(s_guard)) > 0;) // a NetworkStream is refused to a client that has ended its side already
+            all.Write(piece, 0, n);
         return all.ToArray();
     }
 
@@ -177,7 +179,7 @@ public sealed class TransportTests
         server.Abort("too slow");
         OperationCanceledException told = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => reading.AsTask().WaitAsync(s_guard));
         Assert.Equal("too slow", told.Message);
-        await Assert.ThrowsAsync<IOException>(() => ReadToEndAsync(client));
+        await Assert.ThrowsAsync<SocketException>(() => ReadToEndAsync(client));
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
     }
 
@@ -441,9 +443,9 @@ public sealed class TransportTests
         (Socket client, IRingConnection server) = await PairAsync(listener);
         using Socket _ = client;
         await WriteAsync(server, new byte[20_000_000]); // more than the kernel takes
-        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        long start = Stopwatch.GetTimestamp();
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
-        Assert.InRange(System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds, 100, 10_000); // it was silent before the end already
+        Assert.InRange(Stopwatch.GetElapsedTime(start).TotalMilliseconds, 100, 10_000); // it was silent before the end already
         Assert.True(server.Closed.IsCancellationRequested);
     }
 
@@ -472,7 +474,15 @@ public sealed class TransportTests
     [UringFact]
     public async Task A_slow_client_gets_all_of_it_after_the_end()
     {
-        await using IRingListener listener = Listen(new RingTransportOptions { MaxWriteBufferSize = null, CloseTimeout = TimeSpan.FromMilliseconds(400) });
+        for (int attempt = 0; !await GetsAll(); attempt++)
+            Assert.True(attempt < 10, "The client itself stops for as long as the server allows: this test says nothing");
+    }
+
+    /// <summary>False when the client stopped by itself, on a machine at work, for long enough to be cut.</summary>
+    private static async Task<bool> GetsAll()
+    {
+        TimeSpan allowed = TimeSpan.FromMilliseconds(400), longest = TimeSpan.Zero;
+        await using IRingListener listener = Listen(new RingTransportOptions { MaxWriteBufferSize = null, CloseTimeout = allowed });
         using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { ReceiveBufferSize = 64 * 1024 };
         await client.ConnectAsync(listener.Address);
         IRingConnection server = (await listener.AcceptAsync())!;
@@ -480,18 +490,30 @@ public sealed class TransportTests
         await WriteAsync(server, sent);
         Task disposing = server.DisposeAsync().AsTask();
         var got = new byte[sent.Length];
-        int at = 0;
-        for (int n; (n = await client.ReceiveAsync(got.AsMemory(at, Math.Min(got.Length - at, 100_000)))) > 0;)
+        long last = Stopwatch.GetTimestamp();
+        try
         {
-            at += n;
-            if (at < 9_000_000)
-                await Task.Delay(20);
-            if (at == got.Length)
-                break;
+            for (int at = 0; at < got.Length;)
+            {
+                int n = await client.ReceiveAsync(got.AsMemory(at, Math.Min(got.Length - at, 100_000)));
+                TimeSpan since = Stopwatch.GetElapsedTime(last);
+                (last, longest) = (Stopwatch.GetTimestamp(), since > longest ? since : longest);
+                if (n == 0)
+                    break;
+                at += n;
+                if (at < 9_000_000)
+                    await Task.Delay(20);
+            }
+        }
+        catch (SocketException) when (longest > allowed / 2 || Stopwatch.GetElapsedTime(last) > allowed / 2)
+        {
+            await disposing.WaitAsync(s_guard);
+            return false;
         }
 
         Assert.Equal(sent, got);
         Assert.Equal(0, await client.ReceiveAsync(new byte[1]).WaitAsync(s_guard));
         await disposing.WaitAsync(s_guard);
+        return true;
     }
 }

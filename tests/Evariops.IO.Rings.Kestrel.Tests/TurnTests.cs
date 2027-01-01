@@ -148,7 +148,8 @@ public class TurnTests
             if (waiting is null)
                 Assert.True(SpinWait.SpinUntil(() => read.IsCompleted, Served.Guard));
             ReadResult result = waiting is null ? read.GetAwaiter().GetResult() : await waiting.WaitAsync(Served.Guard);
-            long time = Environment.TickCount64 - connection.ThreadSince();
+            long since = connection.ThreadSince(); // first: the clock may go on between the two
+            long time = Environment.TickCount64 - since;
             pair.Input.AdvanceTo(result.Buffer.End);
             return time;
         }

@@ -125,6 +125,24 @@ with its context.
 ASP.NET Core has no such context, and there `ConfigureAwait(false)` changes nothing: an application seldom writes it, its libraries
 always do. Here it only says that the code does not mind where it goes on. On the ring, it has the context, so that the ring knows if it blocks.
 
+**Code that takes the context off by itself and waits right there holds its ring**, for good if it waits for something of that ring: the rest of its body, a file, room for its answer.
+Some libraries do that to call their asynchronous methods from a synchronous one:
+
+```csharp
+SynchronizationContext.SetSynchronizationContext(null);
+ReadAsync(stream).GetAwaiter().GetResult(); // nobody is told of this wait
+```
+
+An `await` in between is enough to have the context again. For a library that does this, set the server with `ResumeOnThreadPool`.
+
+**The log says when code held a ring for a second or more**, whether it computed or waited so: once, as it returns, or while it lasts if another ring of the pool sees it first. They look every 10 ms
+when they work, and once a second when they have nothing to do. What it names is what is known for sure:
+
+- **the request**, by its endpoint, or by its method and path without one, if it held the ring before its first `await`, or holds it still and its connection has not gone to another ring;
+- **the async method**, if it had awaited something, and was not built with runtime async.
+
+Asking which request it was costs each of them 4 ns.
+
 **What follows from a piece of code runs right after it**, up to eight times, before what the other connections have due: the layers of
 an `await` complete one after the other, and .NET uses the objects they wait with again.
 

@@ -41,10 +41,8 @@ public sealed class RingPlacementTests
             Array.ForEach(others, t => t.Start());
 
             Together(one);
-            await Task.Delay(20); // a ring may be sending the other away as they are put together
-            long before = SentAway(), movedBefore = MovedAway();
-            await Task.Delay(50);
-            Assert.Equal(before, SentAway()); // it may use no other processor
+            // A ring may be sending the other away as they are put together. Then none does: it may use no other processor
+            long before = await Wire.Settled(() => 1 + SentAway(), "The rings are sent away for ever") - 1, movedBefore = MovedAway();
 
             for (long end = Environment.TickCount64 + 20_000; SentAway() - before < 3;)
             {

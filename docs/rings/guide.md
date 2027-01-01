@@ -11,6 +11,7 @@ published.
 - [Where your code runs](#where-your-code-runs)
 - [Under pressure](#under-pressure)
 - [Synchronous callers](#synchronous-callers)
+- [In a container](#in-a-container)
 - [Options](#options) · [Monitoring](#monitoring)
 - [Checklist](#checklist)
 
@@ -434,6 +435,24 @@ of the solution from `Directory.Build.props`, or a synchronous wait in a test fi
 A wait on a task of your own that awaits an operation (`MyStore.OpenAsync(...).GetAwaiter().GetResult()`) is not
 seen by `EVA1001`: it blocks as surely. A rule of your own over every task, as some applications write, catches it.
 
+## In a container
+
+The default seccomp profiles of Docker and Podman refuse io_uring. The library then runs on worker threads, Kestrel keeps its own sockets, and `RingPool.Backend` says why.
+To have the rings, allow their three system calls in a copy of the default profile:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/moby/profiles/main/seccomp/default.json |
+  jq '.syscalls += [{"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"}]' > io_uring.json
+
+docker run --security-opt seccomp=io_uring.json ...
+```
+
+With Podman, start from its own: `/usr/share/containers/seccomp.json`.
+
+- **The rings need nothing more**: neither a capability, nor root, nor a writable file system.
+- **The kernel is that of the host**, whatever the image: Linux 6.18 or later.
+- **The default profiles refuse io_uring for a reason**: flaws in it have let processes out of their container. Allow it for code that you trust, and keep the kernel of the host up to date.
+
 ## Options
 
 Every default was chosen by measuring it against the scenarios it could affect. Change one when you have measured
@@ -482,6 +501,11 @@ nothing for them.
 | `evariops.io.rings.kernel_calls`, `evariops.io.rings.wakeups`, `evariops.io.rings.sleeps` | System calls the rings made to submit or to wait; wake-ups other threads sent to a sleeping ring (a system call each); times a ring went to sleep. |
 | `evariops.io.rings.posted` | Work items the rings took from their inboxes: work handed to a ring by another thread (or posted by a ring to itself). Each one moves its state between processors: per request, the hand-offs a request makes. |
 | `evariops.io.rings.direct_calls`, `evariops.io.rings.direct_calls.time` | Single operations run as a synchronous system call instead of through the I/O ring, and their time in ms, made by a ring's thread for a flow alone on it, tagged `evariops.io.rings.direct_call.kind` (`read`, `write`, `write_through`, `flush`). The ring's thread waited for the device meanwhile: a write through made so lasts as long as the drive makes it. |
+| `evariops.io.rings.connections` | TCP connections that live on the rings now, tagged `evariops.io.rings.connection.kind`: `accepted` by a server, or `made` by `RingHttpHandler`. |
+| `evariops.io.rings.connections.ended` | Those that ended, by kind and tagged `evariops.io.rings.connection.end`: `closed` in order, `reset` by the peer, or `cut` from this side (aborted, given up, a client that takes nothing any more). |
+| `evariops.io.rings.accept_failures` | Times that accepting failed, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections. |
+| `evariops.io.rings.datagrams.received` | UDP datagrams given to their receiver. |
+| `evariops.io.rings.datagrams.lost` | UDP datagrams lost on this machine, tagged `evariops.io.rings.direction`: `receive`, that the kernel dropped because the receiver did not follow (looked at once a second), or `send`, that it refused. |
 | `evariops.io.rings.memory.allocated` | Native memory of the pool, in bytes: its rings' buffers (the leases' slab: `Buffers` × `BufferSize` per ring), its scans' windows, its writers' buffers. |
 | `evariops.io.rings.memory.registered`, `evariops.io.rings.memory.registrations_refused` | Memory the rings have registered with the kernel now, in bytes (their slabs, on Linux once a ring has lent a buffer; on Linux the `RingMemory` blocks they used, counted once per ring), and registrations refused (the locked-memory limit, no place left, a block over 1 GiB): operations on that memory still work, at a higher cost each. The event `MemoryRegistrationRefused` says why, once per pool. |
 | `evariops.io.rings.memory.ring_memory` | Bytes of `RingMemory` blocks allocated and not disposed, in the process (no pool tag: they belong to none). |
@@ -560,8 +584,8 @@ With no listener at all, a dump shows the same: a thread named `Evariops.IO ring
   (dotnet-counters, OpenTelemetry, an `EventListener`), nothing of this is seen.
 - Linux containers: the default seccomp profiles of Docker, containerd and Podman block io_uring, and so does RHEL's
   `kernel.io_uring_disabled`. Evariops.IO.Rings then runs on worker threads (as many as the operations in flight, up
-  to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and allow `io_uring_setup`,
-  `io_uring_enter` and `io_uring_register` to get the rings.
+  to 8 per processor; idle for 20 s, they end). Log `RingPool.Backend` at startup, and
+  [allow its system calls](#in-a-container) to get the rings.
 - Linux, locked memory: each ring pins its buffers (`Buffers` × `BufferSize`, 2 MiB by default) when it lends the
   first of them, and the `RingMemory` blocks it registers. Without `CAP_IPC_LOCK` they count against `RLIMIT_MEMLOCK` (often 8 MiB): past it, a ring does
   without registration (`RingPool.Backend` says "registered buffers" when it has them), and its reads cost a little

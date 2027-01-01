@@ -53,6 +53,9 @@ public sealed class RingHttpHandler : HttpMessageHandler
         }
     }
 
+    /// <summary>Tests: whether a call of its own left by a ring apart. The connections there are those of all the handlers of the process.</summary>
+    internal bool HasCalledFromApart => Volatile.Read(ref _apart) is not null;
+
     /// <summary>A handler whose connections live on the rings.</summary>
     /// <param name="configure">
     /// The settings of its connections. Called now, then again for the connections of each ring that serves requests, at its first

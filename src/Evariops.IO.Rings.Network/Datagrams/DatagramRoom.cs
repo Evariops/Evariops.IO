@@ -45,6 +45,9 @@ internal sealed class DatagramRoom : IRingStream
     /// <summary>The address of its <see cref="MsgHdr"/>.</summary>
     public nint Message => RawMemory.AddressOfPinned(_memory);
 
+    /// <summary>The datagrams that it has.</summary>
+    public int Count => _length <= _size ? 1 : (int)(((long)_length + _size - 1) / _size);
+
     /// <summary>More than one, that the kernel cuts apart: it takes that many at most.</summary>
     public bool IsSeveral => _length > _size;
 

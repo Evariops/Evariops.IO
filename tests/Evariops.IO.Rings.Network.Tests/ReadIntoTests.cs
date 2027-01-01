@@ -222,33 +222,37 @@ public sealed class ReadIntoTests : IAsyncLifetime
     [InlineData(2)]
     public async Task A_connection_that_moves_loses_nothing(int seed)
     {
-        (Socket client, RingConnection server) = await PairAsync();
-        using Socket _ = client;
-        byte[] all = Bytes(60 << 20), got = new byte[all.Length];
-        Task sending = Task.Run(() => SendAll(client, all));
-        RingThread[] rings = [.. _pool.CodeRings];
-        Assert.True(rings.Length > 1);
-        RingThread last = server.Ring;
-        int moves = 0;
         var its = new Random(seed);
-        for (int at = 0; at < got.Length;)
+        int moves = 0;
+        for (int round = 0; moves < 10; round++) // it goes only when nothing comes: how often that is, is the machine's business
         {
-            server.MoveTo(rings.First(r => r != server.Ring));
-            if (its.Next(3) == 0)
-                await Task.Delay(1);
-            else
-                Thread.SpinWait(its.Next(3_000));
-            int length = Math.Min(got.Length - at, its.Next(300_000));
-            Assert.Equal(length, await server.ReadIntoAsync(got.AsMemory(at, length)).AsTask().WaitAsync(s_guard));
-            at += length;
-            if (server.Ring != last)
-                (last, moves) = (server.Ring, moves + 1);
-        }
+            Assert.True(round < 200, $"It moved {moves} times: this test says nothing");
+            (Socket client, RingConnection server) = await PairAsync();
+            using Socket _ = client;
+            byte[] all = Bytes(6 << 20), got = new byte[all.Length];
+            Task sending = Task.Run(() => SendAll(client, all));
+            RingThread[] rings = [.. _pool.CodeRings];
+            Assert.True(rings.Length > 1);
+            RingThread last = server.Ring;
+            for (int at = 0; at < got.Length;)
+            {
+                RingThread here = server.Ring; // read once: it may be on its way
+                server.MoveTo(rings.First(r => r != here));
+                if (its.Next(3) == 0)
+                    await Task.Delay(1);
+                else
+                    Thread.SpinWait(its.Next(3_000));
+                int length = Math.Min(got.Length - at, its.Next(300_000));
+                Assert.Equal(length, await server.ReadIntoAsync(got.AsMemory(at, length)).AsTask().WaitAsync(s_guard));
+                at += length;
+                if (server.Ring != last)
+                    (last, moves) = (server.Ring, moves + 1);
+            }
 
-        Same(all, got);
-        Assert.True(moves > 2, $"It moved {moves} times: this test says nothing");
-        await sending.WaitAsync(s_guard);
-        await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+            Same(all, got);
+            await sending.WaitAsync(s_guard);
+            await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        }
     }
 
     // ---- The end of the peer ------------------------------------------------------------------------------------
@@ -386,6 +390,17 @@ public sealed class ReadIntoTests : IAsyncLifetime
     [InlineData(4)]
     public async Task A_read_that_is_given_up_loses_nothing(int seed)
     {
+        int forSure = 0;
+        for (int round = 0; forSure < 3; round++) // how often one asks for more than was sent, the machine decides
+        {
+            Assert.True(round < 50, $"{forSure} given up for sure: this test says nothing");
+            forSure += await GivesUp(seed + 1000 * round);
+        }
+    }
+
+    /// <summary>Returns the reads that could not end by themselves.</summary>
+    private async Task<int> GivesUp(int seed)
+    {
         (Socket client, RingConnection server) = await PairAsync();
         using Socket _ = client;
         byte[] all = Bytes(20_000_000, seed), got = new byte[all.Length], buffer = new byte[600_000];
@@ -454,9 +469,9 @@ public sealed class ReadIntoTests : IAsyncLifetime
         }
 
         Same(all, got);
-        Assert.True(askedTooMuch > 2, $"{askedTooMuch} given up for sure");
         await sending.WaitAsync(s_guard);
         await server.DisposeAsync().AsTask().WaitAsync(s_guard);
+        return askedTooMuch;
     }
 
     /// <summary>The ring had stopped receiving, for the reader was behind, and the read finds all that it wants in what had come: the ring receives again.</summary>

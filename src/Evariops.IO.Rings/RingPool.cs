@@ -348,14 +348,33 @@ public sealed partial class RingPool : IAsyncDisposable
         if (now < next || Interlocked.CompareExchange(ref _nextWatch, now + s_watchPeriod, next) != next)
             return false;
         long paused = PausedTicks();
+        IWatched[] watchers = Volatile.Read(ref _watched);
         for (int i = 0; i < _codeRings.Length; i++)
-            Volatile.Read(ref _codeRings[i])?.ReportIfHeld();
+        {
+            if (Volatile.Read(ref _codeRings[i]) is not { } ring)
+                continue;
+            ring.ReportIfHeld();
+            if (watchers.Length > 0 && ring.HasNewsOfAHold(now, out TimeSpan held, out object? what))
+                SayHeld(ring.Index, held, what, ring.Serving?.ServerOfRequest, isOver: false);
+        }
+
         for (int i = 0; i < _rings.Length; i++)
             WatchServiceRing(i, now, paused);
-        foreach (IWatched watched in Volatile.Read(ref _watched))
+        foreach (IWatched watched in watchers)
             watched.Watch(now);
         TrimScanWindows(now);
         return true;
+    }
+
+    /// <summary>Any ring: code held one of them for long, or still does. Whoever serves connections there tells the application.</summary>
+    internal void SayHeld(int ring, TimeSpan held, object? what, object? request, bool isOver)
+    {
+        string? code = RingEvents.NameOfApplications(what);
+        foreach (IWatched watcher in Volatile.Read(ref _watched))
+        {
+            if (watcher.SayHeld(ring, held, code, request, isOver))
+                return;
+        }
     }
 
     private IWatched[] _watched = [];

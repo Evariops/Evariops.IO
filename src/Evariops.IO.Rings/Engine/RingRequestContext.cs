@@ -66,6 +66,9 @@ internal sealed class RingRequestContext : SynchronizationContext
     /// <summary>The same if what the connection waits for is its next request; null while it serves one, whose code has other things to look at.</summary>
     public object? ServerOfNext => _request is null ? Server : null;
 
+    /// <summary>The same while it serves a request (any thread: approximate).</summary>
+    public object? ServerOfRequest => _request is null ? null : Server;
+
     /// <summary>A request begins, on any thread. Said before it does: it may already wait for the connection, elsewhere, when it returns its task.</summary>
     public void Begin() => _request = s_begun;
 

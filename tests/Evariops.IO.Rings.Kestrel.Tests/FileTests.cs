@@ -11,6 +11,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Win32.SafeHandles;
 using static Evariops.IO.Rings.Kestrel.Tests.Served;
 
 namespace Evariops.IO.Rings.Kestrel.Tests;
@@ -63,6 +64,23 @@ public sealed class FileTests : IDisposable
         using Socket client = await server.Connect();
         await client.Get(path);
         return await client.Answer();
+    }
+
+    /// <summary>
+    /// The same, until that many bytes of an answer, or more, leave from the system's cache. They may not, although the file was just written: the system takes its pages back when it is short of memory, or is busy with
+    /// them, and a ring reads the file then. The answer is the same each time.
+    /// </summary>
+    private static async Task<string> AskFromCache(Served server, string path, byte[] content, long least)
+    {
+        for (long start = Environment.TickCount64; ;)
+        {
+            long before = FromFiles(server);
+            (string head, byte[] body) = await Ask(server, path);
+            Wire.Same(content, body);
+            if (FromFiles(server) - before >= least)
+                return head;
+            Assert.True(Environment.TickCount64 - start < Guard.TotalMilliseconds, $"{least} bytes of the file never leave from the cache");
+        }
     }
 
     // Each size on each side of a limit: a small read, a block, what is worth sending without a copy, a piece, several. And
@@ -121,7 +139,10 @@ public sealed class FileTests : IDisposable
             }
         }
 
-        Assert.Equal(size >= 65_536, FromFiles(server) > 0);
+        if (size < 65_536)
+            Assert.Equal(0, FromFiles(server));
+        else
+            await AskFromCache(server, "/path", content, 1);
     }
 
     // Asked for a file whose file system does not say what it caches, a ring read it each time, on a thread of the kernel:
@@ -135,15 +156,27 @@ public sealed class FileTests : IDisposable
         _elsewhere = path;
         const int Size = 1_000_000;
         byte[] content = Wire.Bytes(Size), read = new byte[1000];
-        File.WriteAllBytes(path, content);
-        using var file = File.OpenHandle(path);
-        using var again = File.OpenHandle(path);
         ulong identity = 0, same = 0;
-        Assert.Equal(0, SystemCache.HeldFrom(file, ref identity, 0, Size));
-        Assert.Equal(-1, SystemCache.Read(file, ref identity, read, 0));
-        for (int at = 0; at < Size; at += 65_536)
-            SystemCache.WasRead(identity, at, Math.Min(65_536, Size - at), isLast: at + 65_536 >= Size);
-        Assert.Equal(Size, SystemCache.HeldFrom(file, ref identity, 0, Size));
+        SafeFileHandle opened = null!;
+        bool isHeld = false;
+        for (int attempt = 0; !isHeld; attempt++) // two pieces that have the same place forget each other, in one file of three hundred, and those of other tests take some: another file has other places
+        {
+            Assert.True(attempt < 20, "What was read is never taken as cached");
+            opened?.Dispose();
+            File.Delete(path);
+            File.WriteAllBytes(path, content);
+            opened = File.OpenHandle(path);
+            identity = 0;
+            if (SystemCache.HeldFrom(opened, ref identity, 0, Size) != 0) // the file before had the same number
+                continue;
+            Assert.Equal(-1, SystemCache.Read(opened, ref identity, read, 0));
+            for (int at = 0; at < Size; at += 65_536)
+                SystemCache.WasRead(identity, at, Math.Min(65_536, Size - at), isLast: at + 65_536 >= Size);
+            isHeld = SystemCache.HeldFrom(opened, ref identity, 0, Size) == Size;
+        }
+
+        using SafeFileHandle file = opened;
+        using var again = File.OpenHandle(path);
         Assert.Equal(600_000, SystemCache.HeldFrom(again, ref same, 400_000, 600_000));
         Assert.Equal(identity, same); // the file, not who opened it
         Assert.Equal(1000, SystemCache.Read(again, ref same, read, 500_000));
@@ -360,9 +393,8 @@ public sealed class FileTests : IDisposable
             context.Response.ContentLength = content.Length;
             await context.Response.SendFileAsync(path);
         }, before: app => app.Use(next => context => next(new WithoutRequest(context))));
-        for (int i = 0; i < 2; i++)
-            Wire.Same(content, (await Ask(server, "/")).Body);
-        Assert.True(FromFiles(server) > 0, "Nothing left from the cache: part of the code was not run");
+        await AskFromCache(server, "/", content, content.Length);
+        await AskFromCache(server, "/", content, content.Length);
     }
 
     /// <summary>The context of a request that another thread is using.</summary>
@@ -438,10 +470,8 @@ public sealed class FileTests : IDisposable
         Make(content);
         await using Served server = await StartFiles(context => throw new InvalidOperationException("Not found"),
             pipeline: app => app.UseStaticFiles(new StaticFileOptions { FileProvider = new PhysicalFileProvider(_directory) }));
-        (string head, byte[] body) = await Ask(server, "/file.bin");
-        Assert.Contains("ETag", head, StringComparison.Ordinal);
-        Wire.Same(content, body);
-        Assert.Equal(content.Length, FromFiles(server));
+        Assert.Contains("ETag", await AskFromCache(server, "/file.bin", content, content.Length), StringComparison.Ordinal);
+        long before = FromFiles(server);
         using var client = new HttpClient();
         using var range = new HttpRequestMessage(HttpMethod.Get, new Uri(server.Url, "file.bin"));
         range.Headers.Range = new(100_001, 399_999);
@@ -451,7 +481,7 @@ public sealed class FileTests : IDisposable
         using var head2 = new HttpRequestMessage(HttpMethod.Head, new Uri(server.Url, "file.bin"));
         using HttpResponseMessage nothing = await client.SendAsync(head2);
         Assert.Equal(content.Length, nothing.Content.Headers.ContentLength);
-        Assert.Equal(content.Length + 299_999, FromFiles(server));
+        Assert.InRange(FromFiles(server) - before, 0, 299_999); // the part that was asked for, and nothing for the headers alone
     }
 
     // The call returns once the bytes are the connection's, and not the client's: they keep the file open, and the last of

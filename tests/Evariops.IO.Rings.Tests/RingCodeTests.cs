@@ -1238,15 +1238,15 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         await bad;
         done.SetResult();
         await keepBusy;
-        for (int wait = 0; wait < 100 && pool.HeldServiceRings != 0; wait++)
-            await Task.Delay(10);
-
         Assert.True(heldOnRing, "the code did not resume on a service ring: nothing measured");
-        Assert.Equal(0, pool.HeldServiceRings);
-        lock (listener.Held)
+        Assert.True(await Eventually.Until(() => pool.HeldServiceRings == 0), "The ring is held still");
+        Assert.True(await Eventually.Until(() => Reported(ongoing: true)), "It is not reported while it lasts"); // by a peer, named
+        Assert.True(await Eventually.Until(() => Reported(ongoing: false)), "It is not reported as it returns"); // which the ring does once it says that it is free
+
+        bool Reported(bool ongoing)
         {
-            Assert.Contains(listener.Held, h => h.Ongoing && h.Code.Contains("HoldsItsServiceRing"));  // while it lasted, by a peer, named
-            Assert.Contains(listener.Held, h => !h.Ongoing && h.Code.Contains("HoldsItsServiceRing")); // and named when it returned
+            lock (listener.Held)
+                return listener.Held.Exists(h => h.Ongoing == ongoing && h.Code.Contains("HoldsItsServiceRing"));
         }
     }
 
@@ -1546,7 +1546,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         using RingFile file = RingFile.Open(_path, pool: pool);
         await Warm(file);
-        long before = Volatile.Read(ref pool.ServiceRingHoldReports), longest = 0;
+        long longest = 0;
         var window = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task watcher = Watcher(pool, file, window.Task);
         try
@@ -1554,6 +1554,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
             Array.ForEach(hogs, hog => hog.Start());
             Assert.True(started.Wait(Eventually.Guard));
             await (await OnAServiceRing(Loops)).WaitAsync(Eventually.Guard);
+            await Task.Yield(); // this goes on on the ring, where to wait for those threads would hold it
         }
         finally
         {
@@ -1563,11 +1564,11 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         }
 
         await watcher;
-        string reports;
+        string[] reports; // of code: a ring may wait for what another thread compiles, which waits for a processor too, and that is not said of any code
         lock (listener.Held)
-            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}")) + " | " + string.Join(" ; ", listener.Details);
+            reports = [.. listener.Held.Zip(listener.Details, static (h, d) => $"{h.Ongoing} {h.Code} {d}").Where(r => r.Contains($"pool {pool.Id} ", StringComparison.Ordinal) && !r.Contains("no code of the application", StringComparison.Ordinal))];
         Assert.True(TimeSpan.FromTicks(longest).TotalMilliseconds > 50, $"precondition: the ring waited {TimeSpan.FromTicks(longest).TotalMilliseconds:F0} ms at most");
-        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported: {reports}");
+        Assert.True(reports.Length == 0, $"reported: {string.Join(" ; ", reports)}");
 
         async Task Loops(Func<bool> take)
         {
@@ -1604,19 +1605,24 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
         using RingFile file = RingFile.Open(_path, pool: pool);
         await Warm(file);
-        long before = Volatile.Read(ref pool.ServiceRingHoldReports);
-        long directBefore = pool.GetStatistics().DirectOperations;
+        for (int left = OperatingSystem.IsWindows() ? 5 : 1; ; left--) // Windows does not say that a thread waited for a processor: a runner that stops is taken for the code, now and then
+        {
+            long before = Volatile.Read(ref pool.ServiceRingHoldReports);
+            long directBefore = pool.GetStatistics().DirectOperations;
 
-        Task window = Task.Delay(500);
-        Task watcher = Watcher(pool, file, window); // a code ring that works watches the service rings every 10 ms
-        await Busy(file, window, flows: 1);
-        await watcher;
+            Task window = Task.Delay(500);
+            Task watcher = Watcher(pool, file, window); // a code ring that works watches the service rings every 10 ms
+            await Busy(file, window, flows: 1);
+            await watcher;
+            if (Volatile.Read(ref pool.ServiceRingHoldReports) == before)
+                return;
 
-        long direct = pool.GetStatistics().DirectOperations - directBefore;
-        string reports;
-        lock (listener.Held)
-            reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
-        Assert.True(Volatile.Read(ref pool.ServiceRingHoldReports) == before, $"reported ({direct} direct calls): {reports}");
+            long direct = pool.GetStatistics().DirectOperations - directBefore;
+            string reports;
+            lock (listener.Held)
+                reports = string.Join(" ; ", listener.Held.Select(h => $"{h.Ongoing} {h.Code}"));
+            Assert.True(left > 1, $"reported ({direct} direct calls): {reports}");
+        }
     }
 
     // A deadlock of a service ring (ordinary code resumed on it waits synchronously for an operation it issued there):

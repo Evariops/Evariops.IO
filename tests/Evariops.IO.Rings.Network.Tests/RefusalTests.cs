@@ -561,6 +561,42 @@ public sealed class RefusalTests : IDisposable
         Assert.All(said, e => Assert.Contains("could not be accepted", e.Message, StringComparison.Ordinal));
     }
 
+    /// <summary>The code of a connection blocks its ring, and the others that live there with it: the server is told, once, for as long as that lasts.</summary>
+    [UringFact]
+    public async Task A_server_is_told_of_the_code_that_holds_a_ring()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2 });
+        var said = new ConcurrentQueue<Exception>();
+        using var release = new ManualResetEventSlim();
+        await using IRingListener listener = new RingTransport(new RingTransportOptions { Pool = pool, Failed = said.Enqueue }).Listen(new IPEndPoint(IPAddress.Loopback, 0));
+        using var client = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+        await client.ConnectAsync(listener.Address);
+        await using IRingConnection server = (await listener.AcceptAsync().AsTask().WaitAsync(s_guard))!;
+        Task holds = Holds();
+        try
+        {
+            await client.SendAsync(new byte[1]);
+            await Until(() => !said.IsEmpty, "It is not told");
+            await Task.Delay(1200); // the other ring sleeps, and looks once a second
+            Assert.Contains("and still does", Assert.IsType<TimeoutException>(Assert.Single(said)).Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await holds.WaitAsync(s_guard);
+        await Task.Delay(100);
+        Assert.Single(said); // once, and not again as it returns
+
+        async Task Holds()
+        {
+            await server.Input.ReadAsync();
+            Assert.NotNull(RingThread.Current);
+            release.Wait(s_guard);
+        }
+    }
+
     /// <summary>The kernel does not watch for room in the socket of a slow client: its connection ends, and does not wait for what nobody will tell.</summary>
     [UringTheory]
     [InlineData(true)]  // refused as it is asked

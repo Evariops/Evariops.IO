@@ -112,6 +112,8 @@ internal sealed class RingRequests : IStartupFilter
         {
             // Not over: the server awaits it from here with the context, and goes on where it ends
             bool isOver = request is null || request.IsCompleted;
+            if (ring.AsksWhatHeldIt && KestrelListenerHost.NameOf(context.Features) is { } name)
+                ring.HeldFor(name);
             if (isOver)
                 SynchronizationContext.SetSynchronizationContext(outer);
             requests.Follow(isOver ? null : request);

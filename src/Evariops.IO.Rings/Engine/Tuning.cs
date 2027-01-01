@@ -78,6 +78,9 @@ internal static class Tuning
     /// <summary>A ring held this long by the code it runs is reported (RingEvents), in milliseconds.</summary>
     public static readonly double HoldReportMilliseconds = Read(nameof(HoldReportMilliseconds), LongHoldMilliseconds);
 
+    /// <summary>A ring held this long by the code it runs is told to the application's own log, by who serves connections there (IWatched.SayHeld), in milliseconds.</summary>
+    public static readonly double HoldSaidMilliseconds = Read(nameof(HoldSaidMilliseconds), 1000);
+
     /// <summary>
     /// A piece of ring code longer than this is counted as a hold, and a code ring held that long is avoided by
     /// RingPool.Run, in microseconds: what an overrun was before the code rings.

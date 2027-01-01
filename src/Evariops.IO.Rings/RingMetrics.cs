@@ -77,6 +77,26 @@ internal static class RingMetrics
         TaggedCounter("evariops.io.rings.direct_calls.time", "ms", "The time those calls took, by kind: the ring's thread waited for the device meanwhile.",
             directSeries, (r, i) => Milliseconds(Volatile.Read(ref r.DirectTicks[i])));
 
+        // The network (Evariops.IO.Rings.Network, and Kestrel on it)
+        var kinds = new List<(KeyValuePair<string, object?>[] Tags, int Index)>();
+        var ends = new List<(KeyValuePair<string, object?>[] Tags, int Index)>();
+        for (int kind = 0; kind < RingThread.ConnectionKinds.Length; kind++)
+        {
+            KeyValuePair<string, object?> ofKind = new("evariops.io.rings.connection.kind", RingThread.ConnectionKinds[kind]);
+            kinds.Add(([ofKind], kind));
+            for (int end = 0; end < RingThread.ConnectionEnds.Length; end++)
+                ends.Add(([ofKind, new("evariops.io.rings.connection.end", RingThread.ConnectionEnds[end])], kind * RingThread.ConnectionEnds.Length + end));
+        }
+
+        s_meter.CreateObservableUpDownCounter("evariops.io.rings.connections", () => MeasureTagged(kinds, static (r, kind) => ConnectionsOf(r, kind)), "{connection}",
+            "TCP connections that live on the rings now, by kind: accepted by a server, or made by RingHttpHandler.");
+        TaggedCounter("evariops.io.rings.connections.ended", "{connection}", "Connections that ended, by kind and by how: closed in order, reset by the peer, or cut from this side (aborted, given up, a client that takes nothing any more).",
+            ends, (r, i) => Volatile.Read(ref r.ConnectionsEnded[i]));
+        Counter("evariops.io.rings.accept_failures", "{failure}", "Times that accepting failed, for want of descriptors or of memory. It is tried again every 100 ms, and the connections wait in the kernel: a count of the tries, and not of connections.", r => Volatile.Read(ref r.AcceptFailures));
+        Counter("evariops.io.rings.datagrams.received", "{datagram}", "UDP datagrams given to their receiver.", r => Volatile.Read(ref r.DatagramsReceived));
+        TaggedCounter("evariops.io.rings.datagrams.lost", "{datagram}", "UDP datagrams lost on this machine: received by the kernel and dropped, for their receiver did not follow (looked at once a second), or refused by the kernel as they were sent.",
+            [([new("evariops.io.rings.direction", "receive")], 0), ([new("evariops.io.rings.direction", "send")], 1)], static (r, i) => i == 0 ? Volatile.Read(ref r.DatagramsNotTaken) : Volatile.Read(ref r.DatagramsNotSent));
+
         // Ring code (RingPool.Run): the rings its pieces held
         Counter("evariops.io.rings.ring_code.holds", "{hold}", "Pieces of ring code (started with RingPool.Run) that held their ring for more than 400 µs: blocking or CPU-heavy code.", r => Volatile.Read(ref r.Holds));
         Counter("evariops.io.rings.ring_code.held_time", "ms", "The time ring code held its ring, in pieces of more than 400 µs.", r => Milliseconds(Volatile.Read(ref r.HeldTicks)));
@@ -141,24 +161,35 @@ internal static class RingMetrics
 
     /// <summary>A counter with one series per pool and per entry of <paramref name="series"/> (its tags, and the index its value reads).</summary>
     private static void TaggedCounter(string name, string unit, string description, List<(KeyValuePair<string, object?>[] Tags, int Index)> series, Func<RingThread, int, long> value) =>
-        s_meter.CreateObservableCounter(name, () =>
-        {
-            RingPool[] pools = Volatile.Read(ref s_pools);
-            var measurements = new Measurement<long>[pools.Length * series.Count];
-            int m = 0;
-            foreach (RingPool pool in pools)
-            {
-                foreach ((KeyValuePair<string, object?>[] tags, int index) in series)
-                {
-                    long sum = 0;
-                    foreach (RingThread ring in pool.AllRings)
-                        sum += value(ring, index);
-                    measurements[m++] = new Measurement<long>(sum, [new KeyValuePair<string, object?>(PoolTag, pool.Id), .. tags]);
-                }
-            }
+        s_meter.CreateObservableCounter(name, () => MeasureTagged(series, value), unit, description);
 
-            return measurements;
-        }, unit, description);
+    private static Measurement<long>[] MeasureTagged(List<(KeyValuePair<string, object?>[] Tags, int Index)> series, Func<RingThread, int, long> value)
+    {
+        RingPool[] pools = Volatile.Read(ref s_pools);
+        var measurements = new Measurement<long>[pools.Length * series.Count];
+        int m = 0;
+        foreach (RingPool pool in pools)
+        {
+            foreach ((KeyValuePair<string, object?>[] tags, int index) in series)
+            {
+                long sum = 0;
+                foreach (RingThread ring in pool.AllRings)
+                    sum += value(ring, index);
+                measurements[m++] = new Measurement<long>(sum, [new KeyValuePair<string, object?>(PoolTag, pool.Id), .. tags]);
+            }
+        }
+
+        return measurements;
+    }
+
+    /// <summary>What a ring adds to the connections of its pool: below zero for one where more end than begin.</summary>
+    private static long ConnectionsOf(RingThread ring, int kind)
+    {
+        long count = Volatile.Read(ref ring.ConnectionsBegun[kind]);
+        for (int end = 0; end < RingThread.ConnectionEnds.Length; end++)
+            count -= Volatile.Read(ref ring.ConnectionsEnded[kind * RingThread.ConnectionEnds.Length + end]);
+        return count;
+    }
 
     private static Measurement<long>[] Measure(Func<RingThread, long> value)
     {

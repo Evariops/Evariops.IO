@@ -195,7 +195,7 @@ public sealed class ContextTests
     public static TheoryData<string, string> Ways()
     {
         var ways = new TheoryData<string, string>();
-        foreach (string how in (string[])["body", "body reader", "answer", "large answer", "answer writer", "socket"])
+        foreach (string how in (string[])["body", "body reader", "body cleared", "answer", "large answer", "answer writer", "socket"])
             ways.Add(how, "handler");
         foreach (string by in (string[])["handler", "handler, library", "client", "client, library", "client, application", "factory", "factory, application"])
         {
@@ -226,6 +226,18 @@ public sealed class ContextTests
                     context.Request.BodyReader.AdvanceTo(read.Buffer.End);
                     if (read.IsCompleted)
                         break;
+                }
+
+                break;
+            case "body cleared": // some libraries put the context aside by themselves: an await that waits gives it back
+                for (int count = 1; count > 0;)
+                {
+                    SynchronizationContext.SetSynchronizationContext(null);
+                    ValueTask<int> read = context.Request.Body.ReadAsync(bytes);
+                    bool waits = !read.IsCompleted;
+                    count = await read;
+                    if (waits)
+                        seen.Look();
                 }
 
                 break;
@@ -349,7 +361,7 @@ public sealed class ContextTests
 
             switch (how)
             {
-                case "body" or "body reader":
+                case "body" or "body reader" or "body cleared":
                     await client.Write($"POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {20 * Piece}\r\n\r\n");
                     for (int i = 0; i < 20; i++)
                     {
@@ -432,6 +444,7 @@ public sealed class ContextTests
     [InlineData("call", "client")]
     [InlineData("call", "factory")]
     [InlineData("body", "handler")]
+    [InlineData("body cleared", "handler")]
     public async Task A_request_that_blocks_after_it_left_its_context_does_not_hold_its_ring(string how, string by)
     {
         using var gate = new SemaphoreSlim(1);
@@ -457,6 +470,8 @@ public sealed class ContextTests
                     gate.Release();
                     break;
                 case "/blocks":
+                    if (how == "body cleared")
+                        SynchronizationContext.SetSynchronizationContext(null);
                     if (how == "call")
                         await http.GetAsync("/").ConfigureAwait(false);
                     else

@@ -24,6 +24,7 @@ public class HttpCallTests
         public required Served Front;
         public required Served Back;
         public required HttpClient Http;
+        public required RingHttpHandler Handler;
         public required Socket Client;
 
         public RingThread Ring => Front.Pool.CodeRings.Single();
@@ -35,12 +36,13 @@ public class HttpCallTests
             Action<SocketsHttpHandler>? configure = null, Action<ListenOptions>? listen = null)
         {
             Served served = await Served.Start(back, listen);
-            var http = new HttpClient(new RingHttpHandler(configure)) { BaseAddress = served.Url };
+            var handler = new RingHttpHandler(configure);
+            var http = new HttpClient(handler) { BaseAddress = served.Url };
             Served server = await Served.Start(context => context.Request.Path == "/where"
                     ? context.Response.WriteAsync(RingThread.Current is null ? "pool" : "ring")
                     : front(http, context),
                 kestrel: k => k.AllowSynchronousIO = true, pool: new RingPool(new RingPoolOptions { Rings = 1, InlineBackoffFactor = 2 }));
-            var gateway = new Gateway { Front = server, Back = served, Http = http, Client = await server.Connect() };
+            var gateway = new Gateway { Front = server, Back = served, Http = http, Handler = handler, Client = await server.Connect() };
             await gateway.OnRing();
             return gateway;
         }
@@ -72,8 +74,6 @@ public class HttpCallTests
             await Back.DisposeAsync();
         }
     }
-
-    private static int OnRingsApart => RingHttpHandler.Apart.Rings!.CodeRings.Sum(r => r.StreamCount);
 
     private static string Text(byte[] bytes) => Encoding.UTF8.GetString(bytes);
 
@@ -165,7 +165,6 @@ public class HttpCallTests
     [InlineData("sync")]
     public async Task A_call_from_elsewhere_takes_none_of_the_rings_connections(string from)
     {
-        await Until(() => OnRingsApart == 0, "The connections of another test stay on the ring apart");
         await using Gateway gateway = await Gateway.Start(
             context => context.Response.WriteAsync("from behind"),
             async (http, context) =>
@@ -185,7 +184,7 @@ public class HttpCallTests
         }
 
         Assert.Equal(0, gateway.Made);
-        Assert.Equal(from == "sync" ? 0 : 1, OnRingsApart);
+        Assert.Equal(from != "sync", gateway.Handler.HasCalledFromApart); // without await, a call goes over .NET's sockets
 
         static async Task<string> Left(HttpClient http)
         {
@@ -496,6 +495,38 @@ public class HttpCallTests
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         static async Task Forget(HttpClient http) => _ = await http.GetAsync("/", HttpCompletionOption.ResponseHeadersRead);
+    }
+
+    /// <summary>What the metrics tell: the connections that came and those that requests made, apart, and that they ended as they should.</summary>
+    [RingsTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Connections_that_end_in_order_are_counted_so(bool byServer)
+    {
+        await using Gateway gateway = await Gateway.Start(
+            context => context.Response.WriteAsync("ok"),
+            async (http, context) => await context.Response.WriteAsync(await http.GetStringAsync("/")));
+        for (int i = 0; i < 5; i++)
+        {
+            using Socket client = await gateway.Front.Connect();
+            await client.Write($"GET / HTTP/1.1\r\nHost: a\r\n{(byServer ? "Connection: close\r\n" : "")}\r\n");
+            await client.Answer();
+            if (byServer)
+                Assert.Equal(0, await client.ReceiveAsync(new byte[1]).WaitAsync(Guard));
+        }
+
+        const int Accepted = 0, Made = 1, Closed = 0;
+        RingThread ring = gateway.Ring;
+        await Until(() =>
+        {
+            gateway.Ask().Wait(Guard); // one that runs on the thread pool calls from a ring apart
+            return ring.ConnectionsBegun[Made] > 0;
+        }, "No request calls from its ring");
+        gateway.Http.Dispose();
+        long made = ring.ConnectionsBegun[Made];
+        await Until(() => ring.ConnectionsEnded.Sum() == 5 + made, "They are not counted");
+        Assert.Equal(6, ring.ConnectionsBegun[Accepted]); // the gateway's own client is there still
+        Assert.Equal((5, made), (ring.ConnectionsEnded[Closed], ring.ConnectionsEnded[Made * RingThread.ConnectionEnds.Length + Closed]));
     }
 
     [RingsFact]

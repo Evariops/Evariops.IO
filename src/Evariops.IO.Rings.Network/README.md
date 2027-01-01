@@ -49,6 +49,14 @@ static async Task Echo(IRingConnection connection)
 - **io_uring may be refused**, by the default profile of a container for one: `RingTransport.IsAvailable()` says so, and the server falls back on
   sockets of its own.
 
+## Watching it
+
+The meter `Evariops.IO.Rings` (`AddMeter` in OpenTelemetry, or `dotnet-counters`) tells how many connections live on the rings, how those that ended did (closed, reset by the client, cut by the server), how
+often accepting failed, and how many datagrams were received and lost, those that the kernel dropped included. [The guide](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#monitoring) lists
+them all. Nothing is counted at each read or write, and nothing is summed unless someone collects them.
+
+`RingTransportOptions.Failed` is told of what goes wrong and is no client's doing, code that holds a ring for a second included.
+
 ## Sending memory without a copy
 
 What is written to `Output` is copied, then sent. A large answer that is in memory already leaves from there with `WriteLentAsync`:
