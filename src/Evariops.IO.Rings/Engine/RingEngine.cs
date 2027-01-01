@@ -295,7 +295,8 @@ internal abstract class RingEngine : IDisposable
     /// passed: the bound against a lost wake-up (<see cref="SafetyNanoseconds"/>), a brief look again (<see
     /// cref="BriefMilliseconds"/>), or the time of the ring's next alarm.
     /// </summary>
-    public abstract void Sleep(long nanoseconds);
+    /// <returns>Whether the system said that the time was over. False when it did not, or may not say: the clock tells then. Windows alone may be ahead of it, by a millisecond: one sleep in some hundreds.</returns>
+    public abstract bool Sleep(long nanoseconds);
 
     /// <summary>A sleep ends after this long at the latest: a lost wake-up (Linux 7.2 and 7.3, DEFER_TASKRUN) costs this at most.</summary>
     internal const long SafetyNanoseconds = 1_000_000_000;

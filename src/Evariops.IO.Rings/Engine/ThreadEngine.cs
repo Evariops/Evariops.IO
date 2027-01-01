@@ -168,7 +168,11 @@ internal sealed partial class ThreadEngine : RingEngine
 
     // ---- Sleeping -------------------------------------------------------------------------------
 
-    public override void Sleep(long nanoseconds) => WaitSignal(nanoseconds);
+    public override bool Sleep(long nanoseconds)
+    {
+        WaitSignal(nanoseconds);
+        return false;
+    }
 
     private void WaitSignal(long timeoutNanoseconds)
     {

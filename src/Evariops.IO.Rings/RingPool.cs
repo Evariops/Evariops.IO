@@ -762,7 +762,9 @@ public sealed partial class RingPool : IAsyncDisposable
 
         for (int i = 0; i < _scanWindows.Length; i++)
             Interlocked.Exchange(ref _scanWindows[i], null)?.Free();
-        if (!exited.IsCompleted)
+        // Asked of the rings themselves: their end is told through the thread pool, which may have had no thread for it until now
+        rings.RemoveAll(static r => r.Exited.IsCompleted);
+        if (rings.Count > 0)
             throw new InvalidOperationException(DescribeRingsThatDidNotStop(rings));
     }
 
@@ -771,7 +773,7 @@ public sealed partial class RingPool : IAsyncDisposable
 
     private string DescribeRingsThatDidNotStop(List<RingThread> rings)
     {
-        var held = rings.Where(r => !r.Exited.IsCompleted).Select(r =>
+        var held = rings.Select(r =>
         {
             object? what = r.IsCodeRing ? r.HeldByNow : r.RunningNow;
             string code = r.InDirectCall ? "a direct call of the ring (a device that does not answer)"

@@ -439,7 +439,7 @@ internal sealed partial class RingThread
             Volatile.Write(ref _shared.IdleSince, t0);
             WaitForWork(t0);
             t1 = Stopwatch.GetTimestamp();
-            _sleptOut = _sleepsToTheLimit && _foundSomething && t1 - t0 >= s_safetyTicks;
+            _sleptOut = _sleepsToTheLimit && _foundSomething && (_timeIsOver || t1 - t0 >= s_safetyTicks);
             // A wake is progress, published before the ring stops looking idle: the watch (this ring's own regulation
             // below included) saw no turn during the sleep, and took a ring that had just woken for one held since the
             // last watch, up to the second a sleep lasts (seen in an application: holds of 985 to 998 ms, a second apart)
@@ -465,7 +465,7 @@ internal sealed partial class RingThread
     /// </summary>
     private void WaitForWork(long now)
     {
-        _sleepsToTheLimit = _foundSomething = false;
+        _sleepsToTheLimit = _foundSomething = _timeIsOver = false;
         if (_streamCount > 0)
             CountCrowd(); // RingThread.Streams
         if (_lookTicks == 0)
@@ -555,7 +555,7 @@ internal sealed partial class RingThread
             nanoseconds = Math.Min(nanoseconds, 1); // submits, and goes on with the sockets in doubt (RingThread.HangUps)
         _sleepsToTheLimit = nanoseconds == RingEngine.SafetyNanoseconds;
         if (nanoseconds > 0)
-            _engine.Sleep(nanoseconds); // an alarm due already: the next turn runs it
+            _timeIsOver = _engine.Sleep(nanoseconds); // an alarm due already: the next turn runs it
         _foundSomething = !InboxEmpty || !ReturnedBuffersEmpty || _engine.HasCompletions; // while it still says that it sleeps: what comes from here on does not wait for it to wake
 
         Volatile.Write(ref _shared.Sleeping, 0);

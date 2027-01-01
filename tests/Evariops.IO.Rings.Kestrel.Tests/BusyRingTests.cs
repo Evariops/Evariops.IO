@@ -253,11 +253,27 @@ public sealed class BusyRingTests : IDisposable
 
     private static string[] AboutHolds(Served server) => [.. server.Log.ToString().Split('\n').Where(static l => l.Contains("held ring", StringComparison.Ordinal))];
 
+    /// <summary>
+    /// Whether the ring counted a hold of more than a second since. What the collector takes, and the wait for a processor, are not the code's: on a machine at work, one that lasted for longer may be too short to be said.
+    /// </summary>
+    private static async Task<bool> IsToBeSaid(RingThread ring, long before)
+    {
+        for (int i = 0; i < 100; i++)
+        {
+            if (Volatile.Read(ref ring.HeldTicks) - before > Stopwatch.Frequency * 1.05)
+                return true;
+            await Task.Delay(10); // it counts once the answer has left
+        }
+
+        return false;
+    }
+
     /// <summary>A client sends two requests at once. The first held the ring after an await, and the second follows it there, in the same piece: it is not the one to name.</summary>
     [RingsFact]
     public async Task A_request_is_not_named_for_what_the_one_before_it_did()
     {
         RingThread? held = null;
+        long before = 0;
         await using Served server = await Served.Start(async context =>
         {
             if (context.Request.Path == "/first")
@@ -265,6 +281,7 @@ public sealed class BusyRingTests : IDisposable
                 await Task.Yield();
                 if (RingThread.Current is { } ring)
                 {
+                    before = ring.HeldTicks;
                     Volatile.Write(ref held, ring);
                     Thread.Sleep(1200);
                 }
@@ -272,15 +289,17 @@ public sealed class BusyRingTests : IDisposable
 
             await context.Response.WriteAsync("ok");
         }, pool: new RingPool(new RingPoolOptions { Rings = 4, InlineBackoffFactor = 4 }));
-        for (long start = Environment.TickCount64; Volatile.Read(ref held) is null; await Task.Delay(5))
+        bool isSure = false;
+        for (long start = Environment.TickCount64; !isSure; await Task.Delay(5))
         {
-            Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds a ring");
+            Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds a ring for long");
             using Socket client = await server.Connect();
             await client.Get();
             await client.Answer();
             await client.Write("GET /first HTTP/1.1\r\nHost: a\r\n\r\nGET /second HTTP/1.1\r\nHost: a\r\n\r\n");
             await client.Exactly(2 * "HTTP/1.1 200 OK\r\n".Length).WaitAsync(Served.Guard);
             await Task.Delay(20);
+            isSure = Interlocked.Exchange(ref held, null) is { } ring && await IsToBeSaid(ring, before);
         }
 
         await Wire.Until(() => server.Log.ToString().Contains("held ring", StringComparison.Ordinal), "Nothing is said");
@@ -291,12 +310,14 @@ public sealed class BusyRingTests : IDisposable
     [RingsFact]
     public async Task Each_hold_of_a_ring_names_its_own_request()
     {
-        bool isHeld = false;
+        RingThread? held = null;
+        long before = 0;
         await using Served server = await Served.Start(context =>
         {
-            if (context.Request.Path.StartsWithSegments("/hold") && RingThread.Current is not null)
+            if (context.Request.Path.StartsWithSegments("/hold") && RingThread.Current is { } ring)
             {
-                Volatile.Write(ref isHeld, true);
+                before = ring.HeldTicks;
+                Volatile.Write(ref held, ring);
                 Thread.Sleep(1200);
             }
 
@@ -304,15 +325,16 @@ public sealed class BusyRingTests : IDisposable
         }, pool: new RingPool(new RingPoolOptions { Rings = 1, InlineBackoffFactor = 2 }));
         foreach (string path in (string[])["/hold/a", "/hold/b"])
         {
-            isHeld = false;
-            for (long start = Environment.TickCount64; !Volatile.Read(ref isHeld); await Task.Delay(5))
+            bool isSure = false;
+            for (long start = Environment.TickCount64; !isSure; await Task.Delay(5))
             {
-                Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds the ring");
+                Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds the ring for long");
                 using Socket client = await server.Connect();
                 await client.Get();
                 await client.Answer();
                 await client.Get(path);
                 await client.Answer().WaitAsync(Served.Guard);
+                isSure = Interlocked.Exchange(ref held, null) is { } ring && await IsToBeSaid(ring, before);
             }
 
             await Wire.Until(() => AboutHolds(server) is [.., var last] && last.Contains($"GET {path} ", StringComparison.Ordinal), $"{path} is not said");
