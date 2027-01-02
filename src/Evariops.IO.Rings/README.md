@@ -45,34 +45,34 @@ await foreach (IoBlock chunk in file.ScanAsync())
 
 ## What you get
 
-On a fast NVMe drive, called from ordinary code with every option at its default, against the best of four ways to tune .NET
-(`RandomAccess` on an unbuffered handle and aligned memory: asynchronous on a shared handle, asynchronous on a handle
-per caller, asynchronous with the thread pool's minimum raised to the number of callers, or synchronous with a thread
-per caller). Throughput per second, then CPU per operation. **Bold**: ahead by more than 10 % in throughput or CPU, and
-not behind by more than that in the other.
+On a fast NVMe drive, with every option at its default: how much each one does in a second, and **how many cores it takes** for that. Blocks of 4 KiB at random places, unless the line says otherwise.
 
-| Scenario | Best tuned .NET | Evariops.IO.Rings |
-|---|---:|---:|
-| One caller reading 4 KiB block after block | 28.1K · 5.3 µs ¹ | 28.1K · 5.3 µs |
-| 16 callers | 421K · 4.4 µs ¹ | **411K · 4.0 µs** |
-| 256 callers | 2.24M · 9.1 µs | **2.33M · 5.5 µs** |
-| 100,000 callers | 2.33M · 11.5 µs ² | **2.21M · 6.3 µs** |
-| 16 writers, 4 KiB | 1.13M · 5.0 µs ¹ | **1.05M · 4.3 µs** |
-| 256 writers | 1.53M · 12.0 µs | **2.64M · 4.4 µs** |
-| 256 writers of durable blocks | 191K · 5.3 µs | 194K · 5.6 µs |
-| Sequential read | 15.0 GB/s · 91 µs/MiB | **15.0 GB/s · 42 µs/MiB** |
-| A new file, written in sequence | 8.2 GB/s · 211 µs/MiB | **12.6 GB/s · 156 µs/MiB** |
+| | Ordinary .NET | cores | Tuned .NET | cores | Evariops.IO.Rings | cores | Δ speed | Δ CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Reads** | | | | | | | | |
+| 1 caller | 27.3K | 0.18 | 28.1K | 0.15 | 28.0K | 0.17 | −1 % | +15 % |
+| 16 callers | 406K | 2.4 | 420K | 1.9 | 409K | 1.7 | −3 % | −9 % |
+| 256 callers | 1.84M | 31 | 2.23M | 19 | 2.33M | 13 | +4 % | **−38 %** |
+| 100,000 callers | 777K | 5.4 | 2.33M ᵃ | 27 | 2.28M | 16 | −2 % | **−37 %** |
+| A file in sequence, GB | 10.4 | 1.2 | 15.0 | 1.4 | 14.9 | 0.70 | 0 % | **−50 %** |
+| **Writes** | | | | | | | | |
+| 16 callers | – | – | 1.13M ᵃ | 5.7 | 1.05M ᵃ | 4.5 | −7 % | **−14 %** |
+| 256 callers | – | – | 1.53M ᵃ | 18 | 2.64M ᵃ | 12 | **+73 %** | **−63 %** |
+| 256 callers, durable | 9.3K | 1.0 | 190K | 1.0 | 193K | 1.2 | +2 % | +16 % |
+| A new file in sequence, GB | 6.7 | 1.2 | 8.1 | 1.7 | 11.7 | 2.0 | **+44 %** | **−19 %** |
 
-¹ The synchronous `RandomAccess.Read` or `Write` on an unbuffered handle, one thread per caller.
+**Δ speed** and **Δ CPU** compare the library with tuned .NET, the harder of the two to beat. Δ CPU is for the same work: a way that reads twice as much may take twice the cores. In bold, better by more than 10 %.
 
-² For about 275 of the 100,000 callers, one for each thread of its pool: the others read nothing during the 2 seconds of the measurement. Evariops.IO.Rings served
-them all, 32 to 57 reads each.
+*Ordinary .NET* is what one writes: `FileStream`, or `RandomAccess` on `File.OpenHandle`. *Tuned .NET* opens the file without the system's cache, for which .NET has no option. Each figure is that of the fastest way; with 1 or 16
+callers, a synchronous call on a thread per caller. **The same read with `await` takes 1.3 cores for 1 caller, and 7.1 for 16.** With 100,000 callers, .NET serves as many as its thread pool has threads, and Evariops.IO.Rings all of them.
 
-Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X, .NET 11, 2 January 2027. For 256
+ᵃ Measured a few hours before the rest. – Ordinary writes go to memory first: not the same work.
+
+Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X (16 cores, 32 logical processors, which are the cores counted here), .NET 11, 2 January 2027. For 256
 readers, and in sequence, the drive sets the pace, and what is left to gain is CPU. Evariops.IO.Rings does not win everywhere: 16 writers
 write 7 % less than with a synchronous thread for each, for 14 % less CPU, and one caller that keeps 32 writes in flight writes 543K blocks per
 second on 1 core, where the tuned .NET writes 968K on 14. [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md)
-has every method, the tables, the losses and the method; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs)
+says what to expect, where it does not win and which mode to choose; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs)
 says where your code runs. The library runs on Windows too; its figures there are not published.
 
 ## Is it for you?
@@ -125,7 +125,7 @@ for production. `RingPool.Backend` says "compatibility mode" there.
 - [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md): using Evariops.IO.Rings in an application. Reading, writing, where your code runs,
   behavior under load, options, monitoring.
 - [docs/rings/design.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/design.md): how it works and why, with the measurements behind each choice.
-- [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md): the numbers, where Evariops.IO.Rings does not win, how they were measured.
+- [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md): what to expect, where Evariops.IO.Rings does not win, which mode to choose. Every table is in [performance-details.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance-details.md).
 - [docs/rings/benchmarks.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/benchmarks.md): running the benchmarks and the measurement tools.
 
 ## License

@@ -622,7 +622,7 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 - **The p99 of SignalR with few connections**: 2.2 to 2.6 ms with 16, against 1 to 1.4, on two processors; the median is half.
   SignalR answers from the thread pool, so that both processors are always busy, and the kernel leaves the two rings on the same one
   for a while: one waits for the other, until the next tick (4 ms at 250 Hz). A ring that sees another one wait behind it for
-  0.2 ms [sends it to a processor that has none](performance.md); without that, 4.1 ms. With one ring for the two processors, the p99
+  0.2 ms [sends it to a processor that has none](performance-details.md#linux-a-real-nvme-drive-bare-metal); without that, 4.1 ms. With one ring for the two processors, the p99
   is 0.5 to 0.7 ms and the median doubles.
 - **`ResumeOnThreadPool` with few connections**: 16 connections cost 10 % more CPU per request than on the sockets, for 34 % more
   requests.
@@ -662,7 +662,7 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | A larger share for files than for memory [beside short answers](#sending), as nobody copies them | The short ones wait twice as long, and the files come no faster that one could tell. |
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
-| Having a ring that has not slept for a while give its processor up (`sched_yield`), when code waits on the thread pool | With SignalR it helped for a wrong reason: 88 % of the time a ring waits for a processor, it waits behind another ring. Once the rings are [sent apart](performance.md), nothing more. After 0.2 ms, 11 % fewer requests for those that end on the thread pool; after 0.8 ms, 13 %. |
+| Having a ring that has not slept for a while give its processor up (`sched_yield`), when code waits on the thread pool | With SignalR it helped for a wrong reason: 88 % of the time a ring waits for a processor, it waits behind another ring. Once the rings are [sent apart](performance-details.md#linux-a-real-nvme-drive-bare-metal), nothing more. After 0.2 ms, 11 % fewer requests for those that end on the thread pool; after 0.8 ms, 13 %. |
 | Having a ring give its processor up (`sched_yield`) when another ring waits behind it | Nothing: a p99 of 4.1 ms still. The two go on sharing the processor. |
 | Sending from the ring with a system call per connection rather than with its next submission | Level. The submission is kept: one system call, whatever the number of connections. |
 | Sending what is ready before the end of a batch that takes long | Level for short requests; a tenth of the throughput lost for those that compute for 100 µs, one system call each. |

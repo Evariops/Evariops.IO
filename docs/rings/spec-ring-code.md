@@ -14,7 +14,7 @@ mode in the campaign below), ordinary code **resumed on the thread pool** (`Resu
 hand-off of the first version of rule 2), and **ring code** (`pool.Run`). The letters A to E name the options of the
 campaign that chose between them ([Results](#results)); nothing else uses them. Resuming on the ring was hardened
 against the regimes the campaign found ([After the decision](#after-the-decision-d-hardened)), validated on Windows
-on 6 December, and measured against every standard .NET way the same day ([performance.md](performance.md)). The
+on 6 December, and measured against every standard .NET way the same day ([performance-details.md](performance-details.md)). The
 mechanisms that bought throughput with processors (spilling to idle rings, polling a direct call, spinning before a
 sleep) were removed: a ring that waits does not use a processor. This design replaces "Rings and drivers", whose implementation is kept at the tag
 `prototype-ring-drivers` and whose measurements are in the [appendix](#appendix-what-the-prototype-measured). Where the

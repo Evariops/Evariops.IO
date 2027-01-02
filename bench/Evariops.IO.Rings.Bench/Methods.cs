@@ -14,7 +14,7 @@ namespace Evariops.IO.Rings.Bench;
 // native tools go around the cache.
 internal static partial class Quick
 {
-    /// <summary>How a flow does its I/O (docs/rings/performance.md describes each one).</summary>
+    /// <summary>How a flow does its I/O (docs/rings/performance-details.md describes each one).</summary>
     internal enum Way
     {
         /// <summary>S1: <c>new FileStream(path, FileMode.Open, access)</c>, Position + Read/Write, one stream per flow, a thread per flow.</summary>
@@ -124,6 +124,7 @@ internal static partial class Quick
     private static string s_walCached = "";
     private static string s_walUncached = "";
     private const long WalBytes = 1L << 30;
+    private static long[] s_everyBlock = []; // of the data files, each once, in a random order: no random read of a case finds its block in memory, as long as it does not come to the end
     private static string s_warm = "";            // the data of the "m.warm." cases, read whole before each one
     private static long[] s_warmOffsets = [];
     private const long WarmBytes = 1L << 30;
@@ -344,6 +345,30 @@ internal static partial class Quick
         }
     }
 
+    /// <summary>
+    /// How much the disk served in the window, for each block read (Linux: what the kernel counts for the process). Less than one block, and some of them came from memory; more, and the system read ahead. The ways that do not
+    /// use the system's cache are at one by construction, and tell that the count is right.
+    /// </summary>
+    private sealed class DeviceReads(Workload load)
+    {
+        private long _reads, _bytes;
+
+        public void Start() => (_reads, _bytes) = (load.Total(), Bytes());
+
+        public void Stop() => (_reads, _bytes) = (load.Total() - _reads, Bytes() - _bytes);
+
+        public string Say(bool again)
+        {
+            double blocks = _bytes / (double)Small / Math.Max(1, _reads);
+            (s_counters ??= [])["DiskBlocksPerRead"] = blocks;
+            s_counters["ReadAgain"] = again ? 1 : 0;
+            return $" | the disk served {blocks:F3} block(s) a read{(again ? " ** every block of the file was read, and some again: take a larger one (--data-gib) **" : "")}";
+        }
+
+        private static long Bytes() =>
+            long.Parse(File.ReadLines("/proc/self/io").First(l => l.StartsWith("read_bytes:", StringComparison.Ordinal)).AsSpan(11), System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     /// <summary>Waits until every flow has completed an operation (bounded: a stuck flow must not hang the run).</summary>
     private static void SteadyState(Workload load, int flows)
     {
@@ -400,7 +425,7 @@ internal static partial class Quick
             ReadWhole(path);
         else if (UsesCache(way))
             TestData.PurgeCache(path);
-        long[] offsets = warm ? s_warmOffsets : write && !raw ? s_writeOffsets : s_offsets;
+        long[] offsets = warm ? s_warmOffsets : raw ? s_offsets : write ? s_writeOffsets : s_everyBlock;
         int passes = workMicroseconds == 0 ? 0 : Math.Max(1, (int)(workMicroseconds * s_passesPerMicrosecond.Value));
         if (blocking)
             _ = s_sleepMicroseconds.Value;
@@ -411,7 +436,11 @@ internal static partial class Quick
             ThreadPool.SetMinThreads(Math.Max(minWorkers, flows), minIo); // the pool sized for the flows from the start
         var load = new Workload(flows);
         var owned = new List<IDisposable>();
-        int stride = Math.Max(1, offsets.Length / flows);
+        // The flows share the offsets, a few at a time. Each one went through them alone, from a place of its own: 256 flows each came to where the next one had begun within the run, and 100,000 began 41 blocks
+        // from one another. What reads through the system's cache found there what another flow had read
+        int share = Math.Clamp(offsets.Length / (4 * flows), 1, 64);
+        long taken = 0;
+        DeviceReads? device = !write && !raw && !warm && OperatingSystem.IsLinux() ? new DeviceReads(load) : null;
         Task all = Task.WhenAll(Enumerable.Range(0, flows).Select(w => io.Start(() => Flow(w))));
         SteadyState(load, flows);
 
@@ -432,7 +461,19 @@ internal static partial class Quick
                 Harness.WaitFor(all);
                 Harness.WaitFor(io.FlushAsync().AsTask());
             })
-            : Window(load, () => new ValueTask(cleanup()));
+            : Window(load, () => new ValueTask(cleanup()), beforeSleep: device is null ? null : device.Start, afterSleep: device is null ? null : device.Stop,
+                note: device is null ? null : () => device.Say(again: Volatile.Read(ref taken) > offsets.Length));
+
+        long Next(ref int i, ref int end)
+        {
+            if (i == end)
+            {
+                i = (int)((Interlocked.Add(ref taken, share) - share) % offsets.Length);
+                end = Math.Min(i + share, offsets.Length);
+            }
+
+            return offsets[i++];
+        }
 
         async Task Flow(int w)
         {
@@ -452,13 +493,13 @@ internal static partial class Quick
             SafeFileHandle? handle = own ?? io.Handle;
             Histogram? latency = load.LatencyFor(w);
             long[] counts = load.Counts;
-            int start = (int)((long)w * stride % offsets.Length), i = 0;
+            int i = 0, end = 0; // of its share of the offsets
             long sum = 0;
             try
             {
                 if (IsThreaded(way))
                 {
-                    sum += Synchronous(w, stream, array, buffers[0], latency, start, handle);
+                    sum += Synchronous(w, stream, array, buffers[0], latency, handle);
                     if (write && own is not null)
                         RandomAccess.FlushToDisk(own); // its writes durable within the measured time, as the shared handle's
                     return;
@@ -520,7 +561,7 @@ internal static partial class Quick
 
                 void Issue(int s)
                 {
-                    long offset = offsets[(start + i++) % offsets.Length];
+                    long offset = Next(ref i, ref end);
                     at[s] = offset;
                     issuedAt[s] = Stopwatch.GetTimestamp();
                     Memory<byte> buffer = buffers[s];
@@ -568,14 +609,15 @@ internal static partial class Quick
         }
 
         // A flow of a synchronous way, on its own thread: one operation at a time
-        long Synchronous(int w, FileStream? stream, byte[]? array, Memory<byte> buffer, Histogram? latency, int start, SafeFileHandle? handle)
+        long Synchronous(int w, FileStream? stream, byte[]? array, Memory<byte> buffer, Histogram? latency, SafeFileHandle? handle)
         {
             Span<byte> span = array ?? buffer.Span;
             long[] counts = load.Counts;
             long sum = 0;
-            for (int i = 0; !load.Stop; i++)
+            int i = 0, end = 0;
+            while (!load.Stop)
             {
-                long offset = offsets[(start + i) % offsets.Length];
+                long offset = Next(ref i, ref end);
                 long t0 = Stopwatch.GetTimestamp();
                 if (write)
                 {

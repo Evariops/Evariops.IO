@@ -98,6 +98,7 @@ internal static partial class Quick
         if (Wants("m.") && s_rawDevice is null)
         {
             TestData.Ensure(s_dataCached, (long)Sizes.DataGiB << 30);
+            s_everyBlock = TestData.RandomBlockOffsets((long)Sizes.DataGiB << 30, int.MaxValue, seed: 11);
             TestData.Ensure(s_writeCached, (long)Sizes.WriteGiB << 30);
         }
 
@@ -153,7 +154,7 @@ internal static partial class Quick
                 if (setup.Latency is { } h)
                     latencies[c.Id].Merge(h);
                 string throughput = IsBandwidth(c.Id) ? $"{sample.GBps:F2} GB/s" : $"{sample.Iops:N0} IOPS";
-                Log($"{s_currentCase,-30} {throughput,14}  {sample.TotalUsPerOp,7:F2} µs/op  ({sample.Seconds:F1} s)");
+                Log($"{s_currentCase,-30} {throughput,14}  {sample.TotalUsPerOp,7:F2} µs/op  {sample.TotalCores,5:F2} cores  ({sample.Seconds:F1} s)");
             }
         }
 
@@ -185,7 +186,7 @@ internal static partial class Quick
         }
 
         Console.WriteLine("\n");
-        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"p50/p99/p99.9/max µs",26}");
+        Console.WriteLine($"{"id",-22} {"case",-58} {"IOPS / GB/s",14} {"proc µs/op",13} {"+DPC µs/op",11} {"= total",13} {"cores",6} {"p50/p99/p99.9/max µs",26}");
         var report = new List<object>();
         foreach (QuickCase c in cases)
         {
@@ -195,10 +196,11 @@ internal static partial class Quick
             (double dpc, _) = MeanSd(s.Select(x => x.DpcUsPerOp));
             (double iops, _) = MeanSd(s.Select(x => x.Iops));
             (double gbps, _) = MeanSd(s.Select(x => x.GBps));
+            (double cores, _) = MeanSd(s.Select(x => x.TotalCores));
             Histogram h = latencies[c.Id];
             string throughput = IsBandwidth(c.Id) ? $"{gbps:F2} GB/s" : $"{iops,10:N0}";
             string lat = h.Count > 0 ? $"{h.PercentileMicroseconds(50):F0}/{h.PercentileMicroseconds(99):F0}/{h.PercentileMicroseconds(99.9):F0}/{h.PercentileMicroseconds(100):F0}" : "";
-            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {lat,26}");
+            Console.WriteLine($"{c.Id,-22} {c.Name,-58} {throughput,14} {proc,7:F2} ±{procSd,4:F2} {dpc,10:F2} {total,7:F2} ±{totalSd,4:F2} {cores,6:F2} {lat,26}");
             report.Add(new
             {
                 c.Id,
@@ -210,6 +212,7 @@ internal static partial class Quick
                 DpcUsPerOp = dpc,
                 TotalUsPerOp = total,
                 TotalUsPerOpSd = totalSd,
+                Cores = cores,
                 P50Us = h.Count > 0 ? h.PercentileMicroseconds(50) : 0,
                 P99Us = h.Count > 0 ? h.PercentileMicroseconds(99) : 0,
                 P999Us = h.Count > 0 ? h.PercentileMicroseconds(99.9) : 0,
