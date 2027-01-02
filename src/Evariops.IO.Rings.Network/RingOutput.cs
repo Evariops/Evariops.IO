@@ -19,7 +19,7 @@ namespace Evariops.IO.Rings.Network;
 /// </summary>
 [SupportedOSPlatform("linux")]
 internal sealed class RingOutput(RingConnection connection, long limit)
-    : PipeWriter, IValueTaskSource<FlushResult>, IThreadPoolWorkItem, IRingDeferred
+    : PipeWriter, IValueTaskSource<FlushResult>, IThreadPoolWorkItem, IRingDeferred, IRingLong
 {
     /// <summary>What is written before a flush leaves by pieces of this size, while its bytes are in the processor's cache.</summary>
     private const int Piece = 64 * 1024;
@@ -65,7 +65,9 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     private Block? _toSend;        // the chain it holds, from the block it is at
     private long _sent;
     private bool _ringSends;       // ring thread: the ring is the sender...
-    private bool _deferred;        // ... and starts at the end of the batch
+    private bool _deferred;        // ... and starts at the end of the batch...
+    private bool _waitsItsTurn;    // ... or in its turn among those that are long to send...
+    private bool _hasPlace;        // ... at its place in the queue of these, which may still be there once it has left otherwise
     private volatile bool _over;   // nothing is sent any more...
     private volatile bool _finished; // ... and nobody is there to give back what the writer hands over
 
@@ -145,7 +147,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     {
         ObjectDisposedException.ThrowIf(_completed != 0, this);
         if (_building >= Piece)
-            HandOver(now: true); // a large response: this piece leaves while the next is written, in memory just used
+            HandOver(Leaves.Now); // a large response: this piece leaves while the next is written, in memory just used
         if (_last is null && Join(sizeHint))
             return _last!;
 
@@ -250,7 +252,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         LetGo(); // of a write that nobody awaited
         long length = _over ? 0 : Lend(pieces); // the flush says that it is over
         FromMemory += length;
-        return Flush(now: length > DeferredAtMost, cuts: true, cancellationToken);
+        return Flush(length > DeferredAtMost ? Leaves.AfterShort : Leaves.WithBatch, cuts: true, cancellationToken);
     }
 
     private long Lend(ReadOnlySpan<ReadOnlyMemory<byte>> pieces)
@@ -398,8 +400,21 @@ internal sealed class RingOutput(RingConnection connection, long limit)
 
     public override long UnflushedBytes => _unflushed;
 
+    /// <summary>When a chain that the ring is given leaves. Another thread sends what is not for the end of a batch from where it is.</summary>
+    private enum Leaves
+    {
+        /// <summary>With what the same code flushes next, by one call for all the connections.</summary>
+        WithBatch,
+
+        /// <summary>It is long to send: where there are short ones, once they left (<see cref="RingThread.DeferLong"/>), unless the ring sent little of that kind in this turn.</summary>
+        AfterShort,
+
+        /// <summary>From here: the code writes on, and would fill the memory with what waits.</summary>
+        Now,
+    }
+
     /// <summary>Gives what was written to the sender, or sends it when there is none.</summary>
-    private void HandOver(bool now)
+    private void HandOver(Leaves when)
     {
         if (_building == 0)
             return; // memory asked for, nothing written
@@ -433,9 +448,9 @@ internal sealed class RingOutput(RingConnection connection, long limit)
                 }
 
                 if (stays)
-                    Hurry(now);
+                    Hurry(when);
                 else
-                    Put(waiting, onRing, now);
+                    Put(waiting, onRing, when);
                 return;
             }
         }
@@ -458,29 +473,29 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         }
 
         first!.Last = _tail = last;
-        Put(first, onRing, now);
+        Put(first, onRing, when);
     }
 
     /// <summary>The writer: a chain waits for the sender at work; without one, this thread chooses who sends it.</summary>
-    private void Put(Block chain, bool onRing, bool now)
+    private void Put(Block chain, bool onRing, Leaves when)
     {
         RaceWindow.At(RaceWindow.ChainHandedOver);
         if (Interlocked.Exchange(ref _waiting, chain) is null)
-            Send(now);
+            Send(when);
         else if (_finished)
             DropWaiting(); // the connection was cut meanwhile: the mark there was the last sender's, which looked before this chain came
         else if (onRing)
-            Hurry(now);
+            Hurry(when);
         else if (_burst < Bursts)
             _burst++; // it leaves with another: what a burst is
     }
 
-    /// <summary>Ring thread: what it was to send at the end of the batch leaves now, if that is asked.</summary>
-    private void Hurry(bool now)
+    /// <summary>Ring thread: what it was to send later leaves now, if that is asked. What became long meanwhile is seen at the end of the batch (<see cref="SubmitNext"/>).</summary>
+    private void Hurry(Leaves when)
     {
-        if (now && _deferred)
+        if (when == Leaves.Now && (_deferred || _waitsItsTurn))
         {
-            _deferred = false;
+            _deferred = _waitsItsTurn = false;
             SendAll(onRing: true);
         }
     }
@@ -503,19 +518,23 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     }
 
     /// <summary>The writer's thread, whose chain found no sender: chooses one.</summary>
-    private void Send(bool now)
+    private void Send(Leaves when)
     {
         RingThread ring = connection.Ring;
         if (ring.IsCurrent)
         {
-            if (now)
+            if (when == Leaves.Now)
+                SendAll(onRing: true);
+            else if (when == Leaves.WithBatch)
+                SendWithBatch();
+            else if (ring.MaySendAtOnce(_written - _sent)) // nobody was sending: the chain is all that is left
                 SendAll(onRing: true);
             else
-                SendWithBatch();
+                SendAfterShort();
             return;
         }
 
-        if (!now && !connection.IsServedByAnotherRing) // it was given for want of time there: it does not wait for that ring
+        if (when == Leaves.WithBatch && !connection.IsServedByAnotherRing) // it was given for want of time there: it does not wait for that ring
         {
             long time = Stopwatch.GetTimestamp(), received = connection.BytesReceived;
             bool unasked = received == _receivedThen; // a near peer sends its next request in less than 20 us
@@ -597,8 +616,8 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         return _burst >= Bursts / 2;
     }
 
-    /// <summary>Ring thread: whether the ring has nothing to send for this connection, now or at the end of the batch.</summary>
-    public bool IsLeftToOthers => !_ringSends && !_deferred;
+    /// <summary>Ring thread: whether the ring has nothing to send for this connection, now or later, and does not come back to it: from a ring that it has left, that would be from a thread which is not its own.</summary>
+    public bool IsLeftToOthers => !_ringSends && !_deferred && !_hasPlace;
 
     /// <summary>Ring thread: the ring sends at the end of the batch.</summary>
     public void SendWithBatch()
@@ -608,6 +627,17 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         connection.Ring.Defer(this);
     }
 
+    /// <summary>Ring thread: the ring sends, a share a turn, once what is short left.</summary>
+    private void SendAfterShort()
+    {
+        _ringSends = true;
+        _waitsItsTurn = true;
+        if (_hasPlace)
+            return;
+        _hasPlace = true;
+        connection.Ring.DeferLong(this);
+    }
+
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         if (_awaiter.IsSet)
@@ -615,10 +645,11 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<FlushResult>(cancellationToken);
         long unflushed = _unflushed;
-        return Flush(now: unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent), cuts: _lends, cancellationToken);
+        bool isLong = unflushed > DeferredAtMost && !(unflushed <= DeferredOfRecords && connection.HasRecords && connection.Ring.IsCurrent);
+        return Flush(isLong ? Leaves.AfterShort : Leaves.WithBatch, cuts: _lends, cancellationToken);
     }
 
-    private ValueTask<FlushResult> Flush(bool now, bool cuts, CancellationToken cancellationToken)
+    private ValueTask<FlushResult> Flush(Leaves when, bool cuts, CancellationToken cancellationToken)
     {
         _unflushed = 0;
         if (_over)
@@ -627,7 +658,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: true));
         }
 
-        HandOver(now);
+        HandOver(when);
         if (IsLentBack && (_written - Volatile.Read(ref _sent) < (_lends ? 1 : limit) || HasNews))
         {
             _lends = false;
@@ -666,7 +697,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
             return;
         _unflushed = 0;
         if (!_over)
-            HandOver(now: true);
+            HandOver(_building > DeferredAtMost ? Leaves.AfterShort : Leaves.Now);
         Discard(); // memory asked for and never written
         Interlocked.Exchange(ref _completed, 1); // after the last chain: a sender that reads it finds that chain
         if (Interlocked.CompareExchange(ref _waiting, s_sending, null) is null)
@@ -796,10 +827,22 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (!_deferred)
             return; // it left already
         _deferred = false;
-        if (_over || (!IsLentBack && connection.Ring.DefersNothingElse))
-            SendAll(onRing: true); // the writer waits for its memory: it goes on from here, and not after one more call to the kernel
+        if (_over)
+            SendAll(onRing: true);
         else
-            SubmitNext();
+            SubmitNext(isAlone: !IsLentBack && connection.Ring.DefersNothingElse); // the writer waits for its memory: it goes on from here, and not after one more call to the kernel
+    }
+
+    /// <summary>Ring thread: its turn among those that are long to send.</summary>
+    long IRingLong.SendShare(int share)
+    {
+        _hasPlace = false;
+        if (!_waitsItsTurn)
+            return 0; // it left already
+        _waitsItsTurn = false;
+        long before = _sent;
+        SendAll(onRing: true, share);
+        return _sent - before;
     }
 
     /// <summary>
@@ -848,35 +891,36 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         }
     }
 
-    /// <summary>
-    /// What a connection sends in one turn of its ring: the rest goes once the others had theirs. A peer that takes as fast as it is given never fills its socket, and one call then sent the whole of 16 MiB: short answers beside a few of
-    /// these waited for up to 176 ms (p99), and 3 with this. What ends within twice that leaves whole (<see cref="TurnOf"/>): an answer of 1 MiB from a file, in two parts, cost 20 % more. Tests have less.
-    /// </summary>
-    internal static int Share = 512 * 1024;
+    // What a connection sends in one turn of its ring (RingThread.Share): the rest goes once the others had theirs. A peer that takes as fast as it is given never fills its socket, and one call then sent the whole of
+    // 16 MiB: short answers beside a few of these waited for up to 176 ms (p99), and 3 with this.
 
     /// <summary>The bytes that leave in this turn, of a chain that begins with <paramref name="first"/>: all of it if it is no longer than two shares and the head of an answer.</summary>
-    private static int TurnOf(Block? first)
+    private static int TurnOf(Block? first, int share)
     {
         long left = 0;
         for (Block? block = first; block is not null; block = block.Next)
         {
             left += block.End - block.Start;
-            if (left > 2L * Share + Block.Large)
-                return Share;
+            if (left > 2L * share + Block.Large)
+                return share;
         }
 
         return (int)left;
     }
 
-    /// <summary>Ring thread, the sender: it goes on at the end of the next batch.</summary>
-    private void GoOnLater()
+    /// <summary>Whether what is left of a chain, from <paramref name="first"/> on, is long to send: more than one record of TLS.</summary>
+    private static bool IsLong(Block? first)
     {
-        if (!_deferred)
-            SendWithBatch();
+        long left = 0;
+        for (Block? block = first; block is not null && left <= DeferredOfRecords; block = block.Next)
+            left += block.End - block.Start;
+        return left > DeferredOfRecords;
     }
 
-    /// <summary>The sender, on any thread: sends until nothing is left, or until the socket is full. On a ring, its share at most.</summary>
-    private void SendAll(bool onRing)
+    private void SendAll(bool onRing) => SendAll(onRing, RingThread.Share);
+
+    /// <summary>The sender, on any thread: sends until nothing is left, or until the socket is full. On a ring, its <paramref name="share"/> at most.</summary>
+    private void SendAll(bool onRing, int share)
     {
         if (onRing)
             _ringSends = true;
@@ -888,16 +932,16 @@ internal sealed class RingOutput(RingConnection connection, long limit)
                 Return(_toSend);
                 _toSend = null;
             }
-            else if (onRing && _sent - began >= Share)
+            else if (onRing && _sent - began >= share)
             {
-                GoOnLater();
+                SendAfterShort(); // the rest, in its next turn
                 return;
             }
 
             if (_toSend is null && !TakeNext(onRing))
                 return;
             if (onRing)
-                until = _sent + TurnOf(_toSend);
+                until = _sent + TurnOf(_toSend, share);
             int errno = SendChain(until);
             ResumeWriterIfRoom();
             if (errno == 0)
@@ -1060,11 +1104,18 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     }
 
     /// <summary>Ring thread: the next chain goes to the kernel with the ring's next submission.</summary>
-    private void SubmitNext()
+    private void SubmitNext(bool isAlone = false)
     {
         if (_toSend is null && !TakeNext(onRing: true))
             return;
-        if (!TrySubmit(_toSend!))
+        if (IsLong(_toSend))
+        {
+            SendAfterShort();
+            return;
+        }
+
+        connection.Ring.SendsShort();
+        if (isAlone || !TrySubmit(_toSend!))
             SendAll(onRing: true);
     }
 
@@ -1074,11 +1125,11 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (first.IsFile || first.Lent is { IsBack: true })
             return false;
         if (first.Next is null && first.Pieces is null)
-            return connection.Sending(uring.Send(connection.Descriptor, connection.Stream, first.Address + first.Start, _given = TurnOf(first)));
+            return connection.Sending(uring.Send(connection.Descriptor, connection.Stream, first.Address + first.Start, _given = first.End - first.Start));
         nint room = uring.Scratch(Vectors * sizeof(IoVec));
         if (room == 0)
             return false;
-        IoVec* vectors = Describe(first, (IoVec*)room, TurnOf(first), out int count, out long bytes, out bool isWhole);
+        IoVec* vectors = Describe(first, (IoVec*)room, DeferredOfRecords, out int count, out long bytes, out bool isWhole);
         _given = (int)bytes;
         return isWhole // else a piece of a file, perhaps, leaves by a call of its own: they go together
             && connection.Sending(uring.SendVectors(connection.Descriptor, connection.Stream, (nint)vectors, count));
@@ -1102,7 +1153,7 @@ internal sealed class RingOutput(RingConnection connection, long limit)
         if (_toSend is null)
             SubmitNext();
         else if (result >= _given)
-            GoOnLater();
+            SendAfterShort();
         else
             connection.AwaitRoom(onRing: true); // the kernel took a part of what it was given: the socket is full
     }
@@ -1112,7 +1163,10 @@ internal sealed class RingOutput(RingConnection connection, long limit)
     {
         if (result < 0 && result != -ECANCELED)
             Fail(-result);
-        SendAll(onRing: true);
+        if (_over || !IsLong(_toSend) || connection.Ring.MaySendAtOnce(RingThread.Share))
+            SendAll(onRing: true);
+        else
+            SendAfterShort();
     }
 
     /// <summary>The sender: the socket failed. Nothing is sent any more.</summary>

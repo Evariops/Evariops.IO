@@ -28,7 +28,7 @@ public sealed class SoakTests : IDisposable
 
     private readonly ConcurrentQueue<string> _wrong = new();
     private int _right, _rude, _echoed, _moved;
-    private readonly int _share = RingOutput.Share;
+    private readonly int _share = RingThread.Share;
     private RingPool? _pool;
     private volatile bool _isOver, _stops;
 
@@ -37,7 +37,7 @@ public sealed class SoakTests : IDisposable
         _isOver = _stops = true; // when it failed, its clients are still there: they would go on through the tests after it
         RaceWindow.Hook = null;
         RaceWindow.SubmitHook = null;
-        RingOutput.Share = _share;
+        RingThread.Share = _share;
         File.Delete(s_path);
     }
 
@@ -455,7 +455,7 @@ public sealed class SoakTests : IDisposable
     public async Task Every_byte_is_right_and_nothing_is_left(int seed, bool stopsUnderLoad)
     {
         File.WriteAllBytes(s_path, s_bytes);
-        RingOutput.Share = seed % 2 == 0 ? 50_000 : _share;
+        RingThread.Share = seed % 2 == 0 ? 50_000 : _share;
         int descriptors = Descriptors, mostThreads = 0;
         RingPool pool = _pool = new RingPool(new RingPoolOptions { Rings = 3 });
         using RingFile file = RingFile.Open(s_path, buffered: true, pool: pool);

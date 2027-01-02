@@ -211,9 +211,19 @@ from there. Who sends depends on who flushes:
 | another thread, that writes to one connection after the other (a message to everyone in a room), from the 17th on | their rings, woken for that | Sent from there, each would delay all those behind it, on one processor, while the rings sleep. 27 % more messages with 50 connections, 84 with 100, ×3.7 with 1,000. |
 | other threads, in bursts (the streams of an HTTP/2 connection: several flushes, and nothing received in between) | the thread pool, once those that write had their turn | One send for many streams. |
 
-A connection sends no more than 512 KiB in one turn of its ring, and the rest once the others had theirs; what ends within 1 MiB leaves whole. A client that takes as fast as it is given never fills its socket, and one call then sent the whole of a large
-answer. Beside sixteen clients that take answers of 16 MiB, on two rings, short answers, 10,000 a second, waited for 8 ms (the median) and 176 ms (p99), and for 1 and 3 ms with this; the large ones come as fast. `MaxUnsentSize` does not do that: it made
-those short answers wait longer.
+**Short answers leave before the long ones.** The kernel copies what it is given to send, and the ring does nothing else meanwhile: 100 to 200 µs for 1 MiB. Where short answers leave, they go first. Then one long
+answer sends 256 KiB, or the whole of what is left if that is no more than 512, and the ring looks at what came meanwhile. Answers of 16 to 128 KiB still leave at once, up to 128 KiB in a turn. A ring where nothing short
+left in the last 64 turns sends its long answers at once: 512 KiB of each in a turn, or all of it up to 1 MiB. On two processors, against a ring that sends everything in the order it comes:
+
+| Short answers, 256 connections | beside | Median | p99 | The large ones |
+|---|---|---:|---:|---:|
+| 50,000 a second | 8 downloads of 1 MiB | 1.18 → 0.06 ms | 2.7 → 0.8 ms | −5 % |
+| 2,000 a second | 8 downloads of 1 MiB | 0.87 → 0.06 ms | 2.3 → 0.3 ms | level |
+| 50,000 a second | 8 downloads of a file of 1 MiB | 0.18 → 0.04 ms | 2.7 → 0.5 ms | no slower |
+| 10,000 a second | 16 downloads of 16 MiB | 1.17 → 0.05 ms | 3.0 → 0.1 ms | +5 % |
+
+Answers of one size alone, from 13 bytes to 1 MiB, come as fast as before, within 2 %; files of 1 MiB vary more than that from one run of a server to the next. `MaxUnsentSize` does not do this: it made the short answers wait
+longer.
 
 A flush whose bytes still wait for their sender is written on in the same block, from any thread: a hundred responses
 leave as one run of bytes. A large response leaves by pieces of 64 KiB while the rest is written, in memory just used. When
@@ -648,6 +658,8 @@ go from one run to the next, more for a p99. Nothing was measured on arm64, nor 
 | Resuming HTTP/2 connections on the thread pool, where Kestrel runs their requests | No rule holds. In the clear with one stream per connection, 76 % more requests than on the sockets and not 55; over TLS, 12 % and not 30; level with many streams. |
 | Calls that come from the thread pool over the rings that serve requests, rather than over a ring apart | At most as fast, and code that holds such a ring could wait for an answer that this ring has to receive. Two rings apart, on two processors: 20 % more requests than on the sockets with HTTP/2, against 60 with one. |
 | Waking the rings for any 16 flushes that follow each other on a thread | The tasks of a busy thread pool follow each other as closely, each with its own connection: 9 to 42 % fewer messages with SignalR, 8 to 10 % fewer requests with HTTP/2. The pool's count of what it completed tells them apart. |
+| Long answers in turns where nothing short leaves, too | Nobody gains by it, and answers of 16 to 64 KiB lose about a tenth of their throughput, most likely because what was just written has left the processor's cache by the time it is sent. |
+| A larger share for files than for memory [beside short answers](#sending), as nobody copies them | The short ones wait twice as long, and the files come no faster that one could tell. |
 | Always sending from the ring | Twice the latency with one connection whose requests end on the thread pool (81 to 93 µs, not 41 to 47): the ring has to be woken for each response. |
 | Letting the ring sleep until several packets came (`min_wait_usec`, Linux 6.12), for HTTP/2 with many streams | 5 to 8 % fewer requests per second, 11 to 22 % more CPU, for waits of 20, 50 and 100 µs. |
 | Having a ring that has not slept for a while give its processor up (`sched_yield`), when code waits on the thread pool | With SignalR it helped for a wrong reason: 88 % of the time a ring waits for a processor, it waits behind another ring. Once the rings are [sent apart](performance.md), nothing more. After 0.2 ms, 11 % fewer requests for those that end on the thread pool; after 0.8 ms, 13 %. |

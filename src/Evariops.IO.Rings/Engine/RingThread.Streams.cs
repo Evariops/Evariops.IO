@@ -44,6 +44,13 @@ internal interface IRingDeferred
     void RunDeferred();
 }
 
+/// <summary>Something long to send, that leaves in turns (<see cref="RingThread.DeferLong"/>).</summary>
+internal interface IRingLong
+{
+    /// <summary>Sends some <paramref name="share"/> bytes, and says how many left. What is left of it asks for its next turn by itself.</summary>
+    long SendShare(int share);
+}
+
 // The sockets of a ring: a table of their own beside the operations of its files, as large as the connections need.
 internal sealed partial class RingThread
 {
@@ -200,6 +207,62 @@ internal sealed partial class RingThread
         if (left > 0)
             Array.Copy(_deferred, count, _deferred, 0, left);
         _deferredCount = left;
+    }
+
+    // ---- What is long to send -----------------------------------------------------------------------------
+    // The kernel copies what it is given to send, and the ring does nothing else meanwhile: 100 to 200 us for 1 MiB. Sent from the middle of a batch, the long answers leave before the short ones that are ready, and
+    // before the ring has looked at what came while it sent: beside 8 downloads of 1 MiB, short answers waited for 0.8 ms (the median). So where there are short ones, they leave first, then one long one, then the ring
+    // looks again: 0.05 ms. Where there are none, nobody gains by that, and answers of 16 to 64 KiB lose about a tenth of their throughput, most likely because what was just written has left the
+    // processor's cache by the time it is sent. They leave at once there.
+
+    /// <summary>
+    /// What one connection sends in a turn of its ring, and half of that beside short answers. What ends within twice that leaves whole: an answer of 1 MiB from a file, in two parts, cost 20 % more. Tests have less.
+    /// </summary>
+    internal static int Share = 512 * 1024;
+
+    /// <summary>The turns after a short answer during which others are expected: some milliseconds, beside long ones.</summary>
+    private const int TurnsBesideShort = 64;
+
+    private readonly Queue<IRingLong> _long = new();
+    private long _shortTurn = long.MinValue / 2;
+    private long _sentAtOnce; // in this turn, of what is long
+
+    /// <summary>Ring thread: <paramref name="item"/> has a share of its own to send in this turn, once what is short left, or in a later one: each in its turn.</summary>
+    internal void DeferLong(IRingLong item) => _long.Enqueue(item);
+
+    /// <summary>Ring thread: something short leaves, whose peer waits for it.</summary>
+    internal void SendsShort() => _shortTurn = Turns;
+
+    private bool IsBesideShort => Turns - _shortTurn <= TurnsBesideShort;
+
+    /// <summary>
+    /// Ring thread: whether <paramref name="length"/> bytes may leave from the middle of the batch. Beside short answers, a quarter of a share in a turn, some 30 us: one of 16 KiB, whole, is hardly long.
+    /// </summary>
+    internal bool MaySendAtOnce(long length)
+    {
+        if (!IsBesideShort)
+            return true;
+        if (_sentAtOnce + length > Share / 4)
+            return false;
+        _sentAtOnce += length;
+        return true;
+    }
+
+    /// <summary>The long ones, once a turn: each its share or, beside short ones, one of them.</summary>
+    private bool SendLong()
+    {
+        int count = _long.Count;
+        _sentAtOnce = 0;
+        if (count == 0)
+            return false;
+        if (_engine.Unsubmitted > 0)
+            Submit(); // the short ones
+        bool besideShort = IsBesideShort;
+        int share = besideShort ? Share / 2 : Share;
+        for (long left = besideShort ? share : long.MaxValue; count > 0 && left > 0 && _long.TryDequeue(out IRingLong? item); count--) // one whose code blocks here has the ring go on from inside: it may have taken them all
+            left -= item.SendShare(share);
+        _stampedTurn = long.MinValue / 2; // the end of the last piece of code is not the beginning of the ring's rest
+        return true;
     }
 
     // ---- The code of the application that a stream resumes -----------------------------------------------

@@ -738,6 +738,7 @@ public sealed class RingDatagramPort : IRingStream, IRingDeferred, IWatched
     /// <summary>Ring thread.</summary>
     internal void SendByRing(DatagramRoom room)
     {
+        _ring.SendsShort();
         if (_isEnding) // now or never
         {
             if (SendNow(room.Message, room.Bytes + room.Sent, room.Length - room.Sent, room.Size, room.Path, room.Mark, out int left) != 0)

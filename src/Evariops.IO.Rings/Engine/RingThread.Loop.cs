@@ -197,7 +197,9 @@ internal sealed partial class RingThread
                     progress = true;
                 }
 
-                if (Reap() > 0 || progress)
+                progress |= Reap() > 0;
+                progress |= SendLong(); // RingThread.Streams
+                if (progress)
                 {
                     if (_sleptOut)
                         NoteLostWake();
