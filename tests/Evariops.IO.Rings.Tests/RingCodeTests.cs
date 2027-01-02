@@ -1509,10 +1509,13 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
         // Linux takes off the time a ring's thread waited for a processor (its run delay); elsewhere it cannot be read, and a
         // ring kept from the processor looks held: 16 flows on two processors had one reported on a Windows CI runner. There
-        // the load is no larger than the processors, and one second of three without a report will do: with four flows, one
-        // ring, then both, were still reported on such runners, which stop for a moment now and then.
+        // the load is no larger than the processors.
         int flows = OperatingSystem.IsLinux() ? 16 : Math.Min(16, Environment.ProcessorCount);
-        int windows = OperatingSystem.IsLinux() ? 1 : 3;
+
+        // One second of three without a report will do: a virtual machine stops for a moment now and then, and nothing in it
+        // counts that, on Linux either. With four flows on Windows, one ring, then both, were still reported; with 16 on
+        // Linux, one was on an ARM CI runner. What the library itself takes for a hold, it reports in each second.
+        const int windows = 3;
         for (int i = 0; i < windows; i++)
         {
             long before = Volatile.Read(ref pool.ServiceRingHoldReports);
