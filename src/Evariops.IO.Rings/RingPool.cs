@@ -610,7 +610,23 @@ public sealed partial class RingPool : IAsyncDisposable
         long held = Volatile.Read(ref _heldServiceRings); // a line nobody writes while every ring serves
         if (held != 0 && (held & (1L << k)) != 0)
             return AroundHeld(k, active, held);
-        return _rings[k];
+        RingThread ring = _rings[k];
+        return active == _rings.Length || ring.Waiting < ring.Depth ? ring : AddRings(active, ring);
+    }
+
+    /// <summary>
+    /// A ring has as many operations that wait as it gives to the kernel at once: others take what comes from now on, twice as many as there are. The regulation adds them too, but looks every 20 ms, and an operation never
+    /// leaves the ring it was given to: of 100,000 reads that began at once in a quiet pool, 35,000 waited for the first ring, the last of them for 1.4 s, when the others had time to serve them.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private RingThread AddRings(int active, RingThread crowded)
+    {
+        int next = WithThreads(active, Math.Min(_rings.Length, active * 2));
+        if (next == active)
+            return crowded; // the process cannot have one more thread, or another caller is starting it
+        if (Interlocked.CompareExchange(ref _active, next, active) == active)
+            Interlocked.Increment(ref ActiveRingChanges);
+        return _rings[active];
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

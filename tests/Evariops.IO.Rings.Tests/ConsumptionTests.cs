@@ -380,6 +380,42 @@ public sealed class ConsumptionTests : IAsyncLifetime
         }
     }
 
+    private sealed class Waits(ManualResetEventSlim begun, ManualResetEventSlim goesOn) : RingWorkItem
+    {
+        public override void Execute()
+        {
+            begun.Set();
+            goesOn.Wait();
+        }
+    }
+
+    // A quiet pool has one active ring, which gives so many operations to the kernel at once. All that came before the next regulation waited for it, for good: an operation never leaves its ring
+    [Fact]
+    public async Task A_burst_has_more_rings_at_once_and_does_not_wait_for_the_regulation()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // no adaptive rings there
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 4 });
+        using RingFile file = RingFile.Open(NewContentFile(1 << 20), pool: pool);
+        using RingMemory memory = RingMemory.Allocate(64 * 4096);
+        using ManualResetEventSlim begun = new(), goesOn = new();
+        Assert.True(pool.Rings[0].TryPost(new Waits(begun, goesOn))); // it takes nothing meanwhile, nor regulates
+        Assert.True(begun.Wait(Eventually.Guard));
+        Assert.Equal(1, pool.ActiveRings);
+        int[] active = new int[64];
+        var reads = new Task<int>[active.Length];
+        for (int i = 0; i < reads.Length; i++)
+        {
+            reads[i] = file.ReadAsync(i * 4096L, memory.Memory.Slice(i * 4096, 4096)).AsTask();
+            active[i] = pool.ActiveRings;
+        }
+
+        goesOn.Set();
+        Assert.All(await Task.WhenAll(reads).WaitAsync(Eventually.Guard), static read => Assert.Equal(4096, read));
+        Assert.Equal([1, 1, 1, 1, 2], active[..5]); // the fifth finds four that wait
+        Assert.Equal(8, active[^1]);
+    }
+
     private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem
     {
         public override void Execute() => started.SetResult(start());

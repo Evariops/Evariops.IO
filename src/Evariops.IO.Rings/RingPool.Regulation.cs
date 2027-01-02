@@ -152,11 +152,8 @@ public sealed partial class RingPool
         Volatile.Write(ref _nextRegulation, now + _regulationPeriod);
         if (next > active)
             next = WithThreads(active, next);
-        if (next != active)
-        {
-            Volatile.Write(ref _active, next);
+        if (next != active && Interlocked.CompareExchange(ref _active, next, active) == active) // otherwise a burst has added rings meanwhile (AddRings)
             Interlocked.Increment(ref ActiveRingChanges);
-        }
 
         Interlocked.Increment(ref Regulations);
         if (contended)
