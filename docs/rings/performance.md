@@ -175,7 +175,7 @@ of its process.
 flow waits for the others' turn (p50 44 µs against 36). Two operations per ring instead of eight: 408K at 4.0 µs;
 every ring: 420K at 4.6 µs. Each read gained cost 4 to 5 times a normal read: the default stays.
 ⁵ Until `5960434` the deep flows gathered on the two or three rings where they resumed and saturated them: 1.81M
-(1.57M to 1.75M in an A/B). A ring that several flows saturate now moves them one by one to the idlest ring (see
+(1.57M to 1.75M in an A/B). A ring that several flows crowd now sends some of them to those that have room (see
 [design.md](design.md)); each read gained costs 2.8 times a read.
 ⁶ 1.40M to 1.62M from one pass to the next (at `5960434`, 1.35M to 1.70M); 1.89M before ring threads asked for slices
 of 200 µs (`14900d8`): 256 writers resumed on the thread pool keep 26 processors busy, and the short slices of the rings cost them 22 % (0.5 ms: 7 %; 1 ms: 4 %). The io-wq workers, which

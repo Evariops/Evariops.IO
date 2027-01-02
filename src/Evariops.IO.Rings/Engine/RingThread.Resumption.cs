@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 
 namespace Evariops.IO.Rings;
@@ -201,28 +202,54 @@ internal sealed partial class RingThread
     }
 
     /// <summary>
-    /// Ring thread, an operation that ordinary code resumed inline here issues while this ring spreads its flows
-    /// (<see cref="SpreadTo"/>): the ring it spreads to for the one flow that moves in this epoch (the first one to issue
-    /// an operation), this ring for the others. The flow moved resumes there once it awaits what it issued there.
+    /// Ring thread, an operation that ordinary code resumed inline here issues while this ring sends some of its flows to others (<see cref="SpreadRoom"/>): the ring that it goes to. Whoever issues one first
+    /// moves, each to the next ring that has room, until as many operations as the regulation said have left; those of a flow that keeps several in flight all go to the same one. The flow resumes there once it awaits what it
+    /// issued there.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal RingThread RingForFlow()
     {
         object? flow = _shared.HeldBy;
-        int to = SpreadTo;
-        if (flow is null || to < 0)
+        long room = Volatile.Read(ref SpreadRoom);
+        if (flow is null || room == 0)
             return this;
-        int epoch = SpreadEpoch;
+        int epoch = Volatile.Read(ref SpreadEpoch);
         if (_moverEpoch != epoch)
         {
-            _moverEpoch = epoch;
-            _mover = flow;
+            Array.Clear(_movers, 0, _moverCount);
+            (_moverEpoch, _moverCount, _movesLeft) = (epoch, 0, SpreadOperations);
         }
 
-        if (!ReferenceEquals(flow, _mover))
+        for (int i = 0; i < _moverCount; i++)
+        {
+            if (ReferenceEquals(_movers[i].Flow, flow))
+                return Moves(_movers[i].To);
+        }
+
+        if (_movesLeft <= 0 || _moverCount == MostMovers)
             return this;
-        Spread++;
-        return Pool.Rings[to];
+        if (_movers.Length == 0)
+            _movers = new (object?, int)[MostMovers];
+        long further = room & (-2L << _lastRoom); // those after the last one that took a flow
+        _lastRoom = BitOperations.TrailingZeroCount(further != 0 ? further : room);
+        _movers[_moverCount++] = (flow, _lastRoom);
+        FlowsSpread++;
+        return Moves(_lastRoom);
+
+        RingThread Moves(int to)
+        {
+            _movesLeft--;
+            Spread++;
+            return Pool.Rings[to];
+        }
+    }
+
+    /// <summary>Ring thread, which was at rest: what it knows of the flows that it served.</summary>
+    private void ForgetFlows()
+    {
+        _lastInlined = null;
+        Array.Clear(_movers, 0, _moverCount);
+        _moverCount = 0;
     }
 
     /// <summary>

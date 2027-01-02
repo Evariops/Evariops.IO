@@ -44,7 +44,7 @@ internal static class RingMetrics
         PoolGauge("evariops.io.rings.routing.active_rings", "{ring}", "Rings that callers outside the pool are routed to right now: fewer than the pool's rings under light load (Linux).", p => p.ActiveRings);
         PoolCounter("evariops.io.rings.routing.active_ring_changes", "{change}", "Times the count of active rings changed (every 20 ms at most).", p => Volatile.Read(ref p.ActiveRingChanges));
         PoolGauge("evariops.io.rings.routing.contended", "{state}", "1 while the regulation finds the processors contended (the ring threads wait for one, long and often): every ring is active then; 0 otherwise.", p => p.Contended ? 1 : 0);
-        PoolCounter("evariops.io.rings.routing.flows_moved", "{flow}", "Flows of ordinary code that a saturated ring sent to an idle ring (Linux).", p => Volatile.Read(ref p.FlowMoves));
+        PoolCounter("evariops.io.rings.routing.flows_moved", "{flow}", "Flows of ordinary code that a crowded ring sent to one that had room (Linux).", p => p.FlowMoves);
 
         // What the rings ask of the kernel: operations per submission is operations.submitted / submissions
         Counter("evariops.io.rings.submissions", "{submission}", "System calls that handed operations to the kernel (on worker threads, when io_uring is unavailable: one per operation).", r => r.KernelSubmissions);

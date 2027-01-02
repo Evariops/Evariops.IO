@@ -546,7 +546,7 @@ public sealed partial class RingPool : IAsyncDisposable
         RingThread? current = RingThread.Current;
         if (current is not null && current.Pool == this
             && (current.IsCodeRing || current.Index < Volatile.Read(ref _active) || SynchronizationContext.Current is RingSynchronizationContext))
-            return current.SpreadTo < 0 ? current : current.RingForFlow();
+            return current.SpreadRoom == 0 ? current : current.RingForFlow();
         if (RingThread.HandedBy is { } handedBy && handedBy.Pool == this && Serves(handedBy.Index))
             return handedBy;
         return NextRing();

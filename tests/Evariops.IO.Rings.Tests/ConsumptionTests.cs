@@ -313,8 +313,8 @@ public sealed class ConsumptionTests : IAsyncLifetime
     }
 
     // Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16 flows of 32
-    // reads each read from two or three saturated rings of 32. A ring that several flows saturate while another has room
-    // moves them one by one to the idlest ring (RingThread.SpreadTo).
+    // reads each read from two or three saturated rings of 32. A ring that several flows crowd while another has room
+    // sends some of them there (RingThread.RingForFlow).
     [Fact]
     public async Task Deep_flows_gathered_on_one_ring_spread_over_the_others_when_they_saturate_it()
     {
@@ -335,7 +335,7 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, rings.Length).Select(f => DeepFlow(file, f, over, rings))], started)));
         Task[] flows = await started.Task;
 
-        // Spread: no ring has more than two of the flows. It takes a tenth of a second or so, one flow at a time. Without the mechanism they drift between two or three rings, one of which has three at
+        // Spread: no ring has more than two of the flows. It takes a tenth of a second or so. Without the mechanism they drift between two or three rings, one of which has three at
         // least. Where they live, and not what each ring reads: that depends on the processors it is given, and a loaded machine gave some rings a hundred times what others had.
         // Without io_uring, worker threads are the limit and two flows do not saturate a ring: they stay there, and half of them is the bound
         int most = pool.Rings[0].OnThreads ? 4 : 2;
@@ -345,6 +345,39 @@ public sealed class ConsumptionTests : IAsyncLifetime
         Volatile.Write(ref over.Value, true);
         await Task.WhenAll(flows);
         Assert.True(spread, $"moves {pool.FlowMoves}; flows by ring: {string.Join(' ', flowsByRing)}");
+    }
+
+    // A pool starts with one ring, and a flow stays where it resumed: all those that were there at first stayed there, next to the rings that the pool had added for them. How soon they are shared is for RegulationTests
+    [Fact]
+    public async Task Flows_that_all_began_on_one_ring_are_shared()
+    {
+        if (OperatingSystem.IsWindows() || Environment.ProcessorCount < 8)
+            return; // as above
+        const int Count = 128;
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 8, Depth = 512, RingContendedWait = 2 });
+        using RingFile file = RingFile.Open("/dev/zero", buffered: true, pool: pool);
+        bool over = false;
+        int[] rings = new int[Count];
+        var started = new TaskCompletionSource<Task[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(pool.Rings[0].TryPost(new StartFlows(() => [.. Enumerable.Range(0, Count).Select(Flow)], started)));
+        Task[] flows = await started.Task;
+        int Most() => pool.Rings.Max(r => rings.Count(k => k == r.Index));
+        bool shared = await Eventually.Until(() => Most() <= Count / 4);
+        int most = Most();
+        Volatile.Write(ref over, true);
+        await Task.WhenAll(flows);
+        Assert.True(shared, $"{most} of {Count} flows on one ring, {pool.FlowMoves} sent to another");
+
+        async Task Flow(int flow)
+        {
+            using RingMemory buffer = RingMemory.Allocate(4096);
+            while (!Volatile.Read(ref over))
+            {
+                await file.ReadAsync(0, buffer.Memory).ConfigureAwait(false);
+                if (RingThread.Current is { } ring)
+                    Volatile.Write(ref rings[flow], ring.Index);
+            }
+        }
     }
 
     private sealed class StartFlows(Func<Task[]> start, TaskCompletionSource<Task[]> started) : RingWorkItem

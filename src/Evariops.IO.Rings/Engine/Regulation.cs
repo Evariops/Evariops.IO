@@ -49,13 +49,16 @@ internal sealed record RegulationSettings
     /// <summary>How long every ring stays active after the last contended period, in <see cref="Stopwatch"/> ticks.</summary>
     public required long ContentionHold { get; init; }
 
-    /// <summary>Busy share from which a ring shared by several flows hands one over (<see cref="Tuning.SpreadBusy"/>; 0: never).</summary>
+    /// <summary>
+    /// Busy share from which a ring that several flows share sends some of them elsewhere (0: never). That of <see cref="GrowBusy"/>: a flow stays on the ring where it resumed, so a ring that is added is of use
+    /// to those there are only if they are sent to it. With a higher one, sixteen writers that had all begun on one ring stayed there, 80 % busy, next to others that had nothing to do and lowered the mean.
+    /// </summary>
     public required double SpreadBusy { get; init; }
 
     /// <summary>Flow switches in a period from which a saturated ring counts as shared by several flows.</summary>
     public required long SpreadSwitches { get; init; }
 
-    /// <summary>Busy share below which an active ring may take a flow.</summary>
+    /// <summary>Busy share below which an active ring may take a flow, and less than half of that of the ring that sends it: it would only come back otherwise.</summary>
     public required double SpreadTargetBusy { get; init; }
 
     /// <summary>The settings of a pool with these options.</summary>
@@ -66,7 +69,7 @@ internal sealed record RegulationSettings
         GrowBusy = Tuning.GrowBusy,
         ContendedWait = options.RingContendedWait,
         ContendedSliceWait = Tuning.ContendedSliceMicroseconds * 1000,
-        SpreadBusy = Tuning.SpreadBusy,
+        SpreadBusy = Tuning.GrowBusy,
         ShrinkMargin = Tuning.ShrinkMargin,
         GrowFactor = Tuning.GrowFactor,
         ShedCompletions = Tuning.ShedCompletions,
@@ -97,6 +100,9 @@ internal ref struct RegulationSample
     /// <summary>Operations in flight or waiting, every service ring, at the end of the period.</summary>
     public long Load;
 
+    /// <summary>The same for each active ring (indexed by ring).</summary>
+    public ReadOnlySpan<long> Loads;
+
     /// <summary>Completions in the period, every service ring, and those whose continuations were handed to the thread pool.</summary>
     public long Completions, Shed;
 
@@ -112,12 +118,12 @@ internal ref struct RegulationSample
 
 /// <summary>
 /// Benchmark: told of each regulation the pool publishes, with its sample, its memory after it, and its decisions
-/// (the active rings for the next period, contention, and the ring each active ring hands a flow to, or -1). Called on
+/// (the active rings for the next period, contention, and how many operations each active ring sends to others, with their flows). Called on
 /// the ring thread that regulated.
 /// </summary>
 internal interface IRegulationTrace
 {
-    void Regulated(in RegulationSample sample, in RegulationMemory memory, int next, bool contended, ReadOnlySpan<int> spreadTo);
+    void Regulated(in RegulationSample sample, in RegulationMemory memory, int next, bool contended, ReadOnlySpan<int> spread);
 }
 
 /// <summary>What the regulation keeps from one period to the next: its moving averages, and how long contention lasts.</summary>
@@ -206,40 +212,53 @@ internal static class Regulation
     }
 
     /// <summary>
-    /// The flows of saturated rings to move, one per ring and period: <paramref name="spreadTo"/>[i] receives the ring
-    /// that active ring i hands a flow to, or -1. A ring busier than <see cref="RegulationSettings.SpreadBusy"/> whose
-    /// inline continuations belong to several flows hands one to the idlest active ring that has room (below
-    /// <see cref="RegulationSettings.SpreadTargetBusy"/>, not held), each saturated ring to its own, from the idlest.
-    /// Never when the processors are contended: a ring that waits for one looks busy, and another ring has no more of
-    /// them. Returns the moves.
+    /// What crowded rings send to others in the next period. A flow stays on the ring where it resumed: one that is added, for the load or for the time the others have left, serves nobody until some are sent to it.
+    /// A ring that several flows share is crowded when it is busier than <see cref="RegulationSettings.SpreadBusy"/>, or when it has twice the operations of the mean and more than <see cref="RegulationSettings.RingFlows"/>:
+    /// what waits in the kernel takes no time of its thread, and the kernel gives each ring only so many threads for a write that is to be durable. It sends <paramref name="operations"/>[i] operations, with the flows that
+    /// issue them, to the rings of <paramref name="room"/>[i] (bit j: ring j): half of what it has above the mean, and one at least, for a ring may be busy with what its flows compute. Half, since the load is that of one moment:
+    /// the next period halves what is left, and nothing goes back and forth. Never when the processors are contended: a ring that waits for one looks busy, and another ring has no more of them.
+    /// Returns how many rings send some.
     /// </summary>
-    public static int Spread(RegulationSettings settings, in RegulationSample sample, bool contended, Span<int> spreadTo)
+    /// <remarks>
+    /// Measured on an NVMe drive, where all had begun on the one ring of a pool that starts. With one flow for each ring and period, and rings busier than 90 % only, 256 readers took five seconds to be shared and
+    /// read 1.80M blocks per second (now 2.33M, all that the drive gives), 16 writers stayed on that ring and wrote 0.48M (1.03M), and so did two thirds of 256 writers of durable blocks.
+    /// </remarks>
+    public static int Spread(RegulationSettings settings, in RegulationSample sample, bool contended, Span<int> operations, Span<long> room)
     {
         int active = sample.Active;
-        ReadOnlySpan<double> shares = sample.Shares;
-        Span<int> idlest = stackalloc int[RingPoolOptions.MaxRings];
-        int targets = 0;
-        if (settings.SpreadBusy > 0 && !contended)
-        {
-            for (int i = 0; i < active; i++)
-            {
-                if (shares[i] >= settings.SpreadTargetBusy || (sample.Held & (1L << i)) != 0)
-                    continue;
-                int j = targets++;
-                for (; j > 0 && shares[idlest[j - 1]] > shares[i]; j--)
-                    idlest[j] = idlest[j - 1];
-                idlest[j] = i;
-            }
-        }
-
-        int moves = 0;
+        operations[..active].Clear();
+        room[..active].Clear();
+        if (settings.SpreadBusy <= 0 || contended)
+            return 0;
+        double mean = 0;
+        for (int i = 0; i < active; i++)
+            mean += (double)sample.Loads[i] / active;
+        int crowded = 0;
         for (int i = 0; i < active; i++)
         {
-            spreadTo[i] = moves < targets && shares[i] >= settings.SpreadBusy && sample.Switches[i] >= settings.SpreadSwitches
-                ? idlest[moves++]
-                : -1;
+            double share = sample.Shares[i];
+            long load = sample.Loads[i];
+            bool isBusy = share >= settings.SpreadBusy && sample.Switches[i] >= settings.SpreadSwitches;
+            bool hasMost = load >= 2 * mean && load > settings.RingFlows && sample.Switches[i] >= SeveralFlows;
+            if (!isBusy && !hasMost)
+                continue;
+            for (int j = 0; j < active; j++)
+            {
+                double other = sample.Shares[j];
+                bool hasTime = isBusy && other < Math.Min(settings.SpreadTargetBusy, share / 2); // more, and the flow would only come back
+                bool hasFew = hasMost && sample.Loads[j] < mean && (other < settings.SpreadTargetBusy || other <= share); // when none has time left, they share it all the same
+                if ((hasTime || hasFew) && (sample.Held & (1L << j)) == 0)
+                    room[i] |= 1L << j;
+            }
+
+            if (room[i] == 0)
+                continue;
+            operations[i] = (int)Math.Max(1, (load - mean) / 2);
+            crowded++;
         }
 
-        return moves;
+        return crowded;
     }
+
+    private const int SeveralFlows = 4; // switches in a period, whatever the pace of the device: a flow alone makes none
 }

@@ -268,8 +268,8 @@ The limits, which the library reports rather than hides (events below):
   rings this does not show. If you limit `Rings` and compute after your awaits, choose `ResumeMode.ThreadPool` or move
   that work with `Task.Run`.
 - **Several deep flows** (each keeping many operations in flight) gather on Windows on the rings where they resumed,
-  and share their processors: start such flows with `pool.Run` there. On Linux a ring that several flows saturate
-  moves them one by one to idle rings: on a bare-metal NVMe drive, 16 flows at queue depth 32 read 2.30M blocks per
+  and share their processors: start such flows with `pool.Run` there. On Linux a ring that several flows crowd
+  sends some of them to rings that have room: on a bare-metal NVMe drive, 16 flows at queue depth 32 read 2.30M blocks per
   second as ordinary code and 2.31M as ring code.
 - **On Linux, a few flows that compute for several hundred µs after each read** (16 flows, 500 µs) read 7 to 10 %
   less than .NET, for 7 % more CPU per read: such a continuation overruns its ring's budget and goes to the thread
