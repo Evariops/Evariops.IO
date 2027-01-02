@@ -1692,6 +1692,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
         })));
         bool through = seen && await Task.WhenAny(newFlows, Task.Delay(Eventually.Guard)) == newFlows;
         bool stillHeld = !bad.IsCompleted;
+        string rings = string.Join(" | ", pool.Rings.Select(r => $"{(pool.IsServiceRingHeld(r.Index) ? "seen held, " : "")}{r.Waiting} waiting, {r.DebugState}"));
 
         release.SetResult();
         await bad;
@@ -1703,7 +1704,7 @@ public sealed class ServiceRingHoldTests : IAsyncLifetime
 
         Assert.True(seen, $"ring {held!.Index}, held by a synchronous wait, was not seen held in {Eventually.Guard.TotalSeconds:N0} s");
         Assert.True(stillHeld, "the held ring was released before the new flows were measured");
-        Assert.True(through, $"new flows did not get through in {Eventually.Guard.TotalSeconds:N0} s while ring {held.Index} was held: some went to it");
+        Assert.True(through, $"new flows did not get through in {Eventually.Guard.TotalSeconds:N0} s while ring {held.Index} was held: some went to it, perhaps; {rings}");
         lock (listener.Held)
             Assert.Contains(listener.Held, h => h.Ongoing && h.Hint.Contains("synchronous wait"));
     }

@@ -210,7 +210,7 @@ internal sealed partial class RingThread
     internal RingThread RingForFlow()
     {
         object? flow = _shared.HeldBy;
-        long room = Volatile.Read(ref SpreadRoom);
+        long room = Pool.Unheld(Volatile.Read(ref SpreadRoom)); // one of them may be held since the last regulation
         if (flow is null || room == 0)
             return this;
         int epoch = Volatile.Read(ref SpreadEpoch);
@@ -223,7 +223,7 @@ internal sealed partial class RingThread
         foreach ((object? Flow, int To) mover in _movers)
         {
             if (ReferenceEquals(mover.Flow, flow))
-                return Moves(mover.To);
+                return (room & (1L << mover.To)) != 0 ? Moves(mover.To) : this;
         }
 
         if (_movesLeft <= 0)

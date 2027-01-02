@@ -179,6 +179,176 @@ public sealed class LockFreeRaceTests : IAsyncLifetime
         Assert.Equal(content, File.ReadAllBytes(path));
     }
 
+    private static bool Watch(RingPool pool) => pool.WatchCodeRings(System.Diagnostics.Stopwatch.GetTimestamp());
+
+    /// <summary>A thread that watches the rings of a pool once, as one of them does, and is held at a site, the nth time that it comes there.</summary>
+    private sealed class HeldWatcher : IDisposable
+    {
+        private readonly ManualResetEventSlim _there = new(), _goOn = new();
+        private readonly RaceScope _race;
+        private readonly Thread _thread;
+        private int _times;
+
+        public HeldWatcher(RingPool pool, int site, int nth)
+        {
+            _thread = new Thread(() =>
+            {
+                while (!Watch(pool)) // another one has just done it
+                    Thread.Sleep(1);
+            }) { IsBackground = true };
+            _race = new RaceScope(at =>
+            {
+                if (at != site || Thread.CurrentThread != _thread || ++_times != nth)
+                    return;
+                _there.Set();
+                _goOn.Wait(Eventually.Guard);
+            });
+            _thread.Start();
+            Assert.True(_there.Wait(Eventually.Guard), "the race window was not reached");
+        }
+
+        public void GoOn()
+        {
+            _goOn.Set();
+            Assert.True(_thread.Join(Eventually.Guard), "the watch did not end");
+        }
+
+        public void Dispose()
+        {
+            _goOn.Set();
+            _thread.Join(Eventually.Guard);
+            _race.Dispose();
+            _there.Dispose();
+            _goOn.Dispose();
+        }
+    }
+
+    // A ring that watches has read how far another one is, then is stopped. That other one goes on, then code holds it, and the pool sees it. The first must not say, from what it read before, that the ring serves: callers
+    // went there again until it was found held once more, 25 ms later at least, and waited behind a deadlock for good.
+    [Fact]
+    public async Task A_ring_that_was_seen_held_stays_so_whatever_one_that_looked_before_it_found()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false });
+        RingThread ring = pool.Rings[1];
+        bool over = false;
+        try
+        {
+            bool seenMeanwhile, stillSeen;
+            using (var late = new HeldWatcher(pool, RaceWindow.RingLookedAt, nth: ring.Index + 1))
+            {
+                Assert.True(ring.TryPost(new HoldRing(() => Volatile.Read(ref over))));
+                seenMeanwhile = await Eventually.Until(() => Watch(pool) && pool.IsServiceRingHeld(ring.Index), TimeSpan.FromMilliseconds(500));
+                late.GoOn();
+                stillSeen = pool.IsServiceRingHeld(ring.Index);
+            }
+
+            Assert.True(stillSeen || !seenMeanwhile, "a ring that had looked before the hold said that it was over");
+            Assert.True(await Eventually.Until(() => Watch(pool) && pool.IsServiceRingHeld(ring.Index)), "nobody saw it held");
+            Assert.DoesNotContain(ring, Enumerable.Range(0, 8).Select(_ => pool.NextRing()));
+        }
+        finally
+        {
+            Volatile.Write(ref over, true);
+        }
+    }
+
+    // A ring that watches read the clock, then was stopped, with the whole machine perhaps, and looked at the others as it went on. The next watch comes at once: those that had run one piece of code since then looked held for all
+    // of that time, every one of them at once.
+    [Fact]
+    public async Task A_ring_is_not_held_for_the_time_that_the_one_that_watches_was_stopped()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false });
+        RingThread ring = pool.Rings[1];
+        int measured = 0;
+        for (int attempt = 0; attempt < 100 && measured < 3; attempt++) // one that the machine delays measures nothing: the ring is held for that long, then
+        {
+            bool over = false, started = false, seen;
+            long since = 0;
+            try
+            {
+                using (var late = new HeldWatcher(pool, RaceWindow.WatchTaken, nth: 1))
+                {
+                    Thread.Sleep(50); // it is stopped for twice as long as a ring is held before it is said to be
+                    since = System.Diagnostics.Stopwatch.GetTimestamp();
+                    Assert.True(ring.TryPost(new HoldRing(() =>
+                    {
+                        Volatile.Write(ref started, true);
+                        return Volatile.Read(ref over);
+                    })));
+                    Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started), Eventually.Guard));
+                    late.GoOn();
+                }
+
+                Assert.True(SpinWait.SpinUntil(() => Watch(pool), Eventually.Guard));
+                seen = pool.IsServiceRingHeld(ring.Index);
+            }
+            finally
+            {
+                Volatile.Write(ref over, true);
+            }
+
+            TimeSpan held = System.Diagnostics.Stopwatch.GetElapsedTime(since);
+            if (held < TimeSpan.FromMilliseconds(Tuning.HeldBypassMilliseconds))
+            {
+                measured++;
+                Assert.False(seen, $"held for {held.TotalMilliseconds:F1} ms, and seen so");
+            }
+
+            Assert.True(await Eventually.Until(() => Watch(pool) && !pool.IsServiceRingHeld(ring.Index)), "it is free, and seen held still");
+        }
+
+        Assert.True(measured > 0, "nothing measured: the machine was too slow each time");
+    }
+
+    private sealed class BlockedByAReport(RingPool pool, Func<bool> until) : System.Diagnostics.Tracing.EventListener
+    {
+        public int Reports;
+
+        protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+        {
+            if (source.Name == "Evariops-IO-Rings")
+                EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Warning);
+        }
+
+        protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+        {
+            if (e.EventName == "OrdinaryCodeHeld" && (int)e.Payload![0]! == pool.Id && Interlocked.Increment(ref Reports) == 1)
+                SpinWait.SpinUntil(until, Eventually.Guard);
+        }
+    }
+
+    // One ring at a time watches, and what it finds goes to the application's listeners: one that does not return keeps its ring, and not the watch from the others
+    [Fact]
+    public async Task A_listener_that_blocks_on_a_report_does_not_stop_the_watch()
+    {
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 3, AdaptiveRings = false });
+        bool over = false;
+        using var listener = new BlockedByAReport(pool, () => Volatile.Read(ref over));
+        var watcher = new Thread(() =>
+        {
+            while (Volatile.Read(ref listener.Reports) == 0 && !Volatile.Read(ref over))
+            {
+                Watch(pool);
+                Thread.Sleep(1);
+            }
+        }) { IsBackground = true };
+        try
+        {
+            Assert.True(pool.Rings[1].TryPost(new HoldRing(() => Volatile.Read(ref over))));
+            watcher.Start();
+            Assert.True(await Eventually.Until(() => Volatile.Read(ref listener.Reports) == 1), "the first one was not reported");
+            Assert.True(pool.Rings[2].TryPost(new HoldRing(() => Volatile.Read(ref over))));
+            Assert.True(await Eventually.Until(() => Watch(pool) && pool.IsServiceRingHeld(2)), "nobody watches any more");
+            Assert.True(pool.IsServiceRingHeld(1));
+        }
+        finally
+        {
+            Volatile.Write(ref over, true);
+        }
+
+        watcher.Join();
+    }
+
     /// <summary>Holds its ring's thread until <paramref name="until"/> is true (<see cref="Eventually.Guard"/> at most).</summary>
     private sealed class HoldRing(Func<bool> until) : RingWorkItem
     {

@@ -154,6 +154,11 @@ the cheapest to the rarest case:
   the completions before a sleep runs as work: before both, an idle ring reported itself held after each sleep, and a
   hold that began in that last look was never seen. On Linux, the time the held ring's thread waited for a processor
   is taken off before it is reported.
+  One ring looks at a time, and it gives the watch back before it reports: two that overlapped undid each other's work, and
+  callers went to a deadlocked ring again for 25 ms at least. Whatever gives a service ring something to do leaves out those
+  that are held: the round robin, a burst that adds a ring, a crowded ring that sends its flows away, a writer that takes its
+  rings. When every ring looks held, as after a machine has stopped for a moment, callers go to the one that was seen at work
+  last: one that a deadlock holds stopped before it.
 - **The thread's state** (name, priority, background) is put back after each continuation, as the thread pool does:
   the runtime flags the change, the ring reads the flag.
 
