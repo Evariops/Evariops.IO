@@ -156,6 +156,9 @@ internal readonly record struct Sample(long Ops, long Bytes, double Seconds, dou
     public double TotalUsPerOp => ProcessUsPerOp + DpcUsPerOp;
 
     public double ProcessCores => ProcessSeconds / Seconds;
+
+    /// <summary>The processors that the throughput takes: our process, and the interrupts.</summary>
+    public double TotalCores => (ProcessSeconds + DpcSeconds) / Seconds;
 }
 
 /// <summary>

@@ -45,30 +45,36 @@ await foreach (IoBlock chunk in file.ScanAsync())
 
 ## What you get
 
-On a fast NVMe drive, called from ordinary code with every option at its default, against the best of four ways to tune .NET
-(`RandomAccess` on an unbuffered handle and aligned memory: asynchronous on a shared handle, asynchronous on a handle
-per caller, asynchronous with the thread pool's minimum raised to the number of callers, or synchronous with a thread
-per caller). Throughput per second, then CPU per operation. **Bold**: ahead by more than 10 % in throughput or CPU, and
-not behind by more than that in the other.
+On a fast NVMe drive, called from ordinary code with every option at its default, against .NET as one writes it and .NET tuned for the drive, each time the fastest way of several:
 
-| Scenario | Best tuned .NET | Evariops.IO.Rings |
-|---|---:|---:|
-| One caller reading 4 KiB block after block | 28.1K · 5.3 µs ¹ | 28.1K · 5.3 µs |
-| 16 callers | 421K · 4.4 µs ¹ | **411K · 4.0 µs** |
-| 256 callers | 2.24M · 9.1 µs | **2.33M · 5.5 µs** |
-| 100,000 callers | 2.33M · 11.5 µs ² | **2.21M · 6.3 µs** |
-| 16 writers, 4 KiB | 1.13M · 5.0 µs ¹ | **1.05M · 4.3 µs** |
-| 256 writers | 1.53M · 12.0 µs | **2.64M · 4.4 µs** |
-| 256 writers of durable blocks | 191K · 5.3 µs | 194K · 5.6 µs |
-| Sequential read | 15.0 GB/s · 91 µs/MiB | **15.0 GB/s · 42 µs/MiB** |
-| A new file, written in sequence | 8.2 GB/s · 211 µs/MiB | **12.6 GB/s · 156 µs/MiB** |
+- **ordinary .NET**: `FileStream`, `File.OpenHandle` with `RandomAccess`, synchronous with a thread per caller or asynchronous, or a mapped file. It goes through the system's cache, which was emptied before, and no block is
+  read twice: it reads the drive as the others do;
+- **tuned .NET**: `RandomAccess` on a handle opened without the cache, for which .NET has no option, and aligned memory: asynchronous on a shared handle, or on one per caller, or with the thread pool's minimum raised to the
+  number of callers, or synchronous with a thread per caller.
 
-¹ The synchronous `RandomAccess.Read` or `Write` on an unbuffered handle, one thread per caller.
+Throughput per second, then the **cores** it takes, interrupts included. **Bold**: ahead of the tuned .NET by more than 10 % in throughput or in CPU per operation, and not behind by more than that in the other.
 
-² For about 275 of the 100,000 callers, one for each thread of its pool: the others read nothing during the 2 seconds of the measurement. Evariops.IO.Rings served
-them all, 32 to 57 reads each.
+| Scenario | Ordinary .NET | Tuned .NET | Evariops.IO.Rings |
+|---|---:|---:|---:|
+| One caller reading 4 KiB block after block | 27.3K · 0.2 cores ¹ | 28.1K · 0.2 cores ¹ | 28.0K · 0.2 cores |
+| 16 callers | 406K · 2.4 cores ¹ | 420K · 1.9 cores ¹ | 409K · 1.7 cores |
+| 256 callers | 1.84M · 31 cores ² | 2.24M · 21 cores | **2.33M · 13 cores** |
+| 100,000 callers | 0.78M · 5.4 cores ³ | 2.33M · 27 cores ³ | **2.28M · 16 cores** |
+| 16 writers, 4 KiB | ⁴ | 1.13M · 5.7 cores ¹ | **1.05M · 4.5 cores** |
+| 256 writers | ⁴ | 1.53M · 18 cores | **2.64M · 12 cores** |
+| 256 writers of durable blocks | 9.3K · 1.0 core ¹ | 190K · 1.1 cores ¹ | 193K · 1.2 cores |
+| Sequential read | 10.4 GB/s · 1.2 cores ¹ | 15.0 GB/s · 1.4 cores | **14.9 GB/s · 0.7 core** |
+| A new file, written in sequence | 6.7 GB/s · 1.2 cores | 8.1 GB/s · 1.7 cores | **11.7 GB/s · 2.0 cores** |
 
-Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X, .NET 11, 2 January 2027. For 256
+¹ A synchronous call, with a thread per caller. Ordinary code that awaits `RandomAccess.ReadAsync` takes 1.3 cores for one caller, and 7.1 for 16.
+
+² A mapped file, with a thread per caller. Code that awaits `RandomAccess.ReadAsync` reads 0.91M on 6.7 cores: its pool has some 35 threads, and each read holds one.
+
+³ For as many callers as its pool has threads, about 35 for the ordinary .NET and 275 for the tuned one, which had begun with more: the others read nothing during the 2 seconds of the measurement. Evariops.IO.Rings served them all.
+
+⁴ These writes go to memory, and reach the drive together at the end: not the same work.
+
+Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X (16 cores, 32 logical processors, which are the cores counted here), .NET 11, 2 January 2027; the writers of ordinary blocks, and the tuned .NET of 100,000 callers, a few hours before the rest. For 256
 readers, and in sequence, the drive sets the pace, and what is left to gain is CPU. Evariops.IO.Rings does not win everywhere: 16 writers
 write 7 % less than with a synchronous thread for each, for 14 % less CPU, and one caller that keeps 32 writes in flight writes 543K blocks per
 second on 1 core, where the tuned .NET writes 968K on 14. [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md)

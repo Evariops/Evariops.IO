@@ -15,7 +15,7 @@ per operation (the process and the machine's interrupt time; per MiB for sequent
 the p50 of an operation.
 
 - [The three modes](#the-three-modes) · [How each column makes its call](#how-each-column-makes-its-call)
-- [Linux](#linux): [a real NVMe drive, bare metal](#linux-a-real-nvme-drive-bare-metal) · [the software alone](#linux-the-software-alone-on-a-device-in-memory) · [work after each read](#linux-work-after-each-read)
+- [Linux](#linux): [a real NVMe drive, bare metal](#linux-a-real-nvme-drive-bare-metal) · [ordinary .NET, and the cores](#linux-ordinary-net-on-that-drive-and-the-cores-each-way-takes) · [the software alone](#linux-the-software-alone-on-a-device-in-memory) · [work after each read](#linux-work-after-each-read)
 - [Where Evariops.IO.Rings does not win](#where-evariopsiorings-does-not-win)
 - [How it was measured](#how-it-was-measured)
 
@@ -139,6 +139,28 @@ threads to share the processors. Ring threads now ask the scheduler for slices o
 preempt a busy thread without any privilege (see [design.md](design.md)). A cold start costs the first second 1 to 6 %
 of its reads and up to half its CPU per read.
 
+### Linux: ordinary .NET on that drive, and the cores each way takes
+
+The same machine and drive, later the same day, the library at `1c3e800`: 3 passes of 2 s (1 s for the writes), medians, each group of cases in a process of its own, begun once the machine was quiet, with 16 GiB of memory. No block
+is read twice in a case, and the kernel's count says what the drive served for each block read: 1.000 without the system's cache, 1.00 to 1.13 through it, for the system reads ahead a little. Throughput, then the processors that it
+takes, the interrupts included, of the 32 logical ones.
+
+| Scenario | `await RandomAccess.ReadAsync`, as is | Best ordinary .NET | Best tuned .NET | `ResumeMode.Ring` (default) |
+|---|---:|---:|---:|---:|
+| Random 4 KiB reads, 1 flow | 26.4K · 1.3 | 27.3K · 0.18 (`FileStream`, sync.) | 28.1K · 0.15 (sync.) | 28.0K · 0.17 |
+| Random reads, 16 flows | 391K · 7.1 | 406K · 2.4 (`RandomAccess`, sync.) | 420K · 1.9 (sync.) | 409K · 1.7 |
+| Random reads, 256 flows | 0.91M · 6.7 | 1.84M · 31.2 (mapped file) | 2.24M · 20.8 (larger pool) | 2.33M · 12.8 |
+| Random reads, 100,000 flows ¹ | 0.78M · 5.4 | 0.78M · 5.4 | 0.84M · 4.3 | 2.28M · 16.0 |
+| Sequential 1 MiB reads, 1 reader | 10.4 GB/s · 1.5 | 10.4 GB/s · 1.2 (`RandomAccess`, sync.) | 15.0 GB/s · 1.4 | 14.9 GB/s · 0.7 |
+| New file, 1 MiB writes | 6.7 GB/s · 1.2 | 6.7 GB/s · 1.2 | 8.1 GB/s · 1.7 | 11.7 GB/s · 2.0 |
+| Durable 4 KiB commits, 256 committers | 2.0K · 0.2 | 9.3K · 1.0 (`FileStream`, `Flush(true)`) | 190K · 1.05 (sync.) | 193K · 1.2 |
+
+¹ In a process that has just begun, whose pool has about 35 threads: each read holds one, and serves one flow. Where the cases before had left it 275, the tuned .NET read 2.33M on 27 processors (the table above).
+
+- **With few flows, or durable commits, a synchronous call on a thread of its own takes as little** as the library. What is dear is .NET's `await`: 7 times the processors at one flow, and 4 times at 16.
+- **At 256 flows**, the tuned .NET comes within 4 % with 1.6 times the processors. Ordinary .NET takes the whole machine for four fifths of it.
+- **Memory**: with 8 GiB and not 16, the system makes room in its cache as it reads: 256 synchronous readers went from 1.64M to 1.26M (both measured on a busier machine). The library, which does not use that cache, did not change.
+
 ### Linux: the software alone, on a device in memory
 
 Older figures, of December 2026, in a virtual machine under Windows: they tell what the software costs when no drive sets the pace, and not what an application
@@ -176,7 +198,8 @@ tuned .NET opens its files `O_DIRECT`.
 † Measured again on 10 December with the new references (commit `ee1bda2`).
 ¹ The standard ways go through the page cache: their writes go to memory and reach the device at the final flush,
 in large requests; their reads at high throughput read blocks again within the run, from memory (p50 of 1 to 2 µs).
-Those cells measure memory, not the device: 0.5M to 10.9M operations per second.
+Those cells measure memory, not the device: 0.5M to 10.9M operations per second. So does that of 100,000 flows: they read each other's blocks again, which the benchmark no longer
+lets them do (on the drive, 99.6 % of these reads came from memory).
 
 On the device without latency (the software's own ceiling; only the tuned .NET and the library read it):
 
