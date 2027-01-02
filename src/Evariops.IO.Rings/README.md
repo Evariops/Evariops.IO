@@ -56,7 +56,7 @@ not behind by more than that in the other.
 | One caller reading 4 KiB block after block | 28.1K · 5.3 µs ¹ | 28.1K · 5.3 µs |
 | 16 callers | 421K · 4.4 µs ¹ | **411K · 4.0 µs** |
 | 256 callers | 2.24M · 9.1 µs | **2.33M · 5.5 µs** |
-| 100,000 callers | 2.33M · 11.5 µs | **2.21M · 6.3 µs** |
+| 100,000 callers | 2.33M · 11.5 µs ² | **2.21M · 6.3 µs** |
 | 16 writers, 4 KiB | 1.13M · 5.0 µs ¹ | **1.05M · 4.3 µs** |
 | 256 writers | 1.53M · 12.0 µs | **2.64M · 4.4 µs** |
 | 256 writers of durable blocks | 191K · 5.3 µs | 194K · 5.6 µs |
@@ -64,6 +64,9 @@ not behind by more than that in the other.
 | A new file, written in sequence | 8.2 GB/s · 211 µs/MiB | **12.6 GB/s · 156 µs/MiB** |
 
 ¹ The synchronous `RandomAccess.Read` or `Write` on an unbuffered handle, one thread per caller.
+
+² For about 275 of the 100,000 callers, one for each thread of its pool: the others read nothing during the 2 seconds of the measurement. Evariops.IO.Rings served
+them all, 32 to 57 reads each.
 
 Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X, .NET 11, 2 January 2027. For 256
 readers, and in sequence, the drive sets the pace, and what is left to gain is CPU. Evariops.IO.Rings does not win everywhere: 16 writers

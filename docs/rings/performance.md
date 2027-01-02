@@ -88,7 +88,9 @@ Linux: `RandomAccess.ReadAsync` is a blocking `pread` on a thread-pool thread, a
 
 ¹ With `--registerfiles --fixedbufs`, one job per flow; with 32 in flight, in batches of 32 (the best native case: one job reaps 1
 to 32 completions and submits what it issued in one call). At one flow its CPU counts the start of its process.
-² All the flows begin at once, in a pool that was quiet. A hundredth of the reads waits for more than 83 ms in the default mode, and for 93 ms as ring code. The tuned .NET had the threads that its pool had made by then: a pool that begins has 32, and reads 0.87M.
+² All the flows begin at once, in a pool that was quiet. A hundredth of the reads waits for more than 83 ms in the default mode, and for 93 ms as ring code. In 2 seconds the default mode served every flow, 32 to 57 reads each.
+The tuned .NET served about 275 flows of the 100,000, one for each thread that its pool had made by then, and the others read nothing: a flow whose read is done goes on
+before those that have not begun. A pool that begins has 32 threads, and reads 0.87M.
 
 **What these figures say.** From 256 flows, and in sequence, the drive is the limit (2.33M random reads per second, 15 GB/s):
 what the library still gains is CPU, 40 % less for random reads and about half for 1 MiB at a time. At 16 flows two of them share a ring
