@@ -52,7 +52,7 @@ internal sealed class RegulationTraceWriter : IRegulationTrace, IDisposable
     /// <summary>A mark at this time ("measure", "end").</summary>
     public void Mark(string what) => Write($$"""{"t":{{Elapsed(Stopwatch.GetTimestamp())}},"mark":"{{what}}"}""");
 
-    public void Regulated(in RegulationSample sample, in RegulationMemory memory, int next, bool contended, ReadOnlySpan<int> spreadTo)
+    public void Regulated(in RegulationSample sample, in RegulationMemory memory, int next, bool contended, ReadOnlySpan<int> spread)
     {
         lock (_lock)
         {
@@ -66,18 +66,21 @@ internal sealed class RegulationTraceWriter : IRegulationTrace, IDisposable
             b.Append(",\"shares\":[");
             for (int i = 0; i < sample.Shares.Length; i++)
                 b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Shares[i]:F4}");
+            b.Append("],\"loads\":[");
+            for (int i = 0; i < sample.Loads.Length; i++)
+                b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Loads[i]}");
             b.Append("],\"switches\":[");
             for (int i = 0; i < sample.Switches.Length; i++)
                 b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Switches[i]}");
             b.Append(']');
             bool moves = false;
-            foreach (int to in spreadTo)
-                moves |= to >= 0;
+            foreach (int operations in spread)
+                moves |= operations > 0;
             if (moves)
             {
                 b.Append(",\"spread\":[");
-                for (int i = 0; i < spreadTo.Length; i++)
-                    b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{spreadTo[i]}");
+                for (int i = 0; i < spread.Length; i++)
+                    b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{spread[i]}");
                 b.Append(']');
             }
 

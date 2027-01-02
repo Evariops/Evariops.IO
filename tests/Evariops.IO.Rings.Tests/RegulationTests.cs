@@ -66,8 +66,8 @@ public sealed class RegulationTests
     [Fact]
     public void Saturated_rings_double()
     {
-        Assert.Equal(4, new Loop(Defaults, active: 2, load: 16).Step(share: 0.7, load: 16));
-        Assert.Equal(2, new Loop(Defaults, active: 2, load: 16).Step(share: 0.6, load: 16)); // at the threshold: not above it
+        Assert.Equal(4, new Loop(Defaults, active: 2, load: 16).Step(share: Defaults.GrowBusy + 0.1, load: 16));
+        Assert.Equal(2, new Loop(Defaults, active: 2, load: 16).Step(share: Defaults.GrowBusy, load: 16)); // at the threshold: not above it
         Assert.Equal(32, new Loop(Defaults, active: 20, load: 16).Step(share: 0.9, load: 16)); // never beyond the pool
     }
 
@@ -83,9 +83,9 @@ public sealed class RegulationTests
     [Fact]
     public void A_ring_is_taken_away_only_if_the_others_stay_well_below_saturation()
     {
-        // Four rings 40 % busy would be three at 53 %, above 80 % of the 60 % that grows them: kept
-        Assert.Equal(4, new Loop(Defaults, active: 4, load: 8).Step(share: 0.4, load: 8));
-        Assert.Equal(3, new Loop(Defaults, active: 4, load: 8).Step(share: 0.35, load: 8));
+        // Four rings 35 % busy would be three at 47 %, above 80 % of the 50 % that grows them: kept
+        Assert.Equal(4, new Loop(Defaults, active: 4, load: 8).Step(share: 0.35, load: 8));
+        Assert.Equal(3, new Loop(Defaults, active: 4, load: 8).Step(share: 0.29, load: 8));
     }
 
     [Fact]
@@ -193,39 +193,121 @@ public sealed class RegulationTests
         Assert.InRange(periods, 50, 70);
     }
 
-    // ---- Spreading the flows of a saturated ring -------------------------------------------------------
+    // ---- Sharing the flows of a crowded ring -------------------------------------------------------------
 
-    private static int[] Spread(double[] shares, long[] switches, bool contended = false, long held = 0, RegulationSettings? settings = null)
+    private static (int[] Operations, int[][] Room) Spread(double[] shares, long[] loads, long[]? switches = null, bool contended = false, long held = 0, RegulationSettings? settings = null)
     {
-        var sample = new RegulationSample { Active = shares.Length, Shares = shares, Switches = switches, Held = held };
-        int[] to = new int[shares.Length];
-        int moves = Regulation.Spread(settings ?? Defaults, sample, contended, to);
-        Assert.Equal(to.Count(t => t >= 0), moves);
-        return to;
+        int active = shares.Length;
+        var sample = new RegulationSample { Active = active, Shares = shares, Loads = loads, Switches = switches ?? [.. loads.Select(static l => l > 1 ? 1000L : 0)], Held = held };
+        int[] operations = new int[active];
+        long[] room = new long[active];
+        int crowded = Regulation.Spread(settings ?? Defaults, sample, contended, operations, room);
+        Assert.Equal(operations.Count(static n => n > 0), crowded);
+        Assert.All(operations.Zip(room), static r => Assert.Equal(r.First > 0, r.Second != 0));
+        return (operations, [.. room.Select(r => Enumerable.Range(0, active).Where(i => (r & (1L << i)) != 0).ToArray())]);
     }
 
     [Fact]
-    public void A_saturated_ring_shared_by_several_flows_hands_one_to_the_idlest_ring()
+    public void A_busy_ring_sends_half_of_what_it_has_above_the_mean_to_those_that_have_time()
     {
-        Assert.Equal([2, -1, -1, -1], Spread([0.95, 0.3, 0.1, 0.6], [100, 0, 0, 0]));
+        (int[] operations, int[][] room) = Spread([0.95, 0.3, 0.1, 0.49], [100, 4, 4, 4], switches: [1000, 0, 0, 0]);
+        Assert.Equal([36, 0, 0, 0], operations); // (100 - 28) / 2
+        Assert.Equal([1, 2, 3], room[0]);
+        Assert.Equal([1, 2], Spread([0.95, 0.3, 0.1, 0.49], [14, 10, 10, 10]).Room[0]); // as many as the others, or about: to those that have time
+    }
+
+    /// <summary>What waits in the kernel takes no time of the ring: 256 writers of durable blocks left it idle 97 % of the time, and sixteen threads of the kernel wrote for 160 of them.</summary>
+    [Fact]
+    public void A_ring_that_has_far_more_operations_than_the_others_sends_some_however_idle_it_is()
+    {
+        (int[] operations, int[][] room) = Spread([0.03, 0.01, 0.01, 0.01], [160, 30, 34, 32]);
+        Assert.Equal([48, 0, 0, 0], operations); // (160 - 64) / 2
+        Assert.Equal([1, 2, 3], room[0]);
+        Assert.Equal([0, 0], Spread([0.03, 0.01], [8, 0]).Operations);   // as many as a ring is to have
+        Assert.Equal([0, 0], Spread([0.03, 0.01], [30, 20]).Operations); // not twice the mean
+    }
+
+    /// <summary>A flow stays where it resumed: a ring that the pool adds because those there are have no time left is of use only once some are sent to it, and a ring that is not busy enough for that sends none.</summary>
+    [Fact]
+    public void A_ring_is_busy_enough_to_send_flows_as_soon_as_the_pool_adds_rings_for_it()
+    {
+        Assert.Equal(Defaults.GrowBusy, Defaults.SpreadBusy);
+        Assert.Equal([2, 0], Spread([Defaults.GrowBusy + 0.01, 0], [8, 0]).Operations);
+        Assert.Equal([0, 0], Spread([Defaults.GrowBusy - 0.01, 0], [8, 0]).Operations);
     }
 
     [Fact]
-    public void Each_saturated_ring_hands_a_flow_to_its_own_ring_from_the_idlest()
+    public void A_ring_that_is_busy_with_what_its_flows_compute_sends_one()
     {
-        Assert.Equal([3, 2, -1, -1], Spread([0.95, 0.92, 0.3, 0.1], [100, 80, 0, 0]));
-        Assert.Equal([2, -1, -1], Spread([0.95, 0.92, 0.1], [100, 80, 0])); // one ring with room: one move
+        (int[] operations, int[][] room) = Spread([0.95, 0.92, 0.1], [2, 2, 2]);
+        Assert.Equal([1, 1, 0], operations);
+        Assert.Equal([2], room[0]);
+        Assert.Equal([2], room[1]);
     }
 
     [Fact]
-    public void A_ring_moves_no_flow_unless_saturated_by_several_flows_while_another_has_room()
+    public void A_ring_sends_nothing_unless_several_flows_crowd_it_while_another_has_room()
     {
-        Assert.Equal([-1, -1], Spread([0.95, 0.1], [63, 0]));        // one flow (fewer switches than 64 per period)
-        Assert.Equal([-1, -1], Spread([0.89, 0.1], [100, 0]));       // not saturated
-        Assert.Equal([-1, -1], Spread([0.95, 0.5], [100, 0]));       // no ring under half busy
-        Assert.Equal([-1, -1], Spread([0.95, 0.1], [100, 0], contended: true)); // contended: another ring has no more processors
-        Assert.Equal([-1, -1], Spread([0.95, 0.1], [100, 0], settings: Defaults with { SpreadBusy = 0 }));
-        Assert.Equal([1, -1, -1], Spread([0.95, 0.3, 0.1], [100, 0, 0], held: 1 << 2)); // a held ring takes no flow
+        Assert.Equal([0, 0], Spread([0.95, 0.1], [32, 0], switches: [0, 0]).Operations);        // one flow
+        Assert.Equal([0, 0], Spread([0.95, 0.5], [40, 24]).Operations);                         // no ring under half busy
+        Assert.Equal([0, 0], Spread([0.95, 0.1], [12, 8], contended: true).Operations);         // it waits for a processor, and another ring has no more of them
+        Assert.Equal([0, 0], Spread([0.95, 0.1], [100, 0], settings: Defaults with { SpreadBusy = 0 }).Operations);
+        Assert.Equal([1], Spread([0.95, 0.3, 0.1], [100, 0, 0], held: 1 << 2).Room[0]);         // a held ring takes no flow
+    }
+
+    /// <summary>As many flows begin, they fill the processors: nothing was shared then, nor for a second after that, and one ring had sixteen times what the others had.</summary>
+    [Fact]
+    public void A_ring_that_has_far_more_operations_sends_some_when_the_processors_are_contended_too()
+    {
+        (int[] operations, int[][] room) = Spread([0.3, 0.3, 0.3, 0.3], [35_000, 2_000, 2_000, 2_000], contended: true);
+        Assert.Equal([12_375, 0, 0, 0], operations);
+        Assert.Equal([1, 2, 3], room[0]);
+    }
+
+    /// <summary>A pool of few rings may have no time left on any: those that began on one of them had a sixth of what the others had.</summary>
+    [Fact]
+    public void When_no_ring_has_time_left_they_share_the_flows_all_the_same()
+    {
+        (int[] operations, int[][] room) = Spread([1, 1, 1, 1], [98, 10, 10, 10]);
+        Assert.Equal([33, 0, 0, 0], operations);
+        Assert.Equal([1, 2, 3], room[0]);
+        Assert.Equal(0, Spread([0.3, 1, 1, 1], [98, 10, 10, 10]).Operations[0]); // not to rings that are busier than it, with what their flows compute
+    }
+
+    /// <summary>Nothing goes back and forth: a flow does not go to a ring that it would make the busier of the two.</summary>
+    [Fact]
+    public void Two_rings_that_have_about_as_much_to_do_send_each_other_nothing()
+    {
+        Assert.Equal([0, 0], Spread([0.7, 0.4], [10, 6]).Operations);
+        Assert.Equal([0, 0], Spread([0.4, 0.7], [6, 10]).Operations);
+    }
+
+    /// <summary>However many begin on one ring, they are shared in a few periods, and not in one for each.</summary>
+    [Theory]
+    [InlineData(16, 2)]
+    [InlineData(256, 32)]
+    [InlineData(4096, 32)]
+    public void What_begins_on_one_ring_is_shared_in_a_few_periods(int flows, int rings)
+    {
+        long[] loads = new long[rings];
+        loads[0] = flows;
+        int periods = 0;
+        for (; loads[0] > 1.5 * flows / rings + 1 && periods < 100; periods++)
+        {
+            (int[] operations, int[][] room) = Spread([.. loads.Select(l => Math.Min(1, (double)l / flows * rings / 3))], loads);
+            for (int i = 0; i < rings; i++)
+            {
+                for (int k = 0; k < operations[i]; k++)
+                {
+                    loads[i]--;
+                    loads[room[i][k % room[i].Length]]++;
+                }
+            }
+        }
+
+        Assert.InRange(periods, 1, 8);
+        Assert.Equal(flows, loads.Sum());
+        Assert.InRange(loads.Max(), 1, 2 * flows / rings + 1);
     }
 
     // ---- How busy a ring was -----------------------------------------------------------------------------

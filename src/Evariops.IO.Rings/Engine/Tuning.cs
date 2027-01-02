@@ -123,19 +123,11 @@ internal static class Tuning
     /// Adaptive rings: active rings busier than this on average (working, not waiting): twice as many. Ordinary code
     /// resumed inline is work: with 0.75, 16 flows computing 50 µs after each read stayed on 11 rings, two flows sharing
     /// a ring took turns on its thread, and they read 95K blocks per second (.NET 108K to 112K); with 0.6, 110K to 115K,
-    /// p50 182 -> 141 µs, for 7 % more CPU per read. Nothing else moved beyond the noise (load from 1 to 256 callers,
-    /// commits, small files, bad consumers, a busy or starved thread pool; XFS at 50 µs and the device without latency);
-    /// 0.5 cost 15 to 70 % more CPU per read to 16 callers without work.
+    /// p50 182 -> 141 µs, for 7 % more CPU per read. With 0.5, 16 writers on a drive that answers in 9 µs write 1.05M blocks per second, and not 0.95M, for 4.4 µs each rather than 3.7 (.NET 1.14M, 5.0 µs),
+    /// and nothing else moved (from 1 to 256 callers, two drives, commits, small files, work after each read). It cost 15 to 70 % more CPU per read to 16 callers as long as a pool began with all of its rings: each
+    /// flow then stayed on one of its own. A ring as busy as that also sends flows to the others (<see cref="RegulationSettings.SpreadBusy"/>).
     /// </summary>
-    public static readonly double GrowBusy = Read(nameof(GrowBusy), 0.6);
-
-    /// <summary>
-    /// Adaptive rings: a service ring busier than this whose inline continuations belong to several flows moves one of
-    /// them to the idlest active ring, if one is less than half busy, at each regulation (20 ms) while that lasts (0:
-    /// never). Flows resumed on a ring stay there, and deep flows gather on the rings whose completions come last: 16
-    /// flows of 32 reads each ended on two or three saturated rings of 32.
-    /// </summary>
-    public static readonly double SpreadBusy = Read(nameof(SpreadBusy), 0.9);
+    public static readonly double GrowBusy = Read(nameof(GrowBusy), 0.5);
 
     /// <summary>
     /// Adaptive rings, Linux: how long on average, in microseconds, the active ring threads waited each time they got a processor (a

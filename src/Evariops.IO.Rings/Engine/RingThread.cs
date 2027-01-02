@@ -193,14 +193,16 @@ internal sealed partial class RingThread
     private object? _lastInlined; // the state of the last inline continuation (InlineSwitches)
 
     /// <summary>
-    /// Set by the regulation (RingPool.Regulate): several flows of ordinary code saturate this service ring while another
-    /// active ring has room, the ring of this index; -1: none. Each time the regulation asks (a new
-    /// <see cref="SpreadEpoch"/>), one flow moves there whole (RingForFlow).
+    /// Set by the regulation (RingPool.Regulate): several flows of ordinary code crowd this service ring while other active rings have room, those of this set (bit i: ring i; 0: none).
+    /// Each time the regulation asks (a new <see cref="SpreadEpoch"/>), <see cref="SpreadOperations"/> operations go there with their flows, each of them whole (RingForFlow).
     /// </summary>
-    internal int SpreadTo = -1;
+    internal long SpreadRoom;
+    internal int SpreadOperations;
     internal int SpreadEpoch;
-    private int _moverEpoch;
-    private object? _mover; // the flow that moves in this epoch (the state of its continuations)
+
+    private const int Movers = 32;                 // those that keep several operations in flight are fewer. Any number of others may move in an epoch
+    private (object? Flow, int To)[] _movers = []; // the last flows that moved in this epoch (the state of their continuations), and where each went
+    private int _moverEpoch, _moverCount, _movesLeft, _lastRoom;
 
     // What serves the network on the rings counts here, for the metrics of the pool (RingMetrics): at the ends of a connection's life, and not at what it receives or sends.
     // Single writer: the ring thread. A connection may begin on one ring and end on another: only their sum tells how many there are
@@ -228,6 +230,7 @@ internal sealed partial class RingThread
     internal long Inlined;
     internal long InlineSwitches;         // inline continuations of another flow (state) than the one before: several flows share the ring
     internal long Spread;                 // operations of ordinary code sent to another ring, so that their flow moves there (RingForFlow)
+    internal long FlowsSpread;            // their flows
     internal long Shed;
     internal long InlineOverruns;
     internal long OverrunTicks;           // the time those overruns held the ring

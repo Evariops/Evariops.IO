@@ -452,7 +452,7 @@ internal static partial class Quick
     {
         public static Activation Of(RingPool? pool) => pool is null ? default : new(
             Volatile.Read(ref pool.Regulations), Volatile.Read(ref pool.ContendedRegulations), Volatile.Read(ref pool.ActiveRingChanges),
-            Volatile.Read(ref pool.FlowMoves), pool.AllRings.Sum(r => r.Spread), pool.AllRings.Sum(r => r.InlineDebts),
+            pool.FlowMoves, pool.AllRings.Sum(r => r.Spread), pool.AllRings.Sum(r => r.InlineDebts),
             pool.AllRings.Sum(r => r.FaultyHandOffs), pool.AllRings.Sum(r => Volatile.Read(ref r.DirectCutoffs)),
             Volatile.Read(ref pool.CpuBusyRegulations), pool.AllRings.Sum(r => Volatile.Read(ref r.PenaltyHandOffs)),
             pool.AllRings.Sum(r => Volatile.Read(ref r.PartialSubmits)), pool.AllRings.Sum(r => r.FetchSubmits));

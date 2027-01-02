@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace Evariops.IO.Rings;
 
-// The regulation of the service rings: how many are active, which one hands a flow over (the decisions: Engine/Regulation.cs)
+// The regulation of the service rings: how many are active, and what crowded ones send to others (the decisions: Engine/Regulation.cs)
 public sealed partial class RingPool
 {
     private readonly RegulationSettings _regulationSettings;
@@ -11,7 +11,7 @@ public sealed partial class RingPool
     internal long ActiveRingChanges;
     internal long Regulations;          // regulations published
     internal long ContendedRegulations; // ... that found the processors contended
-    internal long FlowMoves;            // flows of saturated rings sent to another ring (Regulation.Spread)
+    internal long FlowMoves => _rings.Sum(static r => Volatile.Read(ref r.FlowsSpread)); // flows that crowded rings sent to others (Regulation.Spread)
     internal long CpuBusyRegulations;   // regulations in which a ring's CPU time raised its busy share (Regulate)
 
     /// <summary>Benchmark: told of each regulation published (the trace of the regulation), or null.</summary>
@@ -60,7 +60,7 @@ public sealed partial class RingPool
     }
 
     /// <summary>
-    /// The active rings follow the load, and a saturated ring hands a flow to an idle one (<see cref="Regulation"/>,
+    /// The active rings follow the load, and a crowded ring sends flows to those that have room (<see cref="Regulation"/>,
     /// where the decisions are). This reads what the rings did since the last regulation (each ring's busy share, on
     /// Linux from its thread's CPU time too, which counts what the kernel does for it; the operations in flight
     /// and waiting; the continuations handed over; the time the ring threads waited for a processor), and publishes the
@@ -81,7 +81,7 @@ public sealed partial class RingPool
         bool fromCpu = OperatingSystem.IsLinux(); // io_uring submits and completes in the call that sleeps: by the waits alone, two rings at their ceiling seemed half idle
         double nanosecondsPerTick = 1e9 / Stopwatch.Frequency;
         Span<double> shares = stackalloc double[RingPoolOptions.MaxRings];
-        Span<long> switches = stackalloc long[RingPoolOptions.MaxRings];
+        Span<long> switches = stackalloc long[RingPoolOptions.MaxRings], loads = stackalloc long[RingPoolOptions.MaxRings];
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
@@ -111,7 +111,8 @@ public sealed partial class RingPool
             state.Waited[i] = waitedNow;
             state.Slices[i] = slicesNow;
             state.Cpu[i] = cpu;
-            load += r.InFlight + r.Waiting;
+            loads[i] = r.InFlight + r.Waiting;
+            load += loads[i];
             long s = Volatile.Read(ref r.Shed), c = Volatile.Read(ref r.Completions);
             shed += s - previous.Shed[i];
             completions += c - previous.Completions[i];
@@ -126,6 +127,7 @@ public sealed partial class RingPool
             Shares = shares[..active],
             BusyNanoseconds = busy * window * nanosecondsPerTick,
             Load = load,
+            Loads = loads[..active],
             Completions = completions,
             Shed = shed,
             Waited = waited,
@@ -161,30 +163,24 @@ public sealed partial class RingPool
             Interlocked.Increment(ref ContendedRegulations);
         if (cpuRaised)
             Interlocked.Increment(ref CpuBusyRegulations);
-        Span<int> spreadTo = stackalloc int[RingPoolOptions.MaxRings];
-        MoveFlows(settings, sample, contended, spreadTo);
-        RegulationTrace?.Regulated(sample, memory, next, contended, spreadTo[..active]);
-    }
-
-    /// <summary>Tells each saturated ring which one it hands a flow to until the next regulation (<see cref="Regulation.Spread"/>).</summary>
-    private void MoveFlows(RegulationSettings settings, in RegulationSample sample, bool contended, Span<int> spreadTo)
-    {
-        int moves = Regulation.Spread(settings, sample, contended, spreadTo);
-        if (moves > 0)
-            Interlocked.Add(ref FlowMoves, moves);
+        Span<int> spread = stackalloc int[RingPoolOptions.MaxRings];
+        Span<long> room = stackalloc long[RingPoolOptions.MaxRings];
+        Regulation.Spread(settings, sample, contended, spread, room);
         for (int i = 0; i < _rings.Length; i++)
         {
             RingThread r = _rings[i];
-            int to = i < sample.Active ? spreadTo[i] : -1;
-            if (to >= 0)
+            if (i >= active || room[i] == 0)
             {
-                r.SpreadTo = to;
-                r.SpreadEpoch++;
+                if (r.SpreadRoom != 0)
+                    Volatile.Write(ref r.SpreadRoom, 0);
+                continue;
             }
-            else if (r.SpreadTo >= 0)
-            {
-                r.SpreadTo = -1;
-            }
+
+            r.SpreadOperations = spread[i];
+            Volatile.Write(ref r.SpreadEpoch, r.SpreadEpoch + 1);
+            Volatile.Write(ref r.SpreadRoom, room[i]);
         }
+
+        RegulationTrace?.Regulated(sample, memory, next, contended, spread[..active]);
     }
 }
