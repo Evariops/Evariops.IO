@@ -10,28 +10,30 @@ Every table, the other machines, fio, and what we tried: [performance-details.md
 
 ## Against .NET
 
-Each cell: how much per second, then **how many cores it takes**. Blocks of 4 KiB at random places, unless the line says otherwise.
+How much each one does in a second, and **how many cores it takes** for that. Blocks of 4 KiB at random places, unless the line says otherwise.
 
-| | Ordinary .NET | Tuned .NET | Evariops.IO.Rings | In short |
-|---|---:|---:|---:|---|
-| **Reads** | | | | |
-| 1 caller | 27.3K · 0.18 | 28.1K · 0.15 | 28.0K · 0.17 | level |
-| 16 callers | 406K · 2.4 | 420K · 1.9 | 409K · 1.7 | level |
-| 256 callers | 1.84M · 31 | 2.24M · 21 | 2.33M · 13 | as fast, with 40 % fewer cores |
-| 100,000 callers | 0.78M · 5.4 | 2.33M · 27 ᵃ | 2.28M · 16 | as fast, with 40 % fewer cores, and every caller is served |
-| 1 caller, 32 reads at once | – | 568K · 8.2 ᵃ | 522K · 1.0 ᵃ | 8 % slower, on one core |
-| A file in sequence | 10.4 GB/s · 1.2 | 15.0 GB/s · 1.4 | 14.9 GB/s · 0.7 | as fast, with half the cores |
-| **Writes** | | | | |
-| 16 callers | – | 1.13M · 5.7 ᵃ | 1.05M · 4.5 ᵃ | 7 % slower, with 20 % fewer cores |
-| 256 callers | – | 1.53M · 18 ᵃ | 2.64M · 12 ᵃ | 1.7 times as fast, with fewer cores |
-| 1 caller, 32 writes at once | – | 968K · 14 ᵃ | 543K · 1.1 ᵃ | slower: one caller uses one core |
-| A new file in sequence | 6.7 GB/s · 1.2 | 8.1 GB/s · 1.7 | 11.7 GB/s · 2.0 | 1.4 times as fast |
-| 256 callers, each write durable | 9.3K · 1.0 | 190K · 1.1 | 193K · 1.2 | level |
-| **Small files of 64 KiB, opened, read and closed** | | | | |
-| 16 callers | – | 200K · 5.4 ᵃ | 173K · 2.0 ᵃ | 14 % slower, with 60 % fewer cores |
-| 64 callers | – | 212K · 2.5 ᵃ | 206K · 2.7 ᵃ | level |
+| | Ordinary .NET | cores | Tuned .NET | cores | Evariops.IO.Rings | cores | Δ speed | Δ CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Reads** | | | | | | | | |
+| 1 caller | 27.3K | 0.18 | 28.1K | 0.15 | 28.0K | 0.17 | −1 % | +15 % |
+| 16 callers | 406K | 2.4 | 420K | 1.9 | 409K | 1.7 | −3 % | −9 % |
+| 256 callers | 1.84M | 31 | 2.23M | 19 | 2.33M | 13 | +4 % | **−38 %** |
+| 100,000 callers | 777K | 5.4 | 2.33M ᵃ | 27 | 2.28M | 16 | −2 % | **−37 %** |
+| 1 caller, 32 at once | – | – | 568K ᵃ | 8.2 | 522K ᵃ | 1.0 | −8 % | **−86 %** |
+| A file in sequence, GB | 10.4 | 1.2 | 15.0 | 1.4 | 14.9 | 0.70 | 0 % | **−50 %** |
+| **Writes** | | | | | | | | |
+| 16 callers | – | – | 1.13M ᵃ | 5.7 | 1.05M ᵃ | 4.5 | −7 % | **−14 %** |
+| 256 callers | – | – | 1.53M ᵃ | 18 | 2.64M ᵃ | 12 | **+73 %** | **−63 %** |
+| 1 caller, 32 at once | – | – | 968K ᵃ | 14 | 543K ᵃ | 1.1 | −44 % | **−86 %** |
+| 256 callers, durable | 9.3K | 1.0 | 190K | 1.0 | 193K | 1.2 | +2 % | +16 % |
+| A new file in sequence, GB | 6.7 | 1.2 | 8.1 | 1.7 | 11.7 | 2.0 | **+44 %** | **−19 %** |
+| **Small files**, 64 KiB | | | | | | | | |
+| 16 callers | – | – | 200K ᵃ | 5.4 | 173K ᵃ | 2.0 | −14 % | **−58 %** |
+| 64 callers | – | – | 212K ᵃ | 2.5 | 206K ᵃ | 2.7 | −3 % | +14 % |
 
-Each .NET cell is the fastest of the ways that were measured. With 1 or 16 callers, that is a synchronous call on a thread per caller. **The same read with `await` takes 1.3 cores for 1 caller, and 7.1 for 16.**
+**Δ speed** and **Δ CPU** compare the library with tuned .NET, the harder of the two to beat. Δ CPU is for the same work: a way that reads twice as much may take twice the cores. In bold, better by more than 10 %.
+
+Each .NET figure is that of the fastest way that was measured. With 1 or 16 callers, it is a synchronous call on a thread per caller. **The same read with `await` takes 1.3 cores for 1 caller, and 7.1 for 16.**
 
 With 100,000 callers, .NET serves as many as its thread pool has threads, 35 for the ordinary one here and 275 for the tuned one. The others read nothing for as long as those go on.
 
@@ -58,12 +60,12 @@ With 100,000 callers, .NET serves as many as its thread pool has threads, 35 for
 
 What each one costs, on the same drive ᵃ:
 
-| | On the ring (default) | On the thread pool | Ring code |
-|---|---:|---:|---:|
-| 1 caller reading | 28.1K · 0.15 | 25.0K · 1.6 | 28.1K · 0.14 |
-| 16 callers reading | 411K · 1.6 | 365K · 9.9 | 420K · 1.9 |
-| 256 callers reading | 2.33M · 13 | 1.98M · 26 | 2.33M · 13 |
-| 256 callers writing | 2.64M · 12 | 1.89M · 26 | 2.68M · 10 |
+| | On the ring | cores | On the thread pool | cores | Ring code | cores |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 caller reading | 28.1K | 0.15 | 25.0K | 1.6 | 28.1K | 0.14 |
+| 16 callers reading | 411K | 1.6 | 365K | 9.9 | 420K | 1.9 |
+| 256 callers reading | 2.33M | 13 | 1.98M | 26 | 2.33M | 13 |
+| 256 callers writing | 2.64M | 12 | 1.89M | 26 | 2.68M | 10 |
 
 The thread pool costs the most cores: each operation wakes two threads. It is the price of code that cannot hold up anybody else. What happens when your code computes for longer is
 measured [there](performance-details.md#linux-work-after-each-read).
