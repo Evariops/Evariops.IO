@@ -393,8 +393,8 @@ the ring's thread and, on Linux, for the time the thread waited for a processor:
 or an overloaded host does not make your code look like it held a ring. On Windows a preempted ring still does.
 
 **Far more callers than the device can serve.** A ring keeps at most `Depth` operations in the kernel; the others
-wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 1.05M reads/s on Linux (a
-tuned .NET: 273K). Latency is the backlog divided by the throughput, as with any
+wait in the ring as small pooled objects. 100,000 callers awaiting one read each: 2.21M reads/s from a PCIe 5 drive, as with a
+tuned .NET, for 55 % of its CPU. Latency is the backlog divided by the throughput, as with any
 queue. That holds for ring code (`pool.Run`) and for the default mode on Linux: every flow served about as often. In the
 default mode on Windows it does not always: when the async method every flow shares is handed to the thread pool
 after a long hold, the pool falls behind and part of the flows waits seconds while the others go on. Code
