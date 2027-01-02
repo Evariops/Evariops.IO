@@ -200,8 +200,8 @@ internal sealed partial class RingThread
     internal int SpreadOperations;
     internal int SpreadEpoch;
 
-    private const int MostMovers = 32;            // in an epoch: what is left moves in the next ones
-    private (object? Flow, int To)[] _movers = []; // the flows that move in this epoch (the state of their continuations), and where each goes
+    private const int Movers = 32;                 // those that keep several operations in flight are fewer. Any number of others may move in an epoch
+    private (object? Flow, int To)[] _movers = []; // the last flows that moved in this epoch (the state of their continuations), and where each went
     private int _moverEpoch, _moverCount, _movesLeft, _lastRoom;
 
     // What serves the network on the rings counts here, for the metrics of the pool (RingMetrics): at the ends of a connection's life, and not at what it receives or sends.

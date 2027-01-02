@@ -66,6 +66,9 @@ internal sealed class RegulationTraceWriter : IRegulationTrace, IDisposable
             b.Append(",\"shares\":[");
             for (int i = 0; i < sample.Shares.Length; i++)
                 b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Shares[i]:F4}");
+            b.Append("],\"loads\":[");
+            for (int i = 0; i < sample.Loads.Length; i++)
+                b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Loads[i]}");
             b.Append("],\"switches\":[");
             for (int i = 0; i < sample.Switches.Length; i++)
                 b.Append(CultureInfo.InvariantCulture, $"{(i > 0 ? "," : "")}{sample.Switches[i]}");

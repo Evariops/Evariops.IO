@@ -216,23 +216,23 @@ internal sealed partial class RingThread
         int epoch = Volatile.Read(ref SpreadEpoch);
         if (_moverEpoch != epoch)
         {
-            Array.Clear(_movers, 0, _moverCount);
+            Array.Clear(_movers);
             (_moverEpoch, _moverCount, _movesLeft) = (epoch, 0, SpreadOperations);
         }
 
-        for (int i = 0; i < _moverCount; i++)
+        foreach ((object? Flow, int To) mover in _movers)
         {
-            if (ReferenceEquals(_movers[i].Flow, flow))
-                return Moves(_movers[i].To);
+            if (ReferenceEquals(mover.Flow, flow))
+                return Moves(mover.To);
         }
 
-        if (_movesLeft <= 0 || _moverCount == MostMovers)
+        if (_movesLeft <= 0)
             return this;
         if (_movers.Length == 0)
-            _movers = new (object?, int)[MostMovers];
+            _movers = new (object?, int)[Movers];
         long further = room & (-2L << _lastRoom); // those after the last one that took a flow
         _lastRoom = BitOperations.TrailingZeroCount(further != 0 ? further : room);
-        _movers[_moverCount++] = (flow, _lastRoom);
+        _movers[_moverCount++ % Movers] = (flow, _lastRoom); // in the place of the one that moved first, whose operations have gone: 100,000 flows that began on one ring would take a minute at 32 for each period
         FlowsSpread++;
         return Moves(_lastRoom);
 
@@ -248,8 +248,7 @@ internal sealed partial class RingThread
     private void ForgetFlows()
     {
         _lastInlined = null;
-        Array.Clear(_movers, 0, _moverCount);
-        _moverCount = 0;
+        Array.Clear(_movers);
     }
 
     /// <summary>

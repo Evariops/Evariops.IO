@@ -216,19 +216,20 @@ internal static class Regulation
     /// A ring that several flows share is crowded when it is busier than <see cref="RegulationSettings.SpreadBusy"/>, or when it has twice the operations of the mean and more than <see cref="RegulationSettings.RingFlows"/>:
     /// what waits in the kernel takes no time of its thread, and the kernel gives each ring only so many threads for a write that is to be durable. It sends <paramref name="operations"/>[i] operations, with the flows that
     /// issue them, to the rings of <paramref name="room"/>[i] (bit j: ring j): half of what it has above the mean, and one at least, for a ring may be busy with what its flows compute. Half, since the load is that of one moment:
-    /// the next period halves what is left, and nothing goes back and forth. Never when the processors are contended: a ring that waits for one looks busy, and another ring has no more of them.
+    /// the next period halves what is left, and nothing goes back and forth. When the processors are contended, how busy a ring is tells nothing: it waits for one, and another ring has no more of them. How many operations it has does.
     /// Returns how many rings send some.
     /// </summary>
     /// <remarks>
     /// Measured on an NVMe drive, where all had begun on the one ring of a pool that starts. With one flow for each ring and period, and rings busier than 90 % only, 256 readers took five seconds to be shared and
-    /// read 1.80M blocks per second (now 2.33M, all that the drive gives), 16 writers stayed on that ring and wrote 0.48M (1.03M), and so did two thirds of 256 writers of durable blocks.
+    /// read 1.80M blocks per second (now 2.33M, all that the drive gives), 16 writers stayed on that ring and wrote 0.48M (1.03M), and so did two thirds of 256 writers of durable blocks. 100,000 readers make the
+    /// processors contended as they begin: nothing was shared for a second after that, and the first ring had 35,000 of them, where the others had 2,000.
     /// </remarks>
     public static int Spread(RegulationSettings settings, in RegulationSample sample, bool contended, Span<int> operations, Span<long> room)
     {
         int active = sample.Active;
         operations[..active].Clear();
         room[..active].Clear();
-        if (settings.SpreadBusy <= 0 || contended)
+        if (settings.SpreadBusy <= 0)
             return 0;
         double mean = 0;
         for (int i = 0; i < active; i++)
@@ -238,7 +239,7 @@ internal static class Regulation
         {
             double share = sample.Shares[i];
             long load = sample.Loads[i];
-            bool isBusy = share >= settings.SpreadBusy && sample.Switches[i] >= settings.SpreadSwitches;
+            bool isBusy = !contended && share >= settings.SpreadBusy && sample.Switches[i] >= settings.SpreadSwitches;
             bool hasMost = load >= 2 * mean && load > settings.RingFlows && sample.Switches[i] >= SeveralFlows;
             if (!isBusy && !hasMost)
                 continue;

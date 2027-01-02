@@ -250,9 +250,18 @@ public sealed class RegulationTests
     {
         Assert.Equal([0, 0], Spread([0.95, 0.1], [32, 0], switches: [0, 0]).Operations);        // one flow
         Assert.Equal([0, 0], Spread([0.95, 0.5], [40, 24]).Operations);                         // no ring under half busy
-        Assert.Equal([0, 0], Spread([0.95, 0.1], [100, 0], contended: true).Operations);        // another ring has no more processors
+        Assert.Equal([0, 0], Spread([0.95, 0.1], [12, 8], contended: true).Operations);         // it waits for a processor, and another ring has no more of them
         Assert.Equal([0, 0], Spread([0.95, 0.1], [100, 0], settings: Defaults with { SpreadBusy = 0 }).Operations);
         Assert.Equal([1], Spread([0.95, 0.3, 0.1], [100, 0, 0], held: 1 << 2).Room[0]);         // a held ring takes no flow
+    }
+
+    /// <summary>As many flows begin, they fill the processors: nothing was shared then, nor for a second after that, and one ring had sixteen times what the others had.</summary>
+    [Fact]
+    public void A_ring_that_has_far_more_operations_sends_some_when_the_processors_are_contended_too()
+    {
+        (int[] operations, int[][] room) = Spread([0.3, 0.3, 0.3, 0.3], [35_000, 2_000, 2_000, 2_000], contended: true);
+        Assert.Equal([12_375, 0, 0, 0], operations);
+        Assert.Equal([1, 2, 3], room[0]);
     }
 
     /// <summary>A pool of few rings may have no time left on any: those that began on one of them had a sixth of what the others had.</summary>
