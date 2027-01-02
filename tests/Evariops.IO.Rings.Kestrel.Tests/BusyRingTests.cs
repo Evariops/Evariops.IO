@@ -212,7 +212,7 @@ public sealed class BusyRingTests : IDisposable
             if (hasEndpoint)
                 app.UseRouting().UseEndpoints(e => e.MapGet("/hold/{id}", (RequestDelegate)Serves).WithDisplayName("The held one"));
         });
-        int sure = 0, doubtful = 0; // the ring takes off the time that its thread waited for a processor: on a machine at work, one may have been shorter for it
+        int sure = 0, doubtful = 0; // the ring takes off the collector's pauses, and the time that its thread waited for a processor: on a machine at work, one may have been shorter for it, and was said or not
         for (long start = Environment.TickCount64; sure < 3; await Task.Delay(5)) // a ring that was held takes no such code for some seconds
         {
             Assert.True(Environment.TickCount64 - start < Served.Guard.TotalMilliseconds, "It never holds a ring");
@@ -228,8 +228,8 @@ public sealed class BusyRingTests : IDisposable
                 await Task.Delay(10); // it counts once the answer has left; on a machine at work, perhaps nothing
             if (counted > Stopwatch.Frequency * 1.05)
                 sure++;
-            else if (counted > Stopwatch.Frequency * 0.95)
-                doubtful++;
+            else
+                doubtful++; // however short: another ring may have seen it, and said it, before all of that was known
         }
 
         await Wire.Until(() => Lines().Length >= sure, $"Fewer than {sure} are said");

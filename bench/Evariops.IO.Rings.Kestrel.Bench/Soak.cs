@@ -253,7 +253,9 @@ internal static class Soak
         switch (kind)
         {
             case 0 or 1:
-                body = expected = Bytes(seed, target.Version == HttpVersion.Version20 ? length % 15_000 : length); // HTTP/2 has a window for each stream: a body that nobody reads before it answers waits
+                // These clients read the answer once they have sent the whole body, and the server reads on as it has answered: what neither reads must fit in between, or both wait for good. HTTP/2 has a window for each stream;
+                // of HTTP/1.1 the server keeps 1 MiB. The sockets hold the rest, and little of it where packets are lost: bodies of 1.8 MB never ended there, on .NET's sockets either
+                body = expected = Bytes(seed, length % (target.Version == HttpVersion.Version20 ? 15_000 : 1_000_000));
                 path = kind == 0 ? "/echo?" : "/pipe?";
                 break;
             case 2:

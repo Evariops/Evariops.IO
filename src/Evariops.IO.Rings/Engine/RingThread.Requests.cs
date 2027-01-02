@@ -426,6 +426,7 @@ internal sealed partial class RingThread
         }
 
         progress |= Reap() > 0;
+        progress |= SendLong();
         if (progress && (_engine.Unsubmitted >= _submitBatch || (_engine.Unsubmitted > 0 && ++_turnsUnsubmitted >= TurnsBeforeSubmit)))
             Submit(); // as Loop
         if (_stopping)
