@@ -1192,6 +1192,144 @@ public sealed class EdgeTests : IAsyncLifetime
         }
     }
 
+    private static bool WatchSees(RingPool pool, params int[] held) =>
+        pool.WatchCodeRings(Stopwatch.GetTimestamp()) && held.All(pool.IsServiceRingHeld);
+
+    // A machine that stops for a moment stops every ring, and the next watch finds them all held: three of them go on at once, beside one that a deadlock holds for good. The round robin gave that one its share of what came
+    // until the watch after that.
+    [Fact]
+    public async Task When_every_ring_looks_held_callers_go_to_the_one_that_served_last()
+    {
+        using var gate = new ManualResetEventSlim(); // gone after the pool: a ring may wait for it still
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 4, AdaptiveRings = false });
+        try
+        {
+            RingThread deadlocked = pool.Rings[2];
+            deadlocked.Post(new Holds(gate));
+            Assert.True(await Eventually.Until(() => WatchSees(pool, deadlocked.Index)), "nobody saw the first one held");
+            foreach (RingThread other in pool.Rings.Where(r => r != deadlocked))
+                other.Post(new Holds(gate));
+            Assert.True(await Eventually.Until(() => WatchSees(pool, 0, 1, 2, 3)), "nobody saw them all held");
+            Assert.DoesNotContain(deadlocked, Enumerable.Range(0, 8).Select(_ => pool.NextRing()));
+        }
+        finally
+        {
+            gate.Set();
+        }
+    }
+
+    // A ring has more than it takes at once, and the one that is added for it is held: it took callers once, and was left aside since
+    [UnixFact]
+    public async Task A_burst_does_not_go_to_a_ring_that_is_held()
+    {
+        const int Depth = 16;
+        using var gate = new ManualResetEventSlim(); // gone after the pool: a ring may wait for it still
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, Depth = Depth, Buffers = 8, BufferSize = 4096 });
+        using RingFile file = RingFile.Open(NewBlockFile(Depth), FileMode.Open, FileAccess.Read, pool: pool);
+        Task<byte>[] reads;
+        try
+        {
+            pool.Rings[1].Post(new Holds(gate));
+            Assert.True(await Eventually.Until(() => WatchSees(pool, 1)), "nobody saw it held");
+            Assert.Equal(1, pool.ActiveRings);
+            pool.Rings[0].Post(new Holds(gate)); // what comes waits there. Nobody watches any more: it is not seen held
+            reads = [.. Enumerable.Range(0, Depth).Select(ReadAsync)];
+            Assert.Equal(0, pool.NextRing().Index);
+            Assert.Equal(2, pool.ActiveRings);
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        Assert.Equal(Enumerable.Range(0, Depth).Select(b => (byte)b), await Task.WhenAll(reads));
+
+        async Task<byte> ReadAsync(int block)
+        {
+            using IoLease lease = await file.ReadAsync(block * 4096L, 4096);
+            return lease.Span[0];
+        }
+    }
+
+    // A crowded ring sends its flows to those that the last regulation found room in: one of them may be held since
+    [Fact]
+    public async Task A_crowded_ring_sends_no_flow_to_a_ring_that_is_held()
+    {
+        using var gate = new ManualResetEventSlim(); // gone after the pool: a ring may wait for it still
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false }); // nothing regulates: the test does
+        RingThread crowded = pool.Rings[0];
+        object moved = new(), other = new();
+        try
+        {
+            crowded.SpreadOperations = 100;
+            Volatile.Write(ref crowded.SpreadEpoch, 1);
+            Volatile.Write(ref crowded.SpreadRoom, 0b10);
+            Assert.Equal(1, await RingFor(moved)); // as long as it serves
+            pool.Rings[1].Post(new Holds(gate));
+            Assert.True(await Eventually.Until(() => WatchSees(pool, 1)), "nobody saw it held");
+            Assert.Equal((0, 0), (await RingFor(other), await RingFor(moved)));
+            gate.Set();
+            Assert.True(await Eventually.Until(() => pool.WatchCodeRings(Stopwatch.GetTimestamp()) && !pool.IsServiceRingHeld(1)), "it is free, and seen held still");
+            Assert.Equal((1, 1), (await RingFor(other), await RingFor(moved)));
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        // The ring that the next operation of a flow goes to, which ordinary code issues as it resumes on the crowded one
+        Task<int> RingFor(object flow)
+        {
+            var to = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            crowded.Post(new Runs(() =>
+            {
+                crowded.TryBeginInline();
+                crowded.RunInline(_ => to.SetResult(pool.RingForCaller().Index), null, flow);
+            }));
+            return to.Task;
+        }
+    }
+
+    // A writer keeps its rings for as long as it lives: none of them is one that is held as it begins
+    [Fact]
+    public async Task A_writer_takes_no_ring_that_is_held()
+    {
+        using var gate = new ManualResetEventSlim(); // gone after the pool: a ring may wait for it still
+        await using var pool = new RingPool(new RingPoolOptions { Rings = 2, AdaptiveRings = false });
+        byte[] content = new byte[64 * 1024];
+        new Random(1).NextBytes(content);
+        string path = NewPath();
+        using RingFile file = RingFile.Open(path, FileMode.CreateNew, FileAccess.ReadWrite, pool: pool);
+        try
+        {
+            pool.Rings[1].Post(new Holds(gate));
+            Assert.True(await Eventually.Until(() => WatchSees(pool, 1)), "nobody saw it held");
+            Task written = Task.Run(async () =>
+            {
+                await using RingWriter writer = file.CreateWriter(0, parallelism: 2, bufferCount: 4, bufferSize: 4096);
+                await writer.WriteAsync(content);
+            });
+            await Eventually.Until(() => written.IsCompleted, TimeSpan.FromSeconds(10));
+            bool through = written.IsCompleted;
+            gate.Set();
+            await written;
+            Assert.True(through, "it waited for the ring that is held");
+        }
+        finally
+        {
+            gate.Set();
+        }
+
+        using RingMemory read = RingMemory.Allocate(content.Length);
+        await file.ReadAsync(0, read.Memory);
+        Assert.Equal(content, read.Memory.ToArray());
+    }
+
+    private sealed class Runs(Action action) : RingWorkItem
+    {
+        public override void Execute() => action();
+    }
+
     private sealed class Holds(ManualResetEventSlim gate) : RingWorkItem
     {
         public override void Execute() => gate.Wait();

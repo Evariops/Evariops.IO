@@ -42,6 +42,8 @@ internal static class RaceWindow
     public const int EndAsked = 38;                             // somebody asks for what tells the end of a connection, which has not ended, and is about to leave his name (RingConnection)
     public const int WaitRefused = 40;                          // a second wait was refused, and whoever began it is about to be told (RingAwaiter)
     public const int NobodyToWake = 31;                         // a ring that looked for one that sleeps found none, and is about to say no more that one is on its way (IdleRings)
+    public const int WatchTaken = 41;                           // a ring took the watch of the others, and is about to look at them (RingPool.Held)
+    public const int RingLookedAt = 42;                         // ... has read how far one of them is, and is about to judge it
     public const int WorkerTaking = 17;                         // a worker of the fallback engine claimed an item and has not taken it yet
 
     public static readonly bool Enabled = AppContext.TryGetSwitch("Evariops.IO.Rings.RaceWindows", out bool enabled) && enabled;

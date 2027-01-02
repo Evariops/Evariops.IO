@@ -143,9 +143,12 @@ public sealed partial class RingPool : IAsyncDisposable
         return started == _rings.Length ? wanted : Math.Max(active, started - 1);
     }
 
-    /// <summary>Service ring <paramref name="index"/>, its thread started if need be; the first one if it cannot have one.</summary>
+    /// <summary>Service ring <paramref name="index"/>, its thread started if need be; the first one if it cannot have one, and another one if it is held.</summary>
     internal RingThread ServiceRing(int index)
     {
+        long held = Volatile.Read(ref _heldServiceRings);
+        if ((held & (1L << index)) != 0)
+            return AroundHeld(index, Volatile.Read(ref _active), held);
         RingThread ring = _rings[index];
         return ring.TryStart() ? ring : _rings[0];
     }
@@ -330,9 +333,9 @@ public sealed partial class RingPool : IAsyncDisposable
         }
     }
 
-    // The watch of the code rings (RingThread.Held): one ring at a time looks at them, once per period
+    // The watch of the rings (RingThread.Held, RingPool.Held): once per period, one of them looks at the others
     private static readonly long s_watchPeriod = Stopwatch.Frequency / 100;
-    private long _nextWatch;
+    private long _nextWatch; // long.MaxValue while one looks at the service rings: no other does then
 
     /// <summary>
     /// Any ring, at its regulation (every 64 turns, and after each sleep: at least once a second): every 10 ms one of them
@@ -347,9 +350,9 @@ public sealed partial class RingPool : IAsyncDisposable
     internal bool WatchCodeRings(long now)
     {
         long next = Volatile.Read(ref _nextWatch);
-        if (now < next || Interlocked.CompareExchange(ref _nextWatch, now + s_watchPeriod, next) != next)
+        if (now < next || Interlocked.CompareExchange(ref _nextWatch, long.MaxValue, next) != next)
             return false;
-        long paused = PausedTicks();
+        WatchServiceRings(now); // and gives the watch back, before anything of the application's runs
         IWatched[] watchers = Volatile.Read(ref _watched);
         for (int i = 0; i < _codeRings.Length; i++)
         {
@@ -360,8 +363,6 @@ public sealed partial class RingPool : IAsyncDisposable
                 SayHeld(ring.Index, held, what, ring.Serving?.ServerOfRequest, isOver: false);
         }
 
-        for (int i = 0; i < _rings.Length; i++)
-            WatchServiceRing(i, now, paused);
         foreach (IWatched watched in watchers)
             watched.Watch(now);
         TrimScanWindows(now);
@@ -626,7 +627,7 @@ public sealed partial class RingPool : IAsyncDisposable
             return crowded; // the process cannot have one more thread, or another caller is starting it
         if (Interlocked.CompareExchange(ref _active, next, active) == active)
             Interlocked.Increment(ref ActiveRingChanges);
-        return _rings[active];
+        return IsServiceRingHeld(active) ? crowded : _rings[active]; // it took callers before, and was held then
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -635,16 +636,16 @@ public sealed partial class RingPool : IAsyncDisposable
         int other = NextUnheld(k, active, _rings.Length, held);
         if (other >= active)
             WithThreads(other, other + 1); // it takes callers from now on: the next one watches
-        return _rings[_rings[other].IsStarted ? other : k];
+        return other >= 0 && _rings[other].IsStarted ? _rings[other] : LastToServe();
     }
 
     /// <summary>
     /// The next active ring that its resumed code does not hold; if every active ring is held, a ring the adaptive rings
-    /// left aside (idle, it serves at once); the one given if every ring is held.
+    /// left aside (idle, it serves at once); -1 if every ring is held.
     /// </summary>
     private static int NextUnheld(int k, int active, int rings, long held)
     {
-        for (int step = 1; step < active; step++)
+        for (int step = 1; step <= active; step++)
         {
             int j = (k + step) % active;
             if ((held & (1L << j)) == 0)
@@ -657,7 +658,7 @@ public sealed partial class RingPool : IAsyncDisposable
                 return j;
         }
 
-        return k;
+        return -1;
     }
 
     /// <summary>
