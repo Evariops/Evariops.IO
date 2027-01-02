@@ -3,7 +3,7 @@
 This guide covers what you need to write correct, fast code with Evariops.IO.Rings: opening files, reading, writing, where
 your code runs after an `await`, how the library behaves under load, and what to watch in production. The numbers
 quoted come from the benchmark's integration scenarios on Linux (.NET 10, every option at its default);
-[performance.md](performance.md) has the full tables. The library runs on Windows too; its figures there are not
+[performance.md](performance.md) says what to expect, and [performance-details.md](performance-details.md) has every table. The library runs on Windows too; its figures there are not
 published.
 
 - [Files and pools](#files-and-pools)
@@ -359,7 +359,7 @@ arrives.
 
 ## Under pressure
 
-**Work after an await: where should it run?** From [performance.md](performance.md#linux-work-after-each-read): flows
+**Work after an await: where should it run?** From [performance-details.md](performance-details.md#linux-work-after-each-read): flows
 that read a 4 KiB block and then compute on it, against a tuned .NET:
 
 | Your shape | Ordinary code (default) | `ResumeMode.ThreadPool` | Ring code (`pool.Run`) |

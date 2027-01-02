@@ -78,7 +78,7 @@ Bare-metal Linux 7.3, a Samsung 9100 PRO (PCIe 5) and a Ryzen 9 7950X (16 cores,
 readers, and in sequence, the drive sets the pace, and what is left to gain is CPU. Evariops.IO.Rings does not win everywhere: 16 writers
 write 7 % less than with a synchronous thread for each, for 14 % less CPU, and one caller that keeps 32 writes in flight writes 543K blocks per
 second on 1 core, where the tuned .NET writes 968K on 14. [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md)
-has every method, the tables, the losses and the method; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs)
+says what to expect, where it does not win and which mode to choose; [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md#where-your-code-runs)
 says where your code runs. The library runs on Windows too; its figures there are not published.
 
 ## Is it for you?
@@ -131,7 +131,7 @@ for production. `RingPool.Backend` says "compatibility mode" there.
 - [docs/rings/guide.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/guide.md): using Evariops.IO.Rings in an application. Reading, writing, where your code runs,
   behavior under load, options, monitoring.
 - [docs/rings/design.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/design.md): how it works and why, with the measurements behind each choice.
-- [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md): the numbers, where Evariops.IO.Rings does not win, how they were measured.
+- [docs/rings/performance.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance.md): what to expect, where Evariops.IO.Rings does not win, which mode to choose. Every table is in [performance-details.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/performance-details.md).
 - [docs/rings/benchmarks.md](https://github.com/Evariops/Evariops.IO/blob/main/docs/rings/benchmarks.md): running the benchmarks and the measurement tools.
 
 ## License
