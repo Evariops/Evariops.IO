@@ -49,10 +49,12 @@ public sealed class AcceptorTests
                 await started.Task.WaitAsync(Served.Guard);
             }
 
-            int next = Interop.Linux.Duplicate((int)socket.Handle); // the lowest number that is free
-            Interop.Linux.close(next);
-            int most = next + left;
-            while (most - Math.Clamp(most / 16, 32, 1024) < next + left)
+            var used = Directory.GetFiles("/proc/self/fd").Select(static f => int.Parse(Path.GetFileName(f), System.Globalization.CultureInfo.InvariantCulture)).ToHashSet();
+            int few = 0;
+            for (int free = 0; free < left; few++) // counted one by one: what earlier tests left open may lie right behind the first that is free
+                free += used.Contains(few) ? 0 : 1;
+            int most = few;
+            while (most - Math.Clamp(most / 16, 32, 1024) < few)
                 most++;
             RingListener.MostDescriptors = most;
         }
