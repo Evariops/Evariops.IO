@@ -8,7 +8,7 @@ namespace Evariops.IO.Rings.Tests;
 /// </summary>
 public sealed class RegulationTests
 {
-    private static readonly RegulationSettings Defaults = RegulationSettings.From(new RingPoolOptions { Rings = 32 }.Validated());
+    private static readonly RegulationSettings Defaults = RegulationSettings.From(new RingPoolOptions { Rings = 32, RingFlows = 8 }.Validated()); // the rules, whatever number of flows a ring is to have
     private static readonly long Period = Stopwatch.Frequency / 50;
     private const double PeriodNanoseconds = 20e6;
 
@@ -47,6 +47,15 @@ public sealed class RegulationTests
     }
 
     // ---- How many rings ----------------------------------------------------------------------------
+
+    [Fact]
+    public void Sixteen_callers_have_eight_rings()
+    {
+        var loop = new Loop(RegulationSettings.From(new RingPoolOptions { Rings = 32 }.Validated()), active: 1);
+        for (int period = 0; period < 40; period++)
+            loop.Step(share: 0.2, load: 16);
+        Assert.Equal(8, loop.Active);
+    }
 
     [Fact]
     public void Light_load_settles_on_one_ring_per_eight_operations_one_ring_fewer_per_period()

@@ -227,8 +227,12 @@ public sealed record RingPoolOptions
     /// </summary>
     internal bool AdaptiveRings { get; init; } = !OperatingSystem.IsWindows();
 
-    /// <summary>Adaptive rings: operations in flight or waiting per active ring (8 per ring kept the throughput of 16 rings at a half to a fifth of the CPU).</summary>
-    internal int RingFlows { get; init; } = 8;
+    /// <summary>
+    /// Adaptive rings: operations in flight or waiting per active ring. Flows that share a ring wait for each other's turn. With 8, 16 callers of an NVMe drive read 350K blocks per second and waited for 44 µs; with 2, 411K
+    /// and 37 µs, as the kernel's own tool on io_uring does (412K), for 4.0 µs of CPU each rather than 2.5 (a synchronous thread for each caller: 421K, 4.5 µs). With 1, 1 % more, and on a device that answers in 400 µs twice
+    /// the CPU for nothing. 8 was chosen on a device in memory that answers in 50 µs, in a virtual machine, where it cost no throughput.
+    /// </summary>
+    internal int RingFlows { get; init; } = 2;
 
     /// <summary>
     /// Adaptive rings, Linux: the share of their busy time the active ring threads waited for a processor (a moving
